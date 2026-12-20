@@ -182,6 +182,23 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
         .map_err(|e| SmtpError::Mime(e.to_string()))
 }
 
+async fn send_email_to_plaintext_sink(
+    sink_host: &str,
+    sink_port: u16,
+    mail: &OutgoingEmail,
+) -> Result<Vec<u8>, SmtpError> {
+    let msg = build_mime_message(mail)?;
+    let raw_bytes = msg.formatted();
+    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(sink_host)
+        .port(sink_port)
+        .build();
+    transport
+        .send(msg)
+        .await
+        .map_err(|e| SmtpError::Transport(e.to_string()))?;
+    Ok(raw_bytes)
+}
+
 /// Send an email via `lettre` over pure-Rust `rustls` and return the exact RFC 5322 bytes sent.
 /// Honors `SMTP_HOST` / `SMTP_PORT` env override when pointing at `rust-anything --effects smtp` local sink.
 pub async fn send_email(
@@ -189,21 +206,14 @@ pub async fn send_email(
     password: &str,
     mail: &OutgoingEmail,
 ) -> Result<Vec<u8>, SmtpError> {
-    let msg = build_mime_message(mail)?;
-    let raw_bytes = msg.formatted();
-
     if let (Ok(sink_host), Ok(sink_port_str)) = (std::env::var("SMTP_HOST"), std::env::var("SMTP_PORT"))
         && let Ok(sink_port) = sink_port_str.parse::<u16>()
     {
-        let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&sink_host)
-            .port(sink_port)
-            .build();
-        transport
-            .send(msg)
-            .await
-            .map_err(|e| SmtpError::Transport(e.to_string()))?;
-        return Ok(raw_bytes);
+        return send_email_to_plaintext_sink(&sink_host, sink_port, mail).await;
     }
+
+    let msg = build_mime_message(mail)?;
+    let raw_bytes = msg.formatted();
 
     let tls_params = TlsParameters::new(account.smtp_host.clone())
         .map_err(|e| SmtpError::Transport(e.to_string()))?;
@@ -318,5 +328,121 @@ mod tests {
         let (fname, att_bytes) = extract_attachment_bytes(&raw_bytes, budget_idx).expect("extract att");
         assert_eq!(fname, "budget.pdf");
         assert_eq!(att_bytes, b"%PDF-1.4\n");
+    }
+
+    async fn spawn_mock_smtp_server(
+        reject_rcpt: Option<&'static str>,
+    ) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<(Vec<String>, String)>) {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"220 mock.rustyfox.local ESMTP ready\r\n").await;
+            let mut cmds = Vec::new();
+            let mut body = String::new();
+            let mut in_data = false;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                if in_data {
+                    if line == ".\r\n" || line == ".\n" {
+                        in_data = false;
+                        let _ = wr.write_all(b"250 2.0.0 Ok: queued\r\n").await;
+                    } else {
+                        body.push_str(&line);
+                    }
+                    continue;
+                }
+                let trimmed = line.trim().to_string();
+                let upper = trimmed.to_ascii_uppercase();
+                cmds.push(trimmed);
+                if upper.starts_with("EHLO") || upper.starts_with("HELO") {
+                    let _ = wr.write_all(b"250-mock.rustyfox.local\r\n250 8BITMIME\r\n").await;
+                } else if upper.starts_with("MAIL FROM:") {
+                    let _ = wr.write_all(b"250 2.1.0 Ok\r\n").await;
+                } else if upper.starts_with("RCPT TO:") {
+                    if let Some(err_msg) = reject_rcpt {
+                        let _ = wr.write_all(format!("{err_msg}\r\n").as_bytes()).await;
+                    } else {
+                        let _ = wr.write_all(b"250 2.1.5 Ok\r\n").await;
+                    }
+                } else if upper == "DATA" {
+                    in_data = true;
+                    let _ = wr.write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n").await;
+                } else if upper == "QUIT" {
+                    let _ = wr.write_all(b"221 2.0.0 Bye\r\n").await;
+                    break;
+                } else {
+                    let _ = wr.write_all(b"250 Ok\r\n").await;
+                }
+            }
+            let _ = tx.send((cmds, body));
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn loopback_smtp_delivery_preserves_bcc_in_envelope_only() {
+        let (addr, rx) = spawn_mock_smtp_server(None).await;
+        let raw = send_email_to_plaintext_sink(
+            "127.0.0.1",
+            addr.port(),
+            &OutgoingEmail {
+                from: "Alice <alice@qq.com>".into(),
+                to: vec!["Bob <bob@163.com>".into()],
+                cc: vec![],
+                bcc: vec!["Secret Audit <audit@company.com>".into()],
+                subject: "Loopback SMTP 验证".into(),
+                text_body: "测试内容".into(),
+                ..OutgoingEmail::default()
+            },
+        )
+        .await
+        .expect("smtp delivery ok");
+        assert!(!raw.is_empty());
+
+        let (cmds, data_body) = rx.await.expect("server transcript");
+        assert!(cmds.iter().any(|c| c.contains("bob@163.com")));
+        assert!(cmds.iter().any(|c| c.contains("audit@company.com")));
+        assert!(!data_body.contains("audit@company.com"));
+        assert!(data_body.contains("From: Alice <alice@qq.com>"));
+    }
+
+    #[tokio::test]
+    async fn loopback_smtp_550_rejection_propagates_transport_error() {
+        let (addr, _rx) = spawn_mock_smtp_server(Some("550 5.1.1 User unknown")).await;
+        let err = send_email_to_plaintext_sink(
+            "127.0.0.1",
+            addr.port(),
+            &OutgoingEmail {
+                from: "Alice <alice@qq.com>".into(),
+                to: vec!["missing@example.com".into()],
+                subject: "Should fail".into(),
+                text_body: "body".into(),
+                ..OutgoingEmail::default()
+            },
+        )
+        .await
+        .expect_err("550 must return SmtpError::Transport");
+
+        match err {
+            SmtpError::Transport(msg) => assert!(msg.contains("550") || msg.contains("User unknown"), "got {msg}"),
+            other => panic!("expected Transport error, got {other:?}"),
+        }
     }
 }

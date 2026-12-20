@@ -1,0 +1,203 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ReadingPane,
+  applyTextNodeHighlights,
+  buildSandboxedSrcDoc,
+  extractHighlightTerms,
+  prepareBodyHtmlWithRemoteImages,
+  safeEmlFilename,
+} from "../components/ReadingPane";
+import type { RenderedMessage } from "../types";
+
+function sampleDetail(overrides?: Partial<RenderedMessage>): RenderedMessage {
+  return {
+    header: {
+      id: "msg_rp_1",
+      account_id: "acc1",
+      folder_id: "inbox",
+      imap_uid: 101,
+      rfc_message_id: "<rp1@example.com>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_rp_1",
+      subject: "增值税发票与远程图片测试",
+      from_name: "发件人",
+      from_addr: "sender@example.com",
+      to_addrs: "alice@example.com",
+      cc_addrs: "",
+      date_ts: 1797750000,
+      snippet: "测试摘要",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 1024,
+      eml_rel_path: "Mail/acc1/INBOX/2026-12/msg_rp_1.eml",
+      content_sha256: "sha_rp",
+    },
+    text_body: "你好，请核对增值税发票。",
+    sanitized_html:
+      '<p>请查看<img src="https://cdn.example.com/logo.png" alt="徽标" />，点击<a href="https://example.com/report">报告</a>或<a href="mailto:help@example.com?subject=咨询">联系</a>或<a href="javascript:alert(1)">危险</a>。</p>',
+    attachments: [],
+    labels: [],
+    thread: [],
+    reply_to: null,
+    ...overrides,
+  };
+}
+
+describe("ReadingPane helpers & sandbox behaviors", () => {
+  afterEach(() => {
+    cleanup();
+    clearMocks();
+  });
+
+  it("extracts search highlight terms excluding DSL qualifiers and negative filters", () => {
+    expect(extractHighlightTerms('from:alice@qq.com -垃圾 发票 "预算" after:2026-01-01')).toEqual([
+      "发票",
+      "预算",
+    ]);
+  });
+
+  it("highlights text nodes without corrupting HTML attributes or style blocks", () => {
+    const out = applyTextNodeHighlights(
+      '<div><style>.发票{color:red}</style><p class="发票">请查收2026发票明细</p></div>',
+      ["发票"],
+    );
+    expect(out).toContain("<style>.发票{color:red}</style>");
+    expect(out).toContain('<mark class="rf-hl">发票</mark>');
+    expect(out).toContain('class="发票"');
+  });
+
+  it("enforces strict iframe CSP, strips scripts/events, and sets dark paper & quote collapse CSS", () => {
+    const srcDoc = buildSandboxedSrcDoc(
+      '<p onclick="alert(1)">内容</p><script>alert(2)</script><blockquote>引用</blockquote>',
+      15,
+      true,
+      true,
+      ["内容"],
+    );
+    expect(srcDoc).toContain(
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: cid:; style-src \'unsafe-inline\';" />',
+    );
+    expect(srcDoc).not.toContain("<script");
+    expect(srcDoc).not.toContain("onclick");
+    expect(srcDoc).toContain("color-scheme: dark;");
+    expect(srcDoc).toContain("display: none;");
+    expect(srcDoc).toContain('<mark class="rf-hl">内容</mark>');
+  });
+
+  it("blocks untrusted remote images cleanly and resolves trusted data URIs", () => {
+    const blocked = prepareBodyHtmlWithRemoteImages(
+      '<p><img src="https://tracker.example.com/p.png"></p>',
+      "fallback",
+      false,
+      {},
+    );
+    expect(blocked.html).not.toContain("https://tracker.example.com/p.png");
+    expect(blocked.html).toContain('alt="[已拦截远程图片]"');
+
+    const allowed = prepareBodyHtmlWithRemoteImages(
+      '<p><img src="https://tracker.example.com/p.png"></p>',
+      "fallback",
+      true,
+      { "https://tracker.example.com/p.png": "data:image/png;base64,AAAA" },
+    );
+    expect(allowed.html).toContain('src="data:image/png;base64,AAAA"');
+    expect(safeEmlFilename("a/b:c?d", "id1")).toBe("a_b_c_d.eml");
+  });
+
+  it("gates remote image fetch by sender trust and intercepts mailto/http/unsafe links inside iframe", async () => {
+    const fetchedUrls: string[][] = [];
+    const openedUrls: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "fetch_remote_images") {
+        const urls = (args as { urls: string[] }).urls;
+        fetchedUrls.push(urls);
+        return { "https://cdn.example.com/logo.png": "data:image/png;base64,AA==" };
+      }
+      if (cmd === "open_external_url") {
+        openedUrls.push((args as { url: string }).url);
+        return null;
+      }
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+
+    const onMailto = vi.fn();
+    const { rerender } = render(
+      <ReadingPane
+        detail={sampleDetail()}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={onMailto}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText("已拦截 1 张远程图片以保护隐私")).toBeTruthy();
+    expect(fetchedUrls).toHaveLength(0);
+
+    // Trusting the sender triggers fetch_remote_images via real IPC wrapper
+    rerender(
+      <ReadingPane
+        detail={sampleDetail()}
+        allLabels={[]}
+        trustedSenders={["sender@example.com"]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={onMailto}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(fetchedUrls).toEqual([["https://cdn.example.com/logo.png"]]),
+    );
+
+    // Inspect iframe link interception (mailto:, https://, javascript:)
+    const iframe = screen.getByTitle("邮件正文") as HTMLIFrameElement;
+    expect(iframe.getAttribute("sandbox")).toBe("allow-same-origin");
+
+    const doc = iframe.contentDocument!;
+    doc.open();
+    doc.write(
+      '<html><body><a id="l_mailto" href="mailto:help@example.com?subject=%E5%92%A8%E8%AF%A2">m</a>' +
+        '<a id="l_https" href="https://example.com/report">h</a>' +
+        '<a id="l_js" href="javascript:alert(1)">j</a></body></html>',
+    );
+    doc.close();
+    fireEvent.load(iframe);
+
+    doc.getElementById("l_mailto")!.click();
+    expect(onMailto).toHaveBeenCalledWith("help@example.com", "咨询");
+
+    doc.getElementById("l_https")!.click();
+    await waitFor(() => expect(openedUrls).toEqual(["https://example.com/report"]));
+
+    doc.getElementById("l_js")!.click();
+    expect(openedUrls).toEqual(["https://example.com/report"]);
+  });
+});

@@ -76,7 +76,7 @@ function formatDateTime(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function extractHighlightTerms(rawQuery: string): string[] {
+export function extractHighlightTerms(rawQuery: string): string[] {
   const cleaned = rawQuery
     .replace(/\b(?:from|to|cc|subject|folder|label|after|before|has|is):(?:"[^"]*"|\S+)/gi, " ")
     .replace(/(?:^|\s)-\S+/g, " ")
@@ -90,7 +90,7 @@ function extractHighlightTerms(rawQuery: string): string[] {
   return Array.from(new Set(terms)).slice(0, 8);
 }
 
-function applyTextNodeHighlights(html: string, terms: string[]): string {
+export function applyTextNodeHighlights(html: string, terms: string[]): string {
   if (terms.length === 0) return html;
   try {
     const doc = new DOMParser().parseFromString(html, "text/html");
@@ -138,7 +138,7 @@ function applyTextNodeHighlights(html: string, terms: string[]): string {
   }
 }
 
-function buildSandboxedSrcDoc(
+export function buildSandboxedSrcDoc(
   bodyHtml: string,
   fontSize: number,
   darkPaper: boolean,
@@ -188,7 +188,7 @@ function buildSandboxedSrcDoc(
 </html>`;
 }
 
-function prepareBodyHtmlWithRemoteImages(
+export function prepareBodyHtmlWithRemoteImages(
   sanitizedHtml: string | null,
   textBody: string,
   shouldLoadRemote: boolean,
@@ -223,7 +223,7 @@ function prepareBodyHtmlWithRemoteImages(
   }
 }
 
-function safeEmlFilename(subject: string, id: string): string {
+export function safeEmlFilename(subject: string, id: string): string {
   const clean = subject.replace(/[<>:"/\\|?*]/g, "_").trim().slice(0, 60);
   return `${clean || id}.eml`;
 }
