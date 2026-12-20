@@ -505,6 +505,86 @@ pub async fn imap_append_message(
     res
 }
 
+pub async fn imap_create_folder_on_session<T>(
+    session: &mut Session<T>,
+    imap_name: &str,
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    session
+        .create(imap_name)
+        .await
+        .map_err(|e| map_imap_err(&format!("CREATE '{imap_name}' failed"), e))
+}
+
+pub async fn imap_rename_folder_on_session<T>(
+    session: &mut Session<T>,
+    old_imap_name: &str,
+    new_imap_name: &str,
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    session
+        .rename(old_imap_name, new_imap_name)
+        .await
+        .map_err(|e| map_imap_err(&format!("RENAME '{old_imap_name}' -> '{new_imap_name}' failed"), e))
+}
+
+pub async fn imap_delete_folder_on_session<T>(
+    session: &mut Session<T>,
+    imap_name: &str,
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    session
+        .delete(imap_name)
+        .await
+        .map_err(|e| map_imap_err(&format!("DELETE '{imap_name}' failed"), e))
+}
+
+pub async fn imap_create_folder(
+    account: &Account,
+    password: &str,
+    imap_name: &str,
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, _) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_create_folder_on_session(&mut session, imap_name).await;
+    let _ = session.logout().await;
+    res
+}
+
+pub async fn imap_rename_folder(
+    account: &Account,
+    password: &str,
+    old_imap_name: &str,
+    new_imap_name: &str,
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, _) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_rename_folder_on_session(&mut session, old_imap_name, new_imap_name).await;
+    let _ = session.logout().await;
+    res
+}
+
+pub async fn imap_delete_folder(
+    account: &Account,
+    password: &str,
+    imap_name: &str,
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, _) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_delete_folder_on_session(&mut session, imap_name).await;
+    let _ = session.logout().await;
+    res
+}
+
 pub async fn flush_pending_imap_ops_on_session<T>(
     store: &StorageStore,
     session: &mut Session<T>,
@@ -726,6 +806,15 @@ mod tests {
                     "EXPUNGE" => {
                         let _ = wr.write_all(format!("{tag} OK EXPUNGE completed\r\n").as_bytes()).await;
                     }
+                    "CREATE" => {
+                        let _ = wr.write_all(format!("{tag} OK CREATE completed\r\n").as_bytes()).await;
+                    }
+                    "RENAME" => {
+                        let _ = wr.write_all(format!("{tag} OK RENAME completed\r\n").as_bytes()).await;
+                    }
+                    "DELETE" => {
+                        let _ = wr.write_all(format!("{tag} OK DELETE completed\r\n").as_bytes()).await;
+                    }
                     "APPEND" => {
                         // Read `{N}` literal length
                         if let Some(open) = trimmed.rfind('{')
@@ -889,5 +978,28 @@ mod tests {
     fn builds_windows_native_rustls_client_config() {
         let cfg = build_client_config().expect("windows native rustls root store");
         assert!(!cfg.alpn_protocols.contains(&b"invalid".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn folder_crud_helpers_send_create_rename_delete_with_mutf7() {
+        use rustyfox_core::mime::encode_mutf7_folder;
+
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_mock_imap_server(false, "IMAP4rev1 ID", cmds.clone()).await;
+        let mut client = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = client.read_response().await.unwrap();
+        let (mut sess, _) = login_and_prepare_session(client, "u", "p", true).await.unwrap();
+
+        let created = encode_mutf7_folder("项目归档");
+        let renamed = encode_mutf7_folder("历史归档");
+        imap_create_folder_on_session(&mut sess, &created).await.unwrap();
+        imap_rename_folder_on_session(&mut sess, &created, &renamed).await.unwrap();
+        imap_delete_folder_on_session(&mut sess, &renamed).await.unwrap();
+        let _ = sess.logout().await;
+
+        let log = cmds.lock().unwrap().join("\n");
+        assert!(log.contains(&format!("CREATE \"{created}\"")) || log.contains(&format!("CREATE {created}")));
+        assert!(log.contains(&format!("RENAME \"{created}\" \"{renamed}\"")) || log.contains(&format!("RENAME {created} {renamed}")));
+        assert!(log.contains(&format!("DELETE \"{renamed}\"")) || log.contains(&format!("DELETE {renamed}")));
     }
 }

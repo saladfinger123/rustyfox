@@ -10,6 +10,7 @@ import type {
   FilterRule,
   FilterRunReport,
   Folder,
+  ImapConnectionTestResult,
   ImportStats,
   Label,
   LabelWithCounts,
@@ -102,7 +103,7 @@ let previewPolicy: McpPolicy = {
   },
 };
 
-const previewAccounts: Account[] = [
+let previewAccounts: Account[] = [
   {
     id: "demo_acc_1",
     kind: "imap",
@@ -135,7 +136,7 @@ const previewAccounts: Account[] = [
   },
 ];
 
-const previewFolders: Folder[] = [
+let previewFolders: Folder[] = [
   { id: "demo_inbox", account_id: "demo_acc_1", imap_name: "INBOX", display_name: "收件箱", role: "inbox", uid_validity: 100, last_uid: 104, unread_count: 2 },
   { id: "demo_sent", account_id: "demo_acc_1", imap_name: "Sent", display_name: "已发送", role: "sent", uid_validity: 100, last_uid: 10, unread_count: 0 },
   { id: "demo_drafts", account_id: "demo_acc_1", imap_name: "Drafts", display_name: "草稿箱", role: "drafts", uid_validity: 100, last_uid: 1, unread_count: 0 },
@@ -437,14 +438,38 @@ export const api = {
     return [...previewAccounts];
   },
 
+  async testImapConnection(input: {
+    account_id?: string | null;
+    email: string;
+    password?: string;
+    imap_host?: string;
+    imap_port?: number;
+    imap_tls?: string;
+    send_imap_id?: boolean;
+  }): Promise<ImapConnectionTestResult> {
+    if (isTauriRuntime()) {
+      return invoke<ImapConnectionTestResult>("test_imap_connection", { input });
+    }
+    return {
+      ok: true,
+      idle_supported: true,
+      id_handshake_sent: Boolean(input.send_imap_id),
+      folder_count: 5,
+      capabilities: ["IMAP4rev1", "IDLE", "ID", "MOVE"],
+      sample_folders: ["收件箱", "已发送", "草稿箱", "归档", "已删除"],
+    };
+  },
+
   async addImapAccount(input: {
     email: string;
     display_name: string;
     password: string;
     imap_host?: string;
     imap_port?: number;
+    imap_tls?: string;
     smtp_host?: string;
     smtp_port?: number;
+    smtp_tls?: string;
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
   }): Promise<Account> {
@@ -456,10 +481,10 @@ export const api = {
       display_name: input.display_name || input.email,
       imap_host: input.imap_host || "imap.example.com",
       imap_port: input.imap_port || 993,
-      imap_tls: "implicit_tls",
+      imap_tls: input.imap_tls === "start_tls" ? "start_tls" : "implicit_tls",
       smtp_host: input.smtp_host || "smtp.example.com",
       smtp_port: input.smtp_port || 465,
-      smtp_tls: "implicit_tls",
+      smtp_tls: input.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
       username: input.email,
       send_imap_id: Boolean(input.send_imap_id),
       auto_append_sent: input.auto_append_sent ?? true,
@@ -468,9 +493,136 @@ export const api = {
     return acct;
   },
 
+  async updateImapAccount(input: {
+    id: string;
+    display_name: string;
+    password?: string;
+    imap_host?: string;
+    imap_port?: number;
+    imap_tls?: string;
+    smtp_host?: string;
+    smtp_port?: number;
+    smtp_tls?: string;
+    send_imap_id?: boolean;
+    auto_append_sent?: boolean;
+  }): Promise<Account> {
+    if (isTauriRuntime()) return invoke<Account>("update_imap_account", { input });
+    const idx = previewAccounts.findIndex((a) => a.id === input.id);
+    if (idx < 0) throw new Error(`账户不存在: ${input.id}`);
+    const cur = previewAccounts[idx];
+    const updated: Account = {
+      ...cur,
+      display_name: input.display_name.trim() || cur.display_name,
+      imap_host: input.imap_host || cur.imap_host,
+      imap_port: input.imap_port ?? cur.imap_port,
+      imap_tls: input.imap_tls === "start_tls" ? "start_tls" : input.imap_tls === "implicit_tls" ? "implicit_tls" : cur.imap_tls,
+      smtp_host: input.smtp_host || cur.smtp_host,
+      smtp_port: input.smtp_port ?? cur.smtp_port,
+      smtp_tls: input.smtp_tls === "start_tls" ? "start_tls" : input.smtp_tls === "implicit_tls" ? "implicit_tls" : cur.smtp_tls,
+      send_imap_id: input.send_imap_id ?? cur.send_imap_id,
+      auto_append_sent: input.auto_append_sent ?? cur.auto_append_sent,
+    };
+    previewAccounts[idx] = updated;
+    return updated;
+  },
+
+  async deleteAccount(accountId: string, deleteLocalEmls = false): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return invoke<boolean>("delete_account", { accountId, deleteLocalEmls });
+    }
+    previewAccounts = previewAccounts.filter((a) => a.id !== accountId);
+    previewFolders = previewFolders.filter((f) => f.account_id !== accountId);
+    for (const id of Object.keys(previewDetails)) {
+      if (previewDetails[id].header.account_id === accountId) {
+        delete previewDetails[id];
+      }
+    }
+    return true;
+  },
+
   async listFolders(accountId: string): Promise<Folder[]> {
     if (isTauriRuntime()) return invoke<Folder[]>("list_folders", { accountId });
     return previewFolders.filter((f) => f.account_id === accountId);
+  },
+
+  async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {
+    if (isTauriRuntime()) {
+      return invoke<Folder>("create_folder", {
+        accountId,
+        name,
+        parentFolderId: parentFolderId ?? null,
+      });
+    }
+    const parent = parentFolderId ? previewFolders.find((f) => f.id === parentFolderId) : undefined;
+    const display = parent ? `${parent.display_name}/${name.trim()}` : name.trim();
+    const fld: Folder = {
+      id: `fld_${Date.now()}`,
+      account_id: accountId,
+      imap_name: display,
+      display_name: display,
+      role: "custom",
+      uid_validity: 1,
+      last_uid: 0,
+      unread_count: 0,
+    };
+    previewFolders.push(fld);
+    return fld;
+  },
+
+  async renameFolder(folderId: string, newName: string): Promise<Folder> {
+    if (isTauriRuntime()) {
+      return invoke<Folder>("rename_folder", { folderId, newName });
+    }
+    const idx = previewFolders.findIndex((f) => f.id === folderId);
+    if (idx < 0) throw new Error("文件夹不存在");
+    const cur = previewFolders[idx];
+    const parts = cur.display_name.split("/");
+    parts[parts.length - 1] = newName.trim();
+    const nextName = parts.join("/");
+    const updated: Folder = { ...cur, display_name: nextName, imap_name: nextName };
+    previewFolders[idx] = updated;
+    return updated;
+  },
+
+  async deleteFolder(folderId: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("delete_folder", { folderId });
+    previewFolders = previewFolders.filter((f) => f.id !== folderId);
+    let removed = 0;
+    for (const id of Object.keys(previewDetails)) {
+      if (previewDetails[id].header.folder_id === folderId) {
+        delete previewDetails[id];
+        removed += 1;
+      }
+    }
+    return removed;
+  },
+
+  async markFolderAllRead(folderId: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("mark_folder_all_read", { folderId });
+    let count = 0;
+    for (const d of Object.values(previewDetails)) {
+      if (d.header.folder_id === folderId && !d.header.is_read) {
+        d.header.is_read = true;
+        count += 1;
+      }
+    }
+    const f = previewFolders.find((x) => x.id === folderId);
+    if (f) f.unread_count = 0;
+    return count;
+  },
+
+  async emptyTrashFolder(folderId: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("empty_trash_folder", { folderId });
+    let count = 0;
+    for (const id of Object.keys(previewDetails)) {
+      if (previewDetails[id].header.folder_id === folderId) {
+        delete previewDetails[id];
+        count += 1;
+      }
+    }
+    const f = previewFolders.find((x) => x.id === folderId);
+    if (f) f.unread_count = 0;
+    return count;
   },
 
   async searchMessages(params: {
@@ -576,6 +728,20 @@ export const api = {
       if (previewDetails[id]) previewDetails[id].header.folder_id = targetFolder;
     }
     return messageIds.length;
+  },
+
+  async moveMessagesToFolder(messageIds: string[], targetFolderId: string): Promise<number> {
+    if (isTauriRuntime()) {
+      return invoke<number>("move_messages_to_folder", { messageIds, targetFolderId });
+    }
+    let moved = 0;
+    for (const id of messageIds) {
+      if (previewDetails[id]) {
+        previewDetails[id].header.folder_id = targetFolderId;
+        moved += 1;
+      }
+    }
+    return moved;
   },
 
   async restoreMessagesToFolders(items: { message_id: string; folder_id: string }[]): Promise<number> {
@@ -973,6 +1139,12 @@ export const api = {
       await invoke("open_external_url", { url });
     } else {
       window.open(url, "_blank", "noopener,noreferrer");
+    }
+  },
+
+  async openDataDir(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("open_data_dir");
     }
   },
 

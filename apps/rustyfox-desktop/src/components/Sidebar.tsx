@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   Archive,
   ChevronLeft,
@@ -15,7 +16,14 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
-import type { Account, Folder, LabelWithCounts, SettingsSection, ShortcutScheme } from "../types";
+import type {
+  Account,
+  DragMessagesPayload,
+  Folder,
+  LabelWithCounts,
+  SettingsSection,
+  ShortcutScheme,
+} from "../types";
 import { SCHEME_LABELS } from "../utils/mail";
 
 interface SidebarProps {
@@ -28,12 +36,16 @@ interface SidebarProps {
   labels: LabelWithCounts[];
   shortcutScheme: ShortcutScheme;
   strokeW: number;
+  draggingPayload: DragMessagesPayload | null;
   onToggleCollapse: () => void;
   onSelectSpecialView: (view: "all" | "unread" | "starred") => void;
   onSelectFolder: (accountId: string, folderId: string) => void;
   onJumpToLabel: (labelName: string) => void;
   onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
   onOpenSettings: (section?: SettingsSection) => void;
+  onOpenFolderContextMenu: (account: Account, folder: Folder, x: number, y: number) => void;
+  onRequestCreateFolder: (accountId: string, parentFolder?: Folder | null) => void;
+  onDropMessagesToFolder: (ids: string[], targetFolderId: string) => void;
 }
 
 function roleIcon(role: Folder["role"], strokeW: number) {
@@ -63,13 +75,18 @@ export function Sidebar({
   labels,
   shortcutScheme,
   strokeW,
+  draggingPayload,
   onToggleCollapse,
   onSelectSpecialView,
   onSelectFolder,
   onJumpToLabel,
   onOpenSingletonTab,
   onOpenSettings,
+  onOpenFolderContextMenu,
+  onRequestCreateFolder,
+  onDropMessagesToFolder,
 }: SidebarProps) {
+  const [dropFolderId, setDropFolderId] = useState<string | null>(null);
   return (
     <aside className={`rf-rail${railCollapsed ? " collapsed" : ""}`} aria-label="账户与文件夹导航">
       <div>
@@ -134,20 +151,61 @@ export function Sidebar({
                   <span className="rf-nav-label" title={acct.email}>
                     {acct.kind === "local_archive" ? acct.display_name : acct.email}
                   </span>
-                  <span className="rf-badge-tag">
-                    {acct.kind === "local_archive" ? "归档" : "IMAP"}
-                  </span>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <span className="rf-badge-tag">
+                      {acct.kind === "local_archive" ? "归档" : "IMAP"}
+                    </span>
+                    <button
+                      type="button"
+                      className="rf-icon-btn"
+                      style={{ width: 20, height: 20 }}
+                      onClick={() => onRequestCreateFolder(acct.id, null)}
+                      aria-label={`在 ${acct.display_name} 新建文件夹`}
+                      title="新建文件夹"
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </div>
                 </div>
               )}
               {folders.map((fld) => {
                 const isCurrent = !specialView && activeFolderId === fld.id;
+                const canDrop = Boolean(
+                  draggingPayload &&
+                    draggingPayload.accountId === acct.id &&
+                    draggingPayload.folderId !== fld.id &&
+                    fld.role !== "drafts",
+                );
+                const isDropTarget = canDrop && dropFolderId === fld.id;
                 return (
                   <button
                     key={fld.id}
                     type="button"
-                    className={`rf-nav-item${isCurrent ? " active" : ""}`}
+                    className={`rf-nav-item${isCurrent ? " active" : ""}${isDropTarget ? " drop-target" : ""}`}
                     aria-current={isCurrent ? "page" : undefined}
                     onClick={() => onSelectFolder(acct.id, fld.id)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onOpenFolderContextMenu(acct, fld, e.clientX, e.clientY);
+                    }}
+                    onDragOver={(e) => {
+                      if (!canDrop) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      if (dropFolderId !== fld.id) setDropFolderId(fld.id);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropFolderId === fld.id) {
+                        setDropFolderId(null);
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!canDrop || !draggingPayload) return;
+                      e.preventDefault();
+                      setDropFolderId(null);
+                      onDropMessagesToFolder(draggingPayload.ids, fld.id);
+                    }}
                     title={`${acct.display_name} / ${fld.display_name}`}
                   >
                     <span className="rf-nav-left">

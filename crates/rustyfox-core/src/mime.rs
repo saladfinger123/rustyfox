@@ -543,6 +543,58 @@ pub fn decode_mutf7_folder(encoded: &str) -> String {
     out
 }
 
+const MUTF7_ALPHA: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+,";
+
+fn encode_mutf7_chunk(utf16_units: &[u16], out: &mut String) {
+    out.push('&');
+    let mut bits: u32 = 0;
+    let mut bit_count: u32 = 0;
+    for &unit in utf16_units {
+        for b in unit.to_be_bytes() {
+            bits = (bits << 8) | u32::from(b);
+            bit_count += 8;
+            while bit_count >= 6 {
+                bit_count -= 6;
+                let idx = ((bits >> bit_count) & 0x3f) as usize;
+                out.push(MUTF7_ALPHA[idx] as char);
+            }
+        }
+    }
+    if bit_count > 0 {
+        let idx = ((bits << (6 - bit_count)) & 0x3f) as usize;
+        out.push(MUTF7_ALPHA[idx] as char);
+    }
+    out.push('-');
+}
+
+/// Encode a folder name to IMAP Modified UTF-7 (RFC 3501 Section 5.1.3).
+pub fn encode_mutf7_folder(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut non_ascii: Vec<u16> = Vec::new();
+    for ch in name.chars() {
+        let code = ch as u32;
+        if (0x20..=0x7e).contains(&code) {
+            if !non_ascii.is_empty() {
+                encode_mutf7_chunk(&non_ascii, &mut out);
+                non_ascii.clear();
+            }
+            if ch == '&' {
+                out.push_str("&-");
+            } else {
+                out.push(ch);
+            }
+        } else {
+            let mut buf = [0u16; 2];
+            non_ascii.extend_from_slice(ch.encode_utf16(&mut buf));
+        }
+    }
+    if !non_ascii.is_empty() {
+        encode_mutf7_chunk(&non_ascii, &mut out);
+    }
+    out
+}
+
 /// Infer folder role from IMAP SPECIAL-USE attributes first, falling back to
 /// English & Chinese display-name aliases common on QQ/163/Gmail/Outlook.
 pub fn infer_folder_role(display_name: &str, special_use_attrs: &[&str]) -> FolderRole {
@@ -567,5 +619,23 @@ pub fn infer_folder_role(display_name: &str, special_use_attrs: &[&str]) -> Fold
         "junk" | "spam" | "junk e-mail" | "垃圾邮件" => FolderRole::Junk,
         "archive" | "all mail" | "归档" | "所有邮件" => FolderRole::Archive,
         _ => FolderRole::Custom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encodes_and_decodes_mutf7_folders_roundtrip() {
+        assert_eq!(encode_mutf7_folder("INBOX"), "INBOX");
+        assert_eq!(encode_mutf7_folder("已发送"), "&XfJT0ZAB-");
+        assert_eq!(encode_mutf7_folder("草稿箱"), "&g0l6P3ux-");
+        assert_eq!(encode_mutf7_folder("已删除"), "&XfJSIJZk-");
+
+        for sample in ["INBOX", "已发送", "R&D/财务&法务", "项目_2026/重要-归档"] {
+            let encoded = encode_mutf7_folder(sample);
+            assert_eq!(decode_mutf7_folder(&encoded), sample);
+        }
     }
 }

@@ -5,6 +5,7 @@ import type {
   ComposeData,
   DensityMode,
   Draft,
+  DragMessagesPayload,
   Label,
   LabelWithCounts,
   MessageHeader,
@@ -43,6 +44,8 @@ interface MailListProps {
   onOpenCompose: (init?: Partial<ComposeData> & { title?: string }) => void;
   onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
   onDeleteDraft: (draftId: string) => Promise<void>;
+  onDragStartMessages?: (payload: DragMessagesPayload) => void;
+  onDragEndMessages?: () => void;
   onLoadMore: () => Promise<void>;
   onRetryMessages: () => Promise<void>;
 }
@@ -79,6 +82,8 @@ export function MailList({
   onOpenCompose,
   onOpenSingletonTab,
   onDeleteDraft,
+  onDragStartMessages,
+  onDragEndMessages,
   onLoadMore,
   onRetryMessages,
 }: MailListProps) {
@@ -337,8 +342,26 @@ export function MailList({
                   role="option"
                   aria-selected={isSelected}
                   tabIndex={0}
+                  draggable
                   className={`rf-mail-row${isSelected ? " selected" : ""}${m.is_read ? "" : " unread"}`}
                   style={{ height: `${vRow.size}px`, transform: `translateY(${vRow.start}px)` }}
+                  onDragStart={(e) => {
+                    const ids =
+                      checkedIds.has(m.id) && checkedIds.size > 0
+                        ? messages
+                            .filter((item) => checkedIds.has(item.id) && item.account_id === m.account_id)
+                            .map((item) => item.id)
+                        : [m.id];
+                    const dragIds = ids.length > 0 ? ids : [m.id];
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", dragIds.join(","));
+                    onDragStartMessages?.({
+                      accountId: m.account_id,
+                      folderId: m.folder_id,
+                      ids: dragIds,
+                    });
+                  }}
+                  onDragEnd={() => onDragEndMessages?.()}
                   onClick={() => onSelectMessage(m)}
                   onDoubleClick={() => onOpenMessageTab(m.id, m.subject)}
                   onAuxClick={(e) => {

@@ -474,6 +474,107 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     [messages, detail, tabDetails, refreshMessages, refreshShellAndAccounts],
   );
 
+  const handleMoveToFolder = useCallback(
+    async (ids: string[], targetFolderId: string) => {
+      if (ids.length === 0) return;
+      const folderMap = new Map<string, string>();
+      for (const m of messages) folderMap.set(m.id, m.folder_id);
+      if (detail) folderMap.set(detail.header.id, detail.header.folder_id);
+      for (const td of Object.values(tabDetails)) {
+        folderMap.set(td.header.id, td.header.folder_id);
+      }
+      const originals = ids
+        .map((id) => {
+          const folder_id = folderMap.get(id);
+          return folder_id ? { message_id: id, folder_id } : null;
+        })
+        .filter((x): x is { message_id: string; folder_id: string } => x !== null);
+
+      const targetName = allFolders.find((f) => f.id === targetFolderId)?.display_name ?? "目标文件夹";
+      try {
+        const moved = await api.moveMessagesToFolder(ids, targetFolderId);
+        if (moved === 0) {
+          toast.info("未移动跨账户或同目录邮件");
+          return;
+        }
+        setCheckedIds(new Set());
+        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        toast(`已移至「${targetName}」（${moved} 封）`, {
+          action:
+            originals.length > 0
+              ? {
+                  label: "撤销",
+                  onClick: () => {
+                    void api
+                      .restoreMessagesToFolders(originals)
+                      .then(() => Promise.all([refreshMessages(), refreshShellAndAccounts()]))
+                      .catch((err) => toast.error(`撤销移动失败：${String(err)}`));
+                  },
+                }
+              : undefined,
+        });
+      } catch (err) {
+        toast.error(`移动邮件失败：${String(err)}`);
+      }
+    },
+    [messages, detail, tabDetails, allFolders, refreshMessages, refreshShellAndAccounts],
+  );
+
+  const handleCreateFolder = useCallback(
+    async (accountId: string, name: string, parentFolderId?: string | null) => {
+      const created = await api.createFolder(accountId, name, parentFolderId);
+      toast.success(`已创建文件夹「${created.display_name}」`);
+      await refreshShellAndAccounts();
+      return created;
+    },
+    [refreshShellAndAccounts],
+  );
+
+  const handleRenameFolder = useCallback(
+    async (folderId: string, newName: string) => {
+      const updated = await api.renameFolder(folderId, newName);
+      toast.success(`已重命名为「${updated.display_name}」`);
+      await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
+      return updated;
+    },
+    [refreshShellAndAccounts, refreshMessages],
+  );
+
+  const handleDeleteFolder = useCallback(
+    async (folderId: string) => {
+      const removed = await api.deleteFolder(folderId);
+      if (activeFolderId === folderId) {
+        setActiveFolderId(null);
+        setSpecialView("all");
+      }
+      toast.success(`已删除文件夹${removed > 0 ? `（含 ${removed} 封邮件）` : ""}`);
+      await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
+    },
+    [activeFolderId, refreshShellAndAccounts, refreshMessages],
+  );
+
+  const handleMarkFolderAllRead = useCallback(
+    async (folderId: string) => {
+      try {
+        const count = await api.markFolderAllRead(folderId);
+        toast.success(count > 0 ? `已将 ${count} 封未读邮件标为已读` : "该文件夹暂无未读邮件");
+        await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
+      } catch (err) {
+        toast.error(`全部标为已读失败：${String(err)}`);
+      }
+    },
+    [refreshShellAndAccounts, refreshMessages],
+  );
+
+  const handleEmptyTrashFolder = useCallback(
+    async (folderId: string) => {
+      const count = await api.emptyTrashFolder(folderId);
+      toast.success(`已清空废纸篓（永久删除 ${count} 封）`);
+      await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
+    },
+    [refreshShellAndAccounts, refreshMessages],
+  );
+
   const handleDeletePermanently = useCallback(
     async (ids: string[]) => {
       if (ids.length === 0) return;
@@ -642,6 +743,12 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     handleToggleRead,
     handleToggleLabel,
     handleMoveRole,
+    handleMoveToFolder,
+    handleCreateFolder,
+    handleRenameFolder,
+    handleDeleteFolder,
+    handleMarkFolderAllRead,
+    handleEmptyTrashFolder,
     handleDeletePermanently,
     handleTrustSender,
     handleUntrustSender,

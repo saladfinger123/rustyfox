@@ -643,6 +643,13 @@ input[type="checkbox"] {
   color: var(--ink-primary);
 }
 
+.rf-nav-item.drop-target {
+  background: var(--surface-selected);
+  color: var(--ink-primary);
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+
 .rf-badge-count {
   font-size: 11px;
   font-variant-numeric: tabular-nums;

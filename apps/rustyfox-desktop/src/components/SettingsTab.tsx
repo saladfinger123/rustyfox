@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   Database,
+  FolderOpen,
   HardDrive,
   Keyboard,
   Palette,
@@ -16,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
+import { api } from "../api";
 import type {
   AccentMode,
   Account,
@@ -916,17 +918,32 @@ export function SettingsTab({
                             {status?.data_dir || "(读取中...)"}
                           </span>
                         </div>
-                        <button
-                          type="button"
-                          className="rf-btn-secondary"
-                          disabled={!status?.data_dir}
-                          onClick={() =>
-                            status?.data_dir && copyText("data_dir", status.data_dir, "已复制数据目录路径")
-                          }
-                        >
-                          {copiedId === "data_dir" ? <Check size={12} /> : <Copy size={12} />}
-                          <span>复制路径</span>
-                        </button>
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            disabled={!status?.data_dir}
+                            onClick={() => {
+                              void api.openDataDir().catch((err) => {
+                                toast.error(`无法打开数据目录：${String(err)}`);
+                              });
+                            }}
+                          >
+                            <FolderOpen size={12} />
+                            <span>打开目录</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            disabled={!status?.data_dir}
+                            onClick={() =>
+                              status?.data_dir && copyText("data_dir", status.data_dir, "已复制数据目录路径")
+                            }
+                          >
+                            {copiedId === "data_dir" ? <Check size={12} /> : <Copy size={12} />}
+                            <span>复制路径</span>
+                          </button>
+                        </div>
                       </div>
 
                       <div className="rf-setting-row">

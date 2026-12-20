@@ -278,6 +278,21 @@ export type SettingsSection = "general" | "reading_compose" | "privacy" | "short
 export type MarkReadOnSelectMode = "immediate" | "delay_1s" | "manual";
 export type ComposeAutoSaveSecs = 0 | 15 | 30 | 60;
 
+export interface ImapConnectionTestResult {
+  ok: boolean;
+  idle_supported: boolean;
+  id_handshake_sent: boolean;
+  folder_count: number;
+  capabilities: string[];
+  sample_folders: string[];
+}
+
+export interface DragMessagesPayload {
+  accountId: string;
+  folderId: string;
+  ids: string[];
+}
+
 export interface ComposeAttachment {
   id: string;
   filename: string;

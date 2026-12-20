@@ -237,6 +237,287 @@ impl StorageStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn delete_account(
+        &self,
+        account_id: &str,
+        delete_local_emls: bool,
+    ) -> Result<bool, StorageError> {
+        self.begin_tx()?;
+        let op = (|| -> Result<bool, StorageError> {
+            self.conn.execute(
+                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+                params![account_id],
+            )?;
+            self.conn
+                .execute("DELETE FROM filters WHERE account_id = ?1", params![account_id])?;
+            let n = self
+                .conn
+                .execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+            Ok(n > 0)
+        })();
+        match op {
+            Ok(deleted) => {
+                self.commit_tx()?;
+                if deleted
+                    && delete_local_emls
+                    && let Some(eml_store) = self.eml_store()
+                {
+                    eml_store.delete_account_dir(account_id)?;
+                }
+                Ok(deleted)
+            }
+            Err(e) => {
+                let _ = self.rollback_tx();
+                Err(e)
+            }
+        }
+    }
+
+    pub fn rename_folder(
+        &self,
+        folder_id: &str,
+        new_imap_name: &str,
+        new_display_name: &str,
+    ) -> Result<Folder, StorageError> {
+        let mut folder = self.get_folder(folder_id)?.ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ))
+        })?;
+        if folder.role != FolderRole::Custom {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot rename built-in system folder",
+            )));
+        }
+
+        let old_imap_name = folder.imap_name.clone();
+        let old_folder_seg = if !folder.display_name.trim().is_empty() {
+            folder.display_name.clone()
+        } else {
+            folder.imap_name.clone()
+        };
+        let new_folder_seg = if !new_display_name.trim().is_empty() {
+            new_display_name
+        } else {
+            new_imap_name
+        };
+
+        let msg_rows: Vec<(String, i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, date_ts, eml_rel_path FROM messages WHERE folder_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![folder_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut moved_pairs: Vec<(String, String, String)> = Vec::new();
+        if let Some(eml_store) = self.eml_store() {
+            for (mid, date_ts, old_rel) in msg_rows {
+                if old_rel.is_empty() {
+                    continue;
+                }
+                if !eml_store
+                    .resolve_rel_path(&old_rel)
+                    .is_ok_and(|p| p.is_file())
+                {
+                    continue;
+                }
+                match eml_store.move_eml(&old_rel, &folder.account_id, new_folder_seg, date_ts, &mid) {
+                    Ok(new_rel) => moved_pairs.push((mid, old_rel, new_rel)),
+                    Err(e) => {
+                        for (_, orig_rel, cur_rel) in moved_pairs.iter().rev() {
+                            eml_store.rollback_move_eml(cur_rel, orig_rel);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        self.begin_tx()?;
+        let db_res = (|| -> Result<(), StorageError> {
+            self.conn.execute(
+                "UPDATE folders SET imap_name = ?1, display_name = ?2 WHERE id = ?3",
+                params![new_imap_name, new_display_name, folder_id],
+            )?;
+            for (mid, _, new_rel) in &moved_pairs {
+                self.conn.execute(
+                    "UPDATE messages SET eml_rel_path = ?1 WHERE id = ?2",
+                    params![new_rel, mid],
+                )?;
+            }
+            self.conn.execute(
+                "UPDATE imap_pending_ops SET src_folder_imap = ?1 WHERE account_id = ?2 AND src_folder_imap = ?3",
+                params![new_imap_name, folder.account_id, old_imap_name],
+            )?;
+            self.conn.execute(
+                "UPDATE imap_pending_ops SET target_folder_imap = ?1 WHERE account_id = ?2 AND target_folder_imap = ?3",
+                params![new_imap_name, folder.account_id, old_imap_name],
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = db_res {
+            let _ = self.rollback_tx();
+            if let Some(eml_store) = self.eml_store() {
+                for (_, orig_rel, cur_rel) in moved_pairs.iter().rev() {
+                    eml_store.rollback_move_eml(cur_rel, orig_rel);
+                }
+            }
+            return Err(e);
+        }
+        self.commit_tx()?;
+
+        if let Some(eml_store) = self.eml_store() {
+            eml_store.prune_empty_folder_dirs(&folder.account_id, &old_folder_seg);
+        }
+        folder.imap_name = new_imap_name.to_string();
+        folder.display_name = new_display_name.to_string();
+        Ok(folder)
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> Result<usize, StorageError> {
+        let folder = self.get_folder(folder_id)?.ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ))
+        })?;
+        if folder.role != FolderRole::Custom {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot delete built-in system folder",
+            )));
+        }
+
+        let old_folder_seg = if !folder.display_name.trim().is_empty() {
+            folder.display_name.clone()
+        } else {
+            folder.imap_name.clone()
+        };
+        let eml_paths: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT eml_rel_path FROM messages WHERE folder_id = ?1")?;
+            let rows = stmt.query_map(params![folder_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let removed_count = eml_paths.len();
+
+        self.begin_tx()?;
+        let op = (|| -> Result<(), StorageError> {
+            self.conn.execute(
+                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+                params![folder_id],
+            )?;
+            self.conn.execute(
+                "DELETE FROM imap_pending_ops WHERE account_id = ?1 AND (src_folder_imap = ?2 OR target_folder_imap = ?2)",
+                params![folder.account_id, folder.imap_name],
+            )?;
+            self.conn
+                .execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
+            Ok(())
+        })();
+        match op {
+            Ok(()) => self.commit_tx()?,
+            Err(e) => {
+                let _ = self.rollback_tx();
+                return Err(e);
+            }
+        }
+
+        if let Some(eml_store) = self.eml_store() {
+            for rel in eml_paths {
+                if !rel.is_empty() {
+                    let _ = eml_store.delete_eml(&rel);
+                }
+            }
+            eml_store.prune_empty_folder_dirs(&folder.account_id, &old_folder_seg);
+        }
+        self.refresh_folder_unread_counts()?;
+        Ok(removed_count)
+    }
+
+    pub fn mark_folder_all_read(&self, folder_id: &str) -> Result<(usize, Vec<u32>), StorageError> {
+        let uids: Vec<u32> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT imap_uid FROM messages WHERE folder_id = ?1 AND is_read = 0 AND imap_uid IS NOT NULL",
+            )?;
+            let rows = stmt.query_map(params![folder_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let updated = self.conn.execute(
+            "UPDATE messages SET is_read = 1 WHERE folder_id = ?1 AND is_read = 0",
+            params![folder_id],
+        )?;
+        if updated > 0 {
+            self.refresh_folder_unread_counts()?;
+        }
+        Ok((updated, uids))
+    }
+
+    pub fn empty_trash_folder(&self, folder_id: &str) -> Result<(usize, Vec<u32>), StorageError> {
+        let folder = self.get_folder(folder_id)?.ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ))
+        })?;
+        if folder.role != FolderRole::Trash {
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "only Trash folders can be emptied",
+            )));
+        }
+
+        let trash_seg = if !folder.display_name.trim().is_empty() {
+            folder.display_name.clone()
+        } else {
+            folder.imap_name.clone()
+        };
+        let rows: Vec<(Option<u32>, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT imap_uid, eml_rel_path FROM messages WHERE folder_id = ?1")?;
+            let mapped = stmt.query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let deleted_count = rows.len();
+        let uids: Vec<u32> = rows.iter().filter_map(|(uid, _)| *uid).collect();
+
+        self.begin_tx()?;
+        let op = (|| -> Result<(), StorageError> {
+            self.conn.execute(
+                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+                params![folder_id],
+            )?;
+            self.conn
+                .execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
+            Ok(())
+        })();
+        match op {
+            Ok(()) => self.commit_tx()?,
+            Err(e) => {
+                let _ = self.rollback_tx();
+                return Err(e);
+            }
+        }
+
+        if let Some(eml_store) = self.eml_store() {
+            for (_, rel) in rows {
+                if !rel.is_empty() {
+                    let _ = eml_store.delete_eml(&rel);
+                }
+            }
+            eml_store.prune_empty_folder_dirs(&folder.account_id, &trash_seg);
+        }
+        self.refresh_folder_unread_counts()?;
+        Ok((deleted_count, uids))
+    }
+
     pub fn upsert_folder(&self, folder: &Folder) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
@@ -2435,5 +2716,174 @@ mod tests {
         let (p2, total2) = store.search_messages_page("Budget", Some("acc1"), Some("fld_inbox"), 2, 2).unwrap();
         assert_eq!(total2, 3);
         assert_eq!(p2.len(), 1);
+    }
+
+    #[test]
+    fn account_and_folder_lifecycle_preserves_ssot_through_rebuild_index() {
+        use crate::rebuild_index;
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_m1b_life_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct1 = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "Alice".into(),
+            imap_host: "imap.qq.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.qq.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        let acct2 = Account::new_local_archive("acc2", "Archive2");
+        store.upsert_account(&acct1).unwrap();
+        store.upsert_account(&acct2).unwrap();
+
+        let mut custom_fld = store.get_or_create_folder("acc1", "Projects", FolderRole::Custom).unwrap();
+        custom_fld.display_name = "项目旧名".into();
+        store.upsert_folder(&custom_fld).unwrap();
+
+        let mut trash_fld = store.get_or_create_folder("acc1", "Trash", FolderRole::Trash).unwrap();
+        trash_fld.display_name = "已删除".into();
+        store.upsert_folder(&trash_fld).unwrap();
+
+        let mut del_fld = store.get_or_create_folder("acc1", "Temp", FolderRole::Custom).unwrap();
+        del_fld.display_name = "临时目录".into();
+        store.upsert_folder(&del_fld).unwrap();
+
+        let raw_keep = b"From: x@qq.com\r\nTo: a@qq.com\r\nSubject: RenameKeep\r\n\r\nBody keep\r\n";
+        let (rel1, sha1) = eml_store.write_eml("acc1", "项目旧名", 1_700_000_000, "m_keep", raw_keep).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_keep,
+                ParseEmlParams {
+                    id: "m_keep".into(),
+                    account_id: "acc1",
+                    folder_id: &custom_fld.id,
+                    imap_uid: Some(11),
+                    eml_rel_path: rel1.clone(),
+                    content_sha256: sha1,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        let raw_trash = b"From: x@qq.com\r\nTo: a@qq.com\r\nSubject: TrashGone\r\n\r\nBody trash\r\n";
+        let (rel2, sha2) = eml_store.write_eml("acc1", "已删除", 1_700_000_001, "m_trash", raw_trash).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_trash,
+                ParseEmlParams {
+                    id: "m_trash".into(),
+                    account_id: "acc1",
+                    folder_id: &trash_fld.id,
+                    imap_uid: Some(12),
+                    eml_rel_path: rel2.clone(),
+                    content_sha256: sha2,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        let raw_del = b"From: x@qq.com\r\nTo: a@qq.com\r\nSubject: FolderGone\r\n\r\nBody temp\r\n";
+        let (rel3, sha3) = eml_store.write_eml("acc1", "临时目录", 1_700_000_002, "m_del", raw_del).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_del,
+                ParseEmlParams {
+                    id: "m_del".into(),
+                    account_id: "acc1",
+                    folder_id: &del_fld.id,
+                    imap_uid: Some(13),
+                    eml_rel_path: rel3.clone(),
+                    content_sha256: sha3,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        // 1. mark_folder_all_read
+        let (marked, unread_uids) = store.mark_folder_all_read(&custom_fld.id).unwrap();
+        assert_eq!(marked, 1);
+        assert_eq!(unread_uids, vec![11]);
+        assert!(store.get_message_detail("m_keep").unwrap().unwrap().header.is_read);
+
+        // 2. rename_folder moves .eml on disk & updates eml_rel_path
+        let renamed = store.rename_folder(&custom_fld.id, "ProjectsNew", "项目新名").unwrap();
+        assert_eq!(renamed.display_name, "项目新名");
+        let after_rename = store.get_message_detail("m_keep").unwrap().unwrap();
+        assert!(after_rename.header.eml_rel_path.contains("项目新名"));
+        assert!(!eml_store.resolve_rel_path(&rel1).unwrap().exists());
+        assert!(eml_store.resolve_rel_path(&after_rename.header.eml_rel_path).unwrap().is_file());
+
+        // 3. empty_trash_folder rejects custom folder, succeeds on Trash & removes .eml
+        assert!(store.empty_trash_folder(&custom_fld.id).is_err());
+        let (emptied, trash_uids) = store.empty_trash_folder(&trash_fld.id).unwrap();
+        assert_eq!(emptied, 1);
+        assert_eq!(trash_uids, vec![12]);
+        assert!(!eml_store.resolve_rel_path(&rel2).unwrap().exists());
+
+        // 4. delete_folder deletes SQLite + FTS + .eml
+        let del_count = store.delete_folder(&del_fld.id).unwrap();
+        assert_eq!(del_count, 1);
+        assert!(!eml_store.resolve_rel_path(&rel3).unwrap().exists());
+        assert!(store.search_messages("FolderGone", 10).unwrap().is_empty());
+
+        // 5. rebuild_index sees ONLY m_keep under 项目新名, no resurrection
+        let fresh_db = dir.join("rebuilt.db");
+        let fresh = StorageStore::open_file(&fresh_db).unwrap();
+        let stats = rebuild_index(&fresh, &eml_store, 100).unwrap();
+        assert_eq!(stats.imported, 1);
+        assert_eq!(fresh.search_messages("RenameKeep", 10).unwrap().len(), 1);
+        assert!(fresh.search_messages("TrashGone", 10).unwrap().is_empty());
+        assert!(fresh.search_messages("FolderGone", 10).unwrap().is_empty());
+        let rebuilt_folders = fresh.list_folders("acc1").unwrap();
+        assert_eq!(rebuilt_folders.len(), 1);
+        assert_eq!(rebuilt_folders[0].display_name, "项目新名");
+        drop(fresh);
+
+        // 6. delete_account: delete_local_emls=false keeps Mail/acc1; true deletes Mail/acc2
+        let raw_a2 = b"From: b@qq.com\r\nTo: c@qq.com\r\nSubject: Acc2Msg\r\n\r\nBody2\r\n";
+        let (rel_a2, sha_a2) = eml_store.write_eml("acc2", "INBOX", 1_700_000_003, "m_a2", raw_a2).unwrap();
+        let a2_fld = store.get_or_create_folder("acc2", "INBOX", FolderRole::Inbox).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_a2,
+                ParseEmlParams {
+                    id: "m_a2".into(),
+                    account_id: "acc2",
+                    folder_id: &a2_fld.id,
+                    imap_uid: None,
+                    eml_rel_path: rel_a2.clone(),
+                    content_sha256: sha_a2,
+                    is_read: true,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        assert!(store.delete_account("acc1", false).unwrap());
+        assert!(store.get_account("acc1").unwrap().is_none());
+        assert!(eml_store.resolve_rel_path(&after_rename.header.eml_rel_path).unwrap().is_file());
+
+        assert!(store.delete_account("acc2", true).unwrap());
+        assert!(store.get_account("acc2").unwrap().is_none());
+        assert!(!eml_store.mail_root().join("acc2").exists());
+        assert!(store.search_messages("Acc2Msg", 10).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

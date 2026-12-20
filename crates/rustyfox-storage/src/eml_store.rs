@@ -140,6 +140,62 @@ impl EmlStore {
         }
     }
 
+    pub fn delete_account_dir(&self, account_id: &str) -> Result<bool, StorageError> {
+        let rel = format!("Mail/{}", sanitize_path_segment(account_id));
+        let full = self.resolve_rel_path(&rel)?;
+        let mail_root = self.mail_root();
+        if full == mail_root || !full.starts_with(&mail_root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to delete unsafe account dir: {rel}"),
+            )));
+        }
+        if !full.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(&full)?;
+        Ok(true)
+    }
+
+    pub fn prune_empty_folder_dirs(&self, account_id: &str, folder_path: &str) {
+        let acct_seg = sanitize_path_segment(account_id);
+        let acct_dir = self.mail_root().join(&acct_seg);
+        let folder_parts: Vec<String> = folder_path
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_path_segment)
+            .collect();
+        if folder_parts.is_empty() {
+            return;
+        }
+        let mut target = acct_dir.clone();
+        for seg in &folder_parts {
+            target.push(seg);
+        }
+        if !target.is_dir() {
+            return;
+        }
+        if let Ok(entries) = std::fs::read_dir(&target) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let _ = std::fs::remove_dir(&p);
+                }
+            }
+        }
+        let mut cur = target;
+        while cur != acct_dir && cur.starts_with(&acct_dir) {
+            if std::fs::remove_dir(&cur).is_err() {
+                break;
+            }
+            let Some(parent) = cur.parent() else {
+                break;
+            };
+            cur = parent.to_path_buf();
+        }
+    }
+
     pub fn extract_attachment(
         &self,
         eml_rel_path: &str,

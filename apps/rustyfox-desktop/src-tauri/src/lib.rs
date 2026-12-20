@@ -14,7 +14,7 @@ use rustyfox_core::{
     eml::{ParseEmlParams, extract_attachment_bytes, extract_reply_to, parse_eml_bytes},
     filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
     html::{build_reply_quote, resolve_cid_images, sanitize_email_html},
-    mime::sanitize_windows_filename,
+    mime::{encode_mutf7_folder, sanitize_windows_filename},
     model::{
         Account, AccountKind, AttachmentMeta, Draft, Folder, FolderRole, Label, LabelWithCounts,
         MessageDetail, MessageHeader, TlsMode,
@@ -28,7 +28,10 @@ use rustyfox_mcp_core::{
 };
 use rustyfox_proto::{
     idle::run_account_idle_loop,
-    imap::{imap_append_message, imap_delete_permanently, imap_move_messages, imap_set_flags},
+    imap::{
+        imap_append_message, imap_create_folder, imap_delete_folder, imap_delete_permanently,
+        imap_move_messages, imap_rename_folder, imap_set_flags, probe_imap_tls,
+    },
     remote_img::fetch_remote_images_data_uris,
     smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
     sync::{SyncSummary, sync_account_imap},
@@ -122,8 +125,46 @@ struct AddImapAccountInput {
     password: String,
     imap_host: Option<String>,
     imap_port: Option<u16>,
+    imap_tls: Option<String>,
     smtp_host: Option<String>,
     smtp_port: Option<u16>,
+    smtp_tls: Option<String>,
+    send_imap_id: Option<bool>,
+    auto_append_sent: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TestImapConnectionInput {
+    account_id: Option<String>,
+    email: String,
+    password: Option<String>,
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    imap_tls: Option<String>,
+    send_imap_id: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct ImapConnectionTestResult {
+    ok: bool,
+    idle_supported: bool,
+    id_handshake_sent: bool,
+    folder_count: usize,
+    capabilities: Vec<String>,
+    sample_folders: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateImapAccountInput {
+    id: String,
+    display_name: String,
+    password: Option<String>,
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    imap_tls: Option<String>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    smtp_tls: Option<String>,
     send_imap_id: Option<bool>,
     auto_append_sent: Option<bool>,
 }
@@ -421,6 +462,128 @@ fn spawn_idle_for_account(
     });
 }
 
+fn parse_tls_mode_opt(raw: Option<&str>, fallback: TlsMode) -> Result<TlsMode, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(fallback),
+        Some(v) if v.eq_ignore_ascii_case("start_tls") || v.eq_ignore_ascii_case("starttls") => {
+            Ok(TlsMode::StartTls)
+        }
+        Some(v) if v.eq_ignore_ascii_case("implicit_tls") || v.eq_ignore_ascii_case("ssl") => {
+            Ok(TlsMode::ImplicitTls)
+        }
+        Some(other) => Err(format!("不支持的 TLS 模式: {other}")),
+    }
+}
+
+fn validate_folder_leaf_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("文件夹名称不能为空".into());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err("文件夹名称不能包含 ..".into());
+    }
+    if trimmed.contains(['/', '\\', '*', '%']) || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("文件夹名称不能包含路径分隔符、通配符或控制字符".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+async fn test_imap_connection(
+    state: State<'_, AppState>,
+    input: TestImapConnectionInput,
+) -> Result<ImapConnectionTestResult, String> {
+    let email = input.email.trim().to_string();
+    if !email.contains('@') {
+        return Err("请输入有效的邮箱地址".into());
+    }
+    let preset = lookup_preset_by_email(&email);
+    let imap_host = input
+        .imap_host
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| preset.map(|p| p.imap_host.to_string()))
+        .ok_or_else(|| "请填写 IMAP 服务器地址".to_string())?;
+    let imap_port = input
+        .imap_port
+        .or_else(|| preset.map(|p| p.imap_port))
+        .unwrap_or(993);
+    let imap_tls = parse_tls_mode_opt(
+        input.imap_tls.as_deref(),
+        preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
+    )?;
+    let send_imap_id = input
+        .send_imap_id
+        .or_else(|| preset.map(|p| p.send_imap_id))
+        .unwrap_or(false);
+
+    if state.demo_mode {
+        return Ok(ImapConnectionTestResult {
+            ok: true,
+            idle_supported: true,
+            id_handshake_sent: send_imap_id,
+            folder_count: 5,
+            capabilities: vec!["IMAP4rev1".into(), "IDLE".into(), "ID".into(), "MOVE".into()],
+            sample_folders: vec![
+                "收件箱".into(),
+                "已发送".into(),
+                "草稿箱".into(),
+                "归档".into(),
+                "已删除".into(),
+            ],
+        });
+    }
+
+    let password = match input.password.filter(|p| !p.trim().is_empty()) {
+        Some(p) => p,
+        None => {
+            if let Some(ref aid) = input.account_id {
+                WindowsCredentialStore
+                    .get(&format!("account:{aid}"))
+                    .map_err(|_| "请填写客户端授权码 / 应用密码".to_string())?
+            } else {
+                return Err("请填写客户端授权码 / 应用密码".into());
+            }
+        }
+    };
+
+    let temp_acct = Account {
+        id: input
+            .account_id
+            .unwrap_or_else(|| format!("probe_{}", Uuid::new_v4().simple())),
+        kind: AccountKind::Imap,
+        email: email.clone(),
+        display_name: email.clone(),
+        imap_host,
+        imap_port,
+        imap_tls,
+        smtp_host: String::new(),
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        username: email,
+        send_imap_id,
+        auto_append_sent: true,
+    };
+
+    let report = probe_imap_tls(&temp_acct, &password)
+        .await
+        .map_err(|e| format!("IMAP 连接测试失败: {e}"))?;
+    let sample_folders = report
+        .folders
+        .iter()
+        .take(8)
+        .map(|f| f.display_name.clone())
+        .collect();
+    Ok(ImapConnectionTestResult {
+        ok: true,
+        idle_supported: report.idle_supported,
+        id_handshake_sent: report.id_handshake_sent,
+        folder_count: report.folders.len(),
+        capabilities: report.capabilities,
+        sample_folders,
+    })
+}
+
 #[tauri::command]
 fn add_imap_account(
     app: tauri::AppHandle,
@@ -450,6 +613,14 @@ fn add_imap_account(
         .smtp_port
         .or_else(|| preset.map(|p| p.smtp_port))
         .unwrap_or(465);
+    let imap_tls = parse_tls_mode_opt(
+        input.imap_tls.as_deref(),
+        preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
+    )?;
+    let smtp_tls = parse_tls_mode_opt(
+        input.smtp_tls.as_deref(),
+        preset.map(|p| p.smtp_tls).unwrap_or(TlsMode::ImplicitTls),
+    )?;
 
     let account = Account {
         id: format!("acc_{}", Uuid::new_v4().simple()),
@@ -462,10 +633,10 @@ fn add_imap_account(
         },
         imap_host,
         imap_port,
-        imap_tls: preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
+        imap_tls,
         smtp_host,
         smtp_port,
-        smtp_tls: preset.map(|p| p.smtp_tls).unwrap_or(TlsMode::ImplicitTls),
+        smtp_tls,
         username: email,
         send_imap_id: input
             .send_imap_id
@@ -494,7 +665,9 @@ fn add_imap_account(
     }
 
     if !input.password.is_empty() {
-        let _ = WindowsCredentialStore.set(&format!("account:{}", account.id), &input.password);
+        WindowsCredentialStore
+            .set(&format!("account:{}", account.id), &input.password)
+            .map_err(|e| format!("无法保存授权码到 Windows 凭据管理器: {e}"))?;
         if !state.demo_mode {
             spawn_idle_for_account(
                 app,
@@ -509,9 +682,515 @@ fn add_imap_account(
 }
 
 #[tauri::command]
+fn update_imap_account(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateImapAccountInput,
+) -> Result<Account, String> {
+    let store = state.open_store()?;
+    let mut acct = store
+        .get_account(&input.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("账户不存在: {}", input.id))?;
+
+    let display = input.display_name.trim();
+    if !display.is_empty() {
+        acct.display_name = display.to_string();
+    }
+
+    if acct.kind == AccountKind::Imap {
+        if let Some(ref host) = input.imap_host
+            && !host.trim().is_empty()
+        {
+            acct.imap_host = host.trim().to_string();
+        }
+        if let Some(port) = input.imap_port {
+            acct.imap_port = port;
+        }
+        acct.imap_tls = parse_tls_mode_opt(input.imap_tls.as_deref(), acct.imap_tls)?;
+
+        if let Some(ref host) = input.smtp_host
+            && !host.trim().is_empty()
+        {
+            acct.smtp_host = host.trim().to_string();
+        }
+        if let Some(port) = input.smtp_port {
+            acct.smtp_port = port;
+        }
+        acct.smtp_tls = parse_tls_mode_opt(input.smtp_tls.as_deref(), acct.smtp_tls)?;
+
+        if let Some(v) = input.send_imap_id {
+            acct.send_imap_id = v;
+        }
+        if let Some(v) = input.auto_append_sent {
+            acct.auto_append_sent = v;
+        }
+    }
+
+    if let Some(ref pw) = input.password
+        && !pw.trim().is_empty()
+    {
+        WindowsCredentialStore
+            .set(&format!("account:{}", acct.id), pw.trim())
+            .map_err(|e| format!("无法保存授权码到 Windows 凭据管理器: {e}"))?;
+    }
+
+    store.upsert_account(&acct).map_err(|e| e.to_string())?;
+    if !state.demo_mode && acct.kind == AccountKind::Imap {
+        spawn_idle_for_account(
+            app,
+            state.data_dir.clone(),
+            &state.idle_handles,
+            acct.clone(),
+        );
+    }
+    Ok(acct)
+}
+
+#[tauri::command]
+fn delete_account(
+    state: State<'_, AppState>,
+    account_id: String,
+    delete_local_emls: Option<bool>,
+) -> Result<bool, String> {
+    if let Ok(mut guard) = state.idle_handles.lock()
+        && let Some(tx) = guard.remove(&account_id)
+    {
+        let _ = tx.send(true);
+    }
+    let _ = WindowsCredentialStore.delete(&format!("account:{account_id}"));
+    let store = state.open_store()?;
+    store
+        .delete_account(&account_id, delete_local_emls.unwrap_or(false))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_folders(state: State<'_, AppState>, account_id: String) -> Result<Vec<Folder>, String> {
     let store = state.open_store()?;
     store.list_folders(&account_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_folder(
+    state: State<'_, AppState>,
+    account_id: String,
+    name: String,
+    parent_folder_id: Option<String>,
+) -> Result<Folder, String> {
+    let leaf = validate_folder_leaf_name(&name)?;
+    let data_dir = state.data_dir.clone();
+    let demo_mode = state.demo_mode;
+    let aid = account_id.clone();
+    let parent_id = parent_folder_id.clone();
+
+    let (acct, display_name, imap_name) =
+        tokio::task::spawn_blocking(move || -> Result<(Account, String, String), String> {
+            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+                .map_err(|e| e.to_string())?;
+            let acct = store
+                .get_account(&aid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("账户不存在: {aid}"))?;
+            let encoded_leaf = encode_mutf7_folder(&leaf);
+            let (disp, imap) = if let Some(pid) = parent_id.as_deref().filter(|s| !s.is_empty()) {
+                let parent = store
+                    .get_folder(pid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("父文件夹不存在: {pid}"))?;
+                if parent.account_id != acct.id {
+                    return Err("父文件夹不属于当前账户".into());
+                }
+                (
+                    format!("{}/{leaf}", parent.display_name),
+                    format!("{}/{}", parent.imap_name, encoded_leaf),
+                )
+            } else {
+                if leaf.eq_ignore_ascii_case("INBOX") {
+                    return Err("INBOX 为系统保留目录名称".into());
+                }
+                (leaf.clone(), encoded_leaf)
+            };
+            let existing = store.list_folders(&acct.id).map_err(|e| e.to_string())?;
+            if existing.iter().any(|f| {
+                f.imap_name.eq_ignore_ascii_case(&imap) || f.display_name.eq_ignore_ascii_case(&disp)
+            }) {
+                return Err(format!("同名文件夹已存在：{disp}"));
+            }
+            Ok((acct, disp, imap))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    if !demo_mode && acct.kind == AccountKind::Imap {
+        let pw = WindowsCredentialStore
+            .get(&format!("account:{}", acct.id))
+            .unwrap_or_default();
+        if !pw.is_empty() {
+            imap_create_folder(&acct, &pw, &imap_name)
+                .await
+                .map_err(|e| format!("远端创建文件夹失败: {e}"))?;
+        }
+    }
+
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<Folder, String> {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let mut fld = store
+            .get_or_create_folder(&acct.id, &imap_name, FolderRole::Custom)
+            .map_err(|e| e.to_string())?;
+        fld.display_name = display_name;
+        fld.role = FolderRole::Custom;
+        store.upsert_folder(&fld).map_err(|e| e.to_string())?;
+        Ok(fld)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+    new_name: String,
+) -> Result<Folder, String> {
+    let leaf = validate_folder_leaf_name(&new_name)?;
+    let data_dir = state.data_dir.clone();
+    let demo_mode = state.demo_mode;
+    let fid = folder_id.clone();
+
+    let (acct, old_folder, new_imap, new_display) =
+        tokio::task::spawn_blocking(move || -> Result<(Account, Folder, String, String), String> {
+            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+                .map_err(|e| e.to_string())?;
+            let folder = store
+                .get_folder(&fid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+            if folder.role != FolderRole::Custom {
+                return Err("系统内置文件夹不允许重命名".into());
+            }
+            let acct = store
+                .get_account(&folder.account_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+
+            let encoded_leaf = encode_mutf7_folder(&leaf);
+            let new_disp = match folder.display_name.rsplit_once('/') {
+                Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}/{leaf}"),
+                _ => leaf.clone(),
+            };
+            let new_imap = match folder.imap_name.rsplit_once('/') {
+                Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}/{encoded_leaf}"),
+                _ => {
+                    if leaf.eq_ignore_ascii_case("INBOX") {
+                        return Err("INBOX 为系统保留目录名称".into());
+                    }
+                    encoded_leaf
+                }
+            };
+            let existing = store.list_folders(&acct.id).map_err(|e| e.to_string())?;
+            if existing.iter().any(|f| {
+                f.id != folder.id
+                    && (f.imap_name.eq_ignore_ascii_case(&new_imap)
+                        || f.display_name.eq_ignore_ascii_case(&new_disp))
+            }) {
+                return Err(format!("目标名称的文件夹已存在：{new_disp}"));
+            }
+            Ok((acct, folder, new_imap, new_disp))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    if old_folder.imap_name == new_imap && old_folder.display_name == new_display {
+        return Ok(old_folder);
+    }
+
+    if !demo_mode && acct.kind == AccountKind::Imap && old_folder.imap_name != new_imap {
+        let pw = WindowsCredentialStore
+            .get(&format!("account:{}", acct.id))
+            .unwrap_or_default();
+        if !pw.is_empty() {
+            imap_rename_folder(&acct, &pw, &old_folder.imap_name, &new_imap)
+                .await
+                .map_err(|e| format!("远端重命名文件夹失败: {e}"))?;
+        }
+    }
+
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        store
+            .rename_folder(&folder_id, &new_imap, &new_display)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_folder(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
+    let data_dir = state.data_dir.clone();
+    let demo_mode = state.demo_mode;
+    let fid = folder_id.clone();
+
+    let (acct, folder) = tokio::task::spawn_blocking(move || -> Result<(Account, Folder), String> {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let folder = store
+            .get_folder(&fid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+        if folder.role != FolderRole::Custom {
+            return Err("系统内置文件夹不允许删除".into());
+        }
+        let acct = store
+            .get_account(&folder.account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+        Ok((acct, folder))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if !demo_mode && acct.kind == AccountKind::Imap {
+        let pw = WindowsCredentialStore
+            .get(&format!("account:{}", acct.id))
+            .unwrap_or_default();
+        if !pw.is_empty() {
+            imap_delete_folder(&acct, &pw, &folder.imap_name)
+                .await
+                .map_err(|e| format!("远端删除文件夹失败: {e}"))?;
+        }
+    }
+
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        store.delete_folder(&folder_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn mark_folder_all_read(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<usize, String> {
+    let data_dir = state.data_dir.clone();
+    let demo_mode = state.demo_mode;
+    let fid = folder_id.clone();
+
+    let (updated, acct, folder_imap, uids) = tokio::task::spawn_blocking(
+        move || -> Result<(usize, Account, String, Vec<u32>), String> {
+            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+                .map_err(|e| e.to_string())?;
+            let folder = store
+                .get_folder(&fid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+            let acct = store
+                .get_account(&folder.account_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+            let (updated, uids) = store
+                .mark_folder_all_read(&fid)
+                .map_err(|e| e.to_string())?;
+            Ok((updated, acct, folder.imap_name, uids))
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+        let pw = WindowsCredentialStore
+            .get(&format!("account:{}", acct.id))
+            .unwrap_or_default();
+        if !pw.is_empty()
+            && let Err(err) =
+                imap_set_flags(&acct, &pw, &folder_imap, &uids, Some(true), None).await
+        {
+            let data_dir = state.data_dir.clone();
+            let err_str = err.to_string();
+            let payload = serde_json::json!({ "is_read": true, "is_starred": null }).to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    for uid in uids {
+                        let _ = store.enqueue_imap_op(
+                            &acct.id,
+                            "set_flags",
+                            &folder_imap,
+                            None,
+                            uid,
+                            &payload,
+                            &err_str,
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn empty_trash_folder(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
+    let data_dir = state.data_dir.clone();
+    let demo_mode = state.demo_mode;
+    let fid = folder_id.clone();
+
+    let (deleted, acct, folder_imap, uids) = tokio::task::spawn_blocking(
+        move || -> Result<(usize, Account, String, Vec<u32>), String> {
+            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+                .map_err(|e| e.to_string())?;
+            let folder = store
+                .get_folder(&fid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+            let acct = store
+                .get_account(&folder.account_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+            let (deleted, uids) = store
+                .empty_trash_folder(&fid)
+                .map_err(|e| e.to_string())?;
+            Ok((deleted, acct, folder.imap_name, uids))
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+        let pw = WindowsCredentialStore
+            .get(&format!("account:{}", acct.id))
+            .unwrap_or_default();
+        if !pw.is_empty()
+            && let Err(err) = imap_delete_permanently(&acct, &pw, &folder_imap, &uids).await
+        {
+            let data_dir = state.data_dir.clone();
+            let err_str = err.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    for uid in uids {
+                        let _ = store.enqueue_imap_op(
+                            &acct.id,
+                            "delete_permanent",
+                            &folder_imap,
+                            None,
+                            uid,
+                            "{}",
+                            &err_str,
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    Ok(deleted)
+}
+
+#[tauri::command]
+async fn move_messages_to_folder(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    target_folder_id: String,
+) -> Result<usize, String> {
+    let data_dir = state.data_dir.clone();
+    let demo_mode = state.demo_mode;
+    type ImapMoveGroup = (Account, String, String, Vec<u32>);
+
+    let (moved, groups) =
+        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
+            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+                .map_err(|e| e.to_string())?;
+            let target = store
+                .get_folder(&target_folder_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| format!("目标文件夹不存在: {target_folder_id}"))?;
+            let mut moved = 0usize;
+            let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
+
+            for id in &message_ids {
+                let Some(detail) = store.get_message_detail(id).map_err(|e| e.to_string())? else {
+                    continue;
+                };
+                if detail.header.account_id != target.account_id {
+                    continue;
+                }
+                if !demo_mode
+                    && let Some(uid) = detail.header.imap_uid
+                    && let Some(acct) = store
+                        .get_account(&detail.header.account_id)
+                        .map_err(|e| e.to_string())?
+                    && acct.kind == AccountKind::Imap
+                    && let Some(src_fld) = store
+                        .get_folder(&detail.header.folder_id)
+                        .map_err(|e| e.to_string())?
+                    && src_fld.imap_name != target.imap_name
+                {
+                    let key = (
+                        acct.id.clone(),
+                        src_fld.imap_name.clone(),
+                        target.imap_name.clone(),
+                    );
+                    grouped
+                        .entry(key)
+                        .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new()))
+                        .3
+                        .push(uid);
+                }
+                if store
+                    .move_message_to_folder(id, &target.id)
+                    .map_err(|e| e.to_string())?
+                {
+                    moved += 1;
+                }
+            }
+            Ok((moved, grouped.into_values().collect()))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+    if !demo_mode {
+        for (acct, src_imap, dst_imap, uids) in groups {
+            let pw = WindowsCredentialStore
+                .get(&format!("account:{}", acct.id))
+                .unwrap_or_default();
+            if pw.is_empty() {
+                continue;
+            }
+            if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
+                let data_dir = state.data_dir.clone();
+                let err_str = err.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                        for uid in uids {
+                            let _ = store.enqueue_imap_op(
+                                &acct.id,
+                                "move",
+                                &src_imap,
+                                Some(&dst_imap),
+                                uid,
+                                "{}",
+                                &err_str,
+                            );
+                        }
+                    }
+                })
+                .await;
+            }
+        }
+    }
+
+    Ok(moved)
 }
 
 #[tauri::command]
@@ -1766,6 +2445,14 @@ fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+fn open_data_dir(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    std::fs::create_dir_all(&state.data_dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(state.data_dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
 fn escape_plain_text_as_html(text: &str) -> String {
     let escaped = text
         .replace('&', "&amp;")
@@ -2346,13 +3033,22 @@ pub fn run() {
             list_presets,
             lookup_preset,
             list_accounts,
+            test_imap_connection,
             add_imap_account,
+            update_imap_account,
+            delete_account,
             list_folders,
+            create_folder,
+            rename_folder,
+            delete_folder,
+            mark_folder_all_read,
+            empty_trash_folder,
             search_messages,
             get_message_detail,
             get_message_raw_source,
             set_message_flags,
             move_messages_to_role,
+            move_messages_to_folder,
             restore_messages_to_folders,
             delete_messages_permanently,
             list_labels,
@@ -2386,6 +3082,7 @@ pub fn run() {
             save_mcp_policy_ui,
             list_mcp_audit_log,
             open_external_url,
+            open_data_dir,
             build_reply_quote_ui
         ])
         .run(tauri::generate_context!())
@@ -2512,5 +3209,14 @@ mod tests {
         );
         assert_eq!(tok3.len(), 64);
         assert!(warn3.as_deref().unwrap_or("").contains("Windows 凭据管理器"));
+    }
+
+    #[test]
+    fn validates_folder_leaf_names_safely() {
+        assert_eq!(validate_folder_leaf_name(" 项目归档 ").unwrap(), "项目归档");
+        assert_eq!(validate_folder_leaf_name("Q4-Bills").unwrap(), "Q4-Bills");
+        for bad in ["", "   ", ".", "..", "a..b", "a/b", "a\\b", "a*b", "a%b", "bad\nname"] {
+            assert!(validate_folder_leaf_name(bad).is_err(), "expected reject for {bad:?}");
+        }
     }
 }

@@ -20,7 +20,10 @@ import { useMailbox } from "./hooks/useMailbox";
 import { useSettings } from "./hooks/useSettings";
 import { useShortcuts } from "./hooks/useShortcuts";
 import type {
+  Account,
   ComposeData,
+  DragMessagesPayload,
+  Folder,
   MessageHeader,
   RenderedMessage,
   SettingsSection,
@@ -121,6 +124,23 @@ export function App() {
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [tabContextMenu, setTabContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const [mailContextMenu, setMailContextMenu] = useState<{ msg: MessageHeader; x: number; y: number } | null>(null);
+  const [folderContextMenu, setFolderContextMenu] = useState<{
+    account: Account;
+    folder: Folder;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [draggingPayload, setDraggingPayload] = useState<DragMessagesPayload | null>(null);
+  const [folderNameModal, setFolderNameModal] = useState<
+    | { mode: "create"; accountId: string; parentFolder: Folder | null; value: string }
+    | { mode: "rename"; folder: Folder; value: string }
+    | null
+  >(null);
+  const [savingFolderModal, setSavingFolderModal] = useState(false);
+  const [folderDeleteTarget, setFolderDeleteTarget] = useState<Folder | null>(null);
+  const [deletingFolder, setDeletingFolder] = useState(false);
+  const [emptyTrashTarget, setEmptyTrashTarget] = useState<Folder | null>(null);
+  const [emptyingTrash, setEmptyingTrash] = useState(false);
   const [bulkLabelMenuOpen, setBulkLabelMenuOpen] = useState(false);
   const [singleLabelMenuTrigger, setSingleLabelMenuTrigger] = useState(0);
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
@@ -233,6 +253,7 @@ export function App() {
     const closeMenus = () => {
       setTabContextMenu(null);
       setMailContextMenu(null);
+      setFolderContextMenu(null);
       setOverflowMenuOpen(false);
       setBulkLabelMenuOpen(false);
     };
@@ -520,6 +541,10 @@ export function App() {
     cmdkOpen ||
     Boolean(tabContextMenu) ||
     Boolean(mailContextMenu) ||
+    Boolean(folderContextMenu) ||
+    Boolean(folderNameModal) ||
+    Boolean(folderDeleteTarget) ||
+    Boolean(emptyTrashTarget) ||
     Boolean(dirtyCloseTabId) ||
     windowCloseConfirmOpen ||
     Boolean(permDeleteTarget) ||
@@ -548,6 +573,10 @@ export function App() {
       setCmdkOpen(false);
       setTabContextMenu(null);
       setMailContextMenu(null);
+      setFolderContextMenu(null);
+      setFolderNameModal(null);
+      setFolderDeleteTarget(null);
+      setEmptyTrashTarget(null);
       setBulkLabelMenuOpen(false);
       setDirtyCloseTabId(null);
       setPermDeleteTarget(null);
@@ -793,6 +822,7 @@ export function App() {
               labels={mailbox.labels}
               shortcutScheme={settings.shortcutScheme}
               strokeW={settings.strokeW}
+              draggingPayload={draggingPayload}
               onToggleCollapse={() => setRailCollapsed((v) => !v)}
               onSelectSpecialView={(view) => {
                 mailbox.setSpecialView(view);
@@ -806,6 +836,21 @@ export function App() {
               onJumpToLabel={jumpToLabelFilter}
               onOpenSingletonTab={openSingletonTab}
               onOpenSettings={openSettingsTab}
+              onOpenFolderContextMenu={(account, folder, x, y) =>
+                setFolderContextMenu({ account, folder, x, y })
+              }
+              onRequestCreateFolder={(accountId, parentFolder) =>
+                setFolderNameModal({
+                  mode: "create",
+                  accountId,
+                  parentFolder: parentFolder ?? null,
+                  value: "",
+                })
+              }
+              onDropMessagesToFolder={(ids, targetFolderId) => {
+                setDraggingPayload(null);
+                void mailbox.handleMoveToFolder(ids, targetFolderId);
+              }}
             />
 
             <Group
@@ -849,6 +894,8 @@ export function App() {
                   onOpenCompose={openComposeTab}
                   onOpenSingletonTab={openSingletonTab}
                   onDeleteDraft={mailbox.handleDeleteDraft}
+                  onDragStartMessages={setDraggingPayload}
+                  onDragEndMessages={() => setDraggingPayload(null)}
                   onLoadMore={mailbox.loadMoreMessages}
                   onRetryMessages={mailbox.refreshMessages}
                 />
@@ -1049,6 +1096,234 @@ export function App() {
           )}
         </div>
       )}
+
+      {/* Folder Right-Click Context Menu */}
+      {folderContextMenu && (
+        <div
+          className="rf-popover-menu"
+          role="menu"
+          style={{ left: folderContextMenu.x, top: folderContextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            className="rf-popover-item"
+            onClick={() => {
+              const target = folderContextMenu;
+              setFolderContextMenu(null);
+              setFolderNameModal({
+                mode: "create",
+                accountId: target.account.id,
+                parentFolder: target.folder.role === "custom" ? target.folder : null,
+                value: "",
+              });
+            }}
+          >
+            <span>
+              {folderContextMenu.folder.role === "custom" ? "在此目录下新建子文件夹" : "新建文件夹"}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="rf-popover-item"
+            onClick={() => {
+              const fid = folderContextMenu.folder.id;
+              setFolderContextMenu(null);
+              void mailbox.handleMarkFolderAllRead(fid);
+            }}
+          >
+            <span>全部标为已读</span>
+          </button>
+          {folderContextMenu.folder.role === "custom" && (
+            <>
+              <div className="rf-popover-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  const fld = folderContextMenu.folder;
+                  const leaf = fld.display_name.split("/").pop() ?? fld.display_name;
+                  setFolderContextMenu(null);
+                  setFolderNameModal({ mode: "rename", folder: fld, value: leaf });
+                }}
+              >
+                <span>重命名文件夹</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  const fld = folderContextMenu.folder;
+                  setFolderContextMenu(null);
+                  setFolderDeleteTarget(fld);
+                }}
+              >
+                <span>删除文件夹</span>
+              </button>
+            </>
+          )}
+          {folderContextMenu.folder.role === "trash" && (
+            <>
+              <div className="rf-popover-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  const fld = folderContextMenu.folder;
+                  setFolderContextMenu(null);
+                  setEmptyTrashTarget(fld);
+                }}
+              >
+                <span>清空已删除</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Create / Rename Folder Modal */}
+      {folderNameModal && (
+        <div
+          className="rf-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="rf-folder-modal-title"
+          onClick={() => !savingFolderModal && setFolderNameModal(null)}
+        >
+          <div className="rf-modal-box" onClick={(e) => e.stopPropagation()}>
+            <strong id="rf-folder-modal-title" style={{ fontSize: 14 }}>
+              {folderNameModal.mode === "create"
+                ? folderNameModal.parentFolder
+                  ? `在「${folderNameModal.parentFolder.display_name}」下新建子文件夹`
+                  : "新建文件夹"
+                : `重命名文件夹「${folderNameModal.folder.display_name}」`}
+            </strong>
+            <input
+              autoFocus
+              className="rf-input"
+              aria-label="文件夹名称"
+              value={folderNameModal.value}
+              disabled={savingFolderModal}
+              placeholder="输入文件夹名称（不含 / 或 \\）"
+              onChange={(e) =>
+                setFolderNameModal((prev) => (prev ? { ...prev, value: e.target.value } : null))
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  if (!savingFolderModal) setFolderNameModal(null);
+                } else if (e.key === "Enter") {
+                  e.preventDefault();
+                  const trimmed = folderNameModal.value.trim();
+                  if (!trimmed || savingFolderModal) return;
+                  setSavingFolderModal(true);
+                  const op =
+                    folderNameModal.mode === "create"
+                      ? mailbox.handleCreateFolder(
+                          folderNameModal.accountId,
+                          trimmed,
+                          folderNameModal.parentFolder?.id ?? null,
+                        )
+                      : mailbox.handleRenameFolder(folderNameModal.folder.id, trimmed);
+                  void op
+                    .then(() => setFolderNameModal(null))
+                    .catch((err) => toast.error(`操作失败：${String(err)}`))
+                    .finally(() => setSavingFolderModal(false));
+                }
+              }}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={savingFolderModal}
+                onClick={() => setFolderNameModal(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="rf-btn-primary"
+                disabled={savingFolderModal || !folderNameModal.value.trim()}
+                onClick={() => {
+                  const trimmed = folderNameModal.value.trim();
+                  if (!trimmed) return;
+                  setSavingFolderModal(true);
+                  const op =
+                    folderNameModal.mode === "create"
+                      ? mailbox.handleCreateFolder(
+                          folderNameModal.accountId,
+                          trimmed,
+                          folderNameModal.parentFolder?.id ?? null,
+                        )
+                      : mailbox.handleRenameFolder(folderNameModal.folder.id, trimmed);
+                  void op
+                    .then(() => setFolderNameModal(null))
+                    .catch((err) => toast.error(`操作失败：${String(err)}`))
+                    .finally(() => setSavingFolderModal(false));
+                }}
+              >
+                {savingFolderModal ? "处理中..." : folderNameModal.mode === "create" ? "创建" : "重命名"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Custom Folder Confirmation */}
+      <ConfirmDialog
+        open={Boolean(folderDeleteTarget)}
+        title="确认删除文件夹？"
+        description={
+          folderDeleteTarget
+            ? `将从本地与服务器删除文件夹「${folderDeleteTarget.display_name}」及其中的全部邮件，删除后不可恢复。`
+            : ""
+        }
+        cancelLabel="取消"
+        confirmLabel={deletingFolder ? "删除中..." : "确认删除"}
+        confirmDanger
+        busy={deletingFolder}
+        onCancel={() => setFolderDeleteTarget(null)}
+        onConfirm={() => {
+          if (!folderDeleteTarget) return;
+          setDeletingFolder(true);
+          void mailbox
+            .handleDeleteFolder(folderDeleteTarget.id)
+            .then(() => setFolderDeleteTarget(null))
+            .catch((err) => toast.error(`删除文件夹失败：${String(err)}`))
+            .finally(() => setDeletingFolder(false));
+        }}
+      />
+
+      {/* Empty Trash Confirmation */}
+      <ConfirmDialog
+        open={Boolean(emptyTrashTarget)}
+        title="确认清空废纸篓？"
+        description={
+          emptyTrashTarget
+            ? `将永久清空「${emptyTrashTarget.display_name}」中的全部邮件，删除后不可恢复。`
+            : ""
+        }
+        cancelLabel="取消"
+        confirmLabel={emptyingTrash ? "清空中..." : "清空已删除"}
+        confirmDanger
+        busy={emptyingTrash}
+        onCancel={() => setEmptyTrashTarget(null)}
+        onConfirm={() => {
+          if (!emptyTrashTarget) return;
+          setEmptyingTrash(true);
+          void mailbox
+            .handleEmptyTrashFolder(emptyTrashTarget.id)
+            .then(() => setEmptyTrashTarget(null))
+            .catch((err) => toast.error(`清空废纸篓失败：${String(err)}`))
+            .finally(() => setEmptyingTrash(false));
+        }}
+      />
 
       {/* Unsaved Compose Tab Close Confirmation */}
       <ConfirmDialog
