@@ -1,0 +1,912 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  Account,
+  AuditLogEntry,
+  Draft,
+  FilterAction,
+  FilterCondition,
+  FilterMatchMode,
+  FilterRule,
+  FilterRunReport,
+  Folder,
+  ImportStats,
+  Label,
+  LabelWithCounts,
+  McpPolicy,
+  McpSettingsSnapshot,
+  MessageHeader,
+  ProviderPreset,
+  RenderedMessage,
+  ShellStatus,
+  SyncSummary,
+} from "./types";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+// Browser-preview demo store used strictly when previewing Vite outside Tauri (for headless Edge QA).
+// Inside rustyfox.exe, every call routes directly to Tauri IPC.
+const PREVIEW_PRESETS: ProviderPreset[] = [
+  {
+    label: "QQ 邮箱",
+    domains: ["qq.com", "vip.qq.com"],
+    imap_host: "imap.qq.com",
+    imap_port: 993,
+    imap_tls: "implicit_tls",
+    smtp_host: "smtp.qq.com",
+    smtp_port: 465,
+    smtp_tls: "implicit_tls",
+    send_imap_id: false,
+    auto_append_sent: true,
+    auth_hint: "请在 QQ 邮箱设置 -> 账户中开启 IMAP 并使用 16 位授权码登录。",
+  },
+  {
+    label: "NetEase 163",
+    domains: ["163.com"],
+    imap_host: "imap.163.com",
+    imap_port: 993,
+    imap_tls: "implicit_tls",
+    smtp_host: "smtp.163.com",
+    smtp_port: 465,
+    smtp_tls: "implicit_tls",
+    send_imap_id: true,
+    auto_append_sent: true,
+    auth_hint: "163 邮箱需开启 IMAP 服务并使用客户端授权密码（自动发送 RFC 2971 ID 握手）。",
+  },
+  {
+    label: "Gmail",
+    domains: ["gmail.com", "googlemail.com"],
+    imap_host: "imap.gmail.com",
+    imap_port: 993,
+    imap_tls: "implicit_tls",
+    smtp_host: "smtp.gmail.com",
+    smtp_port: 465,
+    smtp_tls: "implicit_tls",
+    send_imap_id: false,
+    auto_append_sent: false,
+    auth_hint: "请使用 Google 应用专用密码；Gmail 自动写入已发送，无需客户端重复追加。",
+  },
+];
+
+let previewPolicy: McpPolicy = {
+  server: {
+    http_enabled: true,
+    http_bind: "127.0.0.1:47291",
+    require_bearer_token: true,
+  },
+  permissions: {
+    allow_read: true,
+    allow_draft: true,
+    allow_mark_read_flag: false,
+    allow_move_archive_label: false,
+    allow_delete: false,
+    allow_permanent_delete: false,
+    allow_send: false,
+  },
+  limits: {
+    max_sends_per_hour: 20,
+    max_attachment_read_mb: 10,
+    allowed_accounts: [],
+  },
+};
+
+const previewAccounts: Account[] = [
+  {
+    id: "demo_acc_1",
+    kind: "imap",
+    email: "demo@rustyfox.local",
+    display_name: "Yulin",
+    imap_host: "imap.qq.com",
+    imap_port: 993,
+    imap_tls: "implicit_tls",
+    smtp_host: "smtp.qq.com",
+    smtp_port: 465,
+    smtp_tls: "implicit_tls",
+    username: "demo@rustyfox.local",
+    send_imap_id: false,
+    auto_append_sent: true,
+  },
+  {
+    id: "demo_archive_tb",
+    kind: "local_archive",
+    email: "archive@local",
+    display_name: "Thunderbird 历史归档",
+    imap_host: "",
+    imap_port: 0,
+    imap_tls: "plain_local",
+    smtp_host: "",
+    smtp_port: 0,
+    smtp_tls: "plain_local",
+    username: "",
+    send_imap_id: false,
+    auto_append_sent: false,
+  },
+];
+
+const previewFolders: Folder[] = [
+  { id: "demo_inbox", account_id: "demo_acc_1", imap_name: "INBOX", display_name: "收件箱", role: "inbox", uid_validity: 100, last_uid: 104, unread_count: 2 },
+  { id: "demo_sent", account_id: "demo_acc_1", imap_name: "Sent", display_name: "已发送", role: "sent", uid_validity: 100, last_uid: 10, unread_count: 0 },
+  { id: "demo_drafts", account_id: "demo_acc_1", imap_name: "Drafts", display_name: "草稿箱", role: "drafts", uid_validity: 100, last_uid: 1, unread_count: 0 },
+  { id: "demo_archive", account_id: "demo_acc_1", imap_name: "Archive", display_name: "归档", role: "archive", uid_validity: 100, last_uid: 0, unread_count: 0 },
+  { id: "demo_trash", account_id: "demo_acc_1", imap_name: "Trash", display_name: "已删除", role: "trash", uid_validity: 100, last_uid: 0, unread_count: 0 },
+  { id: "arch_2025", account_id: "demo_archive_tb", imap_name: "2025/项目合同", display_name: "2025/项目合同", role: "custom", uid_validity: null, last_uid: 0, unread_count: 0 },
+];
+
+let previewLabels: Label[] = [
+  { id: "lbl_finance", name: "财务发票", color: "#d97706" },
+  { id: "lbl_arch", name: "架构评审", color: "#2563eb" },
+  { id: "lbl_contract", name: "合同归档", color: "#16a34a" },
+];
+
+const previewMessageLabels: Record<string, string[]> = {
+  demo_m1: ["lbl_finance"],
+  demo_m2: ["lbl_arch"],
+  demo_m3: ["lbl_arch"],
+  demo_m5: ["lbl_contract"],
+};
+
+let previewFilters: FilterRule[] = [
+  {
+    id: "flt_demo_invoice",
+    name: "财务发票自动贴标并星标",
+    enabled: true,
+    priority: 10,
+    match_mode: "all",
+    account_id: null,
+    conditions: [
+      { field: "subject", op: "contains", value: "发票" },
+      { field: "has_attachment", op: "is_true", value: "" },
+    ],
+    actions: [{ type: "add_label", label_name: "财务发票" }, { type: "star" }],
+    stop_processing: true,
+    created_at: 1797700000,
+    updated_at: 1797700000,
+  },
+  {
+    id: "flt_demo_ci",
+    name: "GitHub 构建通知自动标为已读",
+    enabled: true,
+    priority: 20,
+    match_mode: "any",
+    account_id: "demo_acc_1",
+    conditions: [{ field: "from", op: "contains", value: "noreply@github.com" }],
+    actions: [{ type: "mark_read" }],
+    stop_processing: false,
+    created_at: 1797700100,
+    updated_at: 1797700100,
+  },
+];
+
+let previewDrafts: Draft[] = [
+  {
+    id: "demo_draft_1",
+    account_id: "demo_acc_1",
+    to_addrs: "finance@partner.cn",
+    cc_addrs: "ops@partner.cn",
+    bcc_addrs: "",
+    subject: "回复：2026年Q3增值税专用发票确认",
+    html_body: "<p>周明你好，两笔金额已核对无误，可安排开票。</p>",
+    text_body: "周明你好，两笔金额已核对无误，可安排开票。",
+    in_reply_to: "<demo1@partner.cn>",
+    updated_at: 1797759000,
+  },
+];
+
+const previewDetails: Record<string, RenderedMessage> = {
+  demo_m1: {
+    header: {
+      id: "demo_m1",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 101,
+      rfc_message_id: "<demo1@partner.cn>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_1",
+      subject: "2026年Q3增值税专用发票确认与预算清单",
+      from_name: "周明 · 财务部",
+      from_addr: "finance@partner.cn",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "ops@partner.cn",
+      date_ts: 1797758000,
+      snippet: "请核对附件中的 2026年Q3增值税专用发票 与 2026预算清单.csv，周五前确认。",
+      is_read: false,
+      is_starred: true,
+      has_attachment: true,
+      size_bytes: 184320,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797758000_demo_m1.eml",
+      content_sha256: "sha_demo_1",
+    },
+    text_body: "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。",
+    sanitized_html:
+      `<div><p>你好，</p><p>请核对附件中的 <strong>2026年Q3增值税专用发票</strong> 与 <strong>2026预算清单.csv</strong>，如有税号或金额出入请直接回复此邮件，或联系 <a href="mailto:finance@partner.cn">finance@partner.cn</a>。</p>` +
+      `<table cellpadding="7" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#d4d1c9;font-size:13px;margin:12px 0;width:100%;max-width:540px;">` +
+      `<tr bgcolor="#f3f2ef"><th align="left">费用明细</th><th align="right">不含税金额</th><th align="right">税额 (6%)</th></tr>` +
+      `<tr><td>华东区技术服务费</td><td align="right">¥128,000.00</td><td align="right">¥7,680.00</td></tr>` +
+      `<tr><td>ARM64 适配与验收支持</td><td align="right">¥42,000.00</td><td align="right">¥2,520.00</td></tr></table>` +
+      `<p>参考对账入口：<a href="https://example.com/invoice-check">打开对账页面</a>（外链由系统默认浏览器打开，远程追踪像素已被严格 CSP 拦截）。</p></div>`,
+    attachments: [
+      { id: "att_1", message_id: "demo_m1", filename: "2026预算清单.csv", content_type: "text/csv", size_bytes: 94, content_id: null, part_index: 0 },
+      { id: "att_2", message_id: "demo_m1", filename: "增值税发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 45, content_id: null, part_index: 1 },
+    ],
+    labels: [],
+    thread: [],
+  },
+  demo_m2: {
+    header: {
+      id: "demo_m2",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 102,
+      rfc_message_id: "<demo2@163.com>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_2",
+      subject: "RustyFox Windows ARM64 架构评审纪要",
+      from_name: "陈工",
+      from_addr: "chen@163.com",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "linhua@qq.com",
+      date_ts: 1797742000,
+      snippet: "本次架构评审确认 IMAP+SMTP 单轨、开放 .eml 存储、中文双路径检索与 MCP 审计日志。",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 6400,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797742000_demo_m2.eml",
+      content_sha256: "sha_demo_2",
+    },
+    text_body: "团队好，本次架构评审确认 IMAP+SMTP 单轨、标准 .eml 目录树存储与 MCP 审计日志。",
+    sanitized_html:
+      `<div><p>团队好，</p><p>本次架构评审确认三项基线：</p><ol>` +
+      `<li>协议聚焦 <strong>IMAP + SMTP</strong>，彻底移除 POP3 与腾讯企业邮箱分支；</li>` +
+      `<li>主存储采用标准 RFC 5322 <code>.eml</code> 目录树，SQLite FTS5 随时可 <code>rebuild-index</code>；</li>` +
+      `<li>MCP 写操作默认关闭，全部写入 SQLite 审计日志。</li></ol>` +
+      `<blockquote>原始会议纪要：建议优先覆盖 63.7 GB Thunderbird 离线归档的流式 import-mbox 场景。</blockquote></div>`,
+    attachments: [],
+    labels: [],
+    thread: [],
+  },
+  demo_m3: {
+    header: {
+      id: "demo_m3",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 103,
+      rfc_message_id: "<demo3@qq.com>",
+      in_reply_to: "<demo2@163.com>",
+      references: ["<demo2@163.com>"],
+      thread_id: "thr_demo_2",
+      subject: "回复：RustyFox Windows ARM64 架构评审纪要",
+      from_name: "林华",
+      from_addr: "linhua@qq.com",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "chen@163.com",
+      date_ts: 1797752000,
+      snippet: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。",
+      is_read: false,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 2800,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797752000_demo_m3.eml",
+      content_sha256: "sha_demo_3",
+    },
+    text_body: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。",
+    sanitized_html:
+      `<div><p>已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。</p>` +
+      `<blockquote>在 2026-12-20 09:30，陈工 &lt;chen@163.com&gt; 写道：<br/>本次架构评审确认三项基线：IMAP+SMTP 单轨、开放 .eml 存储、MCP 默认只读。</blockquote></div>`,
+    attachments: [],
+    labels: [],
+    thread: [],
+  },
+  demo_m4: {
+    header: {
+      id: "demo_m4",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 104,
+      rfc_message_id: "<demo4@github.com>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_4",
+      subject: "[rustyfox] Release v0.2.0-arm64 build checklist",
+      from_name: "GitHub Actions",
+      from_addr: "noreply@github.com",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "",
+      date_ts: 1797660000,
+      snippet: "PE Machine 0xAA64 verified for rustyfox.exe, rustyfox-mcp.exe, rustyfox-cli.exe.",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 1900,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797660000_demo_m4.eml",
+      content_sha256: "sha_demo_4",
+    },
+    text_body: "All three Windows ARM64 binaries passed PE 0xAA64 header verification and clippy -D warnings.",
+    sanitized_html: null,
+    attachments: [],
+    labels: [],
+    thread: [],
+  },
+  demo_m5: {
+    header: {
+      id: "demo_m5",
+      account_id: "demo_archive_tb",
+      folder_id: "arch_2025",
+      imap_uid: null,
+      rfc_message_id: "<arch2025@vendor.cn>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_arch_1",
+      subject: "【历史归档】2025年度设备采购合同扫描件（GB18030）",
+      from_name: "采购部档案",
+      from_addr: "procurement@vendor.cn",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "",
+      date_ts: 1750000000,
+      snippet: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，无 IMAP UID 依赖，可直接全文检索。",
+      is_read: true,
+      is_starred: true,
+      has_attachment: false,
+      size_bytes: 4200,
+      eml_rel_path: "Mail/demo_archive_tb/2025/项目合同/2025-06/1750000000_demo_m5.eml",
+      content_sha256: "sha_demo_5",
+    },
+    text_body: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，保留原始 RFC 5322 .eml 文件，可随时导出为标准 mbox 或重建索引。",
+    sanitized_html: null,
+    attachments: [],
+    labels: [],
+    thread: [],
+  },
+};
+
+const previewAudits: AuditLogEntry[] = [
+  { id: 2, ts: 1797758900, transport: "stdio", tool_name: "send_email", account_id: "demo_acc_1", args_digest: "to=finance@partner.cn", allowed: false, outcome: "denied", detail: "policy denied: permissions.allow_send = false" },
+  { id: 1, ts: 1797758500, transport: "http", tool_name: "search_messages", account_id: "demo_acc_1", args_digest: "query=发票", allowed: true, outcome: "ok", detail: "returned 1 message(s)" },
+];
+
+function previewLabelsFor(mid: string): Label[] {
+  const ids = previewMessageLabels[mid] ?? [];
+  return previewLabels.filter((l) => ids.includes(l.id));
+}
+
+export const api = {
+  async getShellStatus(): Promise<ShellStatus> {
+    if (isTauriRuntime()) return invoke<ShellStatus>("get_shell_status");
+    const mode = !previewPolicy.server.http_enabled
+      ? "OFF"
+      : previewPolicy.permissions.allow_send || previewPolicy.permissions.allow_delete
+        ? "RW"
+        : "RO";
+    return {
+      app_name: "RustyFox",
+      arch: "aarch64",
+      demo_mode: true,
+      data_dir: "%LOCALAPPDATA%\\RustyFox",
+      mica_applied: false,
+      mica_status: "Macro neutral solid surfaces",
+      decorum_status: "Snap Layouts ready",
+      mcp_endpoint: previewPolicy.server.http_bind,
+      mcp_running: previewPolicy.server.http_enabled,
+      mcp_mode: mode,
+      policy_path: "%APPDATA%\\RustyFox\\mcp_policy.toml",
+    };
+  },
+
+  async setWindowTheme(isDark: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("set_window_theme", { isDark });
+    }
+  },
+
+  async showSnapOverlay(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("plugin:decorum|show_snap_overlay");
+    }
+  },
+
+  async listPresets(): Promise<ProviderPreset[]> {
+    if (isTauriRuntime()) return invoke<ProviderPreset[]>("list_presets");
+    return PREVIEW_PRESETS;
+  },
+
+  async lookupPreset(email: string): Promise<ProviderPreset | null> {
+    if (isTauriRuntime()) return invoke<ProviderPreset | null>("lookup_preset", { email });
+    const domain = email.split("@")[1]?.toLowerCase() ?? "";
+    return PREVIEW_PRESETS.find((p) => p.domains.includes(domain)) ?? null;
+  },
+
+  async listAccounts(): Promise<Account[]> {
+    if (isTauriRuntime()) return invoke<Account[]>("list_accounts");
+    return [...previewAccounts];
+  },
+
+  async addImapAccount(input: {
+    email: string;
+    display_name: string;
+    password: string;
+    imap_host?: string;
+    imap_port?: number;
+    smtp_host?: string;
+    smtp_port?: number;
+    send_imap_id?: boolean;
+    auto_append_sent?: boolean;
+  }): Promise<Account> {
+    if (isTauriRuntime()) return invoke<Account>("add_imap_account", { input });
+    const acct: Account = {
+      id: `acc_${Date.now()}`,
+      kind: "imap",
+      email: input.email,
+      display_name: input.display_name || input.email,
+      imap_host: input.imap_host || "imap.example.com",
+      imap_port: input.imap_port || 993,
+      imap_tls: "implicit_tls",
+      smtp_host: input.smtp_host || "smtp.example.com",
+      smtp_port: input.smtp_port || 465,
+      smtp_tls: "implicit_tls",
+      username: input.email,
+      send_imap_id: Boolean(input.send_imap_id),
+      auto_append_sent: input.auto_append_sent ?? true,
+    };
+    previewAccounts.push(acct);
+    return acct;
+  },
+
+  async listFolders(accountId: string): Promise<Folder[]> {
+    if (isTauriRuntime()) return invoke<Folder[]>("list_folders", { accountId });
+    return previewFolders.filter((f) => f.account_id === accountId);
+  },
+
+  async searchMessages(params: {
+    query: string;
+    accountId?: string | null;
+    folderId?: string | null;
+    specialView?: string | null;
+    limit?: number;
+  }): Promise<MessageHeader[]> {
+    if (isTauriRuntime()) {
+      return invoke<MessageHeader[]>("search_messages", {
+        query: params.query,
+        accountId: params.accountId ?? null,
+        folderId: params.folderId ?? null,
+        specialView: params.specialView ?? null,
+        limit: params.limit ?? 500,
+      });
+    }
+    let rows = Object.values(previewDetails).map((d) => d.header);
+    if (params.specialView?.startsWith("label:")) {
+      const targetName = params.specialView.slice(6).toLowerCase();
+      rows = rows.filter((m) => previewLabelsFor(m.id).some((l) => l.name.toLowerCase() === targetName));
+    } else if (params.specialView === "starred") {
+      rows = rows.filter((m) => m.is_starred);
+    } else if (params.specialView === "unread") {
+      rows = rows.filter((m) => !m.is_read);
+    } else if (params.folderId && params.specialView !== "all") {
+      rows = rows.filter((m) => m.folder_id === params.folderId);
+    } else if (params.accountId && params.specialView !== "all") {
+      rows = rows.filter((m) => m.account_id === params.accountId);
+    }
+
+    const q = params.query.trim().toLowerCase();
+    if (q) {
+      rows = rows.filter((m) => {
+        if (q.includes("has:attachment") && !m.has_attachment) return false;
+        if (q.includes("is:unread") && m.is_read) return false;
+        if (q.includes("is:starred") && !m.is_starred) return false;
+        const lblMatch = q.match(/label:("([^"]+)"|(\S+))/);
+        if (lblMatch) {
+          const want = (lblMatch[2] || lblMatch[3] || "").toLowerCase();
+          if (!previewLabelsFor(m.id).some((l) => l.name.toLowerCase() === want)) return false;
+        }
+        const textTerms = q
+          .replace(/\b(?:has:attachment|is:unread|is:starred)\b/g, "")
+          .replace(/label:(?:"[^"]+"|\S+)/g, "")
+          .trim();
+        if (!textTerms) return true;
+        return `${m.subject} ${m.from_name ?? ""} ${m.from_addr} ${m.snippet}`.toLowerCase().includes(textTerms);
+      });
+    }
+    return rows.sort((a, b) => b.date_ts - a.date_ts);
+  },
+
+  async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
+    if (isTauriRuntime()) return invoke<RenderedMessage | null>("get_message_detail", { messageId });
+    const item = previewDetails[messageId];
+    if (!item) return null;
+    const thread = Object.values(previewDetails)
+      .filter((d) => d.header.thread_id === item.header.thread_id)
+      .sort((a, b) => a.header.date_ts - b.header.date_ts)
+      .map((d) => ({
+        header: d.header,
+        text_body: d.text_body,
+        sanitized_html: d.sanitized_html,
+        attachments: d.attachments,
+      }));
+    return { ...item, labels: previewLabelsFor(messageId), thread };
+  },
+
+  async setMessageFlags(messageIds: string[], isRead?: boolean, isStarred?: boolean): Promise<number> {
+    if (isTauriRuntime()) {
+      return invoke<number>("set_message_flags", {
+        messageIds,
+        isRead: isRead ?? null,
+        isStarred: isStarred ?? null,
+      });
+    }
+    for (const id of messageIds) {
+      const d = previewDetails[id];
+      if (!d) continue;
+      if (isRead !== undefined) d.header.is_read = isRead;
+      if (isStarred !== undefined) d.header.is_starred = isStarred;
+    }
+    return messageIds.length;
+  },
+
+  async moveMessagesToRole(messageIds: string[], targetRole: "archive" | "trash" | "inbox"): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("move_messages_to_role", { messageIds, targetRole });
+    const targetFolder = targetRole === "archive" ? "demo_archive" : targetRole === "trash" ? "demo_trash" : "demo_inbox";
+    for (const id of messageIds) {
+      if (previewDetails[id]) previewDetails[id].header.folder_id = targetFolder;
+    }
+    return messageIds.length;
+  },
+
+  async listLabels(): Promise<LabelWithCounts[]> {
+    if (isTauriRuntime()) return invoke<LabelWithCounts[]>("list_labels");
+    return previewLabels.map((l) => {
+      const matched = Object.values(previewDetails).filter((d) =>
+        (previewMessageLabels[d.header.id] ?? []).includes(l.id),
+      );
+      return {
+        ...l,
+        total_count: matched.length,
+        unread_count: matched.filter((d) => !d.header.is_read).length,
+      };
+    });
+  },
+
+  async upsertLabel(id: string | null, name: string, color: string): Promise<Label> {
+    if (isTauriRuntime()) return invoke<Label>("upsert_label", { id, name, color });
+    const clean = name.trim();
+    const existing = previewLabels.find((l) => (id ? l.id === id : l.name.toLowerCase() === clean.toLowerCase()));
+    if (existing) {
+      existing.name = clean;
+      existing.color = color;
+      return { ...existing };
+    }
+    const created: Label = { id: `lbl_${Date.now()}`, name: clean, color };
+    previewLabels.push(created);
+    return created;
+  },
+
+  async deleteLabel(labelId: string): Promise<boolean> {
+    if (isTauriRuntime()) return invoke<boolean>("delete_label", { labelId });
+    previewLabels = previewLabels.filter((l) => l.id !== labelId);
+    for (const mid of Object.keys(previewMessageLabels)) {
+      previewMessageLabels[mid] = previewMessageLabels[mid].filter((id) => id !== labelId);
+    }
+    return true;
+  },
+
+  async getLabelsForMessages(messageIds: string[]): Promise<Record<string, Label[]>> {
+    if (isTauriRuntime()) return invoke<Record<string, Label[]>>("get_labels_for_messages", { messageIds });
+    const out: Record<string, Label[]> = {};
+    for (const mid of messageIds) {
+      const list = previewLabelsFor(mid);
+      if (list.length > 0) out[mid] = list;
+    }
+    return out;
+  },
+
+  async setMessagesLabel(messageIds: string[], labelName: string, attach: boolean): Promise<number> {
+    if (isTauriRuntime()) {
+      return invoke<number>("set_messages_label", { messageIds, labelName, attach });
+    }
+    let lbl = previewLabels.find((l) => l.name.toLowerCase() === labelName.trim().toLowerCase());
+    if (!lbl && attach) {
+      lbl = { id: `lbl_${Date.now()}`, name: labelName.trim(), color: "#2563eb" };
+      previewLabels.push(lbl);
+    }
+    if (!lbl) return 0;
+    for (const mid of messageIds) {
+      const cur = previewMessageLabels[mid] ?? [];
+      if (attach) {
+        if (!cur.includes(lbl.id)) previewMessageLabels[mid] = [...cur, lbl.id];
+      } else {
+        previewMessageLabels[mid] = cur.filter((x) => x !== lbl.id);
+      }
+    }
+    return messageIds.length;
+  },
+
+  async listFilters(): Promise<FilterRule[]> {
+    if (isTauriRuntime()) return invoke<FilterRule[]>("list_filters");
+    return [...previewFilters].sort((a, b) => a.priority - b.priority);
+  },
+
+  async upsertFilter(input: {
+    id?: string | null;
+    name: string;
+    enabled: boolean;
+    priority?: number;
+    match_mode: FilterMatchMode;
+    account_id?: string | null;
+    conditions: FilterCondition[];
+    actions: FilterAction[];
+    stop_processing: boolean;
+  }): Promise<FilterRule> {
+    if (isTauriRuntime()) return invoke<FilterRule>("upsert_filter", { input });
+    const now = Math.floor(Date.now() / 1000);
+    const id = input.id || `flt_${Date.now()}`;
+    const existingIdx = previewFilters.findIndex((f) => f.id === id);
+    const rule: FilterRule = {
+      id,
+      name: input.name.trim(),
+      enabled: input.enabled,
+      priority: input.priority ?? (existingIdx >= 0 ? previewFilters[existingIdx].priority : (previewFilters.length + 1) * 10),
+      match_mode: input.match_mode,
+      account_id: input.account_id ?? null,
+      conditions: input.conditions,
+      actions: input.actions,
+      stop_processing: input.stop_processing,
+      created_at: existingIdx >= 0 ? previewFilters[existingIdx].created_at : now,
+      updated_at: now,
+    };
+    if (existingIdx >= 0) previewFilters[existingIdx] = rule;
+    else previewFilters.push(rule);
+    return rule;
+  },
+
+  async deleteFilter(filterId: string): Promise<boolean> {
+    if (isTauriRuntime()) return invoke<boolean>("delete_filter", { filterId });
+    previewFilters = previewFilters.filter((f) => f.id !== filterId);
+    return true;
+  },
+
+  async reorderFilters(orderedIds: string[]): Promise<void> {
+    if (isTauriRuntime()) return invoke<void>("reorder_filters", { orderedIds });
+    orderedIds.forEach((id, idx) => {
+      const f = previewFilters.find((x) => x.id === id);
+      if (f) f.priority = (idx + 1) * 10;
+    });
+  },
+
+  async runFiltersOnFolder(
+    folderId: string,
+    filterIds: string[] | null,
+    dryRun: boolean,
+  ): Promise<FilterRunReport> {
+    if (isTauriRuntime()) {
+      return invoke<FilterRunReport>("run_filters_on_folder", { folderId, filterIds, dryRun });
+    }
+    const msgs = Object.values(previewDetails).filter((d) => d.header.folder_id === folderId);
+    const rules = previewFilters
+      .filter((r) => r.enabled && (!filterIds || filterIds.includes(r.id)))
+      .sort((a, b) => a.priority - b.priority);
+    const previews: FilterRunReport["previews"] = [];
+    for (const d of msgs) {
+      const matchedNames: string[] = [];
+      const actionsSummary: string[] = [];
+      for (const r of rules) {
+        const hit =
+          r.match_mode === "all"
+            ? r.conditions.every((c) => evalPreviewCond(c, d))
+            : r.conditions.some((c) => evalPreviewCond(c, d));
+        if (!hit) continue;
+        matchedNames.push(r.name);
+        for (const a of r.actions) {
+          if (a.type === "mark_read") {
+            actionsSummary.push("标为已读");
+            if (!dryRun) d.header.is_read = true;
+          } else if (a.type === "star") {
+            actionsSummary.push("加星标");
+            if (!dryRun) d.header.is_starred = true;
+          } else if (a.type === "add_label") {
+            actionsSummary.push(`贴标签:${a.label_name}`);
+            if (!dryRun) void this.setMessagesLabel([d.header.id], a.label_name, true);
+          } else if (a.type === "archive") {
+            actionsSummary.push("归档");
+            if (!dryRun) d.header.folder_id = "demo_archive";
+          } else if (a.type === "move_to_trash") {
+            actionsSummary.push("移至已删除");
+            if (!dryRun) d.header.folder_id = "demo_trash";
+          } else if (a.type === "move_to_folder") {
+            actionsSummary.push(`移动:${a.folder_id}`);
+            if (!dryRun) d.header.folder_id = a.folder_id;
+          }
+        }
+        if (r.stop_processing) break;
+      }
+      if (matchedNames.length > 0) {
+        previews.push({
+          message_id: d.header.id,
+          subject: d.header.subject,
+          from_addr: d.header.from_addr,
+          matched_rules: matchedNames,
+          actions_summary: actionsSummary,
+        });
+      }
+    }
+    return { scanned: msgs.length, matched: previews.length, dry_run: dryRun, previews };
+  },
+
+  async listDrafts(accountId?: string | null): Promise<Draft[]> {
+    if (isTauriRuntime()) return invoke<Draft[]>("list_drafts", { accountId: accountId ?? null });
+    return accountId ? previewDrafts.filter((d) => d.account_id === accountId) : [...previewDrafts];
+  },
+
+  async deleteDraft(draftId: string): Promise<boolean> {
+    if (isTauriRuntime()) return invoke<boolean>("delete_draft", { draftId });
+    previewDrafts = previewDrafts.filter((d) => d.id !== draftId);
+    return true;
+  },
+
+  async saveDraft(input: {
+    id?: string | null;
+    account_id: string;
+    to_addrs: string;
+    cc_addrs?: string;
+    subject: string;
+    html_body?: string;
+    text_body: string;
+    in_reply_to?: string | null;
+  }): Promise<Draft> {
+    if (isTauriRuntime()) return invoke<Draft>("save_draft", { input });
+    const draft: Draft = {
+      id: input.id || `drf_${Date.now()}`,
+      account_id: input.account_id,
+      to_addrs: input.to_addrs,
+      cc_addrs: input.cc_addrs ?? "",
+      bcc_addrs: "",
+      subject: input.subject,
+      html_body: input.html_body ?? "",
+      text_body: input.text_body,
+      in_reply_to: input.in_reply_to ?? null,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    const idx = previewDrafts.findIndex((d) => d.id === draft.id);
+    if (idx >= 0) previewDrafts[idx] = draft;
+    else previewDrafts.unshift(draft);
+    return draft;
+  },
+
+  async sendEmail(input: {
+    account_id: string;
+    to: string[];
+    cc?: string[];
+    subject: string;
+    text_body: string;
+    html_body?: string;
+    in_reply_to?: string | null;
+    draft_id?: string | null;
+  }): Promise<{ message_id: string; eml_rel_path: string; mode: string }> {
+    if (isTauriRuntime()) return invoke("send_email_ui", { input });
+    if (input.draft_id) {
+      previewDrafts = previewDrafts.filter((d) => d.id !== input.draft_id);
+    }
+    return {
+      message_id: `msg_${Date.now()}`,
+      eml_rel_path: `Mail/${input.account_id}/Sent/2026-12/demo.eml`,
+      mode: "demo-local",
+    };
+  },
+
+  async syncAccount(accountId: string): Promise<SyncSummary> {
+    if (isTauriRuntime()) return invoke<SyncSummary>("sync_account_ui", { accountId });
+    return { account_id: accountId, folders_synced: 1, messages_fetched: 0, filters_matched: 0 };
+  },
+
+  async importMbox(sourcePath: string, archiveName: string, mergeAccountId?: string): Promise<ImportStats> {
+    if (isTauriRuntime()) {
+      return invoke<ImportStats>("import_mbox_ui", {
+        sourcePath,
+        archiveName,
+        mergeAccountId: mergeAccountId || null,
+      });
+    }
+    return { account_id: "demo_archive_tb", folders_touched: 3, imported: 128, skipped_expunged: 14, skipped_duplicates: 2, errors: 0 };
+  },
+
+  async importEml(sourceDir: string, archiveName: string, mergeAccountId?: string): Promise<ImportStats> {
+    if (isTauriRuntime()) {
+      return invoke<ImportStats>("import_eml_ui", {
+        sourceDir,
+        archiveName,
+        mergeAccountId: mergeAccountId || null,
+      });
+    }
+    return { account_id: "demo_archive_tb", folders_touched: 1, imported: 42, skipped_expunged: 0, skipped_duplicates: 0, errors: 0 };
+  },
+
+  async exportMbox(folderId: string, destPath: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("export_mbox_ui", { folderId, destPath });
+    return 12;
+  },
+
+  async rebuildIndex(): Promise<ImportStats> {
+    if (isTauriRuntime()) return invoke<ImportStats>("rebuild_index_ui");
+    return { account_id: "*", folders_touched: 6, imported: 5, skipped_expunged: 0, skipped_duplicates: 0, errors: 0 };
+  },
+
+  async extractAttachment(messageId: string, partIndex: number, filename: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("extract_attachment_to_downloads", { messageId, partIndex, filename });
+    }
+    return `%USERPROFILE%\\Downloads\\${filename}`;
+  },
+
+  async getMcpSettings(): Promise<McpSettingsSnapshot> {
+    if (isTauriRuntime()) return invoke<McpSettingsSnapshot>("get_mcp_settings");
+    const modeBadge = !previewPolicy.server.http_enabled
+      ? "OFF"
+      : previewPolicy.permissions.allow_send ||
+          previewPolicy.permissions.allow_delete ||
+          previewPolicy.permissions.allow_move_archive_label ||
+          previewPolicy.permissions.allow_mark_read_flag
+        ? "RW"
+        : "RO";
+    return {
+      policy: previewPolicy,
+      bearer_token: "rfx_9b4f21c8e7a04d1f8c3a9e6b2d4f1a0c9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+      endpoint: previewPolicy.server.http_bind,
+      running: previewPolicy.server.http_enabled,
+      mode_badge: modeBadge,
+      policy_path: "%APPDATA%\\RustyFox\\mcp_policy.toml",
+      stdio_config_json: JSON.stringify(
+        { mcpServers: { rustyfox: { command: "rustyfox-mcp.exe", args: [] } } },
+        null,
+        2,
+      ),
+    };
+  },
+
+  async saveMcpPolicy(policy: McpPolicy): Promise<McpPolicy> {
+    if (isTauriRuntime()) return invoke<McpPolicy>("save_mcp_policy_ui", { policy });
+    previewPolicy = policy;
+    return policy;
+  },
+
+  async listMcpAuditLog(limit = 50): Promise<AuditLogEntry[]> {
+    if (isTauriRuntime()) return invoke<AuditLogEntry[]>("list_mcp_audit_log", { limit });
+    return previewAudits;
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("open_external_url", { url });
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  },
+};
+
+function evalPreviewCond(c: FilterCondition, d: RenderedMessage): boolean {
+  const val = c.value.trim().toLowerCase();
+  if (c.field === "has_attachment") {
+    return c.op === "is_false" ? !d.header.has_attachment : d.header.has_attachment;
+  }
+  const text =
+    c.field === "from"
+      ? `${d.header.from_name ?? ""} ${d.header.from_addr}`.toLowerCase()
+      : c.field === "to"
+        ? `${d.header.to_addrs} ${d.header.cc_addrs}`.toLowerCase()
+        : c.field === "subject"
+          ? d.header.subject.toLowerCase()
+          : c.field === "account"
+            ? d.header.account_id.toLowerCase()
+            : d.text_body.toLowerCase();
+  if (c.op === "contains") return Boolean(val) && text.includes(val);
+  if (c.op === "not_contains") return !val || !text.includes(val);
+  if (c.op === "equals") return text.trim() === val;
+  if (c.op === "starts_with") return Boolean(val) && text.startsWith(val);
+  if (c.op === "ends_with") return Boolean(val) && text.endsWith(val);
+  return false;
+}

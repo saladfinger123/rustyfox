@@ -1,0 +1,50 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/search_query.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "search-query-rs",
+  "exports": [
+    {
+      "name": "parseSearchQueryJson",
+      "file": "src/search_query.ts",
+      "line": 68,
+      "params": [
+        {
+          "name": "input",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "compileFts5TrigramMatch",
+      "file": "src/search_query.ts",
+      "line": 168,
+      "params": [
+        {
+          "name": "termsJson",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc",
+  "end_state": "scaffold"
+}

@@ -1,0 +1,19 @@
+{
+  "schema": "rust-anything-cases/1",
+  "cases": {
+    "mcp-policy-allows-send": {
+      "digest": "8ff8dd649c6bb0290b17004309a5ad972c803a0497f805ba6f718393c5fa5956",
+      "wild": []
+    },
+    "mcp-policy-blocks-send": {
+      "digest": "363d19b0e72968988ffbad79fcad97b9adcfc641200973fe1e4ae881148df77e",
+      "wild": []
+    },
+    "mcp-read-and-draft": {
+      "digest": "ae0a4ca53d221c795eb073e77e676abf9761e2de764746a7484f2832a2c4372e",
+      "wild": [
+        "stdout"
+      ]
+    }
+  }
+}

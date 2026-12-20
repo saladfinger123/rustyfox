@@ -1,0 +1,4 @@
+bin.name = "rustyfox-cli"
+args = ["--data-dir", "C:/Users/yulin/AppData/Local/Temp/rustyfox_gate_mail_send", "send", "--account-id", "acc1", "--to", "bob@163.com", "--subject", "2026年发票通知", "--body", "请查收正文", "--html", "<p>请查收<b>正文</b></p>", "--password", "testpw"]
+status.code = 0
+fs.sandbox = true

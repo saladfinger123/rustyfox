@@ -1,0 +1,10 @@
+#![forbid(unsafe_code)]
+
+pub mod eml;
+pub mod filters;
+pub mod html;
+pub mod mime;
+pub mod model;
+pub mod presets;
+pub mod search;
+pub mod threading;

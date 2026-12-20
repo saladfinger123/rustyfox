@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rustyfox-core",
+    "crates/rustyfox-storage",
+    "crates/rustyfox-proto",
+    "crates/rustyfox-mcp-core",
+    "crates/rustyfox-mcp",
+    "crates/rustyfox-cli",
+]
+exclude = [
+    "specs/oracles/mime-headers/rust/mime-headers-rs",
+    "specs/oracles/search-query/rust/search-query-rs",
+    "apps/rustyfox-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+
+[workspace.dependencies]
+ammonia = "4"
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+encoding_rs = "0.8"
+futures-util = "0.3"
+keyring = { version = "3", features = ["windows-native"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "tokio1", "tokio1-rustls-tls", "smtp-transport", "hostname"] }
+mail-parser = "0.11"
+rusqlite = { version = "0.35", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = "1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

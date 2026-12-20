@@ -1,0 +1,864 @@
+use std::{
+    fs::File,
+    io::{BufRead, BufReader, BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+use chrono::{DateTime, Utc};
+use rustyfox_core::{
+    eml::{ParseEmlParams, parse_eml_bytes, parse_x_mozilla_status},
+    mime::infer_folder_role,
+    model::Account,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    StorageError, StorageStore,
+    eml_store::{EmlStore, hex_sha256, sanitize_path_segment},
+};
+
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    /// Optional target existing IMAP account ID to merge into (deduplicating by Message-ID).
+    /// When `None`, creates/uses an isolated `LocalArchive` account.
+    pub merge_account_id: Option<String>,
+    /// Display name for the created `LocalArchive` account (ignored when `merge_account_id` is set).
+    pub archive_name: String,
+    /// Number of messages committed per SQLite transaction (recommended 500-1000).
+    pub batch_size: usize,
+}
+
+impl Default for ImportOptions {
+    fn default() -> Self {
+        Self {
+            merge_account_id: None,
+            archive_name: "本地归档".to_string(),
+            batch_size: 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportStats {
+    pub account_id: String,
+    pub folders_touched: usize,
+    pub imported: usize,
+    pub skipped_expunged: usize,
+    pub skipped_duplicates: usize,
+    pub errors: usize,
+}
+
+/// Ignored non-mbox sidecar extensions commonly found in Thunderbird Mail profiles.
+const SKIP_MBOX_EXTENSIONS: &[&str] = &[
+    "msf", "dat", "json", "sqlite", "sqlite-wal", "sqlite-shm", "db", "ini", "txt", "html", "htm",
+    "xml", "rdf", "log", "bak", "tmp", "wdseml", "eml", "sbd",
+];
+
+fn ensure_target_account(store: &StorageStore, opts: &ImportOptions) -> Result<String, StorageError> {
+    if let Some(ref existing_id) = opts.merge_account_id {
+        if store.get_account(existing_id)?.is_some() {
+            return Ok(existing_id.clone());
+        }
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("merge target account not found: {existing_id}"),
+        )));
+    }
+    let slug = sanitize_path_segment(&opts.archive_name);
+    let acct_id = format!("archive_{slug}");
+    if store.get_account(&acct_id)?.is_none() {
+        let acct = Account::new_local_archive(&acct_id, &opts.archive_name);
+        store.upsert_account(&acct)?;
+    }
+    Ok(acct_id)
+}
+
+/// Stream-import a single Thunderbird `mbox` file or an entire Thunderbird Mail directory tree
+/// (recursively preserving `.sbd` folder hierarchy).
+///
+/// Uses `BufReader::read_until(b'\n')` line-by-line streaming so 20 GB+ single-file mbox archives
+/// never load into memory at once.
+pub fn import_mbox_path(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    source_path: &Path,
+    opts: &ImportOptions,
+) -> Result<ImportStats, StorageError> {
+    let account_id = ensure_target_account(store, opts)?;
+    let mut stats = ImportStats {
+        account_id: account_id.clone(),
+        ..ImportStats::default()
+    };
+
+    let mut targets: Vec<(PathBuf, String)> = Vec::new();
+    if source_path.is_file() {
+        let fname = source_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("INBOX")
+            .to_string();
+        targets.push((source_path.to_path_buf(), fname));
+    } else if source_path.is_dir() {
+        collect_thunderbird_mbox_files(source_path, "", &mut targets)?;
+    } else {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("mbox source not found: {}", source_path.display()),
+        )));
+    }
+
+    let batch_size = opts.batch_size.clamp(1, 5_000);
+    for (mbox_file, folder_path) in targets {
+        stats.folders_touched += 1;
+        import_single_mbox_streaming(
+            store,
+            eml_store,
+            &account_id,
+            &folder_path,
+            &mbox_file,
+            batch_size,
+            &mut stats,
+        )?;
+    }
+
+    store.refresh_folder_unread_counts()?;
+    Ok(stats)
+}
+
+fn collect_thunderbird_mbox_files(
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), StorageError> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if let Some(base) = name.strip_suffix(".sbd") {
+                let next_prefix = if prefix.is_empty() {
+                    base.to_string()
+                } else {
+                    format!("{prefix}/{base}")
+                };
+                collect_thunderbird_mbox_files(&path, &next_prefix, out)?;
+            }
+            continue;
+        }
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && SKIP_MBOX_EXTENSIONS
+                .iter()
+                .any(|skip| ext.eq_ignore_ascii_case(skip))
+        {
+            continue;
+        }
+        // Quick magic check: empty mbox files are skipped; non-empty mbox starts with "From "
+        let meta = entry.metadata()?;
+        if meta.len() == 0 {
+            continue;
+        }
+        let mut head = [0u8; 5];
+        if let Ok(mut f) = File::open(&path) {
+            use std::io::Read;
+            if f.read_exact(&mut head).is_ok() && &head == b"From " {
+                let folder_path = if prefix.is_empty() {
+                    name
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                out.push((path, folder_path));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unescape mboxrd `>+From ` lines (`>From ` -> `From `, `>>From ` -> `>From `).
+fn unescape_mboxrd_from_line(line: &[u8]) -> &[u8] {
+    let mut gt_count = 0usize;
+    while gt_count < line.len() && line[gt_count] == b'>' {
+        gt_count += 1;
+    }
+    if gt_count > 0 && line[gt_count..].starts_with(b"From ") {
+        &line[1..]
+    } else {
+        line
+    }
+}
+
+fn is_mbox_separator(line: &[u8]) -> bool {
+    // Standard mbox envelope line: "From <sender> <ctime-date>"
+    line.starts_with(b"From ") && line.len() >= 10
+}
+
+fn import_single_mbox_streaming(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account_id: &str,
+    folder_path: &str,
+    mbox_path: &Path,
+    batch_size: usize,
+    stats: &mut ImportStats,
+) -> Result<(), StorageError> {
+    let role = infer_folder_role(folder_path, &[]);
+    let folder = store.get_or_create_folder(account_id, folder_path, role)?;
+
+    let file = File::open(mbox_path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut msg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut in_message = false;
+    let mut prev_blank = true;
+    let mut in_tx = false;
+    let mut pending_in_batch = 0usize;
+
+    let flush_msg = |raw_eml: &[u8],
+                     in_tx: &mut bool,
+                     pending: &mut usize,
+                     stats: &mut ImportStats|
+     -> Result<(), StorageError> {
+        if raw_eml.is_empty() {
+            return Ok(());
+        }
+        // Check Thunderbird X-Mozilla-Status before writing .eml or touching DB
+        let moz = parse_x_mozilla_status(raw_eml);
+        if let Some(st) = moz
+            && st.is_expunged
+        {
+            stats.skipped_expunged += 1;
+            return Ok(());
+        }
+        let is_read = moz.map(|m| m.is_read).unwrap_or(true);
+        let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
+
+        let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+        // Parse metadata first to obtain date_ts & dedup keys before committing to disk
+        let sha_preview = hex_sha256(raw_eml);
+        let mut detail = parse_eml_bytes(
+            raw_eml,
+            ParseEmlParams {
+                id: msg_id.clone(),
+                account_id,
+                folder_id: &folder.id,
+                imap_uid: None,
+                eml_rel_path: String::new(),
+                content_sha256: sha_preview,
+                is_read,
+                is_starred,
+            },
+        );
+
+        if store.is_duplicate_message(
+            account_id,
+            &folder.id,
+            detail.header.rfc_message_id.as_deref(),
+            &detail.header.subject,
+            detail.header.date_ts,
+        )? {
+            stats.skipped_duplicates += 1;
+            return Ok(());
+        }
+
+        let (eml_rel_path, content_sha256) = eml_store.write_eml(
+            account_id,
+            folder_path,
+            detail.header.date_ts,
+            &msg_id,
+            raw_eml,
+        )?;
+        detail.header.eml_rel_path = eml_rel_path;
+        detail.header.content_sha256 = content_sha256;
+
+        if !*in_tx {
+            store.begin_tx()?;
+            *in_tx = true;
+        }
+        store.insert_message(&detail)?;
+        stats.imported += 1;
+        *pending += 1;
+        if *pending >= batch_size {
+            store.commit_tx()?;
+            *in_tx = false;
+            *pending = 0;
+        }
+        Ok(())
+    };
+
+    loop {
+        line_buf.clear();
+        let n = reader.read_until(b'\n', &mut line_buf)?;
+        if n == 0 {
+            break;
+        }
+        if prev_blank && is_mbox_separator(&line_buf) {
+            if in_message {
+                // Trim trailing blank line that mbox places before next "From " separator
+                trim_trailing_mbox_separator_newline(&mut msg_buf);
+                if let Err(e) = flush_msg(&msg_buf, &mut in_tx, &mut pending_in_batch, stats) {
+                    if in_tx {
+                        store.rollback_tx()?;
+                    }
+                    return Err(e);
+                }
+                msg_buf.clear();
+            }
+            in_message = true;
+            prev_blank = false;
+            continue;
+        }
+        if in_message {
+            prev_blank = line_buf == b"\n" || line_buf == b"\r\n";
+            let unescaped = unescape_mboxrd_from_line(&line_buf);
+            msg_buf.extend_from_slice(unescaped);
+        }
+    }
+
+    if in_message && !msg_buf.is_empty() {
+        trim_trailing_mbox_separator_newline(&mut msg_buf);
+        if let Err(e) = flush_msg(&msg_buf, &mut in_tx, &mut pending_in_batch, stats) {
+            if in_tx {
+                store.rollback_tx()?;
+            }
+            return Err(e);
+        }
+    }
+
+    if in_tx {
+        store.commit_tx()?;
+    }
+    Ok(())
+}
+
+fn trim_trailing_mbox_separator_newline(buf: &mut Vec<u8>) {
+    if buf.ends_with(b"\r\n\r\n") {
+        buf.truncate(buf.len() - 2);
+    } else if buf.ends_with(b"\n\n") {
+        buf.truncate(buf.len() - 1);
+    }
+}
+
+/// Import standard `.eml` files from a folder tree into the SSOT `Mail/` store + SQLite index.
+pub fn import_eml_dir(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    source_dir: &Path,
+    opts: &ImportOptions,
+) -> Result<ImportStats, StorageError> {
+    let account_id = ensure_target_account(store, opts)?;
+    let mut stats = ImportStats {
+        account_id: account_id.clone(),
+        ..ImportStats::default()
+    };
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    collect_eml_files(source_dir, source_dir, &mut files)?;
+
+    let batch_size = opts.batch_size.clamp(1, 5_000);
+    let mut in_tx = false;
+    let mut pending = 0usize;
+    let mut seen_folders = std::collections::HashSet::new();
+
+    for (eml_path, folder_path) in files {
+        let raw_eml = std::fs::read(&eml_path)?;
+        let role = infer_folder_role(&folder_path, &[]);
+        let folder = store.get_or_create_folder(&account_id, &folder_path, role)?;
+        if seen_folders.insert(folder.id.clone()) {
+            stats.folders_touched += 1;
+        }
+
+        let moz = parse_x_mozilla_status(&raw_eml);
+        let is_read = moz.map(|m| m.is_read).unwrap_or(true);
+        let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
+        let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+        let sha_preview = hex_sha256(&raw_eml);
+        let mut detail = parse_eml_bytes(
+            &raw_eml,
+            ParseEmlParams {
+                id: msg_id.clone(),
+                account_id: &account_id,
+                folder_id: &folder.id,
+                imap_uid: None,
+                eml_rel_path: String::new(),
+                content_sha256: sha_preview,
+                is_read,
+                is_starred,
+            },
+        );
+        if store.is_duplicate_message(
+            &account_id,
+            &folder.id,
+            detail.header.rfc_message_id.as_deref(),
+            &detail.header.subject,
+            detail.header.date_ts,
+        )? {
+            stats.skipped_duplicates += 1;
+            continue;
+        }
+        let (rel_path, sha) = eml_store.write_eml(
+            &account_id,
+            &folder_path,
+            detail.header.date_ts,
+            &msg_id,
+            &raw_eml,
+        )?;
+        detail.header.eml_rel_path = rel_path;
+        detail.header.content_sha256 = sha;
+
+        if !in_tx {
+            store.begin_tx()?;
+            in_tx = true;
+        }
+        store.insert_message(&detail)?;
+        stats.imported += 1;
+        pending += 1;
+        if pending >= batch_size {
+            store.commit_tx()?;
+            in_tx = false;
+            pending = 0;
+        }
+    }
+    if in_tx {
+        store.commit_tx()?;
+    }
+    store.refresh_folder_unread_counts()?;
+    Ok(stats)
+}
+
+fn collect_eml_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) -> Result<(), StorageError> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_eml_files(root, &path, out)?;
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+        {
+            let rel_parent = path
+                .parent()
+                .and_then(|p| p.strip_prefix(root).ok())
+                .map(|p| {
+                    p.components()
+                        .map(|c| c.as_os_str().to_string_lossy().to_string())
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_default();
+            let folder_path = if rel_parent.is_empty() {
+                "INBOX".to_string()
+            } else {
+                rel_parent
+            };
+            out.push((path, folder_path));
+        }
+    }
+    Ok(())
+}
+
+/// Rebuild the entire SQLite metadata + FTS5 trigram index purely from the SSOT `Mail/` `.eml` tree.
+/// Preserves existing `accounts` and `mcp_audit_log`; creates `LocalArchive` entries for any
+/// account folder on disk not yet in `accounts`.
+pub fn rebuild_index(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    batch_size: usize,
+) -> Result<ImportStats, StorageError> {
+    store.clear_message_index()?;
+    let mail_root = eml_store.mail_root();
+    let mut stats = ImportStats::default();
+    if !mail_root.exists() {
+        return Ok(stats);
+    }
+
+    let mut all_emls: Vec<PathBuf> = Vec::new();
+    walk_all_emls(&mail_root, &mut all_emls)?;
+
+    let batch_size = batch_size.clamp(1, 5_000);
+    let mut in_tx = false;
+    let mut pending = 0usize;
+    let mut seen_folders = std::collections::HashSet::new();
+
+    for full_path in all_emls {
+        let rel_under_mail = match full_path.strip_prefix(&mail_root) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let parts: Vec<String> = rel_under_mail
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect();
+        // Expected layout: <account>/<folder...>/<YYYY-MM>/<ts>_<id>.eml
+        if parts.len() < 3 {
+            continue;
+        }
+        let account_id = &parts[0];
+        if store.get_account(account_id)?.is_none() {
+            let acct = Account::new_local_archive(account_id, account_id);
+            store.upsert_account(&acct)?;
+        }
+
+        // Strip trailing filename and optional YYYY-MM bucket segment to recover logical folder path
+        let dir_parts = &parts[1..parts.len() - 1];
+        let folder_slice = if dir_parts.len() >= 2 && is_yyyy_mm(dir_parts[dir_parts.len() - 1].as_str()) {
+            &dir_parts[..dir_parts.len() - 1]
+        } else {
+            dir_parts
+        };
+        let folder_path = if folder_slice.is_empty() {
+            "INBOX".to_string()
+        } else {
+            folder_slice.join("/")
+        };
+
+        let role = infer_folder_role(&folder_path, &[]);
+        let folder = store.get_or_create_folder(account_id, &folder_path, role)?;
+        if seen_folders.insert(folder.id.clone()) {
+            stats.folders_touched += 1;
+        }
+
+        let raw_eml = std::fs::read(&full_path)?;
+        let content_sha256 = hex_sha256(&raw_eml);
+        let eml_rel_path = format!("Mail/{}", parts.join("/"));
+        let msg_id = extract_id_from_eml_filename(&parts[parts.len() - 1])
+            .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple()));
+        let moz = parse_x_mozilla_status(&raw_eml);
+        let is_read = moz.map(|m| m.is_read).unwrap_or(true);
+        let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
+
+        let detail = parse_eml_bytes(
+            &raw_eml,
+            ParseEmlParams {
+                id: msg_id,
+                account_id,
+                folder_id: &folder.id,
+                imap_uid: None,
+                eml_rel_path,
+                content_sha256,
+                is_read,
+                is_starred,
+            },
+        );
+
+        if !in_tx {
+            store.begin_tx()?;
+            in_tx = true;
+        }
+        store.insert_message(&detail)?;
+        stats.imported += 1;
+        pending += 1;
+        if pending >= batch_size {
+            store.commit_tx()?;
+            in_tx = false;
+            pending = 0;
+        }
+    }
+
+    if in_tx {
+        store.commit_tx()?;
+    }
+    store.refresh_folder_unread_counts()?;
+    Ok(stats)
+}
+
+fn walk_all_emls(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), StorageError> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let p = entry.path();
+        if p.is_dir() {
+            walk_all_emls(&p, out)?;
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
+}
+
+fn is_yyyy_mm(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 7
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+}
+
+fn extract_id_from_eml_filename(fname: &str) -> Option<String> {
+    let stem = fname.strip_suffix(".eml")?;
+    let (_, id_part) = stem.split_once('_')?;
+    if id_part.is_empty() {
+        None
+    } else {
+        Some(id_part.to_string())
+    }
+}
+
+/// Export all messages in a folder from SSOT `.eml` files to a standard `mboxrd` file
+/// (escaping `From ` lines with `>` and preserving read/starred flags via `X-Mozilla-Status`).
+pub fn export_mbox_folder(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    folder_id: &str,
+    dest_path: &Path,
+) -> Result<usize, StorageError> {
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let out_file = File::create(dest_path)?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+    let mut exported = 0usize;
+    let mut offset = 0usize;
+    let page_size = 500usize;
+
+    loop {
+        let page = store.list_folder_messages(folder_id, page_size, offset)?;
+        if page.is_empty() {
+            break;
+        }
+        offset += page.len();
+        for msg in page {
+            if msg.eml_rel_path.is_empty() {
+                continue;
+            }
+            let raw_eml = eml_store.read_eml(&msg.eml_rel_path)?;
+            let sender = if msg.from_addr.is_empty() {
+                "MAILER-DAEMON"
+            } else {
+                msg.from_addr.as_str()
+            };
+            let dt = DateTime::<Utc>::from_timestamp(msg.date_ts, 0)
+                .unwrap_or_else(Utc::now)
+                .format("%a %b %e %H:%M:%S %Y");
+            writeln!(writer, "From {sender} {dt}")?;
+
+            // Emit X-Mozilla-Status if original lacked it so read/starred state survives export
+            if parse_x_mozilla_status(&raw_eml).is_none() {
+                let mut bits = 0u32;
+                if msg.is_read {
+                    bits |= 0x0001;
+                }
+                if msg.is_starred {
+                    bits |= 0x0004;
+                }
+                writeln!(writer, "X-Mozilla-Status: {bits:04x}")?;
+            }
+
+            // Stream line-by-line applying mboxrd `From ` escaping
+            for line in raw_eml.split_inclusive(|b| *b == b'\n') {
+                if needs_mboxrd_escape(line) {
+                    writer.write_all(b">")?;
+                }
+                writer.write_all(line)?;
+            }
+            if !raw_eml.ends_with(b"\n") {
+                writer.write_all(b"\n")?;
+            }
+            writer.write_all(b"\n")?;
+            exported += 1;
+        }
+    }
+
+    writer.flush()?;
+    Ok(exported)
+}
+
+fn needs_mboxrd_escape(line: &[u8]) -> bool {
+    let mut i = 0;
+    while i < line.len() && line[i] == b'>' {
+        i += 1;
+    }
+    line[i..].starts_with(b"From ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyfox_core::model::{AccountKind, TlsMode};
+
+    fn make_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustyfox_test_{name}_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn streams_thunderbird_mbox_sbd_tree_skips_expunged_and_rebuilds_index() {
+        let root = make_temp_dir("mbox_rebuild");
+        let tb_profile = root.join("thunderbird_mail");
+        let sbd_dir = tb_profile.join("Inbox.sbd");
+        std::fs::create_dir_all(&sbd_dir).expect("mkdir sbd");
+
+        // Root Inbox mbox with 3 messages:
+        // 1) Read + Starred (0005), Chinese UTF-8 + mboxrd escaped ">From " line in body
+        // 2) Unread (0000), with PDF attachment
+        // 3) Expunged/deleted ghost (0009 = 0x0008 | 0x0001) -> MUST BE SKIPPED!
+        let inbox_mbox = concat!(
+            "From zhang@qq.com Fri Dec 20 08:00:00 2026\n",
+            "X-Mozilla-Status: 0005\n",
+            "From: =?UTF-8?B?5byg5LiJ?= <zhang@qq.com>\n",
+            "To: alice@163.com\n",
+            "Message-ID: <m-tb-1@qq.com>\n",
+            "Date: Fri, 20 Dec 2026 08:00:00 +0800\n",
+            "Subject: =?UTF-8?B?MjAyNuW5tOWPkeelqOWuoeaguA==?=\n",
+            "Content-Type: text/plain; charset=utf-8\n\n",
+            "请查收增值税发票。\n",
+            ">From 这一行需要 mboxrd 反转义保留原文。\n\n",
+            "From bob@163.com Fri Dec 20 09:00:00 2026\n",
+            "X-Mozilla-Status: 0000\n",
+            "From: Bob <bob@163.com>\n",
+            "To: alice@163.com\n",
+            "Message-ID: <m-tb-2@163.com>\n",
+            "Date: Fri, 20 Dec 2026 09:00:00 +0800\n",
+            "Subject: 采购合同附件\n",
+            "MIME-Version: 1.0\n",
+            "Content-Type: multipart/mixed; boundary=\"B2\"\n\n",
+            "--B2\n",
+            "Content-Type: text/plain; charset=utf-8\n\n",
+            "附带合同 PDF。\n",
+            "--B2\n",
+            "Content-Type: application/pdf; name=\"contract.pdf\"\n",
+            "Content-Disposition: attachment; filename=\"contract.pdf\"\n",
+            "Content-Transfer-Encoding: base64\n\n",
+            "JVBERi0xLjQK\n",
+            "--B2--\n\n",
+            "From ghost@spam.com Fri Dec 20 10:00:00 2026\n",
+            "X-Mozilla-Status: 0009\n",
+            "From: ghost@spam.com\n",
+            "To: alice@163.com\n",
+            "Message-ID: <m-tb-deleted@spam.com>\n",
+            "Date: Fri, 20 Dec 2026 10:00:00 +0800\n",
+            "Subject: 幽灵已删邮件不应导入\n\n",
+            "deleted ghost\n\n"
+        );
+        std::fs::write(tb_profile.join("Inbox"), inbox_mbox).expect("write Inbox");
+        // Sidecar .msf file must be ignored
+        std::fs::write(tb_profile.join("Inbox.msf"), "// mork index").expect("write msf");
+
+        // Nested .sbd folder: Inbox.sbd/Projects
+        let sub_mbox = concat!(
+            "From pm@qq.com Fri Dec 20 11:00:00 2026\n",
+            "X-Mozilla-Status: 0001\n",
+            "From: PM <pm@qq.com>\n",
+            "To: alice@163.com\n",
+            "Message-ID: <m-tb-sub-1@qq.com>\n",
+            "Date: Fri, 20 Dec 2026 11:00:00 +0800\n",
+            "Subject: 嵌套目录项目周报\n\n",
+            "本周完成 ARM64 适配。\n\n"
+        );
+        std::fs::write(sbd_dir.join("Projects"), sub_mbox).expect("write Projects");
+
+        let data_root = root.join("rustyfox_data");
+        let db_path = data_root.join("rustyfox.db");
+        let eml_store = EmlStore::new(&data_root).expect("eml store");
+        let store = StorageStore::open_file(&db_path).expect("open db");
+
+        let opts = ImportOptions {
+            merge_account_id: None,
+            archive_name: "TB历史归档".into(),
+            batch_size: 2, // force multi-batch commit
+        };
+        let stats = import_mbox_path(&store, &eml_store, &tb_profile, &opts).expect("import mbox");
+        assert_eq!(stats.folders_touched, 2);
+        assert_eq!(stats.imported, 3);
+        assert_eq!(stats.skipped_expunged, 1);
+        assert_eq!(stats.skipped_duplicates, 0);
+
+        // Verify .sbd folder hierarchy preserved
+        let folders = store.list_folders(&stats.account_id).expect("folders");
+        let names: Vec<_> = folders.iter().map(|f| f.display_name.as_str()).collect();
+        assert!(names.contains(&"Inbox"));
+        assert!(names.contains(&"Inbox/Projects"));
+
+        // Verify X-Mozilla-Status flags + mboxrd >From unescaping + attachment on-demand read
+        let hits = store.search_messages("发票", 10).expect("search 2-char cjk");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].is_read);
+        assert!(hits[0].is_starred);
+        assert!(hits[0].eml_rel_path.ends_with(".eml"));
+        assert!(!hits[0].eml_rel_path.contains(':'));
+        let detail = store.get_message_detail(&hits[0].id).expect("detail").expect("some");
+        assert!(detail.text_body.contains("From 这一行需要 mboxrd 反转义"));
+
+        let att_hits = store.search_messages("合同", 10).expect("search att");
+        assert_eq!(att_hits.len(), 1);
+        assert!(!att_hits[0].is_read);
+        let (fname, bytes) = eml_store
+            .extract_attachment(&att_hits[0].eml_rel_path, 0)
+            .expect("extract")
+            .expect("some att");
+        assert_eq!(fname, "contract.pdf");
+        assert_eq!(bytes, b"%PDF-1.4\n");
+
+        // Verify ghost deleted message was skipped
+        assert!(store.search_messages("幽灵已删", 10).expect("ghost").is_empty());
+
+        // Test export-mbox lossless round-trip on Inbox folder
+        let inbox_folder = folders.iter().find(|f| f.display_name == "Inbox").expect("inbox");
+        let exported_mbox = root.join("exported.mbox");
+        let exported_count =
+            export_mbox_folder(&store, &eml_store, &inbox_folder.id, &exported_mbox).expect("export");
+        assert_eq!(exported_count, 2);
+        let exported_text = std::fs::read_to_string(&exported_mbox).expect("read export");
+        assert!(exported_text.contains(">From 这一行需要 mboxrd 反转义"));
+
+        // Test --merge-account deduplication into an existing online IMAP account
+        store
+            .upsert_account(&Account {
+                id: "imap_163".into(),
+                kind: AccountKind::Imap,
+                email: "alice@163.com".into(),
+                display_name: "Alice 163".into(),
+                imap_host: "imap.163.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.163.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "alice@163.com".into(),
+                send_imap_id: true,
+                auto_append_sent: true,
+            })
+            .expect("upsert imap");
+        let merge_opts = ImportOptions {
+            merge_account_id: Some("imap_163".into()),
+            archive_name: String::new(),
+            batch_size: 500,
+        };
+        let m1 = import_mbox_path(&store, &eml_store, &exported_mbox, &merge_opts).expect("merge 1");
+        assert_eq!(m1.imported, 2);
+        let m2 = import_mbox_path(&store, &eml_store, &exported_mbox, &merge_opts).expect("merge 2");
+        assert_eq!(m2.imported, 0);
+        assert_eq!(m2.skipped_duplicates, 2);
+
+        // Test rebuild-index from scratch after wiping rustyfox.db!
+        drop(store);
+        std::fs::remove_file(&db_path).expect("delete db");
+        let fresh_store = StorageStore::open_file(&db_path).expect("reopen empty db");
+        let rebuilt = rebuild_index(&fresh_store, &eml_store, 500).expect("rebuild");
+        assert_eq!(rebuilt.imported, 5); // 3 in TB archive + 2 merged into imap_163
+        assert_eq!(fresh_store.search_messages("税", 20).expect("1-char after rebuild").len(), 2);
+        assert_eq!(
+            fresh_store
+                .search_messages("嵌套目录项目周报", 20)
+                .expect("nested after rebuild")
+                .len(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

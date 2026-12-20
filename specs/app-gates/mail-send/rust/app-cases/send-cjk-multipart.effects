@@ -1,0 +1,22 @@
+smtp from <alice@qq.com> to <bob@163.com>
+From: Alice <alice@qq.com>
+Subject: =?utf-8?b?MjAyNuW5tOWPkeelqOmAmuefpQ==?=
+To: bob@163.com
+MIME-Version: 1.0
+Date: Sun, 20 Dec 2026 [..] +0000
+Content-Type: multipart/alternative;
+ boundary="[..]
+
+--[..]
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+
+6K+35p+l5pS25q2j5paH
+--[..]
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: base64
+
+PHA+6K+35p+l5pS2PGI+5q2j5paHPC9iPjwvcD4=
+--[..]--
+db
+{"messages": [{"eml_exists": true, "eml_suffix": ".eml", "from_addr": "alice@qq.com", "is_read": true, "subject": "2026年发票通知", "to_addrs": "bob@163.com"}]}

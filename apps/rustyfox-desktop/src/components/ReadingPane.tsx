@@ -1,0 +1,518 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import DOMPurify from "dompurify";
+import {
+  Archive,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  Forward,
+  MailOpen,
+  Paperclip,
+  Reply,
+  ReplyAll,
+  Star,
+  Sun,
+  Tag,
+  Trash2,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api } from "../api";
+import type { LabelWithCounts, RenderedMessage, ResolvedTheme } from "../types";
+
+interface ReadingPaneProps {
+  detail: RenderedMessage | null;
+  allLabels: LabelWithCounts[];
+  resolvedTheme: ResolvedTheme;
+  fontSize: number;
+  isStandaloneTab?: boolean;
+  onZoom: (delta: number) => void;
+  onSelectMessage: (id: string) => void;
+  onOpenInTab?: (id: string, subject: string) => void;
+  onReply: (mode: "reply" | "reply_all" | "forward", detail: RenderedMessage) => void;
+  onMailto: (to: string, subject?: string) => void;
+  onQuickSend: (detail: RenderedMessage, text: string) => Promise<void>;
+  onToggleStar: (id: string, starred: boolean) => void;
+  onToggleRead: (id: string, read: boolean) => void;
+  onToggleLabel: (messageId: string, labelName: string, attach: boolean) => Promise<void>;
+  onClickLabelFilter: (labelName: string) => void;
+  onMoveRole: (id: string, role: "archive" | "trash") => void;
+}
+
+function formatSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function formatDateTime(ts: number): string {
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function buildSandboxedSrcDoc(
+  bodyHtml: string,
+  fontSize: number,
+  darkPaper: boolean,
+  collapseQuotes: boolean,
+): string {
+  const clean = DOMPurify.sanitize(bodyHtml, {
+    USE_PROFILES: { html: true },
+    FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+    FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+  });
+  const bg = darkPaper ? "#191919" : "#ffffff";
+  const fg = darkPaper ? "#eaeaea" : "#161616";
+  const muted = darkPaper ? "#adadad" : "#666666";
+  const border = darkPaper ? "#2c2c2c" : "#e4e4e4";
+  const linkColor = darkPaper ? "#78a6f2" : "#2e64c5";
+  const quoteDisplay = collapseQuotes ? "display: none;" : "";
+  const darkTableFix = darkPaper
+    ? `html { color-scheme: dark; }
+  table, tr, td, th, thead, tbody { background-color: transparent !important; color: ${fg} !important; border-color: ${border} !important; }
+  th { background-color: #242424 !important; font-weight: 600; }`
+    : `html { color-scheme: light; }`;
+
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" />
+<base target="_blank" />
+<style>
+  ${darkTableFix}
+  html, body { margin: 0; padding: 0; background: ${bg}; color: ${fg}; }
+  body { padding: 18px 22px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.65; word-break: break-word; }
+  a { color: ${linkColor}; text-decoration: underline; }
+  img { max-width: 100%; height: auto; }
+  table { border-color: ${border}; }
+  blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${border}; color: ${muted}; ${quoteDisplay} }
+  code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.92em; padding: 1px 4px; border-radius: 3px; background: ${darkPaper ? "#242424" : "#f2f2f2"}; }
+</style>
+</head>
+<body>${clean}</body>
+</html>`;
+}
+
+export function ReadingPane({
+  detail,
+  allLabels,
+  resolvedTheme,
+  fontSize,
+  isStandaloneTab = false,
+  onZoom,
+  onSelectMessage,
+  onOpenInTab,
+  onReply,
+  onMailto,
+  onQuickSend,
+  onToggleStar,
+  onToggleRead,
+  onToggleLabel,
+  onClickLabelFilter,
+  onMoveRole,
+}: ReadingPaneProps) {
+  const [darkSafePaper, setDarkSafePaper] = useState(false);
+  const [collapseQuotes, setCollapseQuotes] = useState(true);
+  const [showThreadList, setShowThreadList] = useState(true);
+  const [labelMenuOpen, setLabelMenuOpen] = useState(false);
+  const [quickLabelInput, setQuickLabelInput] = useState("");
+  const [quickReply, setQuickReply] = useState("");
+  const [sendingQuick, setSendingQuick] = useState(false);
+  const draftTimerRef = useRef<number | null>(null);
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  useEffect(() => {
+    setQuickReply("");
+    setLabelMenuOpen(false);
+  }, [detail?.header.id]);
+
+  // 200ms debounced Quick Reply draft autosave
+  useEffect(() => {
+    if (!detail || quickReply.trim().length === 0) return;
+    if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = window.setTimeout(() => {
+      void api.saveDraft({
+        id: `qr_${detail.header.id}`,
+        account_id: detail.header.account_id,
+        to_addrs: detail.header.from_addr,
+        subject: detail.header.subject.startsWith("回复")
+          ? detail.header.subject
+          : `回复：${detail.header.subject}`,
+        text_body: quickReply,
+        in_reply_to: detail.header.rfc_message_id,
+      });
+    }, 200);
+    return () => {
+      if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    };
+  }, [detail, quickReply]);
+
+  const effectiveDarkPaper = resolvedTheme === "dark" && !darkSafePaper;
+
+  const hasQuote = useMemo(() => {
+    if (!detail) return false;
+    return Boolean(detail.sanitized_html?.includes("<blockquote"));
+  }, [detail]);
+
+  const srcDoc = useMemo(() => {
+    if (!detail) return "";
+    if (detail.sanitized_html) {
+      return buildSandboxedSrcDoc(detail.sanitized_html, fontSize, effectiveDarkPaper, collapseQuotes);
+    }
+    const escaped = detail.text_body
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br/>");
+    return buildSandboxedSrcDoc(`<p>${escaped}</p>`, fontSize, effectiveDarkPaper, false);
+  }, [detail, fontSize, effectiveDarkPaper, collapseQuotes]);
+
+  // Intercept link clicks inside the srcdoc iframe: mailto: opens in-app Compose tab, http(s) opens default browser.
+  const handleIframeLoad = () => {
+    try {
+      const doc = iframeRef.current?.contentDocument;
+      if (!doc) return;
+      doc.addEventListener("click", (evt) => {
+        const target = evt.target as HTMLElement | null;
+        const anchor = target?.closest("a") as HTMLAnchorElement | null;
+        if (!anchor || !anchor.href) return;
+        evt.preventDefault();
+        if (anchor.href.toLowerCase().startsWith("mailto:")) {
+          const parsed = new URL(anchor.href);
+          onMailto(decodeURIComponent(parsed.pathname), parsed.searchParams.get("subject") ?? undefined);
+          return;
+        }
+        void api.openExternalUrl(anchor.href).catch((err) => {
+          toast.error(`链接已拦截：${String(err)}`);
+        });
+      });
+    } catch {
+      // Fallback: allow-popups still opens safe links externally.
+    }
+  };
+
+  const handleQuickReplySubmit = async () => {
+    if (!detail || !quickReply.trim() || sendingQuick) return;
+    setSendingQuick(true);
+    try {
+      await onQuickSend(detail, quickReply.trim());
+      setQuickReply("");
+    } finally {
+      setSendingQuick(false);
+    }
+  };
+
+  if (!detail) {
+    return (
+      <section className="rf-reading-pane">
+        <div className="rf-empty-state">
+          <div>选择一封邮件查看正文，双击或中键点击可在独立标签页打开</div>
+          <div className="mono" style={{ fontSize: 11 }}>
+            Ctrl+K 命令面板 · Ctrl+N 写邮件 · L 贴标签 · Ctrl+W 关闭标签
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  const attachedNames = new Set(detail.labels.map((l) => l.name.toLowerCase()));
+
+  return (
+    <section className="rf-reading-pane">
+      <div className="rf-reading-toolbar">
+        <div className="rf-reading-actions">
+          <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply", detail)}>
+            <Reply size={13} strokeWidth={strokeW} />
+            <span>回复</span>
+          </button>
+          <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply_all", detail)}>
+            <ReplyAll size={13} strokeWidth={strokeW} />
+            <span>全部回复</span>
+          </button>
+          <button type="button" className="rf-btn-secondary" onClick={() => onReply("forward", detail)}>
+            <Forward size={13} strokeWidth={strokeW} />
+            <span>转发</span>
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => onToggleStar(detail.header.id, !detail.header.is_starred)}
+            title="星标 / 取消星标"
+          >
+            <Star
+              size={14}
+              strokeWidth={strokeW}
+              fill={detail.header.is_starred ? "currentColor" : "none"}
+              color={detail.header.is_starred ? "#d97706" : "currentColor"}
+            />
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => onToggleRead(detail.header.id, !detail.header.is_read)}
+            title={detail.header.is_read ? "标为未读" : "标为已读"}
+          >
+            <MailOpen size={14} strokeWidth={strokeW} />
+          </button>
+
+          {/* Label Picker Trigger */}
+          <div style={{ position: "relative" }}>
+            <button
+              type="button"
+              className={`rf-btn-secondary${labelMenuOpen ? " active" : ""}`}
+              onClick={() => setLabelMenuOpen((v) => !v)}
+              title="贴标签 (L)"
+            >
+              <Tag size={12} strokeWidth={strokeW} />
+              <span>标签</span>
+            </button>
+            {labelMenuOpen && (
+              <div
+                className="rf-popover-menu"
+                style={{ position: "absolute", top: 30, left: 0, width: 210 }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                {allLabels.map((lbl) => {
+                  const has = attachedNames.has(lbl.name.toLowerCase());
+                  return (
+                    <button
+                      key={lbl.id}
+                      type="button"
+                      className="rf-popover-item"
+                      onClick={() => void onToggleLabel(detail.header.id, lbl.name, !has)}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="rf-label-dot" style={{ background: lbl.color }} />
+                        <span>{lbl.name}</span>
+                      </span>
+                      {has && <Check size={12} />}
+                    </button>
+                  );
+                })}
+                <div className="rf-popover-sep" />
+                <div style={{ display: "flex", gap: 4, padding: "4px 4px 2px" }}>
+                  <input
+                    className="rf-input"
+                    style={{ height: 24, flex: 1, fontSize: 11.5 }}
+                    placeholder="新建并贴标..."
+                    value={quickLabelInput}
+                    onChange={(e) => setQuickLabelInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && quickLabelInput.trim()) {
+                        const name = quickLabelInput.trim();
+                        setQuickLabelInput("");
+                        void onToggleLabel(detail.header.id, name, true);
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => onMoveRole(detail.header.id, "archive")}
+            title="归档 (E)"
+          >
+            <Archive size={14} strokeWidth={strokeW} />
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => onMoveRole(detail.header.id, "trash")}
+            title="移至已删除 (Del)"
+          >
+            <Trash2 size={14} strokeWidth={strokeW} />
+          </button>
+          {!isStandaloneTab && onOpenInTab && (
+            <button
+              type="button"
+              className="rf-icon-btn"
+              onClick={() => onOpenInTab(detail.header.id, detail.header.subject)}
+              title="在独立标签页中打开"
+            >
+              <ExternalLink size={14} strokeWidth={strokeW} />
+            </button>
+          )}
+        </div>
+
+        <div className="rf-reading-actions">
+          {hasQuote && (
+            <button
+              type="button"
+              className={`rf-btn-secondary${!collapseQuotes ? " active" : ""}`}
+              onClick={() => setCollapseQuotes((v) => !v)}
+            >
+              {collapseQuotes ? "展开引用" : "折叠引用"}
+            </button>
+          )}
+          {resolvedTheme === "dark" && (
+            <button
+              type="button"
+              className={`rf-btn-secondary${darkSafePaper ? " active" : ""}`}
+              onClick={() => setDarkSafePaper((v) => !v)}
+              title="切换 HTML 邮件原色白底 / 深色纸面"
+            >
+              <Sun size={12} />
+              <span>{darkSafePaper ? "原色白底" : "深色纸面"}</span>
+            </button>
+          )}
+          <button type="button" className="rf-icon-btn" onClick={() => onZoom(-1)} title="缩小正文 (Ctrl+Shift+<)">
+            <ZoomOut size={13} />
+          </button>
+          <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 28, textAlign: "center" }}>
+            {fontSize}px
+          </span>
+          <button type="button" className="rf-icon-btn" onClick={() => onZoom(1)} title="放大正文 (Ctrl+Shift+>)">
+            <ZoomIn size={13} />
+          </button>
+        </div>
+      </div>
+
+      <div className="rf-reading-head">
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+          <h1 className="rf-reading-subject">{detail.header.subject}</h1>
+          {detail.labels.length > 0 && (
+            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+              {detail.labels.map((lbl) => (
+                <span
+                  key={lbl.id}
+                  className="rf-label-pill"
+                  style={{ ["--lbl-color" as string]: lbl.color, cursor: "pointer" }}
+                  onClick={() => onClickLabelFilter(lbl.name)}
+                >
+                  <span className="rf-label-dot" style={{ width: 6, height: 6, background: lbl.color }} />
+                  <span>{lbl.name}</span>
+                  <span
+                    style={{ display: "inline-flex", marginLeft: 2 }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void onToggleLabel(detail.header.id, lbl.name, false);
+                    }}
+                    title="移除标签"
+                  >
+                    <X size={10} />
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rf-reading-meta">
+          <span>
+            发件人：<strong>{detail.header.from_name || detail.header.from_addr}</strong> &lt;
+            {detail.header.from_addr}&gt;
+          </span>
+          <span>收件人：{detail.header.to_addrs}</span>
+          {detail.header.cc_addrs && <span>抄送：{detail.header.cc_addrs}</span>}
+          <span className="tabular mono">{formatDateTime(detail.header.date_ts)}</span>
+          <span className="mono" style={{ color: "var(--ink-tertiary)" }} title={detail.header.eml_rel_path}>
+            {detail.header.imap_uid === null ? "本地归档 .eml" : `UID ${detail.header.imap_uid}`}
+          </span>
+        </div>
+
+        {detail.attachments.length > 0 && (
+          <div className="rf-attachments">
+            {detail.attachments.map((att) => (
+              <button
+                key={att.id}
+                type="button"
+                className="rf-attach-chip"
+                onClick={() => {
+                  void api
+                    .extractAttachment(detail.header.id, att.part_index, att.filename)
+                    .then((dest) => toast.success(`已提取附件至 ${dest}`))
+                    .catch((err) => toast.error(`附件提取失败：${String(err)}`));
+                }}
+              >
+                <Paperclip size={12} strokeWidth={strokeW} />
+                <span>{att.filename}</span>
+                <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+                  {formatSize(att.size_bytes)}
+                </span>
+                <Download size={11} />
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {detail.thread.length > 1 && (
+        <div className="rf-thread-strip">
+          <button
+            type="button"
+            className="rf-nav-item"
+            style={{ height: 22, padding: "0 2px", fontSize: 11.5 }}
+            onClick={() => setShowThreadList((v) => !v)}
+          >
+            <span className="rf-nav-left">
+              {showThreadList ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>会话串（{detail.thread.length} 封）</span>
+            </span>
+          </button>
+          {showThreadList &&
+            detail.thread.map((item) => (
+              <div
+                key={item.header.id}
+                className={`rf-thread-card${item.header.id === detail.header.id ? " current" : ""}`}
+                onClick={() => onSelectMessage(item.header.id)}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                  <strong>{item.header.from_name || item.header.from_addr}</strong>
+                  <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                    {formatDateTime(item.header.date_ts)}
+                  </span>
+                </div>
+                <div style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {item.header.snippet}
+                </div>
+              </div>
+            ))}
+        </div>
+      )}
+
+      <div className="rf-reading-body">
+        <iframe
+          ref={iframeRef}
+          className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
+          title="邮件正文"
+          sandbox="allow-same-origin allow-popups"
+          srcDoc={srcDoc}
+          onLoad={handleIframeLoad}
+        />
+      </div>
+
+      <div className="rf-quick-reply">
+        <input
+          value={quickReply}
+          onChange={(e) => setQuickReply(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+              e.preventDefault();
+              void handleQuickReplySubmit();
+            }
+          }}
+          placeholder={`快速回复给 ${detail.header.from_name || detail.header.from_addr}（自动保存草稿 · Ctrl+Enter 发送）`}
+        />
+        <button
+          type="button"
+          className="rf-btn-primary"
+          disabled={quickReply.trim().length === 0 || sendingQuick}
+          onClick={() => void handleQuickReplySubmit()}
+        >
+          {sendingQuick ? "发送中..." : "发送"}
+        </button>
+      </div>
+    </section>
+  );
+}

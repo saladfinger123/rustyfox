@@ -1,0 +1,22 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "rustyfox-cli",
+  "run": [
+    "target/aarch64-pc-windows-msvc/release/rustyfox-cli.exe"
+  ],
+  "normalize": [
+    "timestamps",
+    "uuids",
+    "key-order"
+  ],
+  "timeout_secs": 30,
+  "effects": {
+    "smtp": true,
+    "db_reset": "C:\\Users\\yulin\\AppData\\Roaming\\uv\\python\\cpython-3.15-windows-aarch64-none\\python.exe scripts/reset_db.py",
+    "db_dump": "C:\\Users\\yulin\\AppData\\Roaming\\uv\\python\\cpython-3.15-windows-aarch64-none\\python.exe scripts/dump_db.py"
+  },
+  "recorded": [
+    "send-cjk-multipart",
+    "send-plain-ascii"
+  ]
+}

@@ -1,0 +1,2 @@
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_messages","arguments":{"query":"发票"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_draft","arguments":{"account_id":"acc1","to":"bob@163.com","subject":"AI草稿","text_body":"草稿正文"}}}

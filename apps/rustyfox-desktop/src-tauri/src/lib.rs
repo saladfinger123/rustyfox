@@ -1,0 +1,1564 @@
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+use chrono::Utc;
+use rustyfox_core::{
+    eml::extract_attachment_bytes,
+    filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
+    html::sanitize_email_html,
+    model::{
+        Account, AccountKind, AttachmentMeta, Draft, Folder, FolderRole, Label, LabelWithCounts,
+        MessageDetail, MessageHeader, TlsMode,
+    },
+    presets::{PROVIDER_PRESETS, ProviderPreset, lookup_preset_by_email},
+};
+use rustyfox_mcp_core::{
+    McpContext, McpPolicy,
+    http::spawn_embedded_http_server,
+    policy::{default_policy_path, load_or_default_policy, save_policy},
+};
+use rustyfox_proto::{
+    smtp::{OutgoingEmail, build_mime_message, send_email},
+    sync::{SyncSummary, sync_account_imap},
+};
+use rustyfox_storage::{
+    AuditLogEntry, EmlStore, FilterRunReport, ImportOptions, ImportStats, McpAuditRecord,
+    SecretStore, StorageStore, WindowsCredentialStore, export_mbox_folder, import_eml_dir,
+    import_mbox_path, rebuild_index,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{Manager, State};
+use tauri_plugin_opener::OpenerExt;
+use uuid::Uuid;
+
+struct AppState {
+    data_dir: PathBuf,
+    policy_path: PathBuf,
+    demo_mode: bool,
+    mica_applied: bool,
+    mica_status: String,
+    decorum_status: String,
+    mcp_bearer_token: String,
+    mcp_endpoint: Mutex<String>,
+    mcp_running: Mutex<bool>,
+}
+
+impl AppState {
+    fn open_store(&self) -> Result<StorageStore, String> {
+        StorageStore::open_file(&self.data_dir.join("rustyfox.db")).map_err(|e| e.to_string())
+    }
+
+    fn eml_store(&self) -> Result<EmlStore, String> {
+        EmlStore::new(&self.data_dir).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct ShellStatus {
+    app_name: &'static str,
+    arch: &'static str,
+    demo_mode: bool,
+    data_dir: String,
+    mica_applied: bool,
+    mica_status: String,
+    decorum_status: String,
+    mcp_endpoint: String,
+    mcp_running: bool,
+    mcp_mode: String,
+    policy_path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ThreadItem {
+    header: MessageHeader,
+    text_body: String,
+    sanitized_html: Option<String>,
+    attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Debug, Serialize)]
+struct RenderedMessage {
+    header: MessageHeader,
+    text_body: String,
+    sanitized_html: Option<String>,
+    attachments: Vec<AttachmentMeta>,
+    labels: Vec<Label>,
+    thread: Vec<ThreadItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddImapAccountInput {
+    email: String,
+    display_name: String,
+    password: String,
+    imap_host: Option<String>,
+    imap_port: Option<u16>,
+    smtp_host: Option<String>,
+    smtp_port: Option<u16>,
+    send_imap_id: Option<bool>,
+    auto_append_sent: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DraftInput {
+    id: Option<String>,
+    account_id: String,
+    to_addrs: String,
+    cc_addrs: Option<String>,
+    bcc_addrs: Option<String>,
+    subject: String,
+    html_body: Option<String>,
+    text_body: String,
+    in_reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendEmailInput {
+    account_id: String,
+    to: Vec<String>,
+    cc: Option<Vec<String>>,
+    subject: String,
+    text_body: String,
+    html_body: Option<String>,
+    in_reply_to: Option<String>,
+    draft_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SendEmailOutput {
+    message_id: String,
+    eml_rel_path: String,
+    mode: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct McpSettingsSnapshot {
+    policy: McpPolicy,
+    bearer_token: String,
+    endpoint: String,
+    running: bool,
+    mode_badge: String,
+    policy_path: String,
+    stdio_config_json: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct FilterRuleInput {
+    id: Option<String>,
+    name: String,
+    enabled: bool,
+    priority: Option<i32>,
+    match_mode: FilterMatchMode,
+    account_id: Option<String>,
+    conditions: Vec<FilterCondition>,
+    actions: Vec<FilterAction>,
+    stop_processing: bool,
+}
+
+fn default_data_dir(demo_mode: bool) -> PathBuf {
+    if let Ok(custom) = std::env::var("RUSTYFOX_DATA_DIR")
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if demo_mode {
+        return std::env::temp_dir().join("rustyfox-demo-data");
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("RustyFox");
+    }
+    PathBuf::from(".rustyfox-data")
+}
+
+fn load_or_create_bearer_token() -> String {
+    if let Ok(tok) = std::env::var("RUSTYFOX_MCP_TOKEN")
+        && !tok.trim().is_empty()
+    {
+        return tok;
+    }
+    if let Ok(existing) = WindowsCredentialStore.get("mcp:bearer_token")
+        && !existing.trim().is_empty()
+    {
+        return existing;
+    }
+    let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let _ = WindowsCredentialStore.set("mcp:bearer_token", &generated);
+    generated
+}
+
+#[tauri::command]
+fn get_shell_status(state: State<'_, AppState>) -> ShellStatus {
+    let policy = load_or_default_policy(&state.policy_path).unwrap_or_default();
+    let endpoint = state
+        .mcp_endpoint
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| policy.server.http_bind.clone());
+    let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
+    ShellStatus {
+        app_name: "RustyFox",
+        arch: std::env::consts::ARCH,
+        demo_mode: state.demo_mode,
+        data_dir: state.data_dir.to_string_lossy().to_string(),
+        mica_applied: state.mica_applied,
+        mica_status: state.mica_status.clone(),
+        decorum_status: state.decorum_status.clone(),
+        mcp_endpoint: endpoint,
+        mcp_running: running,
+        mcp_mode: if !policy.server.http_enabled {
+            "OFF".to_string()
+        } else {
+            policy.mode_badge().to_string()
+        },
+        policy_path: state.policy_path.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn set_window_theme(window: tauri::WebviewWindow, is_dark: bool) -> Result<(), String> {
+    let theme = if is_dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    };
+    let _ = window.set_theme(Some(theme));
+    #[cfg(target_os = "windows")]
+    {
+        let _ = window_vibrancy::apply_mica(&window, Some(is_dark));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn list_presets() -> Vec<ProviderPreset> {
+    PROVIDER_PRESETS.to_vec()
+}
+
+#[tauri::command]
+fn lookup_preset(email: String) -> Option<ProviderPreset> {
+    lookup_preset_by_email(&email).cloned()
+}
+
+#[tauri::command]
+fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
+    let store = state.open_store()?;
+    store.list_accounts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_imap_account(
+    state: State<'_, AppState>,
+    input: AddImapAccountInput,
+) -> Result<Account, String> {
+    let email = input.email.trim().to_string();
+    if !email.contains('@') {
+        return Err("请输入有效的邮箱地址".into());
+    }
+    let preset = lookup_preset_by_email(&email);
+    let imap_host = input
+        .imap_host
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| preset.map(|p| p.imap_host.to_string()))
+        .ok_or_else(|| "请填写 IMAP 服务器地址".to_string())?;
+    let smtp_host = input
+        .smtp_host
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| preset.map(|p| p.smtp_host.to_string()))
+        .ok_or_else(|| "请填写 SMTP 服务器地址".to_string())?;
+    let imap_port = input
+        .imap_port
+        .or_else(|| preset.map(|p| p.imap_port))
+        .unwrap_or(993);
+    let smtp_port = input
+        .smtp_port
+        .or_else(|| preset.map(|p| p.smtp_port))
+        .unwrap_or(465);
+
+    let account = Account {
+        id: format!("acc_{}", Uuid::new_v4().simple()),
+        kind: AccountKind::Imap,
+        email: email.clone(),
+        display_name: if input.display_name.trim().is_empty() {
+            email.clone()
+        } else {
+            input.display_name.trim().to_string()
+        },
+        imap_host,
+        imap_port,
+        imap_tls: preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
+        smtp_host,
+        smtp_port,
+        smtp_tls: preset.map(|p| p.smtp_tls).unwrap_or(TlsMode::ImplicitTls),
+        username: email,
+        send_imap_id: input
+            .send_imap_id
+            .or_else(|| preset.map(|p| p.send_imap_id))
+            .unwrap_or(false),
+        auto_append_sent: input
+            .auto_append_sent
+            .or_else(|| preset.map(|p| p.auto_append_sent))
+            .unwrap_or(true),
+    };
+
+    let store = state.open_store()?;
+    store.upsert_account(&account).map_err(|e| e.to_string())?;
+    for (imap_name, display_name, role) in [
+        ("INBOX", "收件箱", FolderRole::Inbox),
+        ("Sent", "已发送", FolderRole::Sent),
+        ("Drafts", "草稿箱", FolderRole::Drafts),
+        ("Archive", "归档", FolderRole::Archive),
+        ("Trash", "已删除", FolderRole::Trash),
+    ] {
+        let mut fld = store
+            .get_or_create_folder(&account.id, imap_name, role)
+            .map_err(|e| e.to_string())?;
+        fld.display_name = display_name.to_string();
+        store.upsert_folder(&fld).map_err(|e| e.to_string())?;
+    }
+
+    if !input.password.is_empty() {
+        let _ = WindowsCredentialStore.set(&format!("account:{}", account.id), &input.password);
+    }
+
+    Ok(account)
+}
+
+#[tauri::command]
+fn list_folders(state: State<'_, AppState>, account_id: String) -> Result<Vec<Folder>, String> {
+    let store = state.open_store()?;
+    store.list_folders(&account_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn search_messages(
+    state: State<'_, AppState>,
+    query: String,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    special_view: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<MessageHeader>, String> {
+    let store = state.open_store()?;
+    let max_rows = limit.unwrap_or(500).clamp(1, 2000);
+    let trimmed = query.trim();
+
+    let mut rows = if !trimmed.is_empty() {
+        store
+            .search_messages(trimmed, max_rows)
+            .map_err(|e| e.to_string())?
+    } else if let Some(ref view) = special_view {
+        if let Some(label_name) = view.strip_prefix("label:") {
+            let label_query = if label_name.contains(' ') {
+                format!("label:\"{label_name}\"")
+            } else {
+                format!("label:{label_name}")
+            };
+            store
+                .search_messages(&label_query, max_rows)
+                .map_err(|e| e.to_string())?
+        } else {
+            match view.as_str() {
+                "starred" => store
+                    .search_messages("is:starred", max_rows)
+                    .map_err(|e| e.to_string())?,
+                "unread" => store
+                    .search_messages("is:unread", max_rows)
+                    .map_err(|e| e.to_string())?,
+                _ => store
+                    .search_messages("", max_rows)
+                    .map_err(|e| e.to_string())?,
+            }
+        }
+    } else if let Some(ref fid) = folder_id {
+        store
+            .list_folder_messages(fid, max_rows, 0)
+            .map_err(|e| e.to_string())?
+    } else {
+        store
+            .search_messages("", max_rows)
+            .map_err(|e| e.to_string())?
+    };
+
+    let is_global_view = matches!(special_view.as_deref(), Some("all" | "unread" | "starred"))
+        || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
+    if let Some(ref aid) = account_id
+        && !aid.is_empty()
+        && !is_global_view
+        && trimmed.is_empty()
+    {
+        rows.retain(|m| m.account_id == *aid);
+    }
+    if let Some(ref fid) = folder_id
+        && !fid.is_empty()
+        && !trimmed.is_empty()
+        && !is_global_view
+    {
+        rows.retain(|m| m.folder_id == *fid);
+    }
+
+    Ok(rows)
+}
+
+#[tauri::command]
+fn get_message_detail(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<RenderedMessage>, String> {
+    let store = state.open_store()?;
+    let Some(detail) = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+
+    let labels_map = store
+        .get_labels_for_messages(std::slice::from_ref(&detail.header.id))
+        .map_err(|e| e.to_string())?;
+    let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
+
+    let raw_thread = store
+        .get_thread_messages(&detail.header.thread_id)
+        .map_err(|e| e.to_string())?;
+    let thread = raw_thread
+        .into_iter()
+        .map(|item| ThreadItem {
+            header: item.header,
+            text_body: item.text_body,
+            sanitized_html: item.html_body.map(|h| sanitize_email_html(&h)),
+            attachments: item.attachments,
+        })
+        .collect();
+
+    Ok(Some(RenderedMessage {
+        header: detail.header,
+        text_body: detail.text_body,
+        sanitized_html: detail.html_body.map(|h| sanitize_email_html(&h)),
+        attachments: detail.attachments,
+        labels,
+        thread,
+    }))
+}
+
+#[tauri::command]
+fn set_message_flags(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    is_read: Option<bool>,
+    is_starred: Option<bool>,
+) -> Result<usize, String> {
+    let store = state.open_store()?;
+    let mut updated = 0usize;
+    for id in message_ids {
+        if store
+            .set_message_flags(&id, is_read, is_starred)
+            .map_err(|e| e.to_string())?
+        {
+            updated += 1;
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+fn move_messages_to_role(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    target_role: String,
+) -> Result<usize, String> {
+    let (imap_name, display_name, role) = match target_role.as_str() {
+        "archive" => ("Archive", "归档", FolderRole::Archive),
+        "trash" => ("Trash", "已删除", FolderRole::Trash),
+        "inbox" => ("INBOX", "收件箱", FolderRole::Inbox),
+        other => return Err(format!("不支持的目标角色: {other}")),
+    };
+    let store = state.open_store()?;
+    let mut moved = 0usize;
+    for id in message_ids {
+        if let Some(detail) = store.get_message_detail(&id).map_err(|e| e.to_string())? {
+            let mut target = store
+                .get_or_create_folder(&detail.header.account_id, imap_name, role)
+                .map_err(|e| e.to_string())?;
+            if target.display_name == imap_name {
+                target.display_name = display_name.to_string();
+                let _ = store.upsert_folder(&target);
+            }
+            if store
+                .move_message_to_folder(&id, &target.id)
+                .map_err(|e| e.to_string())?
+            {
+                moved += 1;
+            }
+        }
+    }
+    Ok(moved)
+}
+
+#[tauri::command]
+fn list_labels(state: State<'_, AppState>) -> Result<Vec<LabelWithCounts>, String> {
+    let store = state.open_store()?;
+    store.list_labels_with_counts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_label(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    color: String,
+) -> Result<Label, String> {
+    if name.trim().is_empty() {
+        return Err("标签名称不能为空".into());
+    }
+    let store = state.open_store()?;
+    store
+        .upsert_label(id.as_deref(), &name, &color)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_label(state: State<'_, AppState>, label_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_label(&label_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_labels_for_messages(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+) -> Result<HashMap<String, Vec<Label>>, String> {
+    let store = state.open_store()?;
+    store
+        .get_labels_for_messages(&message_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_messages_label(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    label_name: String,
+    attach: bool,
+) -> Result<usize, String> {
+    let store = state.open_store()?;
+    store
+        .set_messages_label(&message_ids, &label_name, attach)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_filters(state: State<'_, AppState>) -> Result<Vec<FilterRule>, String> {
+    let store = state.open_store()?;
+    store.list_filters().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_filter(
+    state: State<'_, AppState>,
+    input: FilterRuleInput,
+) -> Result<FilterRule, String> {
+    if input.name.trim().is_empty() {
+        return Err("规则名称不能为空".into());
+    }
+    if input.conditions.is_empty() {
+        return Err("请至少配置一个匹配条件".into());
+    }
+    if input.actions.is_empty() {
+        return Err("请至少配置一个执行动作".into());
+    }
+    let store = state.open_store()?;
+    let existing = store.list_filters().map_err(|e| e.to_string())?;
+    let now = Utc::now().timestamp();
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("flt_{}", Uuid::new_v4().simple()));
+    let existing_rule = existing.iter().find(|r| r.id == id);
+    let priority = input.priority.unwrap_or_else(|| {
+        existing_rule
+            .map(|r| r.priority)
+            .unwrap_or(((existing.len() + 1) * 10) as i32)
+    });
+    let rule = FilterRule {
+        id,
+        name: input.name.trim().to_string(),
+        enabled: input.enabled,
+        priority,
+        match_mode: input.match_mode,
+        account_id: input.account_id.filter(|s| !s.trim().is_empty()),
+        conditions: input.conditions,
+        actions: input.actions,
+        stop_processing: input.stop_processing,
+        created_at: existing_rule.map(|r| r.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    store.upsert_filter(&rule).map_err(|e| e.to_string())?;
+    Ok(rule)
+}
+
+#[tauri::command]
+fn delete_filter(state: State<'_, AppState>, filter_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_filter(&filter_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn reorder_filters(state: State<'_, AppState>, ordered_ids: Vec<String>) -> Result<(), String> {
+    let store = state.open_store()?;
+    store
+        .reorder_filters(&ordered_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn run_filters_on_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+    filter_ids: Option<Vec<String>>,
+    dry_run: bool,
+) -> Result<FilterRunReport, String> {
+    let store = state.open_store()?;
+    store
+        .run_filters_on_folder(&folder_id, filter_ids.as_deref(), dry_run)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
+    let store = state.open_store()?;
+    let draft = Draft {
+        id: input
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("drf_{}", Uuid::new_v4().simple())),
+        account_id: input.account_id,
+        to_addrs: input.to_addrs,
+        cc_addrs: input.cc_addrs.unwrap_or_default(),
+        bcc_addrs: input.bcc_addrs.unwrap_or_default(),
+        subject: input.subject,
+        html_body: input.html_body.unwrap_or_default(),
+        text_body: input.text_body,
+        in_reply_to: input.in_reply_to,
+        updated_at: Utc::now().timestamp(),
+    };
+    store.save_draft(&draft).map_err(|e| e.to_string())?;
+    Ok(draft)
+}
+
+#[tauri::command]
+fn list_drafts(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<Vec<Draft>, String> {
+    let store = state.open_store()?;
+    store
+        .list_drafts(account_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_draft(&draft_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn send_email_ui(
+    state: State<'_, AppState>,
+    input: SendEmailInput,
+) -> Result<SendEmailOutput, String> {
+    if input.to.is_empty() {
+        return Err("请填写至少一个收件人".into());
+    }
+
+    let account = {
+        let store = state.open_store()?;
+        store
+            .get_account(&input.account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("找不到账户 {}", input.account_id))?
+    };
+
+    let now_ts = Utc::now().timestamp();
+    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+    let (raw_eml, mode): (Vec<u8>, &'static str) =
+        if state.demo_mode || account.kind == AccountKind::LocalArchive {
+            let rfc_id = format!("<{msg_id}@rustyfox.local>");
+            let raw = format!(
+                "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nMessage-ID: {}\r\nDate: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+                account.display_name,
+                account.email,
+                input.to.join(", "),
+                input.subject,
+                rfc_id,
+                Utc::now().to_rfc2822(),
+                input.text_body
+            );
+            (raw.into_bytes(), "demo-local")
+        } else {
+            let password = WindowsCredentialStore
+                .get(&format!("account:{}", account.id))
+                .map_err(|e| format!("未找到账户授权码（Windows 凭据管理器）: {e}"))?;
+            let outgoing = OutgoingEmail {
+                from: format!("{} <{}>", account.display_name, account.email),
+                to: input.to.clone(),
+                cc: input.cc.clone().unwrap_or_default(),
+                subject: input.subject.clone(),
+                text_body: input.text_body.clone(),
+                html_body: input.html_body.clone(),
+            };
+            let raw_bytes = build_mime_message(&outgoing)
+                .map_err(|e| e.to_string())?
+                .formatted();
+            send_email(&account, &password, &outgoing)
+                .await
+                .map_err(|e| e.to_string())?;
+            (raw_bytes, "smtp-live")
+        };
+
+    let (rel_path, sha256) = state
+        .eml_store()?
+        .write_eml(&account.id, "Sent", now_ts, &msg_id, &raw_eml)
+        .map_err(|e| e.to_string())?;
+    let size_bytes = raw_eml.len() as u64;
+
+    let store = state.open_store()?;
+    let mut sent_folder = store
+        .get_or_create_folder(&account.id, "Sent", FolderRole::Sent)
+        .map_err(|e| e.to_string())?;
+    if sent_folder.display_name == "Sent" {
+        sent_folder.display_name = "已发送".to_string();
+        let _ = store.upsert_folder(&sent_folder);
+    }
+
+    let detail = MessageDetail {
+        header: MessageHeader {
+            id: msg_id.clone(),
+            account_id: account.id.clone(),
+            folder_id: sent_folder.id,
+            imap_uid: None,
+            rfc_message_id: Some(format!("<{msg_id}@rustyfox.local>")),
+            in_reply_to: input.in_reply_to.clone(),
+            references: input.in_reply_to.into_iter().collect(),
+            thread_id: format!("thr_{msg_id}"),
+            subject: input.subject,
+            from_name: Some(account.display_name),
+            from_addr: account.email,
+            to_addrs: input.to.join(", "),
+            cc_addrs: input.cc.unwrap_or_default().join(", "),
+            date_ts: now_ts,
+            snippet: input.text_body.chars().take(120).collect(),
+            is_read: true,
+            is_starred: false,
+            has_attachment: false,
+            size_bytes,
+            eml_rel_path: rel_path.clone(),
+            content_sha256: sha256,
+        },
+        text_body: input.text_body,
+        html_body: input.html_body,
+        attachments: vec![],
+    };
+    store.insert_message(&detail).map_err(|e| e.to_string())?;
+    if let Some(ref did) = input.draft_id {
+        let _ = store.delete_draft(did);
+    }
+
+    Ok(SendEmailOutput {
+        message_id: msg_id,
+        eml_rel_path: rel_path,
+        mode,
+    })
+}
+
+#[tauri::command]
+async fn sync_account_ui(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<SyncSummary, String> {
+    let account = {
+        let store = state.open_store()?;
+        store
+            .get_account(&account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("找不到账户 {account_id}"))?
+    };
+    if account.kind == AccountKind::LocalArchive || state.demo_mode {
+        return Ok(SyncSummary {
+            account_id,
+            folders_synced: 1,
+            messages_fetched: 0,
+            filters_matched: 0,
+        });
+    }
+    let password = WindowsCredentialStore
+        .get(&format!("account:{}", account.id))
+        .map_err(|e| format!("未找到 IMAP 授权码: {e}"))?;
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        rt.block_on(sync_account_imap(&store, &eml_store, &account, &password, 100))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_mbox_ui(
+    state: State<'_, AppState>,
+    source_path: String,
+    archive_name: String,
+    merge_account_id: Option<String>,
+) -> Result<ImportStats, String> {
+    let data_dir = state.data_dir.clone();
+    let src = PathBuf::from(source_path.trim());
+    let opts = ImportOptions {
+        merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
+        archive_name: if archive_name.trim().is_empty() {
+            "本地归档".to_string()
+        } else {
+            archive_name.trim().to_string()
+        },
+        batch_size: 500,
+    };
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        import_mbox_path(&store, &eml_store, &src, &opts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn import_eml_ui(
+    state: State<'_, AppState>,
+    source_dir: String,
+    archive_name: String,
+    merge_account_id: Option<String>,
+) -> Result<ImportStats, String> {
+    let data_dir = state.data_dir.clone();
+    let src = PathBuf::from(source_dir.trim());
+    let opts = ImportOptions {
+        merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
+        archive_name: if archive_name.trim().is_empty() {
+            "本地归档".to_string()
+        } else {
+            archive_name.trim().to_string()
+        },
+        batch_size: 500,
+    };
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        import_eml_dir(&store, &eml_store, &src, &opts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn export_mbox_ui(
+    state: State<'_, AppState>,
+    folder_id: String,
+    dest_path: String,
+) -> Result<usize, String> {
+    let data_dir = state.data_dir.clone();
+    let dst = PathBuf::from(dest_path.trim());
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        export_mbox_folder(&store, &eml_store, &folder_id, &dst).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rebuild_index_ui(state: State<'_, AppState>) -> Result<ImportStats, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        rebuild_index(&store, &eml_store, 500).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn extract_attachment_to_downloads(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    filename: String,
+) -> Result<String, String> {
+    let store = state.open_store()?;
+    let detail = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该邮件".to_string())?;
+    let raw = state
+        .eml_store()?
+        .read_eml(&detail.header.eml_rel_path)
+        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+    let (_part_name, bytes) = extract_attachment_bytes(&raw, part_index)
+        .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+
+    let downloads = std::env::var("USERPROFILE")
+        .map(|u| PathBuf::from(u).join("Downloads"))
+        .unwrap_or_else(|_| state.data_dir.join("Downloads"));
+    std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
+    let safe_name = Path::new(&filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin");
+    let dest = downloads.join(safe_name);
+    std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, String> {
+    let policy = load_or_default_policy(&state.policy_path).map_err(|e| e.to_string())?;
+    let endpoint = state
+        .mcp_endpoint
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| policy.server.http_bind.clone());
+    let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
+    let stdio_config_json = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "rustyfox": {
+                "command": "rustyfox-mcp.exe",
+                "args": []
+            }
+        }
+    }))
+    .unwrap_or_default();
+    Ok(McpSettingsSnapshot {
+        mode_badge: if !policy.server.http_enabled {
+            "OFF".into()
+        } else {
+            policy.mode_badge().into()
+        },
+        policy,
+        bearer_token: state.mcp_bearer_token.clone(),
+        endpoint,
+        running,
+        policy_path: state.policy_path.to_string_lossy().to_string(),
+        stdio_config_json,
+    })
+}
+
+#[tauri::command]
+fn save_mcp_policy_ui(state: State<'_, AppState>, policy: McpPolicy) -> Result<McpPolicy, String> {
+    save_policy(&state.policy_path, &policy).map_err(|e| e.to_string())?;
+    Ok(policy)
+}
+
+#[tauri::command]
+fn list_mcp_audit_log(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let store = state.open_store()?;
+    store
+        .list_mcp_audit_log(limit.unwrap_or(50).clamp(1, 500))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://")
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("mailto:"))
+    {
+        return Err(format!("Blocked unsupported external URL scheme: {trimmed}"));
+    }
+    app.opener()
+        .open_url(trimmed, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+fn build_demo_multipart_invoice_eml(text_body: &str) -> Vec<u8> {
+    // Real RFC 5322 multipart/mixed payload so clicking attachment chips in Demo Mode
+    // extracts genuine bytes on-demand via `extract_attachment_bytes`.
+    let boundary = "----=_RustyFox_Demo_Part_001";
+    format!(
+        "From: 周明 · 财务部 <finance@partner.cn>\r\n\
+         To: demo@rustyfox.local\r\n\
+         Cc: ops@partner.cn\r\n\
+         Subject: 2026年Q3增值税专用发票确认与预算清单\r\n\
+         Message-ID: <demo1@partner.cn>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\
+         \r\n\
+         --{boundary}\r\n\
+         Content-Type: text/plain; charset=\"utf-8\"\r\n\
+         \r\n\
+         {text_body}\r\n\
+         --{boundary}\r\n\
+         Content-Type: text/csv; name=\"2026预算清单.csv\"\r\n\
+         Content-Disposition: attachment; filename=\"2026预算清单.csv\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         \r\n\
+         77u/6aG555uuLOaAvehineOAgQrmirHkuJzljLrmioDmnK/mnI3liqHotLksMTI4MDAwLjAwCkFSTTY06YCC6YWN5LiO6aqM5pS25pSv5oyBLDQyMDAwLjAwCg==\r\n\
+         --{boundary}\r\n\
+         Content-Type: application/pdf; name=\"增值税发票_2026Q3.pdf\"\r\n\
+         Content-Disposition: attachment; filename=\"增值税发票_2026Q3.pdf\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         \r\n\
+         JVBERi0xLjQKJSBSdXN0eUZveCBEZW1vIEludm9pY2UgUERGIDEuNAolJUVPRgo=\r\n\
+         --{boundary}--\r\n"
+    )
+    .into_bytes()
+}
+
+fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
+    if data_dir.exists() {
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let store =
+        StorageStore::open_file(&data_dir.join("rustyfox.db")).map_err(|e| e.to_string())?;
+    let eml_store = EmlStore::new(data_dir).map_err(|e| e.to_string())?;
+
+    store
+        .upsert_account(&Account {
+            id: "demo_acc_1".into(),
+            kind: AccountKind::Imap,
+            email: "demo@rustyfox.local".into(),
+            display_name: "Yulin".into(),
+            imap_host: "imap.qq.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.qq.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "demo@rustyfox.local".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        })
+        .map_err(|e| e.to_string())?;
+
+    store
+        .upsert_account(&Account::new_local_archive(
+            "demo_archive_tb",
+            "Thunderbird 历史归档",
+        ))
+        .map_err(|e| e.to_string())?;
+
+    let folders = [
+        ("demo_inbox", "demo_acc_1", "INBOX", "收件箱", FolderRole::Inbox),
+        ("demo_sent", "demo_acc_1", "Sent", "已发送", FolderRole::Sent),
+        ("demo_drafts", "demo_acc_1", "Drafts", "草稿箱", FolderRole::Drafts),
+        ("demo_archive", "demo_acc_1", "Archive", "归档", FolderRole::Archive),
+        ("demo_trash", "demo_acc_1", "Trash", "已删除", FolderRole::Trash),
+        ("arch_2025", "demo_archive_tb", "2025/项目合同", "2025/项目合同", FolderRole::Custom),
+    ];
+    for (id, aid, imap_name, display_name, role) in folders {
+        store
+            .upsert_folder(&Folder {
+                id: id.into(),
+                account_id: aid.into(),
+                imap_name: imap_name.into(),
+                display_name: display_name.into(),
+                role,
+                uid_validity: Some(100),
+                last_uid: 10,
+                unread_count: 0,
+            })
+            .map_err(|e| e.to_string())?;
+    }
+
+    let html_invoice = "<div>\
+        <p>你好，</p>\
+        <p>请核对附件中的 <strong>2026年Q3增值税专用发票</strong> 与 <strong>2026预算清单.csv</strong>，如有税号或金额出入请直接回复此邮件，或联系 <a href=\"mailto:finance@partner.cn\">finance@partner.cn</a>。</p>\
+        <table cellpadding=\"7\" cellspacing=\"0\" border=\"1\" style=\"border-collapse: collapse; border-color: #d4d1c9; font-size: 13px; margin: 12px 0; width: 100%; max-width: 540px;\">\
+        <tr bgcolor=\"#f3f2ef\"><th align=\"left\">费用明细</th><th align=\"right\">不含税金额</th><th align=\"right\">税额 (6%)</th></tr>\
+        <tr><td>华东区技术服务费</td><td align=\"right\">¥128,000.00</td><td align=\"right\">¥7,680.00</td></tr>\
+        <tr><td>ARM64 适配与验收支持</td><td align=\"right\">¥42,000.00</td><td align=\"right\">¥2,520.00</td></tr>\
+        </table>\
+        <p>参考对账入口：<a href=\"https://example.com/invoice-check\">打开对账页面</a>（外链由系统默认浏览器打开，远程追踪像素与脚本已被 CSP 拦截）。</p>\
+        <img src=\"https://tracker.example.com/pixel.png\" alt=\"远程追踪像素\" />\
+        <script>alert('blocked')</script>\
+        </div>";
+
+    let html_arch = "<div>\
+        <p>团队好，</p>\
+        <p>本次架构评审确认三项基线：</p>\
+        <ol>\
+        <li>协议聚焦 <strong>IMAP + SMTP</strong>，彻底移除 POP3 与腾讯企业邮箱分支；</li>\
+        <li>邮件主存储以标准 RFC 5322 <code>.eml</code> 目录树为单一事实源，SQLite FTS5 支持随时 <code>rebuild-index</code>；</li>\
+        <li>MCP 写操作默认关闭，仅通过本地设置或 <code>mcp_policy.toml</code> 显式授权，全部写入审计日志。</li>\
+        </ol>\
+        <blockquote>原始会议纪要：建议优先覆盖 63.7 GB Thunderbird 离线归档的流式 <code>import-mbox</code> 场景，单文件 20 GB 不可整文件加载进内存。</blockquote>\
+        </div>";
+
+    let html_reply = "<div>\
+        <p>已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。</p>\
+        <blockquote>在 2026-12-20 09:30，陈工 &lt;chen@163.com&gt; 写道：<br/>本次架构评审确认三项基线：IMAP+SMTP 单轨、开放 .eml 存储、MCP 默认只读。</blockquote>\
+        </div>";
+
+    let demo_specs: Vec<(MessageDetail, &'static str, Option<Vec<u8>>)> = vec![
+        (
+            MessageDetail {
+                header: MessageHeader {
+                    id: "demo_m1".into(),
+                    account_id: "demo_acc_1".into(),
+                    folder_id: "demo_inbox".into(),
+                    imap_uid: Some(101),
+                    rfc_message_id: Some("<demo1@partner.cn>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_demo_1".into(),
+                    subject: "2026年Q3增值税专用发票确认与预算清单".into(),
+                    from_name: Some("周明 · 财务部".into()),
+                    from_addr: "finance@partner.cn".into(),
+                    to_addrs: "demo@rustyfox.local".into(),
+                    cc_addrs: "ops@partner.cn".into(),
+                    date_ts: 1_797_758_000,
+                    snippet: "请核对附件中的 2026年Q3增值税专用发票 与 2026预算清单.csv，周五前确认。".into(),
+                    is_read: false,
+                    is_starred: true,
+                    has_attachment: true,
+                    size_bytes: 184_320,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                },
+                text_body: "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。".into(),
+                html_body: Some(html_invoice.into()),
+                attachments: vec![
+                    AttachmentMeta {
+                        id: "att_1".into(),
+                        message_id: "demo_m1".into(),
+                        filename: "2026预算清单.csv".into(),
+                        content_type: "text/csv".into(),
+                        size_bytes: 94,
+                        content_id: None,
+                        part_index: 0,
+                    },
+                    AttachmentMeta {
+                        id: "att_2".into(),
+                        message_id: "demo_m1".into(),
+                        filename: "增值税发票_2026Q3.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size_bytes: 45,
+                        content_id: None,
+                        part_index: 1,
+                    },
+                ],
+            },
+            "INBOX",
+            Some(build_demo_multipart_invoice_eml(
+                "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。",
+            )),
+        ),
+        (
+            MessageDetail {
+                header: MessageHeader {
+                    id: "demo_m2".into(),
+                    account_id: "demo_acc_1".into(),
+                    folder_id: "demo_inbox".into(),
+                    imap_uid: Some(102),
+                    rfc_message_id: Some("<demo2@163.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_demo_2".into(),
+                    subject: "RustyFox Windows ARM64 架构评审纪要".into(),
+                    from_name: Some("陈工".into()),
+                    from_addr: "chen@163.com".into(),
+                    to_addrs: "demo@rustyfox.local".into(),
+                    cc_addrs: "linhua@qq.com".into(),
+                    date_ts: 1_797_742_000,
+                    snippet: "本次架构评审确认 IMAP+SMTP 单轨、开放 .eml 存储、中文双路径检索与 MCP 审计日志。".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 6_400,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                },
+                text_body: "团队好，本次架构评审确认 IMAP+SMTP 单轨、标准 .eml 目录树存储与 MCP 审计日志。".into(),
+                html_body: Some(html_arch.into()),
+                attachments: vec![],
+            },
+            "INBOX",
+            None,
+        ),
+        (
+            MessageDetail {
+                header: MessageHeader {
+                    id: "demo_m3".into(),
+                    account_id: "demo_acc_1".into(),
+                    folder_id: "demo_inbox".into(),
+                    imap_uid: Some(103),
+                    rfc_message_id: Some("<demo3@qq.com>".into()),
+                    in_reply_to: Some("<demo2@163.com>".into()),
+                    references: vec!["<demo2@163.com>".into()],
+                    thread_id: "thr_demo_2".into(),
+                    subject: "回复：RustyFox Windows ARM64 架构评审纪要".into(),
+                    from_name: Some("林华".into()),
+                    from_addr: "linhua@qq.com".into(),
+                    to_addrs: "demo@rustyfox.local".into(),
+                    cc_addrs: "chen@163.com".into(),
+                    date_ts: 1_797_752_000,
+                    snippet: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 2_800,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                },
+                text_body: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。".into(),
+                html_body: Some(html_reply.into()),
+                attachments: vec![],
+            },
+            "INBOX",
+            None,
+        ),
+        (
+            MessageDetail {
+                header: MessageHeader {
+                    id: "demo_m4".into(),
+                    account_id: "demo_acc_1".into(),
+                    folder_id: "demo_inbox".into(),
+                    imap_uid: Some(104),
+                    rfc_message_id: Some("<demo4@github.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_demo_4".into(),
+                    subject: "[rustyfox] Release v0.2.0-arm64 build checklist".into(),
+                    from_name: Some("GitHub Actions".into()),
+                    from_addr: "noreply@github.com".into(),
+                    to_addrs: "demo@rustyfox.local".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_797_660_000,
+                    snippet: "PE Machine 0xAA64 verified for rustyfox.exe, rustyfox-mcp.exe, rustyfox-cli.exe.".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 1_900,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                },
+                text_body: "All three Windows ARM64 binaries passed PE 0xAA64 header verification and clippy -D warnings.".into(),
+                html_body: None,
+                attachments: vec![],
+            },
+            "INBOX",
+            None,
+        ),
+        (
+            MessageDetail {
+                header: MessageHeader {
+                    id: "demo_m5".into(),
+                    account_id: "demo_archive_tb".into(),
+                    folder_id: "arch_2025".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<arch2025@vendor.cn>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_arch_1".into(),
+                    subject: "【历史归档】2025年度设备采购合同扫描件（GB18030）".into(),
+                    from_name: Some("采购部档案".into()),
+                    from_addr: "procurement@vendor.cn".into(),
+                    to_addrs: "demo@rustyfox.local".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_750_000_000,
+                    snippet: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，无 IMAP UID 依赖，可直接全文检索。".into(),
+                    is_read: true,
+                    is_starred: true,
+                    has_attachment: false,
+                    size_bytes: 4_200,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                },
+                text_body: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，保留原始 RFC 5322 .eml 文件，可随时导出为标准 mbox 或重建索引。".into(),
+                html_body: None,
+                attachments: vec![],
+            },
+            "2025/项目合同",
+            None,
+        ),
+    ];
+
+    for (mut detail, folder_seg, custom_raw) in demo_specs {
+        let raw_bytes = custom_raw.unwrap_or_else(|| {
+            format!(
+                "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nMessage-ID: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+                detail.header.from_name.as_deref().unwrap_or(""),
+                detail.header.from_addr,
+                detail.header.to_addrs,
+                detail.header.subject,
+                detail.header.rfc_message_id.as_deref().unwrap_or("<demo@local>"),
+                detail.text_body
+            )
+            .into_bytes()
+        });
+        let (rel_path, sha256) = eml_store
+            .write_eml(
+                &detail.header.account_id,
+                folder_seg,
+                detail.header.date_ts,
+                &detail.header.id,
+                &raw_bytes,
+            )
+            .map_err(|e| e.to_string())?;
+        detail.header.eml_rel_path = rel_path;
+        detail.header.content_sha256 = sha256;
+        store.insert_message(&detail).map_err(|e| e.to_string())?;
+    }
+
+    // Demo colored labels & assignments
+    let _ = store.upsert_label(Some("lbl_finance"), "财务发票", "#d97706");
+    let _ = store.upsert_label(Some("lbl_arch"), "架构评审", "#2563eb");
+    let _ = store.upsert_label(Some("lbl_contract"), "合同归档", "#16a34a");
+    let _ = store.add_label_to_message("demo_m1", "财务发票");
+    let _ = store.add_label_to_message("demo_m2", "架构评审");
+    let _ = store.add_label_to_message("demo_m3", "架构评审");
+    let _ = store.add_label_to_message("demo_m5", "合同归档");
+
+    // Demo filter rules
+    let _ = store.upsert_filter(&FilterRule {
+        id: "flt_demo_invoice".into(),
+        name: "财务发票自动贴标并星标".into(),
+        enabled: true,
+        priority: 10,
+        match_mode: FilterMatchMode::All,
+        account_id: None,
+        conditions: vec![
+            FilterCondition {
+                field: FilterField::Subject,
+                op: FilterOp::Contains,
+                value: "发票".into(),
+            },
+            FilterCondition {
+                field: FilterField::HasAttachment,
+                op: FilterOp::IsTrue,
+                value: String::new(),
+            },
+        ],
+        actions: vec![
+            FilterAction::AddLabel {
+                label_name: "财务发票".into(),
+            },
+            FilterAction::Star,
+        ],
+        stop_processing: true,
+        created_at: 1_797_700_000,
+        updated_at: 1_797_700_000,
+    });
+    let _ = store.upsert_filter(&FilterRule {
+        id: "flt_demo_ci".into(),
+        name: "GitHub 构建通知自动标为已读".into(),
+        enabled: true,
+        priority: 20,
+        match_mode: FilterMatchMode::Any,
+        account_id: Some("demo_acc_1".into()),
+        conditions: vec![FilterCondition {
+            field: FilterField::From,
+            op: FilterOp::Contains,
+            value: "noreply@github.com".into(),
+        }],
+        actions: vec![FilterAction::MarkRead],
+        stop_processing: false,
+        created_at: 1_797_700_100,
+        updated_at: 1_797_700_100,
+    });
+
+    store
+        .save_draft(&Draft {
+            id: "demo_draft_1".into(),
+            account_id: "demo_acc_1".into(),
+            to_addrs: "finance@partner.cn".into(),
+            cc_addrs: "ops@partner.cn".into(),
+            bcc_addrs: String::new(),
+            subject: "回复：2026年Q3增值税专用发票确认".into(),
+            html_body: "<p>周明你好，两笔金额已核对无误，可安排开票。</p>".into(),
+            text_body: "周明你好，两笔金额已核对无误，可安排开票。".into(),
+            in_reply_to: Some("<demo1@partner.cn>".into()),
+            updated_at: 1_797_759_000,
+        })
+        .map_err(|e| e.to_string())?;
+
+    let _ = store.record_mcp_audit(&McpAuditRecord {
+        ts: 1_797_758_500,
+        transport: "http",
+        tool_name: "search_messages",
+        account_id: Some("demo_acc_1"),
+        args_digest: "query=发票",
+        allowed: true,
+        outcome: "ok",
+        detail: "returned 1 message(s)",
+    });
+    let _ = store.record_mcp_audit(&McpAuditRecord {
+        ts: 1_797_758_900,
+        transport: "stdio",
+        tool_name: "send_email",
+        account_id: Some("demo_acc_1"),
+        args_digest: "to=finance@partner.cn",
+        allowed: false,
+        outcome: "denied",
+        detail: "policy denied: permissions.allow_send = false",
+    });
+
+    store
+        .refresh_folder_unread_counts()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let demo_mode = std::env::var("RUSTYFOX_DEMO_DATA")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let data_dir = default_data_dir(demo_mode);
+    let policy_path = if demo_mode {
+        data_dir.join("mcp_policy.toml")
+    } else {
+        default_policy_path()
+    };
+
+    if demo_mode {
+        seed_demo_data(&data_dir).expect("failed to seed demo dataset");
+    } else {
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = StorageStore::open_file(&data_dir.join("rustyfox.db"));
+    }
+
+    let bearer_token = load_or_create_bearer_token();
+    let policy = load_or_default_policy(&policy_path).unwrap_or_default();
+    let initial_bind = policy.server.http_bind.clone();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_decorum::init())
+        .setup(move |app| {
+            let mut mica_applied = false;
+            let mut mica_status = String::from("not-windows");
+            // Do NOT call `window.create_overlay_titlebar()`: decorum injects a fixed full-width
+            // z-index:100 drag div over the top 32px that blocks all custom titlebar buttons.
+            // Instead we keep `tauri_plugin_decorum` registered so the Maximize button can invoke
+            // `plugin:decorum|show_snap_overlay` directly on hover while custom drag spacers handle dragging.
+            let decorum_status = String::from("Snap Layouts command ready (no overlay blocker)");
+
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(target_os = "windows")]
+                {
+                    match window_vibrancy::apply_mica(&window, None) {
+                        Ok(()) => {
+                            mica_applied = true;
+                            mica_status = String::from("Windows 11 Mica active");
+                        }
+                        Err(e) => {
+                            mica_status = format!("Solid surface fallback: {e}");
+                        }
+                    }
+                }
+            }
+
+            app.manage(AppState {
+                data_dir: data_dir.clone(),
+                policy_path: policy_path.clone(),
+                demo_mode,
+                mica_applied,
+                mica_status,
+                decorum_status,
+                mcp_bearer_token: bearer_token.clone(),
+                mcp_endpoint: Mutex::new(initial_bind.clone()),
+                mcp_running: Mutex::new(false),
+            });
+
+            // Spawn embedded localhost Streamable HTTP MCP server
+            let app_handle = app.handle().clone();
+            let ctx = McpContext {
+                data_dir,
+                policy_path,
+                transport_name: "http".to_string(),
+                test_password_override: None,
+            };
+            tauri::async_runtime::spawn(async move {
+                match spawn_embedded_http_server(ctx, &initial_bind, bearer_token).await {
+                    Ok(handle) => {
+                        let st = app_handle.state::<AppState>();
+                        if let Ok(mut ep) = st.mcp_endpoint.lock() {
+                            *ep = handle.bind_addr.to_string();
+                        }
+                        if let Ok(mut running) = st.mcp_running.lock() {
+                            *running = true;
+                        }
+                        std::mem::forget(handle);
+                    }
+                    Err(e) => {
+                        let st = app_handle.state::<AppState>();
+                        if let Ok(mut ep) = st.mcp_endpoint.lock() {
+                            *ep = format!("bind failed: {e}");
+                        }
+                    }
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_shell_status,
+            set_window_theme,
+            list_presets,
+            lookup_preset,
+            list_accounts,
+            add_imap_account,
+            list_folders,
+            search_messages,
+            get_message_detail,
+            set_message_flags,
+            move_messages_to_role,
+            list_labels,
+            upsert_label,
+            delete_label,
+            get_labels_for_messages,
+            set_messages_label,
+            list_filters,
+            upsert_filter,
+            delete_filter,
+            reorder_filters,
+            run_filters_on_folder,
+            save_draft,
+            list_drafts,
+            delete_draft,
+            send_email_ui,
+            sync_account_ui,
+            import_mbox_ui,
+            import_eml_ui,
+            export_mbox_ui,
+            rebuild_index_ui,
+            extract_attachment_to_downloads,
+            get_mcp_settings,
+            save_mcp_policy_ui,
+            list_mcp_audit_log,
+            open_external_url
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running RustyFox");
+}

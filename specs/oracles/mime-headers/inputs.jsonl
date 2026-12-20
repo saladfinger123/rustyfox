@@ -1,0 +1,20 @@
+{"fn":"decodeRfc2047Header","args":["=?GB2312?B?PFNhdmVkIEJ5IEZveG1haWw+?= "]}
+{"fn":"decodeRfc2047Header","args":["Re:=?UTF-8?B?5Y+R56Wo5a6h5qC4?= 2026"]}
+{"fn":"decodeRfc2047Header","args":["=?UTF-8?B?5Lit5paH?= =?UTF-8?B?5rWL6K+V?= ok"]}
+{"fn":"decodeRfc2047Header","args":["=?UTF-8?Q?=E4=B8?= =?UTF-8?Q?=AD=E6=96=87?="]}
+{"fn":"decodeRfc2047Header","args":["=?GBK?B?u+694bXEy/nT0A==?="]}
+{"fn":"decodeRfc2047Header","args":["=?GB2312?Q?Hello_World_=B2=E2=CA=D4?="]}
+{"fn":"decodeRfc2047Header","args":["Plain ASCII Subject"]}
+{"fn":"decodeRfc2231Filename","args":["attachment; filename*=UTF-8''2026%E5%B9%B4%E6%8A%A5%E4%BB%B7%E5%8D%95.xlsx"]}
+{"fn":"decodeRfc2231Filename","args":["attachment; filename*0*=UTF-8''%E5%90%88%E5%90%8C; filename*1*=%E6%B8%85%E5%8D%95.pdf"]}
+{"fn":"decodeRfc2231Filename","args":["attachment; filename=\"=?GB18030?B?suLK1L3pyv0ucGRm?=\""]}
+{"fn":"decodeRfc2231Filename","args":["attachment; filename=\"../../etc/passwd\""]}
+{"fn":"decodeRfc2231Filename","args":["attachment; filename=\"CON.txt\""]}
+{"fn":"decodeRfc2231Filename","args":["attachment; name=\"a<b>c:d|e?.docx\""]}
+{"fn":"decodeRfc2231Filename","args":["attachment; filename=\"   \""]}
+{"fn":"decodeMutf7Folder","args":["&XfJT0ZAB-"]}
+{"fn":"decodeMutf7Folder","args":["&g0l6P3ux-"]}
+{"fn":"decodeMutf7Folder","args":["&V4NXPpCuTvY-"]}
+{"fn":"decodeMutf7Folder","args":["&UXZO1mWHTvZZOQ-"]}
+{"fn":"decodeMutf7Folder","args":["INBOX/R&-D/&XfJT0ZAB-"]}
+{"fn":"decodeMutf7Folder","args":["INBOX"]}

@@ -1,0 +1,279 @@
+export type AccountKind = "imap" | "local_archive";
+export type TlsMode = "implicit_tls" | "start_tls" | "plain_local";
+export type FolderRole = "inbox" | "sent" | "drafts" | "trash" | "junk" | "archive" | "custom";
+
+export interface ShellStatus {
+  app_name: string;
+  arch: string;
+  demo_mode: boolean;
+  data_dir: string;
+  mica_applied: boolean;
+  mica_status: string;
+  decorum_status: string;
+  mcp_endpoint: string;
+  mcp_running: boolean;
+  mcp_mode: string;
+  policy_path: string;
+}
+
+export interface ProviderPreset {
+  label: string;
+  domains: string[];
+  imap_host: string;
+  imap_port: number;
+  imap_tls: TlsMode;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_tls: TlsMode;
+  send_imap_id: boolean;
+  auto_append_sent: boolean;
+  auth_hint: string;
+}
+
+export interface Account {
+  id: string;
+  kind: AccountKind;
+  email: string;
+  display_name: string;
+  imap_host: string;
+  imap_port: number;
+  imap_tls: TlsMode;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_tls: TlsMode;
+  username: string;
+  send_imap_id: boolean;
+  auto_append_sent: boolean;
+}
+
+export interface Folder {
+  id: string;
+  account_id: string;
+  imap_name: string;
+  display_name: string;
+  role: FolderRole;
+  uid_validity: number | null;
+  last_uid: number;
+  unread_count: number;
+}
+
+export interface Label {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface LabelWithCounts extends Label {
+  total_count: number;
+  unread_count: number;
+}
+
+export type FilterMatchMode = "all" | "any";
+export type FilterField = "from" | "to" | "subject" | "body" | "has_attachment" | "account";
+export type FilterOp =
+  | "contains"
+  | "not_contains"
+  | "equals"
+  | "starts_with"
+  | "ends_with"
+  | "is_true"
+  | "is_false";
+
+export interface FilterCondition {
+  field: FilterField;
+  op: FilterOp;
+  value: string;
+}
+
+export type FilterAction =
+  | { type: "mark_read" }
+  | { type: "star" }
+  | { type: "add_label"; label_name: string }
+  | { type: "move_to_folder"; folder_id: string }
+  | { type: "archive" }
+  | { type: "move_to_trash" };
+
+export interface FilterRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  match_mode: FilterMatchMode;
+  account_id: string | null;
+  conditions: FilterCondition[];
+  actions: FilterAction[];
+  stop_processing: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface FilterMatchPreview {
+  message_id: string;
+  subject: string;
+  from_addr: string;
+  matched_rules: string[];
+  actions_summary: string[];
+}
+
+export interface FilterRunReport {
+  scanned: number;
+  matched: number;
+  dry_run: boolean;
+  previews: FilterMatchPreview[];
+}
+
+export interface MessageHeader {
+  id: string;
+  account_id: string;
+  folder_id: string;
+  imap_uid: number | null;
+  rfc_message_id: string | null;
+  in_reply_to: string | null;
+  references: string[];
+  thread_id: string;
+  subject: string;
+  from_name: string | null;
+  from_addr: string;
+  to_addrs: string;
+  cc_addrs: string;
+  date_ts: number;
+  snippet: string;
+  is_read: boolean;
+  is_starred: boolean;
+  has_attachment: boolean;
+  size_bytes: number;
+  eml_rel_path: string;
+  content_sha256: string;
+}
+
+export interface AttachmentMeta {
+  id: string;
+  message_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  content_id: string | null;
+  part_index: number;
+}
+
+export interface ThreadItem {
+  header: MessageHeader;
+  text_body: string;
+  sanitized_html: string | null;
+  attachments: AttachmentMeta[];
+}
+
+export interface RenderedMessage {
+  header: MessageHeader;
+  text_body: string;
+  sanitized_html: string | null;
+  attachments: AttachmentMeta[];
+  labels: Label[];
+  thread: ThreadItem[];
+}
+
+export interface Draft {
+  id: string;
+  account_id: string;
+  to_addrs: string;
+  cc_addrs: string;
+  bcc_addrs: string;
+  subject: string;
+  html_body: string;
+  text_body: string;
+  in_reply_to: string | null;
+  updated_at: number;
+}
+
+export interface ImportStats {
+  account_id: string;
+  folders_touched: number;
+  imported: number;
+  skipped_expunged: number;
+  skipped_duplicates: number;
+  errors: number;
+}
+
+export interface SyncSummary {
+  account_id: string;
+  folders_synced: number;
+  messages_fetched: number;
+  filters_matched: number;
+}
+
+export interface McpPolicy {
+  server: {
+    http_enabled: boolean;
+    http_bind: string;
+    require_bearer_token: boolean;
+  };
+  permissions: {
+    allow_read: boolean;
+    allow_draft: boolean;
+    allow_mark_read_flag: boolean;
+    allow_move_archive_label: boolean;
+    allow_delete: boolean;
+    allow_permanent_delete: boolean;
+    allow_send: boolean;
+  };
+  limits: {
+    max_sends_per_hour: number;
+    max_attachment_read_mb: number;
+    allowed_accounts: string[];
+  };
+}
+
+export interface McpSettingsSnapshot {
+  policy: McpPolicy;
+  bearer_token: string;
+  endpoint: string;
+  running: boolean;
+  mode_badge: string;
+  policy_path: string;
+  stdio_config_json: string;
+}
+
+export interface AuditLogEntry {
+  id: number;
+  ts: number;
+  transport: string;
+  tool_name: string;
+  account_id: string | null;
+  args_digest: string;
+  allowed: boolean;
+  outcome: string;
+  detail: string;
+}
+
+export type ThemePreference = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
+export type AccentMode = "blue" | "copper";
+export type DensityMode = "compact" | "comfortable";
+export type PaneLayout = "right" | "bottom";
+export type ShortcutScheme = "default" | "outlook" | "gmail";
+
+export interface ComposeData {
+  accountId: string;
+  to: string;
+  cc: string;
+  subject: string;
+  htmlBody: string;
+  textBody: string;
+  inReplyTo?: string | null;
+  draftId?: string | null;
+  dirty: boolean;
+}
+
+export type WorkspaceTab =
+  | { id: "mail"; kind: "mail"; title: string; closable: false }
+  | { id: string; kind: "message"; title: string; closable: true; messageId: string }
+  | { id: string; kind: "compose"; title: string; closable: true; compose: ComposeData }
+  | { id: "tab_filters_labels"; kind: "filters_labels"; title: string; closable: true }
+  | {
+      id: "tab_accounts_archive";
+      kind: "accounts_archive";
+      title: string;
+      closable: true;
+      section: "accounts" | "archive";
+    }
+  | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true };

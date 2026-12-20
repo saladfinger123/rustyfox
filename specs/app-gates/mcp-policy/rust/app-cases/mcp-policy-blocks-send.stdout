@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"Policy denied: allow_send is false. Use create_draft instead, or enable allow_send in RustyFox Settings.","type":"text"}],"isError":true}}

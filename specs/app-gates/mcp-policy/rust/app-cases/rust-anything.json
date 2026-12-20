@@ -1,0 +1,28 @@
+{
+  "schema": "rust-anything/app-cases@1",
+  "name": "rustyfox-mcp",
+  "run": [
+    "target/aarch64-pc-windows-msvc/release/rustyfox-mcp.exe"
+  ],
+  "normalize": [
+    "timestamps",
+    "uuids",
+    "key-order"
+  ],
+  "normalizers": {
+    "draft_id": "drf_[0-9a-f]{32}",
+    "eml_file": "[0-9]{10}_msg_[0-9a-f]{32}",
+    "msg_id": "msg_[0-9a-f]{32}"
+  },
+  "timeout_secs": 30,
+  "effects": {
+    "smtp": true,
+    "db_reset": "C:\\Users\\yulin\\AppData\\Roaming\\uv\\python\\cpython-3.15-windows-aarch64-none\\python.exe scripts/reset_db.py",
+    "db_dump": "C:\\Users\\yulin\\AppData\\Roaming\\uv\\python\\cpython-3.15-windows-aarch64-none\\python.exe scripts/dump_db.py"
+  },
+  "recorded": [
+    "mcp-read-and-draft",
+    "mcp-policy-blocks-send",
+    "mcp-policy-allows-send"
+  ]
+}

@@ -1,0 +1,167 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsMode {
+    ImplicitTls,
+    StartTls,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    Imap,
+    LocalArchive,
+}
+
+/// IMAP + SMTP or offline LocalArchive account configuration (no POP3 or Tencent Exmail fields).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    pub kind: AccountKind,
+    pub email: String,
+    pub display_name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_tls: TlsMode,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_tls: TlsMode,
+    pub username: String,
+    /// Required for NetEase (163/126/yeah.net) IMAP RFC 2971 ID handshake.
+    pub send_imap_id: bool,
+    /// False for Gmail (auto-copies SMTP-sent mail to Sent Mail).
+    pub auto_append_sent: bool,
+}
+
+impl Account {
+    pub fn new_local_archive(id: impl Into<String>, display_name: impl Into<String>) -> Self {
+        let id = id.into();
+        let display_name = display_name.into();
+        Self {
+            email: format!("{id}@local.archive"),
+            id,
+            kind: AccountKind::LocalArchive,
+            display_name,
+            imap_host: String::new(),
+            imap_port: 0,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: String::new(),
+            smtp_port: 0,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: String::new(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderRole {
+    Inbox,
+    Sent,
+    Drafts,
+    Trash,
+    Junk,
+    Archive,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: String,
+    pub account_id: String,
+    /// Raw IMAP mailbox name (may be Modified UTF-7 on the wire) or local relative folder path.
+    pub imap_name: String,
+    /// Human-readable UTF-8 display name (decoded from Modified UTF-7).
+    pub display_name: String,
+    pub role: FolderRole,
+    pub uid_validity: Option<u32>,
+    pub last_uid: u32,
+    pub unread_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmailAddress {
+    pub name: Option<String>,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    pub id: String,
+    pub message_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub content_id: Option<String>,
+    /// Zero-based attachment index inside the SSOT `.eml` file (extracted on-demand, zero blob duplication).
+    pub part_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageHeader {
+    pub id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    /// Nullable: `None` for locally imported `.eml` / Thunderbird `mbox` messages.
+    pub imap_uid: Option<u32>,
+    pub rfc_message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub thread_id: String,
+    pub subject: String,
+    pub from_name: Option<String>,
+    pub from_addr: String,
+    pub to_addrs: String,
+    pub cc_addrs: String,
+    pub date_ts: i64,
+    pub snippet: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub has_attachment: bool,
+    pub size_bytes: u64,
+    /// Relative path under `Mail/` to the SSOT RFC 5322 `.eml` file (forward slashes).
+    pub eml_rel_path: String,
+    /// SHA-256 hex digest of raw `.eml` bytes.
+    pub content_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDetail {
+    pub header: MessageHeader,
+    pub text_body: String,
+    pub html_body: Option<String>,
+    pub attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Draft {
+    pub id: String,
+    pub account_id: String,
+    pub to_addrs: String,
+    pub cc_addrs: String,
+    pub bcc_addrs: String,
+    pub subject: String,
+    pub html_body: String,
+    pub text_body: String,
+    pub in_reply_to: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Label {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LabelWithCounts {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub total_count: u32,
+    pub unread_count: u32,
+}

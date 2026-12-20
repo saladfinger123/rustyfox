@@ -1,0 +1,12 @@
+smtp from <alice@qq.com> to <bob@163.com>
+From: Alice <alice@qq.com>
+Subject: =?utf-8?b?TUNQ5Y+R5L+h6aqM6K+B?=
+To: bob@163.com
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: base64
+MIME-Version: 1.0
+Date: Sun, 20 Dec 2026 [..] +0000
+
+6YCa6L+H562W55Wl6Zeo56aB5Y+R5Ye6
+db
+{"audit": [{"allowed": true, "outcome": "sent", "tool": "send_email"}], "drafts": [], "messages": [{"subject": "2026年Q3增值税发票", "to_addrs": "alice@qq.com"}, {"subject": "MCP发信验证", "to_addrs": "bob@163.com"}]}

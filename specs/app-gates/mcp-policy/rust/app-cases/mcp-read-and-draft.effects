@@ -1,0 +1,2 @@
+db
+{"audit": [{"allowed": true, "outcome": "ok", "tool": "search_messages"}, {"allowed": true, "outcome": "ok", "tool": "create_draft"}], "drafts": [{"account_id": "acc1", "subject": "AI草稿", "text_body": "草稿正文"}], "messages": [{"subject": "2026年Q3增值税发票", "to_addrs": "alice@qq.com"}]}

@@ -1,0 +1,68 @@
+{
+  "schema": "rust-anything/bridge@1",
+  "root": "../..",
+  "unit": "src/mime_headers.ts",
+  "language": "ts",
+  "kind": "napi",
+  "crate_name": "mime-headers-rs",
+  "exports": [
+    {
+      "name": "decodeRfc2047Header",
+      "file": "src/mime_headers.ts",
+      "line": 68,
+      "params": [
+        {
+          "name": "raw",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "decodeRfc2231Filename",
+      "file": "src/mime_headers.ts",
+      "line": 281,
+      "params": [
+        {
+          "name": "headerValue",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    },
+    {
+      "name": "decodeMutf7Folder",
+      "file": "src/mime_headers.ts",
+      "line": 315,
+      "params": [
+        {
+          "name": "encoded",
+          "ts_type": "string",
+          "optional": false,
+          "rest": false
+        }
+      ],
+      "returns": "string",
+      "is_async": false,
+      "is_generator": false,
+      "type_params": [],
+      "uses_instanceof": false
+    }
+  ],
+  "classes": [],
+  "js_only": [],
+  "allocator": "rusty_alloc",
+  "end_state": "scaffold"
+}

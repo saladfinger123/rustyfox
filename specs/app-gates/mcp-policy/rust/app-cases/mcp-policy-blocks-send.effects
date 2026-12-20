@@ -1,0 +1,2 @@
+db
+{"audit": [{"allowed": false, "outcome": "denied", "tool": "send_email"}], "drafts": [], "messages": [{"subject": "2026年Q3增值税发票", "to_addrs": "alice@qq.com"}]}

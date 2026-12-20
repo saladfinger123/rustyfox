@@ -1,0 +1,12 @@
+smtp from <alice@qq.com> to <carol@gmail.com>
+From: Alice <alice@qq.com>
+Subject: ARM64 Smoke Test
+To: carol@gmail.com
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+MIME-Version: 1.0
+Date: Sun, 20 Dec 2026 [..] +0000
+
+Hello from RustyFox ARM64
+db
+{"messages": [{"eml_exists": true, "eml_suffix": ".eml", "from_addr": "alice@qq.com", "is_read": true, "subject": "ARM64 Smoke Test", "to_addrs": "carol@gmail.com"}]}

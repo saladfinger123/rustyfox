@@ -1,0 +1,4 @@
+bin.name = "rustyfox-cli"
+args = ["--data-dir", "C:/Users/yulin/AppData/Local/Temp/rustyfox_gate_mail_send", "send", "--account-id", "acc1", "--to", "carol@gmail.com", "--subject", "ARM64 Smoke Test", "--body", "Hello from RustyFox ARM64", "--password", "testpw"]
+status.code = 0
+fs.sandbox = true

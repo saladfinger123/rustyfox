@@ -1,0 +1,13 @@
+{"fn":"parseSearchQueryJson","args":["发票"]}
+{"fn":"parseSearchQueryJson","args":["税"]}
+{"fn":"parseSearchQueryJson","args":["2026预算"]}
+{"fn":"parseSearchQueryJson","args":["from:boss@qq.com has:attachment is:unread 发票 采购合同"]}
+{"fn":"parseSearchQueryJson","args":["subject:\"Q3 财务 报表\" after:2026-01-01 before:2026-12-31 -from:noreply@ads.com -广告"]}
+{"fn":"parseSearchQueryJson","args":["is:read is:starred -has:attachment folder:INBOX label:紧急 PO"]}
+{"fn":"parseSearchQueryJson","args":["\"exact phrase\" -\"drop me\" a ab abc"]}
+{"fn":"parseSearchQueryJson","args":["before:not-a-date unknown:val"]}
+{"fn":"parseSearchQueryJson","args":["   "]}
+{"fn":"compileFts5TrigramMatch","args":["[\"2026预算\",\"采购合同\"]"]}
+{"fn":"compileFts5TrigramMatch","args":["[\"a\\\"b\\\"c\",\"发票\",\"hello world\"]"]}
+{"fn":"compileFts5TrigramMatch","args":["invalid-json"]}
+{"fn":"compileFts5TrigramMatch","args":["[]"]}

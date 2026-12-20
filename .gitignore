@@ -1,0 +1,34 @@
+# Build outputs
+/target/
+**/target/
+**/node_modules/
+**/dist/
+**/build/
+*.tsbuildinfo
+
+# Proprietary reverse-engineering samples & temporary evidence (never commit)
+/samples/
+*.evidence.json
+*.exe
+*.msi
+*.dll
+*.pdb
+
+# Local runtime state & secrets
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+mcp_policy.toml
+
+# rust-anything transient artifacts
+**/.rust-anything/
+**/recordings/raw/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*.log
+.idea/

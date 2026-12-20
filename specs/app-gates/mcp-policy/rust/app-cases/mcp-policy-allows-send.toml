@@ -1,0 +1,8 @@
+bin.name = "rustyfox-mcp"
+args = []
+env.add.RUSTYFOX_DATA_DIR = "C:/Users/yulin/AppData/Local/Temp/rustyfox_gate_mcp_policy"
+env.add.RUSTYFOX_MCP_POLICY = "C:/Users/yulin/AppData/Local/Temp/rustyfox_gate_mcp_policy/policy_rw.toml"
+env.add.RUSTYFOX_MCP_STANDALONE = "1"
+env.add.RUSTYFOX_TEST_PASSWORD = "testpw"
+status.code = 0
+fs.sandbox = true

@@ -1,0 +1,1626 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use chrono::{NaiveDate, TimeZone, Utc};
+use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rustyfox_core::{
+    filters::{
+        FilterAction, FilterCondition, FilterEvalPlan, FilterMatchMode, FilterRule,
+        evaluate_filters,
+    },
+    model::{
+        Account, AccountKind, AttachmentMeta, Draft, Folder, FolderRole, Label, LabelWithCounts,
+        MessageDetail, MessageHeader, TlsMode,
+    },
+    search::{compile_fts5_trigram_match, parse_search_query},
+};
+use thiserror::Error;
+
+const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_filters_and_labels.sql");
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub struct StorageStore {
+    conn: Connection,
+}
+
+pub struct McpAuditRecord<'a> {
+    pub ts: i64,
+    pub transport: &'a str,
+    pub tool_name: &'a str,
+    pub account_id: Option<&'a str>,
+    pub args_digest: &'a str,
+    pub allowed: bool,
+    pub outcome: &'a str,
+    pub detail: &'a str,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub ts: i64,
+    pub transport: String,
+    pub tool_name: String,
+    pub account_id: Option<String>,
+    pub args_digest: String,
+    pub allowed: bool,
+    pub outcome: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FilterMatchPreview {
+    pub message_id: String,
+    pub subject: String,
+    pub from_addr: String,
+    pub matched_rules: Vec<String>,
+    pub actions_summary: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct FilterRunReport {
+    pub scanned: usize,
+    pub matched: usize,
+    pub dry_run: bool,
+    pub previews: Vec<FilterMatchPreview>,
+}
+
+impl StorageStore {
+    pub fn open_file(path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self, StorageError> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        conn.execute_batch(MIGRATION_0001)?;
+        conn.execute_batch(MIGRATION_0002)?;
+        Ok(Self { conn })
+    }
+
+    pub fn begin_tx(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(())
+    }
+
+    pub fn commit_tx(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("COMMIT;")?;
+        Ok(())
+    }
+
+    pub fn rollback_tx(&self) -> Result<(), StorageError> {
+        let _ = self.conn.execute_batch("ROLLBACK;");
+        Ok(())
+    }
+
+    pub fn upsert_account(&self, acct: &Account) -> Result<(), StorageError> {
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO accounts (
+                id, kind, email, display_name, imap_host, imap_port, imap_tls,
+                smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                display_name = excluded.display_name,
+                imap_host = excluded.imap_host,
+                imap_port = excluded.imap_port,
+                imap_tls = excluded.imap_tls,
+                smtp_host = excluded.smtp_host,
+                smtp_port = excluded.smtp_port,
+                smtp_tls = excluded.smtp_tls,
+                username = excluded.username,
+                send_imap_id = excluded.send_imap_id,
+                auto_append_sent = excluded.auto_append_sent",
+            params![
+                acct.id,
+                kind_to_str(acct.kind),
+                acct.email,
+                acct.display_name,
+                acct.imap_host,
+                acct.imap_port,
+                tls_to_str(acct.imap_tls),
+                acct.smtp_host,
+                acct.smtp_port,
+                tls_to_str(acct.smtp_tls),
+                acct.username,
+                i32::from(acct.send_imap_id),
+                i32::from(acct.auto_append_sent),
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_account(&self, account_id: &str) -> Result<Option<Account>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, email, display_name, imap_host, imap_port, imap_tls,
+                    smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent
+             FROM accounts WHERE id = ?1",
+        )?;
+        stmt.query_row(params![account_id], row_to_account)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_accounts(&self) -> Result<Vec<Account>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, kind, email, display_name, imap_host, imap_port, imap_tls,
+                    smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent
+             FROM accounts ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_account)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn upsert_folder(&self, folder: &Folder) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(account_id, imap_name) DO UPDATE SET
+                display_name = excluded.display_name,
+                role = excluded.role,
+                uid_validity = excluded.uid_validity,
+                last_uid = excluded.last_uid,
+                unread_count = excluded.unread_count",
+            params![
+                folder.id,
+                folder.account_id,
+                folder.imap_name,
+                folder.display_name,
+                role_to_str(folder.role),
+                folder.uid_validity,
+                folder.last_uid,
+                folder.unread_count
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
+             FROM folders WHERE account_id = ?1 ORDER BY display_name ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok(Folder {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                imap_name: r.get(2)?,
+                display_name: r.get(3)?,
+                role: str_to_role(&r.get::<_, String>(4)?),
+                uid_validity: r.get(5)?,
+                last_uid: r.get(6)?,
+                unread_count: r.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_or_create_folder(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        role: FolderRole,
+    ) -> Result<Folder, StorageError> {
+        let existing: Option<Folder> = self
+            .conn
+            .prepare(
+                "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
+                 FROM folders WHERE account_id = ?1 AND imap_name = ?2",
+            )?
+            .query_row(params![account_id, folder_path], |r| {
+                Ok(Folder {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    imap_name: r.get(2)?,
+                    display_name: r.get(3)?,
+                    role: str_to_role(&r.get::<_, String>(4)?),
+                    uid_validity: r.get(5)?,
+                    last_uid: r.get(6)?,
+                    unread_count: r.get(7)?,
+                })
+            })
+            .optional()?;
+        if let Some(f) = existing {
+            return Ok(f);
+        }
+        let folder = Folder {
+            id: format!("fld_{}", uuid::Uuid::new_v4().simple()),
+            account_id: account_id.to_string(),
+            imap_name: folder_path.to_string(),
+            display_name: folder_path.to_string(),
+            role,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 0,
+        };
+        self.upsert_folder(&folder)?;
+        Ok(folder)
+    }
+
+    /// Check whether a message already exists in this account/folder using
+    /// `rfc_message_id` first, then `(folder_id, subject, date_ts)` fallback.
+    pub fn is_duplicate_message(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        rfc_message_id: Option<&str>,
+        subject: &str,
+        date_ts: i64,
+    ) -> Result<bool, StorageError> {
+        if let Some(mid) = rfc_message_id
+            && !mid.trim().is_empty()
+        {
+            let found: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2 LIMIT 1",
+                    params![account_id, mid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        let fallback: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE folder_id = ?1 AND subject = ?2 AND date_ts = ?3 LIMIT 1",
+                params![folder_id, subject, date_ts],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(fallback.is_some())
+    }
+
+    pub fn clear_message_index(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "DELETE FROM attachments;
+             DELETE FROM message_bodies;
+             DELETE FROM message_labels;
+             DELETE FROM messages_fts;
+             DELETE FROM messages;
+             DELETE FROM folders;",
+        )?;
+        Ok(())
+    }
+
+    pub fn refresh_folder_unread_counts(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "UPDATE folders
+             SET unread_count = (
+                 SELECT COUNT(*) FROM messages m
+                 WHERE m.folder_id = folders.id AND m.is_read = 0
+             );",
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
+        let h = &detail.header;
+        let refs_json = serde_json::to_string(&h.references)?;
+        let att_names: String = detail
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let search_norm = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            h.subject,
+            h.from_name.as_deref().unwrap_or(""),
+            h.from_addr,
+            h.to_addrs,
+            h.cc_addrs,
+            detail.text_body,
+            att_names
+        )
+        .to_lowercase();
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO messages (
+                id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                references_json, thread_id, subject, from_name, from_addr, to_addrs,
+                cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
+                size_bytes, eml_rel_path, content_sha256, search_norm
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+             )",
+            params![
+                h.id,
+                h.account_id,
+                h.folder_id,
+                h.imap_uid,
+                h.rfc_message_id,
+                h.in_reply_to,
+                refs_json,
+                h.thread_id,
+                h.subject,
+                h.from_name,
+                h.from_addr,
+                h.to_addrs,
+                h.cc_addrs,
+                h.date_ts,
+                h.snippet,
+                i32::from(h.is_read),
+                i32::from(h.is_starred),
+                i32::from(h.has_attachment),
+                h.size_bytes as i64,
+                h.eml_rel_path,
+                h.content_sha256,
+                search_norm,
+            ],
+        )?;
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO message_bodies (message_id, text_body, html_body)
+             VALUES (?1, ?2, ?3)",
+            params![h.id, detail.text_body, detail.html_body],
+        )?;
+
+        self.conn
+            .execute("DELETE FROM attachments WHERE message_id = ?1", params![h.id])?;
+        for att in &detail.attachments {
+            self.conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    att.id,
+                    att.message_id,
+                    att.filename,
+                    att.content_type,
+                    att.size_bytes as i64,
+                    att.content_id,
+                    att.part_index as i64
+                ],
+            )?;
+        }
+
+        // Sync FTS5 trigram row
+        self.conn
+            .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![h.id])?;
+        let from_combined = match &h.from_name {
+            Some(n) if !n.is_empty() => format!("{n} {}", h.from_addr),
+            _ => h.from_addr.clone(),
+        };
+        self.conn.execute(
+            "INSERT INTO messages_fts (message_id, subject, from_addr, to_addrs, text_body, attachment_names)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                h.id,
+                h.subject,
+                from_combined,
+                h.to_addrs,
+                detail.text_body,
+                att_names
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn get_message_detail(&self, message_id: &str) -> Result<Option<MessageDetail>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256,
+                    b.text_body, b.html_body
+             FROM messages m
+             LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE m.id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![message_id], |r| {
+                let header = row_to_message_header(r)?;
+                let text_body: String = r.get::<_, Option<String>>(21)?.unwrap_or_default();
+                let html_body: Option<String> = r.get(22)?;
+                Ok((header, text_body, html_body))
+            })
+            .optional()?;
+        let Some((header, text_body, html_body)) = row else {
+            return Ok(None);
+        };
+        let attachments = self.list_attachments(&header.id)?;
+        Ok(Some(MessageDetail {
+            header,
+            text_body,
+            html_body,
+            attachments,
+        }))
+    }
+
+    pub fn list_folder_messages(
+        &self,
+        folder_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                    references_json, thread_id, subject, from_name, from_addr,
+                    to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred,
+                    has_attachment, size_bytes, eml_rel_path, content_sha256
+             FROM messages
+             WHERE folder_id = ?1
+             ORDER BY date_ts DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![folder_id, limit.max(1) as i64, offset as i64],
+            row_to_message_header,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn set_message_flags(
+        &self,
+        message_id: &str,
+        is_read: Option<bool>,
+        is_starred: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        let updated = match (is_read, is_starred) {
+            (Some(r), Some(s)) => self.conn.execute(
+                "UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE id = ?3",
+                params![i32::from(r), i32::from(s), message_id],
+            )?,
+            (Some(r), None) => self.conn.execute(
+                "UPDATE messages SET is_read = ?1 WHERE id = ?2",
+                params![i32::from(r), message_id],
+            )?,
+            (None, Some(s)) => self.conn.execute(
+                "UPDATE messages SET is_starred = ?1 WHERE id = ?2",
+                params![i32::from(s), message_id],
+            )?,
+            (None, None) => 0,
+        };
+        if updated > 0 {
+            self.refresh_folder_unread_counts()?;
+        }
+        Ok(updated > 0)
+    }
+
+    pub fn move_message_to_folder(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+    ) -> Result<bool, StorageError> {
+        let updated = self.conn.execute(
+            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
+            params![target_folder_id, message_id],
+        )?;
+        if updated > 0 {
+            self.refresh_folder_unread_counts()?;
+        }
+        Ok(updated > 0)
+    }
+
+    /// Dual-path search:
+    /// - `>= 3` char terms (`fts_terms`) execute against SQLite FTS5 `trigram` index.
+    /// - `1-2` char terms (`short_terms`, e.g., 1-char & 2-char Chinese) execute via
+    ///   normalized `search_norm LIKE` fallback so short CJK queries never miss.
+    pub fn search_messages(
+        &self,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        let q = parse_search_query(raw_query);
+        let mut sql = String::from(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m",
+        );
+        let mut joins = String::new();
+        let mut wheres: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        let fts_expr = compile_fts5_trigram_match(&q.fts_terms);
+        if !fts_expr.is_empty() {
+            joins.push_str(" INNER JOIN messages_fts f ON f.message_id = m.id");
+            args.push(Value::Text(fts_expr));
+            wheres.push(format!("messages_fts MATCH ?{}", args.len()));
+        }
+
+        if let Some(ref folder) = q.folder {
+            joins.push_str(" INNER JOIN folders fld ON fld.id = m.folder_id");
+            args.push(Value::Text(folder.to_lowercase()));
+            wheres.push(format!(
+                "(LOWER(fld.display_name) = ?{n} OR LOWER(fld.imap_name) = ?{n} OR LOWER(fld.role) = ?{n})",
+                n = args.len()
+            ));
+        }
+
+        if let Some(ref label) = q.label {
+            joins.push_str(
+                " INNER JOIN message_labels ml ON ml.message_id = m.id
+                  INNER JOIN labels lb ON lb.id = ml.label_id",
+            );
+            args.push(Value::Text(label.to_lowercase()));
+            wheres.push(format!("LOWER(lb.name) = ?{}", args.len()));
+        }
+
+        for term in &q.short_terms {
+            args.push(Value::Text(like_contains(term)));
+            wheres.push(format!("m.search_norm LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for term in &q.exclude_terms {
+            args.push(Value::Text(like_contains(term)));
+            wheres.push(format!("m.search_norm NOT LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for from in &q.from {
+            args.push(Value::Text(like_contains(from)));
+            wheres.push(format!(
+                "(LOWER(m.from_addr) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name, '')) LIKE ?{n} ESCAPE '\\')",
+                n = args.len()
+            ));
+        }
+
+        for ex_from in &q.exclude_from {
+            args.push(Value::Text(like_contains(ex_from)));
+            wheres.push(format!(
+                "LOWER(m.from_addr) NOT LIKE ?{} ESCAPE '\\'",
+                args.len()
+            ));
+        }
+
+        for to in &q.to {
+            args.push(Value::Text(like_contains(to)));
+            wheres.push(format!("LOWER(m.to_addrs) LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for cc in &q.cc {
+            args.push(Value::Text(like_contains(cc)));
+            wheres.push(format!("LOWER(m.cc_addrs) LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for subj in &q.subject {
+            args.push(Value::Text(like_contains(subj)));
+            wheres.push(format!("LOWER(m.subject) LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        if let Some(has_att) = q.has_attachment {
+            args.push(Value::Integer(i64::from(has_att)));
+            wheres.push(format!("m.has_attachment = ?{}", args.len()));
+        }
+
+        if let Some(is_unread) = q.is_unread {
+            args.push(Value::Integer(i64::from(!is_unread)));
+            wheres.push(format!("m.is_read = ?{}", args.len()));
+        }
+
+        if let Some(is_starred) = q.is_starred {
+            args.push(Value::Integer(i64::from(is_starred)));
+            wheres.push(format!("m.is_starred = ?{}", args.len()));
+        }
+
+        if let Some(ref after) = q.after
+            && let Some(ts) = iso_date_start_ts(after)
+        {
+            args.push(Value::Integer(ts));
+            wheres.push(format!("m.date_ts >= ?{}", args.len()));
+        }
+
+        if let Some(ref before) = q.before
+            && let Some(ts) = iso_date_end_ts(before)
+        {
+            args.push(Value::Integer(ts));
+            wheres.push(format!("m.date_ts <= ?{}", args.len()));
+        }
+
+        sql.push_str(&joins);
+        if !wheres.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&wheres.join(" AND "));
+        }
+        args.push(Value::Integer(limit.max(1) as i64));
+        sql.push_str(&format!(" ORDER BY m.date_ts DESC LIMIT ?{}", args.len()));
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_message_header)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn count_recent_mcp_sends(&self, since_ts: i64) -> Result<u32, StorageError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM mcp_audit_log
+             WHERE tool_name IN ('send_email', 'reply_email', 'forward_email')
+               AND allowed = 1
+               AND ts >= ?1",
+            params![since_ts],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as u32)
+    }
+
+    pub fn record_mcp_audit(&self, rec: &McpAuditRecord<'_>) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO mcp_audit_log (ts, transport, tool_name, account_id, args_digest, allowed, outcome, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.ts,
+                rec.transport,
+                rec.tool_name,
+                rec.account_id,
+                rec.args_digest,
+                i32::from(rec.allowed),
+                rec.outcome,
+                rec.detail
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_attachments(&self, message_id: &str) -> Result<Vec<AttachmentMeta>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, message_id, filename, content_type, size_bytes, content_id, part_index
+             FROM attachments WHERE message_id = ?1 ORDER BY part_index ASC",
+        )?;
+        let rows = stmt.query_map(params![message_id], |r| {
+            Ok(AttachmentMeta {
+                id: r.get(0)?,
+                message_id: r.get(1)?,
+                filename: r.get(2)?,
+                content_type: r.get(3)?,
+                size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                content_id: r.get(5)?,
+                part_index: r.get::<_, i64>(6)?.max(0) as usize,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_thread_messages(&self, thread_id: &str) -> Result<Vec<MessageDetail>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM messages WHERE thread_id = ?1 ORDER BY date_ts ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![thread_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(detail) = self.get_message_detail(&id)? {
+                out.push(detail);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_draft(&self, draft: &Draft) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO drafts (id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                to_addrs = excluded.to_addrs,
+                cc_addrs = excluded.cc_addrs,
+                bcc_addrs = excluded.bcc_addrs,
+                subject = excluded.subject,
+                html_body = excluded.html_body,
+                text_body = excluded.text_body,
+                in_reply_to = excluded.in_reply_to,
+                updated_at = excluded.updated_at",
+            params![
+                draft.id,
+                draft.account_id,
+                draft.to_addrs,
+                draft.cc_addrs,
+                draft.bcc_addrs,
+                draft.subject,
+                draft.html_body,
+                draft.text_body,
+                draft.in_reply_to,
+                draft.updated_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_draft(&self, draft_id: &str) -> Result<Option<Draft>, StorageError> {
+        self.conn
+            .prepare(
+                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at
+                 FROM drafts WHERE id = ?1",
+            )?
+            .query_row(params![draft_id], |r| {
+                Ok(Draft {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    to_addrs: r.get(2)?,
+                    cc_addrs: r.get(3)?,
+                    bcc_addrs: r.get(4)?,
+                    subject: r.get(5)?,
+                    html_body: r.get(6)?,
+                    text_body: r.get(7)?,
+                    in_reply_to: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_drafts(&self, account_id: Option<&str>) -> Result<Vec<Draft>, StorageError> {
+        let mut out = Vec::new();
+        if let Some(aid) = account_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at
+                 FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map(params![aid], |r| {
+                Ok(Draft {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    to_addrs: r.get(2)?,
+                    cc_addrs: r.get(3)?,
+                    bcc_addrs: r.get(4)?,
+                    subject: r.get(5)?,
+                    html_body: r.get(6)?,
+                    text_body: r.get(7)?,
+                    in_reply_to: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at
+                 FROM drafts ORDER BY updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(Draft {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    to_addrs: r.get(2)?,
+                    cc_addrs: r.get(3)?,
+                    bcc_addrs: r.get(4)?,
+                    subject: r.get(5)?,
+                    html_body: r.get(6)?,
+                    text_body: r.get(7)?,
+                    in_reply_to: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_draft(&self, draft_id: &str) -> Result<bool, StorageError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM drafts WHERE id = ?1", params![draft_id])?;
+        Ok(n > 0)
+    }
+
+    pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {
+        self.conn
+            .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![message_id])?;
+        let n = self
+            .conn
+            .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        if n > 0 {
+            self.refresh_folder_unread_counts()?;
+        }
+        Ok(n > 0)
+    }
+
+    pub fn add_label_to_message(&self, message_id: &str, label_name: &str) -> Result<(), StorageError> {
+        let clean = label_name.trim();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM labels WHERE LOWER(name) = LOWER(?1)",
+                params![clean],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let label_id = match existing_id {
+            Some(id) => id,
+            None => {
+                let id = format!("lbl_{}", uuid::Uuid::new_v4().simple());
+                self.conn.execute(
+                    "INSERT INTO labels (id, name) VALUES (?1, ?2)",
+                    params![id, clean],
+                )?;
+                id
+            }
+        };
+        self.conn.execute(
+            "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?1, ?2)",
+            params![message_id, label_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_label_from_message(
+        &self,
+        message_id: &str,
+        label_name: &str,
+    ) -> Result<bool, StorageError> {
+        let n = self.conn.execute(
+            "DELETE FROM message_labels
+             WHERE message_id = ?1
+               AND label_id IN (SELECT id FROM labels WHERE LOWER(name) = LOWER(?2))",
+            params![message_id, label_name.trim()],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_labels_with_counts(&self) -> Result<Vec<LabelWithCounts>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT l.id, l.name, l.color,
+                    COUNT(ml.message_id) AS total_count,
+                    COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_count
+             FROM labels l
+             LEFT JOIN message_labels ml ON ml.label_id = l.id
+             LEFT JOIN messages m ON m.id = ml.message_id
+             GROUP BY l.id, l.name, l.color
+             ORDER BY LOWER(l.name) ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LabelWithCounts {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                total_count: r.get::<_, i64>(3)?.max(0) as u32,
+                unread_count: r.get::<_, i64>(4)?.max(0) as u32,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn upsert_label(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        color: &str,
+    ) -> Result<Label, StorageError> {
+        let clean_name = name.trim();
+        let clean_color = if color.trim().is_empty() {
+            "#3b82f6"
+        } else {
+            color.trim()
+        };
+        if let Some(existing_id) = id.filter(|s| !s.trim().is_empty()) {
+            self.conn.execute(
+                "INSERT INTO labels (id, name, color) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, color = excluded.color",
+                params![existing_id, clean_name, clean_color],
+            )?;
+            return Ok(Label {
+                id: existing_id.to_string(),
+                name: clean_name.to_string(),
+                color: clean_color.to_string(),
+            });
+        }
+        if let Some(found_id) = self
+            .conn
+            .query_row(
+                "SELECT id FROM labels WHERE LOWER(name) = LOWER(?1)",
+                params![clean_name],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            self.conn.execute(
+                "UPDATE labels SET name = ?1, color = ?2 WHERE id = ?3",
+                params![clean_name, clean_color, found_id],
+            )?;
+            return Ok(Label {
+                id: found_id,
+                name: clean_name.to_string(),
+                color: clean_color.to_string(),
+            });
+        }
+        let new_id = format!("lbl_{}", uuid::Uuid::new_v4().simple());
+        self.conn.execute(
+            "INSERT INTO labels (id, name, color) VALUES (?1, ?2, ?3)",
+            params![new_id, clean_name, clean_color],
+        )?;
+        Ok(Label {
+            id: new_id,
+            name: clean_name.to_string(),
+            color: clean_color.to_string(),
+        })
+    }
+
+    pub fn delete_label(&self, label_id: &str) -> Result<bool, StorageError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM labels WHERE id = ?1", params![label_id])?;
+        Ok(n > 0)
+    }
+
+    pub fn get_labels_for_messages(
+        &self,
+        message_ids: &[String],
+    ) -> Result<HashMap<String, Vec<Label>>, StorageError> {
+        let mut map: HashMap<String, Vec<Label>> = HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(map);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT l.id, l.name, l.color
+             FROM labels l
+             INNER JOIN message_labels ml ON ml.label_id = l.id
+             WHERE ml.message_id = ?1
+             ORDER BY LOWER(l.name) ASC",
+        )?;
+        for mid in message_ids {
+            let rows = stmt
+                .query_map(params![mid], |r| {
+                    Ok(Label {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        color: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !rows.is_empty() {
+                map.insert(mid.clone(), rows);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn set_messages_label(
+        &self,
+        message_ids: &[String],
+        label_name: &str,
+        attach: bool,
+    ) -> Result<usize, StorageError> {
+        let mut count = 0usize;
+        for mid in message_ids {
+            if attach {
+                self.add_label_to_message(mid, label_name)?;
+                count += 1;
+            } else if self.remove_label_from_message(mid, label_name)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn list_filters(&self) -> Result<Vec<FilterRule>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, enabled, priority, match_mode, account_id,
+                    conditions_json, actions_json, stop_processing, created_at, updated_at
+             FROM filters
+             ORDER BY priority ASC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let match_raw: String = r.get(4)?;
+            let cond_raw: String = r.get(6)?;
+            let act_raw: String = r.get(7)?;
+            let conditions: Vec<FilterCondition> = serde_json::from_str(&cond_raw).unwrap_or_default();
+            let actions: Vec<FilterAction> = serde_json::from_str(&act_raw).unwrap_or_default();
+            Ok(FilterRule {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                enabled: r.get::<_, i32>(2)? != 0,
+                priority: r.get(3)?,
+                match_mode: if match_raw == "any" {
+                    FilterMatchMode::Any
+                } else {
+                    FilterMatchMode::All
+                },
+                account_id: r.get(5)?,
+                conditions,
+                actions,
+                stop_processing: r.get::<_, i32>(8)? != 0,
+                created_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn upsert_filter(&self, rule: &FilterRule) -> Result<(), StorageError> {
+        let cond_json = serde_json::to_string(&rule.conditions)?;
+        let act_json = serde_json::to_string(&rule.actions)?;
+        let mode = match rule.match_mode {
+            FilterMatchMode::All => "all",
+            FilterMatchMode::Any => "any",
+        };
+        self.conn.execute(
+            "INSERT INTO filters (
+                id, name, enabled, priority, match_mode, account_id,
+                conditions_json, actions_json, stop_processing, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                priority = excluded.priority,
+                match_mode = excluded.match_mode,
+                account_id = excluded.account_id,
+                conditions_json = excluded.conditions_json,
+                actions_json = excluded.actions_json,
+                stop_processing = excluded.stop_processing,
+                updated_at = excluded.updated_at",
+            params![
+                rule.id,
+                rule.name.trim(),
+                i32::from(rule.enabled),
+                rule.priority,
+                mode,
+                rule.account_id,
+                cond_json,
+                act_json,
+                i32::from(rule.stop_processing),
+                rule.created_at,
+                rule.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_filter(&self, filter_id: &str) -> Result<bool, StorageError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM filters WHERE id = ?1", params![filter_id])?;
+        Ok(n > 0)
+    }
+
+    pub fn reorder_filters(&self, ordered_ids: &[String]) -> Result<(), StorageError> {
+        let now = Utc::now().timestamp();
+        for (idx, fid) in ordered_ids.iter().enumerate() {
+            self.conn.execute(
+                "UPDATE filters SET priority = ?1, updated_at = ?2 WHERE id = ?3",
+                params![((idx + 1) * 10) as i32, now, fid],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Evaluate and optionally apply all enabled filter rules to a single stored message.
+    pub fn apply_filters_to_message(
+        &self,
+        message_id: &str,
+        dry_run: bool,
+    ) -> Result<FilterEvalPlan, StorageError> {
+        let rules = self.list_filters()?;
+        self.apply_given_filters_to_message(&rules, message_id, dry_run)
+    }
+
+    fn apply_given_filters_to_message(
+        &self,
+        rules: &[FilterRule],
+        message_id: &str,
+        dry_run: bool,
+    ) -> Result<FilterEvalPlan, StorageError> {
+        let Some(detail) = self.get_message_detail(message_id)? else {
+            return Ok(FilterEvalPlan::default());
+        };
+        let plan = evaluate_filters(rules, &detail);
+        if dry_run || !plan.has_matches() {
+            return Ok(plan);
+        }
+
+        if plan.mark_read || plan.star {
+            let _ = self.set_message_flags(
+                message_id,
+                plan.mark_read.then_some(true),
+                plan.star.then_some(true),
+            )?;
+        }
+        for label_name in &plan.add_labels {
+            self.add_label_to_message(message_id, label_name)?;
+        }
+        if let Some(ref target_fld) = plan.move_to_folder_id {
+            let _ = self.move_message_to_folder(message_id, target_fld)?;
+        } else if plan.archive {
+            let mut fld =
+                self.get_or_create_folder(&detail.header.account_id, "Archive", FolderRole::Archive)?;
+            if fld.display_name == "Archive" {
+                fld.display_name = "归档".to_string();
+                let _ = self.upsert_folder(&fld);
+            }
+            let _ = self.move_message_to_folder(message_id, &fld.id)?;
+        } else if plan.move_to_trash {
+            let mut fld =
+                self.get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)?;
+            if fld.display_name == "Trash" {
+                fld.display_name = "已删除".to_string();
+                let _ = self.upsert_folder(&fld);
+            }
+            let _ = self.move_message_to_folder(message_id, &fld.id)?;
+        }
+        Ok(plan)
+    }
+
+    /// Run all enabled (or specified) filters across a folder, supporting dry-run hit preview.
+    pub fn run_filters_on_folder(
+        &self,
+        folder_id: &str,
+        filter_ids: Option<&[String]>,
+        dry_run: bool,
+    ) -> Result<FilterRunReport, StorageError> {
+        let mut rules = self.list_filters()?;
+        if let Some(ids) = filter_ids
+            && !ids.is_empty()
+        {
+            rules.retain(|r| ids.iter().any(|id| id == &r.id));
+        }
+        let msgs = self.list_folder_messages(folder_id, 5_000, 0)?;
+        let mut report = FilterRunReport {
+            scanned: msgs.len(),
+            matched: 0,
+            dry_run,
+            previews: Vec::new(),
+        };
+        for m in msgs {
+            let plan = self.apply_given_filters_to_message(&rules, &m.id, dry_run)?;
+            if plan.has_matches() {
+                report.matched += 1;
+                if report.previews.len() < 50 {
+                    let mut actions = Vec::new();
+                    if plan.mark_read {
+                        actions.push("标为已读".to_string());
+                    }
+                    if plan.star {
+                        actions.push("加星标".to_string());
+                    }
+                    for lbl in &plan.add_labels {
+                        actions.push(format!("贴标签:{lbl}"));
+                    }
+                    if let Some(ref fid) = plan.move_to_folder_id {
+                        actions.push(format!("移动:{fid}"));
+                    } else if plan.archive {
+                        actions.push("归档".to_string());
+                    } else if plan.move_to_trash {
+                        actions.push("移至已删除".to_string());
+                    }
+                    report.previews.push(FilterMatchPreview {
+                        message_id: m.id,
+                        subject: m.subject,
+                        from_addr: m.from_addr,
+                        matched_rules: plan.matched_rule_names,
+                        actions_summary: actions,
+                    });
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    pub fn list_mcp_audit_log(&self, limit: usize) -> Result<Vec<AuditLogEntry>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, transport, tool_name, account_id, args_digest, allowed, outcome, detail
+             FROM mcp_audit_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1) as i64], |r| {
+            Ok(AuditLogEntry {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                transport: r.get(2)?,
+                tool_name: r.get(3)?,
+                account_id: r.get(4)?,
+                args_digest: r.get(5)?,
+                allowed: r.get::<_, i32>(6)? != 0,
+                outcome: r.get(7)?,
+                detail: r.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+}
+
+fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: r.get(0)?,
+        kind: str_to_kind(&r.get::<_, String>(1)?),
+        email: r.get(2)?,
+        display_name: r.get(3)?,
+        imap_host: r.get(4)?,
+        imap_port: r.get(5)?,
+        imap_tls: str_to_tls(&r.get::<_, String>(6)?),
+        smtp_host: r.get(7)?,
+        smtp_port: r.get(8)?,
+        smtp_tls: str_to_tls(&r.get::<_, String>(9)?),
+        username: r.get(10)?,
+        send_imap_id: r.get::<_, i32>(11)? != 0,
+        auto_append_sent: r.get::<_, i32>(12)? != 0,
+    })
+}
+
+fn row_to_message_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageHeader> {
+    let refs_raw: String = r.get(6)?;
+    let references: Vec<String> = serde_json::from_str(&refs_raw).unwrap_or_default();
+    Ok(MessageHeader {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        folder_id: r.get(2)?,
+        imap_uid: r.get(3)?,
+        rfc_message_id: r.get(4)?,
+        in_reply_to: r.get(5)?,
+        references,
+        thread_id: r.get(7)?,
+        subject: r.get(8)?,
+        from_name: r.get(9)?,
+        from_addr: r.get(10)?,
+        to_addrs: r.get(11)?,
+        cc_addrs: r.get(12)?,
+        date_ts: r.get(13)?,
+        snippet: r.get(14)?,
+        is_read: r.get::<_, i32>(15)? != 0,
+        is_starred: r.get::<_, i32>(16)? != 0,
+        has_attachment: r.get::<_, i32>(17)? != 0,
+        size_bytes: r.get::<_, i64>(18)?.max(0) as u64,
+        eml_rel_path: r.get(19)?,
+        content_sha256: r.get(20)?,
+    })
+}
+
+fn like_contains(term: &str) -> String {
+    let escaped = term
+        .to_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+fn iso_date_start_ts(iso: &str) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+    Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?).timestamp())
+}
+
+fn iso_date_end_ts(iso: &str) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+    Some(Utc.from_utc_datetime(&d.and_hms_opt(23, 59, 59)?).timestamp())
+}
+
+fn kind_to_str(k: AccountKind) -> &'static str {
+    match k {
+        AccountKind::Imap => "imap",
+        AccountKind::LocalArchive => "local_archive",
+    }
+}
+
+fn str_to_kind(s: &str) -> AccountKind {
+    match s {
+        "local_archive" => AccountKind::LocalArchive,
+        _ => AccountKind::Imap,
+    }
+}
+
+fn tls_to_str(t: TlsMode) -> &'static str {
+    match t {
+        TlsMode::ImplicitTls => "implicit_tls",
+        TlsMode::StartTls => "start_tls",
+    }
+}
+
+fn str_to_tls(s: &str) -> TlsMode {
+    match s {
+        "start_tls" => TlsMode::StartTls,
+        _ => TlsMode::ImplicitTls,
+    }
+}
+
+fn role_to_str(r: FolderRole) -> &'static str {
+    match r {
+        FolderRole::Inbox => "inbox",
+        FolderRole::Sent => "sent",
+        FolderRole::Drafts => "drafts",
+        FolderRole::Trash => "trash",
+        FolderRole::Junk => "junk",
+        FolderRole::Archive => "archive",
+        FolderRole::Custom => "custom",
+    }
+}
+
+fn str_to_role(s: &str) -> FolderRole {
+    match s {
+        "inbox" => FolderRole::Inbox,
+        "sent" => FolderRole::Sent,
+        "drafts" => FolderRole::Drafts,
+        "trash" => FolderRole::Trash,
+        "junk" => FolderRole::Junk,
+        "archive" => FolderRole::Archive,
+        _ => FolderRole::Custom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_store() -> StorageStore {
+        let store = StorageStore::open_in_memory().expect("open in-memory db");
+        store
+            .upsert_account(&Account {
+                id: "acc1".into(),
+                kind: AccountKind::Imap,
+                email: "alice@qq.com".into(),
+                display_name: "Alice".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.qq.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "alice@qq.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .expect("upsert account");
+        store
+            .upsert_folder(&Folder {
+                id: "fld_inbox".into(),
+                account_id: "acc1".into(),
+                imap_name: "INBOX".into(),
+                display_name: "收件箱".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 10,
+                unread_count: 2,
+            })
+            .expect("upsert folder");
+
+        let msgs = vec![
+            MessageDetail {
+                header: MessageHeader {
+                    id: "m1".into(),
+                    account_id: "acc1".into(),
+                    folder_id: "fld_inbox".into(),
+                    imap_uid: Some(1),
+                    rfc_message_id: Some("<m1@qq.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_m1".into(),
+                    subject: "2026年Q3增值税专用发票确认".into(),
+                    from_name: Some("财务部".into()),
+                    from_addr: "finance@partner.cn".into(),
+                    to_addrs: "alice@qq.com".into(),
+                    cc_addrs: "".into(),
+                    date_ts: 1_782_000_000,
+                    snippet: "请查收附件中的增值税发票与采购合同".into(),
+                    is_read: false,
+                    is_starred: true,
+                    has_attachment: true,
+                    size_bytes: 24_000,
+                    eml_rel_path: "Mail/acc1/INBOX/2026-06/1782000000_m1.eml".into(),
+                    content_sha256: "sha_m1".into(),
+                },
+                text_body: "你好，请核对 2026预算 以及增值税发票金额。".into(),
+                html_body: None,
+                attachments: vec![AttachmentMeta {
+                    id: "a1".into(),
+                    message_id: "m1".into(),
+                    filename: "2026预算清单.xlsx".into(),
+                    content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+                    size_bytes: 18_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            },
+            MessageDetail {
+                header: MessageHeader {
+                    id: "m2".into(),
+                    account_id: "acc1".into(),
+                    folder_id: "fld_inbox".into(),
+                    imap_uid: None, // Offline imported message coexisting in same folder
+                    rfc_message_id: Some("<m2@163.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_m2".into(),
+                    subject: "ARM64 Rust 客户端架构评审".into(),
+                    from_name: Some("王工".into()),
+                    from_addr: "wang@163.com".into(),
+                    to_addrs: "alice@qq.com".into(),
+                    cc_addrs: "".into(),
+                    date_ts: 1_782_100_000,
+                    snippet: "讨论 RustyFox 的 IMAP IDLE 与 MCP 并发设计".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 5_200,
+                    eml_rel_path: "Mail/acc1/INBOX/2026-06/1782100000_m2.eml".into(),
+                    content_sha256: "sha_m2".into(),
+                },
+                text_body: "RustyFox 在 Windows ARM64 原生运行良好，待确认 163 邮箱 ID 握手。".into(),
+                html_body: None,
+                attachments: vec![],
+            },
+        ];
+
+        for m in msgs {
+            store.insert_message(&m).expect("insert msg");
+        }
+        store
+    }
+
+    #[test]
+    fn searches_1_char_2_char_3plus_char_cjk_and_mixed_queries() {
+        let store = seed_store();
+
+        assert_eq!(store.search_messages("税", 20).expect("1-char").len(), 1);
+        assert_eq!(store.search_messages("发票", 20).expect("2-char").len(), 1);
+        assert_eq!(store.search_messages("增值税", 20).expect("3-char").len(), 1);
+        assert_eq!(
+            store
+                .search_messages("has:attachment is:unread 2026预算 发票", 20)
+                .expect("mixed")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_messages("from:163.com ARM64 握手", 20)
+                .expect("latin+cjk")
+                .len(),
+            1
+        );
+        let neg = store.search_messages("-发票", 20).expect("neg");
+        assert_eq!(neg.len(), 1);
+        assert_eq!(neg[0].id, "m2");
+    }
+
+    #[test]
+    fn allows_multiple_null_imap_uids_in_same_folder() {
+        let store = seed_store();
+        let m3 = MessageDetail {
+            header: MessageHeader {
+                id: "m3".into(),
+                account_id: "acc1".into(),
+                folder_id: "fld_inbox".into(),
+                imap_uid: None,
+                rfc_message_id: Some("<m3@local>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_m3".into(),
+                subject: "离线导入第二封".into(),
+                from_name: None,
+                from_addr: "archive@local".into(),
+                to_addrs: "alice@qq.com".into(),
+                cc_addrs: "".into(),
+                date_ts: 1_782_200_000,
+                snippet: "测试多封 NULL imap_uid 共存".into(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 100,
+                eml_rel_path: "Mail/acc1/INBOX/2026-06/1782200000_m3.eml".into(),
+                content_sha256: "sha_m3".into(),
+            },
+            text_body: "测试多封 NULL imap_uid 共存".into(),
+            html_body: None,
+            attachments: vec![],
+        };
+        store.insert_message(&m3).expect("insert second null uid");
+        assert_eq!(store.search_messages("离线导入", 10).expect("q").len(), 1);
+    }
+
+    #[test]
+    fn counts_mcp_sends_in_rolling_window() {
+        let store = seed_store();
+        store
+            .record_mcp_audit(&McpAuditRecord {
+                ts: 1000,
+                transport: "stdio",
+                tool_name: "send_email",
+                account_id: Some("acc1"),
+                args_digest: "d1",
+                allowed: true,
+                outcome: "ok",
+                detail: "",
+            })
+            .expect("audit 1");
+        store
+            .record_mcp_audit(&McpAuditRecord {
+                ts: 2000,
+                transport: "http",
+                tool_name: "reply_email",
+                account_id: Some("acc1"),
+                args_digest: "d2",
+                allowed: true,
+                outcome: "ok",
+                detail: "",
+            })
+            .expect("audit 2");
+        store
+            .record_mcp_audit(&McpAuditRecord {
+                ts: 2100,
+                transport: "stdio",
+                tool_name: "send_email",
+                account_id: Some("acc1"),
+                args_digest: "d3",
+                allowed: false,
+                outcome: "denied",
+                detail: "",
+            })
+            .expect("audit 3");
+        assert_eq!(store.count_recent_mcp_sends(1500).expect("window"), 1);
+        assert_eq!(store.count_recent_mcp_sends(500).expect("window"), 2);
+    }
+
+    #[test]
+    fn labels_and_filters_crud_dry_run_and_apply() {
+        use rustyfox_core::filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule};
+
+        let store = seed_store();
+        let lbl = store.upsert_label(None, "财务", "#d97706").expect("upsert label");
+        assert_eq!(lbl.color, "#d97706");
+
+        let rule = FilterRule {
+            id: "flt_1".into(),
+            name: "发票自动归类".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: FilterMatchMode::All,
+            account_id: None,
+            conditions: vec![FilterCondition {
+                field: FilterField::Subject,
+                op: FilterOp::Contains,
+                value: "发票".into(),
+            }],
+            actions: vec![
+                FilterAction::AddLabel { label_name: "财务".into() },
+                FilterAction::Star,
+            ],
+            stop_processing: true,
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.upsert_filter(&rule).expect("upsert filter");
+        assert_eq!(store.list_filters().expect("list filters").len(), 1);
+
+        // Dry run previews hit without mutating DB
+        let dry = store
+            .run_filters_on_folder("fld_inbox", None, true)
+            .expect("dry run");
+        assert!(dry.dry_run);
+        assert_eq!(dry.matched, 1);
+        assert_eq!(store.list_labels_with_counts().expect("counts")[0].total_count, 0);
+
+        // Real execution applies label + star
+        let real = store
+            .run_filters_on_folder("fld_inbox", None, false)
+            .expect("real run");
+        assert!(!real.dry_run);
+        assert_eq!(real.matched, 1);
+        let counts = store.list_labels_with_counts().expect("counts after");
+        assert_eq!(counts[0].total_count, 1);
+        assert_eq!(store.search_messages("label:财务", 10).expect("label search").len(), 1);
+
+        // Delete label cleans up message_labels via cascade
+        assert!(store.delete_label(&lbl.id).expect("del label"));
+        assert!(store.list_labels_with_counts().expect("empty labels").is_empty());
+    }
+}
