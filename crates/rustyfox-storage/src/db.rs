@@ -9,9 +9,9 @@ use rustyfox_core::{
         evaluate_filters,
     },
     model::{
-        Account, AccountKind, AttachmentMeta, Contact, ContactSuggestion, Draft,
-        DraftAttachmentMeta, Folder, FolderRole, Label, LabelWithCounts, MessageDetail,
-        MessageHeader, Signature, TlsMode,
+        Account, AccountKind, AttachmentCenterItem, AttachmentCenterPage, AttachmentMeta, Contact,
+        ContactSuggestion, Draft, DraftAttachmentMeta, Folder, FolderRole, Label, LabelWithCounts,
+        MessageDetail, MessageHeader, MessageSortBy, Signature, ThreadSummary, TlsMode,
     },
     search::{compile_fts5_trigram_match, parse_search_query},
     threading::normalize_subject,
@@ -1187,29 +1187,12 @@ impl StorageStore {
         Ok(updated > 0)
     }
 
-    pub fn search_messages(
-        &self,
-        raw_query: &str,
-        limit: usize,
-    ) -> Result<Vec<MessageHeader>, StorageError> {
-        self.search_messages_page(raw_query, None, None, limit, 0)
-            .map(|(rows, _)| rows)
-    }
-
-    pub fn search_messages_page(
-        &self,
+    fn build_search_filter(
         raw_query: &str,
         account_id: Option<&str>,
         folder_id: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+    ) -> (String, String, Vec<Value>) {
         let q = parse_search_query(raw_query);
-        let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
-                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
-                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
-                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
-             FROM messages m";
         let mut joins = String::new();
         let mut wheres: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
@@ -1323,6 +1306,52 @@ impl StorageStore {
         } else {
             format!(" WHERE {}", wheres.join(" AND "))
         };
+        (joins, where_clause, args)
+    }
+
+    pub fn search_messages(
+        &self,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        self.search_messages_page(raw_query, None, None, limit, 0)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn search_messages_page(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        self.search_messages_page_sorted(
+            raw_query,
+            account_id,
+            folder_id,
+            MessageSortBy::DateDesc,
+            limit,
+            offset,
+        )
+    }
+
+    pub fn search_messages_page_sorted(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        sort_by: MessageSortBy,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m";
+        let (joins, where_clause, mut args) =
+            Self::build_search_filter(raw_query, account_id, folder_id);
 
         let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
         let total_i64: i64 = self
@@ -1330,12 +1359,22 @@ impl StorageStore {
             .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
         let total = total_i64.max(0) as usize;
 
+        let order_clause = match sort_by {
+            MessageSortBy::DateDesc => "ORDER BY m.date_ts DESC, m.id DESC",
+            MessageSortBy::DateAsc => "ORDER BY m.date_ts ASC, m.id ASC",
+            MessageSortBy::FromAsc => {
+                "ORDER BY LOWER(COALESCE(NULLIF(m.from_name, ''), m.from_addr)) ASC, m.date_ts DESC"
+            }
+            MessageSortBy::SubjectAsc => "ORDER BY LOWER(m.subject) ASC, m.date_ts DESC",
+            MessageSortBy::SizeDesc => "ORDER BY m.size_bytes DESC, m.date_ts DESC",
+        };
+
         args.push(Value::Integer(limit.max(1) as i64));
         let limit_idx = args.len();
         args.push(Value::Integer(offset as i64));
         let offset_idx = args.len();
         let page_sql = format!(
-            "{select_cols}{joins}{where_clause} ORDER BY m.date_ts DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            "{select_cols}{joins}{where_clause} {order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
 
         let mut stmt = self.conn.prepare(&page_sql)?;
@@ -1343,6 +1382,270 @@ impl StorageStore {
             .query_map(rusqlite::params_from_iter(args), row_to_message_header)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok((rows, total))
+    }
+
+    /// Conversation Mode: aggregate matching messages by `thread_id` with full pagination,
+    /// sorting, unread counts, participants list, and member message IDs.
+    pub fn search_threads_page(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        sort_by: MessageSortBy,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ThreadSummary>, usize), StorageError> {
+        let (joins, where_clause, mut args) =
+            Self::build_search_filter(raw_query, account_id, folder_id);
+
+        let count_sql =
+            format!("SELECT COUNT(DISTINCT m.thread_id) FROM messages m{joins}{where_clause}");
+        let total_i64: i64 = self
+            .conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+        if total == 0 {
+            return Ok((Vec::new(), 0));
+        }
+
+        let order_clause = match sort_by {
+            MessageSortBy::DateDesc => "ORDER BY MAX(m.date_ts) DESC, m.thread_id DESC",
+            MessageSortBy::DateAsc => "ORDER BY MAX(m.date_ts) ASC, m.thread_id ASC",
+            MessageSortBy::FromAsc => {
+                "ORDER BY MIN(LOWER(COALESCE(NULLIF(m.from_name, ''), m.from_addr))) ASC, MAX(m.date_ts) DESC"
+            }
+            MessageSortBy::SubjectAsc => "ORDER BY MIN(LOWER(m.subject)) ASC, MAX(m.date_ts) DESC",
+            MessageSortBy::SizeDesc => "ORDER BY SUM(m.size_bytes) DESC, MAX(m.date_ts) DESC",
+        };
+
+        args.push(Value::Integer(limit.max(1) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
+
+        let thread_ids_sql = format!(
+            "SELECT m.thread_id FROM messages m{joins}{where_clause}
+             GROUP BY m.thread_id {order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        let mut id_stmt = self.conn.prepare(&thread_ids_sql)?;
+        let thread_ids: Vec<String> = id_stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if thread_ids.is_empty() {
+            return Ok((Vec::new(), total));
+        }
+
+        // Fetch all messages belonging to the selected page of threads (ordered ascending by date).
+        // When scoped to a specific folder/account, restrict membership to that scope if folder_id
+        // is Trash/Junk/Drafts, otherwise include full thread rows within the account so replies in
+        // Sent & Inbox unify cleanly.
+        let placeholders = (1..=thread_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut fetch_args: Vec<Value> = thread_ids.iter().cloned().map(Value::Text).collect();
+        let mut extra_filter = String::new();
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            fetch_args.push(Value::Text(aid.to_string()));
+            extra_filter.push_str(&format!(" AND m.account_id = ?{}", fetch_args.len()));
+        }
+        let member_sql = format!(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m
+             WHERE m.thread_id IN ({placeholders}){extra_filter}
+             ORDER BY m.date_ts ASC, m.id ASC"
+        );
+        let mut member_stmt = self.conn.prepare(&member_sql)?;
+        let members = member_stmt
+            .query_map(rusqlite::params_from_iter(fetch_args), row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut grouped: HashMap<String, Vec<MessageHeader>> = HashMap::new();
+        for msg in members {
+            grouped.entry(msg.thread_id.clone()).or_default().push(msg);
+        }
+
+        let mut out = Vec::with_capacity(thread_ids.len());
+        for tid in thread_ids {
+            let Some(mut msgs) = grouped.remove(&tid) else {
+                continue;
+            };
+            if msgs.is_empty() {
+                continue;
+            }
+            // If folder_id is specified and there are messages in that folder, prefer the latest
+            // message in that folder as the display representative, otherwise the absolute latest.
+            let latest_message = if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+                msgs.iter()
+                    .rev()
+                    .find(|m| m.folder_id == fid)
+                    .cloned()
+                    .unwrap_or_else(|| msgs.last().expect("non-empty").clone())
+            } else {
+                msgs.last().expect("non-empty").clone()
+            };
+            let thread_count = msgs.len() as u32;
+            let unread_count = msgs.iter().filter(|m| !m.is_read).count() as u32;
+            let has_attachment = msgs.iter().any(|m| m.has_attachment);
+            let any_starred = msgs.iter().any(|m| m.is_starred);
+            let mut participants: Vec<String> = Vec::new();
+            let mut seen_parts: Vec<String> = Vec::new();
+            for m in &msgs {
+                let label = m
+                    .from_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(m.from_addr.as_str())
+                    .to_string();
+                let key = m.from_addr.trim().to_lowercase();
+                if !seen_parts.contains(&key) {
+                    seen_parts.push(key);
+                    participants.push(label);
+                }
+            }
+            let message_ids = msgs.drain(..).map(|m| m.id).collect();
+            out.push(ThreadSummary {
+                thread_id: tid,
+                latest_message,
+                thread_count,
+                unread_count,
+                participants,
+                has_attachment,
+                any_starred,
+                message_ids,
+            });
+        }
+        Ok((out, total))
+    }
+
+    pub fn list_thread_headers(&self, thread_id: &str) -> Result<Vec<MessageHeader>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m
+             WHERE m.thread_id = ?1
+             ORDER BY m.date_ts ASC, m.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Global Attachment Management Center query across all indexed messages.
+    pub fn list_attachments_center(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        account_id: Option<&str>,
+        sort_by: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<AttachmentCenterPage, StorageError> {
+        let mut wheres: Vec<String> = vec![
+            // Exclude tiny inline CID logos/icons (< 4 KB), while keeping real attachments and large pasted screenshots.
+            "(a.content_id IS NULL OR a.size_bytes >= 4096)".to_string(),
+        ];
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(Value::Text(aid.to_string()));
+            wheres.push(format!("m.account_id = ?{}", args.len()));
+        }
+
+        let trimmed_q = query.trim();
+        if !trimmed_q.is_empty() {
+            let pat = like_contains(trimmed_q);
+            args.push(Value::Text(pat));
+            let n = args.len();
+            wheres.push(format!(
+                "(LOWER(a.filename) LIKE ?{n} ESCAPE '\\' OR LOWER(m.subject) LIKE ?{n} ESCAPE '\\' OR LOWER(m.from_addr) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name, '')) LIKE ?{n} ESCAPE '\\')"
+            ));
+        }
+
+        let pdf_cond = "(LOWER(a.content_type) LIKE '%pdf%' OR LOWER(a.filename) LIKE '%.pdf')";
+        let doc_cond = "(LOWER(a.filename) LIKE '%.doc' OR LOWER(a.filename) LIKE '%.docx' OR LOWER(a.filename) LIKE '%.odt' OR LOWER(a.filename) LIKE '%.rtf' OR LOWER(a.filename) LIKE '%.txt' OR LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.ppt' OR LOWER(a.filename) LIKE '%.pptx' OR LOWER(a.content_type) LIKE '%word%' OR LOWER(a.content_type) LIKE '%presentation%')";
+        let sheet_cond = "(LOWER(a.filename) LIKE '%.xls' OR LOWER(a.filename) LIKE '%.xlsx' OR LOWER(a.filename) LIKE '%.csv' OR LOWER(a.filename) LIKE '%.ods' OR LOWER(a.content_type) LIKE '%excel%' OR LOWER(a.content_type) LIKE '%spreadsheet%')";
+        let image_cond = "(LOWER(a.content_type) LIKE 'image/%' OR LOWER(a.filename) LIKE '%.png' OR LOWER(a.filename) LIKE '%.jpg' OR LOWER(a.filename) LIKE '%.jpeg' OR LOWER(a.filename) LIKE '%.gif' OR LOWER(a.filename) LIKE '%.webp' OR LOWER(a.filename) LIKE '%.bmp')";
+        let archive_cond = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
+
+        match kind.map(str::trim).unwrap_or("all") {
+            "pdf" => wheres.push(pdf_cond.to_string()),
+            "doc" => wheres.push(doc_cond.to_string()),
+            "sheet" => wheres.push(sheet_cond.to_string()),
+            "image" => wheres.push(image_cond.to_string()),
+            "archive" => wheres.push(archive_cond.to_string()),
+            "other" => wheres.push(format!(
+                "NOT ({pdf_cond} OR {doc_cond} OR {sheet_cond} OR {image_cond} OR {archive_cond})"
+            )),
+            _ => {}
+        }
+
+        let where_clause = format!(" WHERE {}", wheres.join(" AND "));
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM attachments a INNER JOIN messages m ON m.id = a.message_id{where_clause}"
+        );
+        let total_i64: i64 = self
+            .conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+
+        let order_clause = match sort_by.map(str::trim).unwrap_or("date_desc") {
+            "date_asc" => "ORDER BY m.date_ts ASC, a.id ASC",
+            "size_desc" => "ORDER BY a.size_bytes DESC, m.date_ts DESC",
+            "size_asc" => "ORDER BY a.size_bytes ASC, m.date_ts DESC",
+            "name_asc" => "ORDER BY LOWER(a.filename) ASC, m.date_ts DESC",
+            _ => "ORDER BY m.date_ts DESC, a.id DESC",
+        };
+
+        args.push(Value::Integer(limit.max(1) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
+
+        let sql = format!(
+            "SELECT a.id, a.message_id, m.account_id, m.folder_id, a.filename, a.content_type,
+                    a.size_bytes, a.content_id, a.part_index, m.subject, m.from_name, m.from_addr, m.date_ts
+             FROM attachments a
+             INNER JOIN messages m ON m.id = a.message_id
+             {where_clause}
+             {order_clause}
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                Ok(AttachmentCenterItem {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    folder_id: r.get(3)?,
+                    filename: r.get(4)?,
+                    content_type: r.get(5)?,
+                    size_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                    content_id: r.get(7)?,
+                    part_index: r.get::<_, i64>(8)?.max(0) as usize,
+                    subject: r.get(9)?,
+                    from_name: r.get(10)?,
+                    from_addr: r.get(11)?,
+                    date_ts: r.get(12)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = offset.saturating_add(items.len()) < total;
+        Ok(AttachmentCenterPage {
+            items,
+            total,
+            offset,
+            has_more,
+        })
     }
 
     pub fn count_recent_mcp_sends(&self, since_ts: i64) -> Result<u32, StorageError> {
@@ -2692,12 +2995,15 @@ impl StorageStore {
             return Ok(plan);
         }
 
-        if plan.mark_read || plan.star {
-            let _ = self.set_message_flags(
-                message_id,
-                plan.mark_read.then_some(true),
-                plan.star.then_some(true),
-            )?;
+        if plan.mark_read || plan.mark_unread || plan.star {
+            let read_opt = if plan.mark_read {
+                Some(true)
+            } else if plan.mark_unread {
+                Some(false)
+            } else {
+                None
+            };
+            let _ = self.set_message_flags(message_id, read_opt, plan.star.then_some(true))?;
         }
         for label_name in &plan.add_labels {
             self.add_label_to_message(message_id, label_name)?;
@@ -2717,6 +3023,14 @@ impl StorageStore {
                 self.get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)?;
             if fld.display_name == "Trash" {
                 fld.display_name = "已删除".to_string();
+                let _ = self.upsert_folder(&fld);
+            }
+            let _ = self.move_message_to_folder(message_id, &fld.id)?;
+        } else if plan.move_to_junk {
+            let mut fld =
+                self.get_or_create_folder(&detail.header.account_id, "Junk", FolderRole::Junk)?;
+            if fld.display_name == "Junk" {
+                fld.display_name = "垃圾邮件".to_string();
                 let _ = self.upsert_folder(&fld);
             }
             let _ = self.move_message_to_folder(message_id, &fld.id)?;
@@ -2753,6 +3067,9 @@ impl StorageStore {
                     if plan.mark_read {
                         actions.push("标为已读".to_string());
                     }
+                    if plan.mark_unread {
+                        actions.push("标为未读".to_string());
+                    }
                     if plan.star {
                         actions.push("加星标".to_string());
                     }
@@ -2765,6 +3082,8 @@ impl StorageStore {
                         actions.push("归档".to_string());
                     } else if plan.move_to_trash {
                         actions.push("移至已删除".to_string());
+                    } else if plan.move_to_junk {
+                        actions.push("移至垃圾邮件".to_string());
                     }
                     report.previews.push(FilterMatchPreview {
                         message_id: m.id,
@@ -3745,5 +4064,191 @@ mod tests {
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_mode_sorting_attachments_center_and_new_filters_work() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_m3", "M3");
+        store.upsert_account(&acct).unwrap();
+        let inbox = store
+            .get_or_create_folder("acc_m3", "INBOX", FolderRole::Inbox)
+            .unwrap();
+
+        let mk_msg = |id: &str,
+                      rfc: &str,
+                      reply_to: Option<&str>,
+                      subject: &str,
+                      from_name: &str,
+                      from_addr: &str,
+                      date_ts: i64,
+                      is_read: bool,
+                      is_starred: bool,
+                      size_bytes: u64,
+                      atts: Vec<AttachmentMeta>| MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: "acc_m3".into(),
+                folder_id: inbox.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some(rfc.into()),
+                in_reply_to: reply_to.map(Into::into),
+                references: reply_to.map(|r| vec![r.into()]).unwrap_or_default(),
+                thread_id: format!("thr_{id}"),
+                subject: subject.into(),
+                from_name: Some(from_name.into()),
+                from_addr: from_addr.into(),
+                to_addrs: "me@rustyfox.local".into(),
+                cc_addrs: String::new(),
+                date_ts,
+                snippet: subject.into(),
+                is_read,
+                is_starred,
+                has_attachment: !atts.is_empty(),
+                size_bytes,
+                eml_rel_path: format!("Mail/acc_m3/INBOX/2026-12/{id}.eml"),
+                content_sha256: format!("sha_{id}"),
+            },
+            text_body: format!("body of {subject}"),
+            html_body: None,
+            attachments: atts,
+        };
+
+        store
+            .insert_message(&mk_msg(
+                "m_a1",
+                "<a1@ex.com>",
+                None,
+                "季度报表核对",
+                "Alice",
+                "alice@ex.com",
+                1_797_700_000,
+                true,
+                false,
+                50 * 1024,
+                vec![AttachmentMeta {
+                    id: "att_pdf".into(),
+                    message_id: "m_a1".into(),
+                    filename: "Q4_Report.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size_bytes: 200_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            ))
+            .unwrap();
+        store
+            .insert_message(&mk_msg(
+                "m_a2",
+                "<a2@ex.com>",
+                Some("<a1@ex.com>"),
+                "Re: 季度报表核对",
+                "Bob",
+                "bob@ex.com",
+                1_797_700_500,
+                false,
+                true,
+                150 * 1024,
+                vec![AttachmentMeta {
+                    id: "att_xlsx".into(),
+                    message_id: "m_a2".into(),
+                    filename: "budget.xlsx".into(),
+                    content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+                    size_bytes: 80_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            ))
+            .unwrap();
+        store
+            .insert_message(&mk_msg(
+                "m_b1",
+                "<b1@ex.com>",
+                None,
+                "活动照片分享",
+                "Charlie",
+                "charlie@ex.com",
+                1_797_700_200,
+                true,
+                false,
+                300 * 1024,
+                vec![AttachmentMeta {
+                    id: "att_png".into(),
+                    message_id: "m_b1".into(),
+                    filename: "team.png".into(),
+                    content_type: "image/png".into(),
+                    size_bytes: 500_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            ))
+            .unwrap();
+
+        // 1. Conversation mode aggregation
+        let (threads, total_threads) = store
+            .search_threads_page("", Some("acc_m3"), Some(&inbox.id), MessageSortBy::DateDesc, 20, 0)
+            .unwrap();
+        assert_eq!(total_threads, 2);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].latest_message.id, "m_a2");
+        assert_eq!(threads[0].thread_count, 2);
+        assert_eq!(threads[0].unread_count, 1);
+        assert!(threads[0].any_starred);
+        assert!(threads[0].has_attachment);
+        assert_eq!(threads[0].participants, vec!["Alice", "Bob"]);
+        assert_eq!(threads[0].message_ids, vec!["m_a1", "m_a2"]);
+
+        // 2. Sorting by size descending
+        let (sorted_size, _) = store
+            .search_messages_page_sorted("", Some("acc_m3"), None, MessageSortBy::SizeDesc, 10, 0)
+            .unwrap();
+        assert_eq!(sorted_size[0].id, "m_b1");
+        assert_eq!(sorted_size[1].id, "m_a2");
+
+        // 3. Attachments Center queries
+        let all_atts = store
+            .list_attachments_center("", Some("all"), Some("acc_m3"), Some("size_desc"), 20, 0)
+            .unwrap();
+        assert_eq!(all_atts.total, 3);
+        assert_eq!(all_atts.items[0].filename, "team.png");
+
+        let only_pdf = store
+            .list_attachments_center("", Some("pdf"), Some("acc_m3"), None, 20, 0)
+            .unwrap();
+        assert_eq!(only_pdf.total, 1);
+        assert_eq!(only_pdf.items[0].filename, "Q4_Report.pdf");
+
+        let only_sheet = store
+            .list_attachments_center("budget", Some("sheet"), None, None, 20, 0)
+            .unwrap();
+        assert_eq!(only_sheet.total, 1);
+        assert_eq!(only_sheet.items[0].message_id, "m_a2");
+
+        // 4. Filter SizeKb + MarkUnread + MoveToJunk
+        use rustyfox_core::filters::{FilterField, FilterOp};
+        let rule = FilterRule {
+            id: "flt_junk_big".into(),
+            name: "大体积标记未读并入垃圾箱".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: FilterMatchMode::All,
+            account_id: Some("acc_m3".into()),
+            conditions: vec![FilterCondition {
+                field: FilterField::SizeKb,
+                op: FilterOp::GreaterThan,
+                value: "200".into(),
+            }],
+            actions: vec![FilterAction::MarkUnread, FilterAction::MoveToJunk],
+            stop_processing: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_filter(&rule).unwrap();
+        let report = store.run_filters_on_folder(&inbox.id, None, false).unwrap();
+        assert_eq!(report.matched, 1);
+        let updated_b1 = store.get_message_detail("m_b1").unwrap().unwrap();
+        assert!(!updated_b1.header.is_read);
+        let junk_fld = store.get_folder(&updated_b1.header.folder_id).unwrap().unwrap();
+        assert_eq!(junk_fld.role, FolderRole::Junk);
     }
 }

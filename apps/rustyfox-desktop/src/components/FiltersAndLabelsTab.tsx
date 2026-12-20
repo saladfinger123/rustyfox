@@ -51,6 +51,7 @@ const FIELD_LABELS: Record<FilterField, string> = {
   body: "正文关键字",
   has_attachment: "是否含附件",
   account: "所属账户",
+  size_kb: "邮件大小 (KB)",
 };
 
 const OP_LABELS: Record<FilterOp, string> = {
@@ -61,12 +62,16 @@ const OP_LABELS: Record<FilterOp, string> = {
   ends_with: "结尾为",
   is_true: "为是",
   is_false: "为否",
+  greater_than: "大于",
+  less_than: "小于",
 };
 
 function describeAction(a: FilterAction, folders: Folder[]): string {
   switch (a.type) {
     case "mark_read":
       return "标为已读";
+    case "mark_unread":
+      return "标为未读";
     case "star":
       return "加星标";
     case "add_label":
@@ -79,6 +84,8 @@ function describeAction(a: FilterAction, folders: Folder[]): string {
       return "归档";
     case "move_to_trash":
       return "移至已删除";
+    case "move_to_junk":
+      return "移至垃圾邮件";
   }
 }
 
@@ -580,7 +587,17 @@ export function FiltersAndLabelsTab({
                                 ? {
                                     ...c,
                                     field: nextField,
-                                    op: nextField === "has_attachment" ? "is_true" : c.op === "is_true" || c.op === "is_false" ? "contains" : c.op,
+                                    op:
+                                      nextField === "has_attachment"
+                                        ? "is_true"
+                                        : nextField === "size_kb"
+                                          ? "greater_than"
+                                          : c.op === "is_true" ||
+                                              c.op === "is_false" ||
+                                              c.op === "greater_than" ||
+                                              c.op === "less_than"
+                                            ? "contains"
+                                            : c.op,
                                   }
                                 : c,
                             ),
@@ -607,6 +624,12 @@ export function FiltersAndLabelsTab({
                             <option value="is_true">为是</option>
                             <option value="is_false">为否</option>
                           </>
+                        ) : cond.field === "size_kb" ? (
+                          <>
+                            <option value="greater_than">大于</option>
+                            <option value="less_than">小于</option>
+                            <option value="equals">等于</option>
+                          </>
                         ) : (
                           <>
                             <option value="contains">包含</option>
@@ -619,9 +642,17 @@ export function FiltersAndLabelsTab({
                       </select>
                       <input
                         className="rf-input"
+                        type={cond.field === "size_kb" ? "number" : "text"}
+                        min={cond.field === "size_kb" ? 0 : undefined}
                         disabled={cond.field === "has_attachment"}
                         value={cond.value}
-                        placeholder={cond.field === "has_attachment" ? "无需填写" : "关键字或邮箱"}
+                        placeholder={
+                          cond.field === "has_attachment"
+                            ? "无需填写"
+                            : cond.field === "size_kb"
+                              ? "体积阈值 (KB)，例如 500"
+                              : "关键字或邮箱"
+                        }
                         onChange={(e) =>
                           setConditions((prev) =>
                             prev.map((c, i) => (i === idx ? { ...c, value: e.target.value } : c)),
@@ -668,11 +699,13 @@ export function FiltersAndLabelsTab({
                         }}
                       >
                         <option value="mark_read">标为已读</option>
+                        <option value="mark_unread">标为未读</option>
                         <option value="star">加星标</option>
                         <option value="add_label">添加标签</option>
                         <option value="move_to_folder">移动到文件夹</option>
                         <option value="archive">归档</option>
                         <option value="move_to_trash">移至已删除</option>
+                        <option value="move_to_junk">移至垃圾邮件</option>
                       </select>
 
                       {act.type === "add_label" ? (

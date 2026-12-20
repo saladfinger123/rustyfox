@@ -8,18 +8,26 @@ import type {
   Folder,
   Label,
   LabelWithCounts,
+  MailSortBy,
   MessageHeader,
   RenderedMessage,
   ShellStatus,
   Signature,
+  ThreadSummary,
 } from "../types";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
 
 interface UseMailboxOptions {
   activeMessageTabId: string | null;
+  conversationMode: boolean;
+  mailSort: MailSortBy;
 }
 
-export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
+export function useMailbox({
+  activeMessageTabId,
+  conversationMode,
+  mailSort,
+}: UseMailboxOptions) {
   const [status, setStatus] = useState<ShellStatus | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [foldersByAccount, setFoldersByAccount] = useState<Record<string, Folder[]>>({});
@@ -32,6 +40,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
   const [debouncedQuery, setDebouncedQuery] = useState("");
 
   const [messages, setMessages] = useState<MessageHeader[]>([]);
+  const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [totalMessages, setTotalMessages] = useState(0);
   const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
@@ -158,6 +167,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
         if (messagesReqSeqRef.current !== seq) return;
         setDrafts(drfs);
         setMessages([]);
+        setThreads([]);
         setTotalMessages(drfs.length);
         setHasMoreMessages(false);
         setLabelsByMsg({});
@@ -168,12 +178,15 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
         accountId: activeAccountId,
         folderId: activeFolderId,
         specialView,
+        sortBy: mailSort,
+        groupByThread: conversationMode,
         limit: PAGE_SIZE,
         offset: 0,
       });
       if (messagesReqSeqRef.current !== seq) return;
       const rows = page.items;
       setMessages(rows);
+      setThreads(page.threads ?? []);
       setTotalMessages(page.total);
       setHasMoreMessages(page.has_more);
       setDrafts([]);
@@ -197,7 +210,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
         setLoadingMessages(false);
       }
     }
-  }, [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView]);
+  }, [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView, mailSort, conversationMode]);
 
   const loadMoreMessages = useCallback(async () => {
     if (isDraftsView || !hasMoreMessages || loadingMoreRef.current) return;
@@ -205,13 +218,16 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     loadingMoreRef.current = true;
     setLoadingMore(true);
     try {
+      const currentOffset = conversationMode ? threads.length : messages.length;
       const page = await api.searchMessages({
         query: debouncedQuery,
         accountId: activeAccountId,
         folderId: activeFolderId,
         specialView,
+        sortBy: mailSort,
+        groupByThread: conversationMode,
         limit: PAGE_SIZE,
-        offset: messages.length,
+        offset: currentOffset,
       });
       if (messagesReqSeqRef.current !== baseSeq) return;
       if (page.items.length > 0) {
@@ -220,6 +236,13 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
           const extra = page.items.filter((m) => !seen.has(m.id));
           return [...prev, ...extra];
         });
+        if (conversationMode && page.threads?.length) {
+          setThreads((prev) => {
+            const seen = new Set(prev.map((t) => t.thread_id));
+            const extra = page.threads.filter((t) => !seen.has(t.thread_id));
+            return [...prev, ...extra];
+          });
+        }
         const lmap = await api.getLabelsForMessages(page.items.map((r) => r.id));
         if (messagesReqSeqRef.current !== baseSeq) return;
         setLabelsByMsg((prev) => ({ ...prev, ...lmap }));
@@ -232,7 +255,18 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
       loadingMoreRef.current = false;
       setLoadingMore(false);
     }
-  }, [isDraftsView, hasMoreMessages, debouncedQuery, activeAccountId, activeFolderId, specialView, messages.length]);
+  }, [
+    isDraftsView,
+    hasMoreMessages,
+    debouncedQuery,
+    activeAccountId,
+    activeFolderId,
+    specialView,
+    mailSort,
+    conversationMode,
+    messages.length,
+    threads.length,
+  ]);
 
   useEffect(() => {
     void refreshMessages();
@@ -437,7 +471,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
   );
 
   const handleMoveRole = useCallback(
-    async (ids: string[], role: "archive" | "trash") => {
+    async (ids: string[], role: "archive" | "trash" | "junk") => {
       if (ids.length === 0) return;
       const folderMap = new Map<string, string>();
       for (const m of messages) folderMap.set(m.id, m.folder_id);
@@ -456,7 +490,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
         await api.moveMessagesToRole(ids, role);
         setCheckedIds(new Set());
         await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
-        const label = role === "archive" ? "归档" : "已删除";
+        const label = role === "archive" ? "归档" : role === "junk" ? "垃圾邮件" : "已删除";
         toast(`已移至${label}（${ids.length} 封）`, {
           action: {
             label: "撤销",
@@ -476,6 +510,49 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
       }
     },
     [messages, detail, tabDetails, refreshMessages, refreshShellAndAccounts],
+  );
+
+  const handleBulkSetFlags = useCallback(
+    async (ids: string[], isRead?: boolean, isStarred?: boolean) => {
+      if (ids.length === 0) return;
+      try {
+        await api.setMessageFlags(ids, isRead, isStarred);
+        setCheckedIds(new Set());
+        await Promise.all([refreshMessages(), refreshShellAndAccounts(), refreshDetailIfVisible(ids)]);
+        if (isRead !== undefined) {
+          toast.success(isRead ? `已将 ${ids.length} 封标为已读` : `已将 ${ids.length} 封标为未读`);
+        } else if (isStarred !== undefined) {
+          toast.success(isStarred ? `已为 ${ids.length} 封加星标` : `已取消 ${ids.length} 封星标`);
+        }
+      } catch (err) {
+        toast.error(`批量更新状态失败：${String(err)}`);
+      }
+    },
+    [refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible],
+  );
+
+  const handleRejectSender = useCallback(
+    async (msg: MessageHeader) => {
+      const sender = msg.from_addr.trim().toLowerCase();
+      if (!sender) return;
+      try {
+        await api.upsertFilter({
+          name: `拒收发件人：${sender}`,
+          enabled: true,
+          match_mode: "all",
+          account_id: msg.account_id,
+          conditions: [{ field: "from", op: "contains", value: sender }],
+          actions: [{ type: "move_to_junk" }],
+          stop_processing: true,
+        });
+        const report = await api.runFiltersOnFolder(msg.folder_id, null, false);
+        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        toast.success(`已添加拒收规则「${sender}」，并将 ${report.matched} 封邮件移入垃圾邮件`);
+      } catch (err) {
+        toast.error(`拒收发件人失败：${String(err)}`);
+      }
+    },
+    [refreshMessages, refreshShellAndAccounts],
   );
 
   const handleMoveToFolder = useCallback(
@@ -730,6 +807,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     toggleOperatorChip,
     isDraftsView,
     messages,
+    threads,
     totalMessages,
     hasMoreMessages,
     loadingMessages,
@@ -758,6 +836,8 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     handleToggleRead,
     handleToggleLabel,
     handleMoveRole,
+    handleBulkSetFlags,
+    handleRejectSender,
     handleMoveToFolder,
     handleCreateFolder,
     handleRenameFolder,

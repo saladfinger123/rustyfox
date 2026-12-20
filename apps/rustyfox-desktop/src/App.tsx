@@ -5,6 +5,7 @@ import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster, toast } from "sonner";
 import { api, isTauriRuntime } from "./api";
 import { AccountsAndArchiveTab } from "./components/AccountsAndArchiveTab";
+import { AttachmentsTab } from "./components/AttachmentsTab";
 import { CommandPalette } from "./components/CommandPalette";
 import { ComposeTab } from "./components/ComposeTab";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -84,6 +85,10 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
     base.push({ id: "tab_contacts", kind: "contacts", title: "通讯录", closable: true });
     return { tabs: base, activeId: "tab_contacts" };
   }
+  if (tabParam === "attachments") {
+    base.push({ id: "tab_attachments", kind: "attachments", title: "附件中心", closable: true });
+    return { tabs: base, activeId: "tab_attachments" };
+  }
   if (tabParam === "accounts" || tabParam === "archive") {
     base.push({
       id: "tab_accounts_archive",
@@ -137,7 +142,12 @@ export function App() {
 
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [tabContextMenu, setTabContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
-  const [mailContextMenu, setMailContextMenu] = useState<{ msg: MessageHeader; x: number; y: number } | null>(null);
+  const [mailContextMenu, setMailContextMenu] = useState<{
+    msg: MessageHeader;
+    x: number;
+    y: number;
+    threadIds?: string[];
+  } | null>(null);
   const [folderContextMenu, setFolderContextMenu] = useState<{
     account: Account;
     folder: Folder;
@@ -176,14 +186,21 @@ export function App() {
   const markReadTimerRef = useRef<number | null>(null);
   const selectedIdRef = useRef<string | null>(null);
 
+  const settings = useSettings();
+
   const mailbox = useMailbox({
     activeMessageTabId: activeTab?.kind === "message" ? activeTab.messageId : null,
+    conversationMode: settings.conversationMode,
+    mailSort: settings.mailSort,
   });
   selectedIdRef.current = mailbox.selectedId;
 
-  const settings = useSettings({
-    micaApplied: Boolean(mailbox.status?.mica_applied),
-  });
+  useEffect(() => {
+    document.documentElement.setAttribute(
+      "data-mica",
+      mailbox.status?.mica_applied && isTauriRuntime() ? "true" : "false",
+    );
+  }, [mailbox.status?.mica_applied]);
 
   // Cancel any pending delayed mark-read timer on folder/view/mode change or unmount
   useEffect(() => {
@@ -286,7 +303,10 @@ export function App() {
 
   // Tab openers & close handlers
   const openSingletonTab = useCallback(
-    (kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts", section?: "accounts" | "archive") => {
+    (
+      kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts" | "attachments",
+      section?: "accounts" | "archive",
+    ) => {
       const id =
         kind === "filters_labels"
           ? "tab_filters_labels"
@@ -294,7 +314,9 @@ export function App() {
             ? "tab_mcp"
             : kind === "contacts"
               ? "tab_contacts"
-              : "tab_accounts_archive";
+              : kind === "attachments"
+                ? "tab_attachments"
+                : "tab_accounts_archive";
       setTabs((prev) => {
         const exists = prev.find((t) => t.id === id);
         if (exists) {
@@ -308,6 +330,9 @@ export function App() {
         }
         if (kind === "contacts") {
           return [...prev, { id: "tab_contacts", kind: "contacts", title: "通讯录", closable: true }];
+        }
+        if (kind === "attachments") {
+          return [...prev, { id: "tab_attachments", kind: "attachments", title: "附件中心", closable: true }];
         }
         if (kind === "mcp") {
           return [...prev, { id: "tab_mcp", kind: "mcp", title: "MCP 与审计", closable: true }];
@@ -873,6 +898,8 @@ export function App() {
             fontSize={settings.fontSize}
             collapseQuotesDefault={settings.collapseQuotesDefault}
             confirmShortcutSend={settings.confirmShortcutSend}
+            conversationMode={settings.conversationMode}
+            highlightQuery={mailbox.debouncedQuery}
             isStandaloneTab
             labelMenuTrigger={singleLabelMenuTrigger}
             onZoom={settings.zoomFont}
@@ -926,6 +953,18 @@ export function App() {
           />
         ) : activeTab.kind === "contacts" ? (
           <ContactsTab onComposeTo={(to) => openComposeTab({ to })} />
+        ) : activeTab.kind === "attachments" ? (
+          <AttachmentsTab
+            accounts={mailbox.accounts}
+            onLocateMessage={(item) => {
+              mailbox.setSpecialView(null);
+              mailbox.setSearchInput("");
+              mailbox.setActiveAccountId(item.account_id);
+              mailbox.setActiveFolderId(item.folder_id);
+              mailbox.setSelectedId(item.message_id);
+              setActiveTabId("mail");
+            }}
+          />
         ) : activeTab.kind === "mcp" ? (
           <McpTab onPolicySaved={() => void mailbox.refreshShellAndAccounts()} />
         ) : activeTab.kind === "settings" ? (
@@ -1027,8 +1066,11 @@ export function App() {
                   activeFolderLabel={activeFolderLabel}
                   isDraftsView={mailbox.isDraftsView}
                   density={settings.density}
+                  conversationMode={settings.conversationMode}
+                  mailSort={settings.mailSort}
                   searchInput={mailbox.searchInput}
                   messages={mailbox.messages}
+                  threads={mailbox.threads}
                   totalMessages={mailbox.totalMessages}
                   hasMoreMessages={mailbox.hasMoreMessages}
                   loadingMessages={mailbox.loadingMessages}
@@ -1041,18 +1083,22 @@ export function App() {
                   checkedIds={mailbox.checkedIds}
                   bulkLabelMenuOpen={bulkLabelMenuOpen}
                   scrollToIndexRef={scrollToIndexRef}
+                  onToggleConversationMode={settings.toggleConversationMode}
+                  onSetMailSort={settings.setMailSort}
                   onToggleOperatorChip={mailbox.toggleOperatorChip}
                   onToggleBulkLabelMenu={() => setBulkLabelMenuOpen((v) => !v)}
                   onCloseBulkLabelMenu={() => setBulkLabelMenuOpen(false)}
                   onToggleLabel={mailbox.handleToggleLabel}
                   onMoveRole={mailbox.handleMoveRole}
+                  onBulkSetFlags={mailbox.handleBulkSetFlags}
                   onClearChecked={() => mailbox.setCheckedIds(new Set())}
+                  onSetCheckedIds={mailbox.setCheckedIds}
                   onToggleCheck={mailbox.toggleCheck}
                   onSelectMessage={(m) => selectMessageByUser(m.id, m.is_read)}
                   onOpenMessageTab={openMessageTab}
-                  onOpenMailContextMenu={(msg, x, y) => {
+                  onOpenMailContextMenu={(msg, x, y, threadIds) => {
                     mailbox.setSelectedId(msg.id);
-                    setMailContextMenu({ msg, x, y });
+                    setMailContextMenu({ msg, x, y, threadIds });
                   }}
                   onToggleStar={mailbox.handleToggleStar}
                   onOpenCompose={openComposeTab}
@@ -1079,6 +1125,8 @@ export function App() {
                   fontSize={settings.fontSize}
                   collapseQuotesDefault={settings.collapseQuotesDefault}
                   confirmShortcutSend={settings.confirmShortcutSend}
+                  conversationMode={settings.conversationMode}
+                  highlightQuery={mailbox.debouncedQuery}
                   labelMenuTrigger={singleLabelMenuTrigger}
                   onZoom={settings.zoomFont}
                   onSelectMessage={(id) => selectMessageByUser(id)}
@@ -1227,22 +1275,48 @@ export function App() {
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              void mailbox.handleMoveRole([mailContextMenu.msg.id], "archive");
+              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
+              void mailbox.handleMoveRole(ids, "archive");
               setMailContextMenu(null);
             }}
           >
-            <span>归档</span>
+            <span>{mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1 ? `归档整个会话 (${mailContextMenu.threadIds.length})` : "归档"}</span>
           </button>
           <button
             type="button"
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              void mailbox.handleMoveRole([mailContextMenu.msg.id], "trash");
+              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
+              void mailbox.handleMoveRole(ids, "junk");
               setMailContextMenu(null);
             }}
           >
-            <span>移至已删除</span>
+            <span>标为垃圾邮件（移入 Junk）</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="rf-popover-item"
+            onClick={() => {
+              const msg = mailContextMenu.msg;
+              setMailContextMenu(null);
+              void mailbox.handleRejectSender(msg);
+            }}
+          >
+            <span>拒收此发件人（建规则并移入垃圾邮件）</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="rf-popover-item"
+            onClick={() => {
+              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
+              void mailbox.handleMoveRole(ids, "trash");
+              setMailContextMenu(null);
+            }}
+          >
+            <span>{mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1 ? `删除整个会话 (${mailContextMenu.threadIds.length})` : "移至已删除"}</span>
           </button>
           {mailbox.activeFolder?.role === "trash" && (
             <button
@@ -1672,6 +1746,7 @@ export function App() {
         onOpenArchiveTab={() => openSingletonTab("accounts_archive", "archive")}
         onOpenFiltersTab={() => openSingletonTab("filters_labels")}
         onOpenContactsTab={() => openSingletonTab("contacts")}
+        onOpenAttachmentsTab={() => openSingletonTab("attachments")}
         onOpenSettings={openSettingsTab}
         onRebuildIndex={() => void mailbox.handleRebuildIndex()}
       />

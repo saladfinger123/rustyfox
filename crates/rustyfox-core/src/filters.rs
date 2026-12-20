@@ -18,6 +18,7 @@ pub enum FilterField {
     Body,
     HasAttachment,
     Account,
+    SizeKb,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,8 @@ pub enum FilterOp {
     EndsWith,
     IsTrue,
     IsFalse,
+    GreaterThan,
+    LessThan,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,11 +47,13 @@ pub struct FilterCondition {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FilterAction {
     MarkRead,
+    MarkUnread,
     Star,
     AddLabel { label_name: String },
     MoveToFolder { folder_id: String },
     Archive,
     MoveToTrash,
+    MoveToJunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,11 +76,13 @@ pub struct FilterEvalPlan {
     pub matched_rule_ids: Vec<String>,
     pub matched_rule_names: Vec<String>,
     pub mark_read: bool,
+    pub mark_unread: bool,
     pub star: bool,
     pub add_labels: Vec<String>,
     pub move_to_folder_id: Option<String>,
     pub archive: bool,
     pub move_to_trash: bool,
+    pub move_to_junk: bool,
 }
 
 impl FilterEvalPlan {
@@ -95,6 +102,23 @@ fn eval_text_op(haystack_raw: &str, op: FilterOp, needle_raw: &str) -> bool {
         FilterOp::EndsWith => !needle.is_empty() && haystack.ends_with(&needle),
         FilterOp::IsTrue => !haystack.trim().is_empty(),
         FilterOp::IsFalse => haystack.trim().is_empty(),
+        FilterOp::GreaterThan | FilterOp::LessThan => false,
+    }
+}
+
+fn eval_size_kb(size_bytes: u64, op: FilterOp, raw_val: &str) -> bool {
+    let Ok(threshold_kb) = raw_val.trim().parse::<f64>() else {
+        return false;
+    };
+    if !threshold_kb.is_finite() || threshold_kb < 0.0 {
+        return false;
+    }
+    let threshold_bytes = (threshold_kb * 1024.0).round() as u64;
+    match op {
+        FilterOp::GreaterThan => size_bytes > threshold_bytes,
+        FilterOp::LessThan => size_bytes < threshold_bytes,
+        FilterOp::Equals => size_bytes / 1024 == threshold_kb.round() as u64,
+        _ => false,
     }
 }
 
@@ -127,6 +151,7 @@ fn eval_condition(cond: &FilterCondition, detail: &MessageDetail) -> bool {
             }
         },
         FilterField::Account => eval_text_op(&h.account_id, cond.op, &cond.value),
+        FilterField::SizeKb => eval_size_kb(h.size_bytes, cond.op, &cond.value),
     }
 }
 
@@ -162,7 +187,14 @@ pub fn evaluate_filters(rules: &[FilterRule], detail: &MessageDetail) -> FilterE
 
         for action in &rule.actions {
             match action {
-                FilterAction::MarkRead => plan.mark_read = true,
+                FilterAction::MarkRead => {
+                    plan.mark_read = true;
+                    plan.mark_unread = false;
+                }
+                FilterAction::MarkUnread => {
+                    plan.mark_unread = true;
+                    plan.mark_read = false;
+                }
                 FilterAction::Star => plan.star = true,
                 FilterAction::AddLabel { label_name } => {
                     let trimmed = label_name.trim();
@@ -180,17 +212,26 @@ pub fn evaluate_filters(rules: &[FilterRule], detail: &MessageDetail) -> FilterE
                         plan.move_to_folder_id = Some(folder_id.clone());
                         plan.archive = false;
                         plan.move_to_trash = false;
+                        plan.move_to_junk = false;
                     }
                 }
                 FilterAction::Archive => {
                     plan.archive = true;
                     plan.move_to_folder_id = None;
                     plan.move_to_trash = false;
+                    plan.move_to_junk = false;
                 }
                 FilterAction::MoveToTrash => {
                     plan.move_to_trash = true;
                     plan.move_to_folder_id = None;
                     plan.archive = false;
+                    plan.move_to_junk = false;
+                }
+                FilterAction::MoveToJunk => {
+                    plan.move_to_junk = true;
+                    plan.move_to_folder_id = None;
+                    plan.archive = false;
+                    plan.move_to_trash = false;
                 }
             }
         }
@@ -297,5 +338,46 @@ mod tests {
         assert_eq!(plan.add_labels, vec!["财务发票"]);
         // r2 should not run because r1 had stop_processing = true
         assert!(!plan.archive);
+    }
+
+    #[test]
+    fn evaluates_size_kb_mark_unread_and_move_to_junk() {
+        let mut msg = sample_detail();
+        msg.header.size_bytes = 250 * 1024;
+        let rules = vec![
+            FilterRule {
+                id: "r_big".into(),
+                name: "大附件未读提醒".into(),
+                enabled: true,
+                priority: 10,
+                match_mode: FilterMatchMode::All,
+                account_id: None,
+                conditions: vec![
+                    FilterCondition {
+                        field: FilterField::SizeKb,
+                        op: FilterOp::GreaterThan,
+                        value: "100".into(),
+                    },
+                    FilterCondition {
+                        field: FilterField::SizeKb,
+                        op: FilterOp::LessThan,
+                        value: "500".into(),
+                    },
+                ],
+                actions: vec![FilterAction::MarkUnread, FilterAction::MoveToJunk],
+                stop_processing: false,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ];
+        let plan = evaluate_filters(&rules, &msg);
+        assert_eq!(plan.matched_rule_ids, vec!["r_big"]);
+        assert!(plan.mark_unread);
+        assert!(!plan.mark_read);
+        assert!(plan.move_to_junk);
+
+        msg.header.size_bytes = 50 * 1024;
+        let plan_small = evaluate_filters(&rules, &msg);
+        assert!(!plan_small.has_matches());
     }
 }

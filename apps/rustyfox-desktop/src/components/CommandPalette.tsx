@@ -24,6 +24,7 @@ interface CommandPaletteProps {
   onOpenArchiveTab: () => void;
   onOpenFiltersTab: () => void;
   onOpenContactsTab: () => void;
+  onOpenAttachmentsTab: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onRebuildIndex: () => void;
 }
@@ -62,6 +63,7 @@ export function CommandPalette({
   onOpenArchiveTab,
   onOpenFiltersTab,
   onOpenContactsTab,
+  onOpenAttachmentsTab,
   onOpenSettings,
   onRebuildIndex,
 }: CommandPaletteProps) {
@@ -111,6 +113,9 @@ export function CommandPalette({
                   <span className="rf-search-kbd">Ctrl+Alt+U</span>
                 </Command.Item>
               )}
+              <Command.Item onSelect={() => run(onOpenAttachmentsTab)}>
+                <span>打开附件管理中心（按类型浏览、预览与另存历史附件）</span>
+              </Command.Item>
               <Command.Item onSelect={() => run(onOpenContactsTab)}>
                 <span>打开通讯录与联系人管理（支持 .vcf 导入）</span>
               </Command.Item>

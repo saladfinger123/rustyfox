@@ -18,7 +18,7 @@ interface UseShortcutsParams {
   onOpenCompose: () => void;
   onOpenMessageTab: (messageId: string, subject: string) => void;
   onOpenSingletonTab: (
-    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts",
+    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts" | "attachments",
     section?: "accounts" | "archive",
   ) => void;
   onOpenSettings: (section?: SettingsSection) => void;

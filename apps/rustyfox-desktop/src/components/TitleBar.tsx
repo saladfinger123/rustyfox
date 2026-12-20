@@ -10,6 +10,7 @@ import {
   Moon,
   Palette,
   PanelBottom,
+  Paperclip,
   PenSquare,
   RefreshCw,
   Rows2,
@@ -82,6 +83,8 @@ function tabIcon(tab: WorkspaceTab, strokeW: number) {
       return <Server size={13} strokeWidth={strokeW} />;
     case "contacts":
       return <Users size={13} strokeWidth={strokeW} />;
+    case "attachments":
+      return <Paperclip size={13} strokeWidth={strokeW} />;
     case "mcp":
       return <Shield size={13} strokeWidth={strokeW} />;
     case "settings":

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import {
   Archive,
@@ -7,11 +7,15 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Eye,
   FileCode,
+  FileDown,
+  FolderDown,
   Forward,
   MailOpen,
   Maximize2,
   Paperclip,
+  Printer,
   Reply,
   ReplyAll,
   ShieldAlert,
@@ -25,8 +29,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
-import type { LabelWithCounts, RenderedMessage, ResolvedTheme } from "../types";
+import type { AttachmentMeta, LabelWithCounts, RenderedMessage, ResolvedTheme, ThreadItem } from "../types";
 import { buildReplySubject } from "../utils/mail";
+import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface ReadingPaneProps {
@@ -39,6 +44,8 @@ interface ReadingPaneProps {
   fontSize: number;
   collapseQuotesDefault?: boolean;
   confirmShortcutSend?: boolean;
+  conversationMode?: boolean;
+  highlightQuery?: string;
   isStandaloneTab?: boolean;
   labelMenuTrigger?: number;
   onZoom: (delta: number) => void;
@@ -69,22 +76,90 @@ function formatDateTime(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function extractHighlightTerms(rawQuery: string): string[] {
+  const cleaned = rawQuery
+    .replace(/\b(?:from|to|cc|subject|folder|label|after|before|has|is):(?:"[^"]*"|\S+)/gi, " ")
+    .replace(/(?:^|\s)-\S+/g, " ")
+    .replace(/["']/g, " ")
+    .trim();
+  if (!cleaned) return [];
+  const terms = cleaned
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 1);
+  return Array.from(new Set(terms)).slice(0, 8);
+}
+
+function applyTextNodeHighlights(html: string, terms: string[]): string {
+  if (terms.length === 0) return html;
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let current = walker.nextNode();
+    while (current) {
+      const parentTag = current.parentElement?.tagName;
+      if (
+        parentTag !== "SCRIPT" &&
+        parentTag !== "STYLE" &&
+        parentTag !== "MARK" &&
+        current.nodeValue &&
+        regex.test(current.nodeValue)
+      ) {
+        textNodes.push(current as Text);
+      }
+      regex.lastIndex = 0;
+      current = walker.nextNode();
+    }
+    for (const node of textNodes) {
+      const val = node.nodeValue ?? "";
+      regex.lastIndex = 0;
+      const parts = val.split(regex);
+      if (parts.length <= 1) continue;
+      const frag = doc.createDocumentFragment();
+      parts.forEach((part, idx) => {
+        if (!part) return;
+        if (idx % 2 === 1) {
+          const mark = doc.createElement("mark");
+          mark.className = "rf-hl";
+          mark.textContent = part;
+          frag.appendChild(mark);
+        } else {
+          frag.appendChild(doc.createTextNode(part));
+        }
+      });
+      node.parentNode?.replaceChild(frag, node);
+    }
+    return doc.body.innerHTML;
+  } catch {
+    return html;
+  }
+}
+
 function buildSandboxedSrcDoc(
   bodyHtml: string,
   fontSize: number,
   darkPaper: boolean,
   collapseQuotes: boolean,
+  highlightTerms: string[] = [],
 ): string {
-  const clean = DOMPurify.sanitize(bodyHtml, {
+  let clean = DOMPurify.sanitize(bodyHtml, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
   });
+  if (highlightTerms.length > 0) {
+    clean = applyTextNodeHighlights(clean, highlightTerms);
+  }
   const bg = darkPaper ? "#191919" : "#ffffff";
   const fg = darkPaper ? "#eaeaea" : "#161616";
   const muted = darkPaper ? "#adadad" : "#666666";
   const border = darkPaper ? "#2c2c2c" : "#e4e4e4";
   const linkColor = darkPaper ? "#78a6f2" : "#2e64c5";
+  const markBg = darkPaper ? "#664d03" : "#fef08a";
+  const markFg = darkPaper ? "#fff8dc" : "#161616";
   const quoteDisplay = collapseQuotes ? "display: none;" : "";
   const darkTableFix = darkPaper
     ? `html { color-scheme: dark; }
@@ -100,16 +175,306 @@ function buildSandboxedSrcDoc(
 <style>
   ${darkTableFix}
   html, body { margin: 0; padding: 0; background: ${bg}; color: ${fg}; }
-  body { padding: 18px 22px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.65; word-break: break-word; }
+  body { padding: 16px 20px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.65; word-break: break-word; }
   a { color: ${linkColor}; text-decoration: underline; }
   img { max-width: 100%; height: auto; }
   table { border-color: ${border}; }
   blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${border}; color: ${muted}; ${quoteDisplay} }
+  mark.rf-hl { background: ${markBg}; color: ${markFg}; padding: 0 2px; border-radius: 2px; }
   code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.92em; padding: 1px 4px; border-radius: 3px; background: ${darkPaper ? "#242424" : "#f2f2f2"}; }
 </style>
 </head>
 <body>${clean}</body>
 </html>`;
+}
+
+function prepareBodyHtmlWithRemoteImages(
+  sanitizedHtml: string | null,
+  textBody: string,
+  shouldLoadRemote: boolean,
+  resolvedImages: Record<string, string>,
+): { html: string; isPlainText: boolean } {
+  if (!sanitizedHtml) {
+    const escaped = textBody
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/\n/g, "<br/>");
+    return { html: `<p>${escaped}</p>`, isPlainText: true };
+  }
+  try {
+    const doc = new DOMParser().parseFromString(sanitizedHtml, "text/html");
+    doc.querySelectorAll("img[src]").forEach((img) => {
+      const origSrc = (img.getAttribute("src") ?? "").trim();
+      if (!/^https?:\/\//i.test(origSrc)) return;
+      const resolved = shouldLoadRemote ? resolvedImages[origSrc] : undefined;
+      if (resolved) {
+        img.setAttribute("src", resolved);
+      } else {
+        img.removeAttribute("src");
+        if (!img.getAttribute("alt")) {
+          img.setAttribute("alt", "[已拦截远程图片]");
+        }
+      }
+    });
+    return { html: doc.body.innerHTML, isPlainText: false };
+  } catch {
+    return { html: sanitizedHtml, isPlainText: false };
+  }
+}
+
+function safeEmlFilename(subject: string, id: string): string {
+  const clean = subject.replace(/[<>:"/\\|?*]/g, "_").trim().slice(0, 60);
+  return `${clean || id}.eml`;
+}
+
+interface AttachmentStripProps {
+  messageId: string;
+  attachments: AttachmentMeta[];
+  strokeW: number;
+  onPreview: (messageId: string, att: AttachmentMeta) => void;
+}
+
+function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: AttachmentStripProps) {
+  if (attachments.length === 0) return null;
+
+  const handleSaveAs = async (att: AttachmentMeta) => {
+    try {
+      const dest = await api.pickSaveAttachmentPath(att.filename);
+      if (!dest) return;
+      const saved = await api.extractAttachmentToPath(messageId, att.part_index, dest);
+      toast.success(`已保存附件至 ${saved}`);
+    } catch (err) {
+      toast.error(`另存附件失败：${String(err)}`);
+    }
+  };
+
+  const handleSaveAll = async () => {
+    try {
+      const dir = await api.pickDirectory("选择保存全部附件的目录");
+      if (!dir) return;
+      const paths = await api.extractAllAttachmentsToDir(messageId, dir);
+      toast.success(`已保存全部 ${paths.length} 个附件至 ${dir}`);
+    } catch (err) {
+      toast.error(`批量保存附件失败：${String(err)}`);
+    }
+  };
+
+  return (
+    <div className="rf-attachments">
+      {attachments.map((att) => (
+        <div key={att.id} className="rf-attach-chip-group">
+          <button
+            type="button"
+            className="rf-attach-chip-main"
+            onClick={() => onPreview(messageId, att)}
+            title="点击预览附件"
+          >
+            <Paperclip size={12} strokeWidth={strokeW} />
+            <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {att.filename}
+            </span>
+            <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+              {formatSize(att.size_bytes)}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="rf-attach-chip-act"
+            onClick={() => onPreview(messageId, att)}
+            title="预览"
+            aria-label={`预览 ${att.filename}`}
+          >
+            <Eye size={11} />
+          </button>
+          <button
+            type="button"
+            className="rf-attach-chip-act"
+            onClick={() => {
+              void api
+                .extractAttachment(messageId, att.part_index, att.filename)
+                .then((dest) => toast.success(`已下载至 ${dest}`))
+                .catch((err) => toast.error(`下载附件失败：${String(err)}`));
+            }}
+            title="快速下载至 Downloads"
+            aria-label={`下载 ${att.filename}`}
+          >
+            <Download size={11} />
+          </button>
+          <button
+            type="button"
+            className="rf-attach-chip-act"
+            onClick={() => void handleSaveAs(att)}
+            title="另存为…"
+            aria-label={`另存为 ${att.filename}`}
+          >
+            <FileDown size={11} />
+          </button>
+        </div>
+      ))}
+      {attachments.length > 1 && (
+        <button type="button" className="rf-btn-secondary" style={{ height: 26, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
+          <FolderDown size={12} />
+          <span>全部保存 ({attachments.length})</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+interface StackedThreadCardProps {
+  item: ThreadItem;
+  expanded: boolean;
+  isCurrent: boolean;
+  fontSize: number;
+  darkPaper: boolean;
+  collapseQuotes: boolean;
+  highlightTerms: string[];
+  strokeW: number;
+  shouldLoadRemote: boolean;
+  resolvedImages: Record<string, string>;
+  onToggleExpand: () => void;
+  onReplyItem: (mode: "reply" | "reply_all" | "forward", item: ThreadItem) => void;
+  onViewSourceItem?: (item: ThreadItem) => void;
+  onExportEml: (messageId: string, subject: string) => void;
+  onPreviewAttachment: (messageId: string, att: AttachmentMeta) => void;
+  onBindIframeEvents: (iframe: HTMLIFrameElement | null, autoResize: boolean) => void;
+}
+
+function StackedThreadCard({
+  item,
+  expanded,
+  isCurrent,
+  fontSize,
+  darkPaper,
+  collapseQuotes,
+  highlightTerms,
+  strokeW,
+  shouldLoadRemote,
+  resolvedImages,
+  onToggleExpand,
+  onReplyItem,
+  onViewSourceItem,
+  onExportEml,
+  onPreviewAttachment,
+  onBindIframeEvents,
+}: StackedThreadCardProps) {
+  const cardIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const srcDoc = useMemo(() => {
+    if (!expanded) return "";
+    const { html, isPlainText } = prepareBodyHtmlWithRemoteImages(
+      item.sanitized_html,
+      item.text_body,
+      shouldLoadRemote,
+      resolvedImages,
+    );
+    return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms);
+  }, [expanded, item.sanitized_html, item.text_body, shouldLoadRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms]);
+
+  return (
+    <article className={`rf-conv-card${expanded ? " expanded" : ""}${isCurrent ? " current" : ""}`}>
+      <div
+        className="rf-conv-card-head"
+        role="button"
+        tabIndex={0}
+        aria-expanded={expanded}
+        onClick={onToggleExpand}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggleExpand();
+          }
+        }}
+      >
+        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          {!item.header.is_read && <span className="rf-unread-dot" aria-label="未读" />}
+          <strong style={{ fontSize: 12.5, flexShrink: 0 }}>{item.header.from_name || item.header.from_addr}</strong>
+          {!expanded && (
+            <span
+              style={{
+                fontSize: 12,
+                color: "var(--ink-secondary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {item.header.snippet}
+            </span>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {item.attachments.length > 0 && (
+            <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 2 }}>
+              <Paperclip size={11} />
+              {item.attachments.length}
+            </span>
+          )}
+          <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+            {formatDateTime(item.header.date_ts)}
+          </span>
+        </div>
+      </div>
+
+      {expanded && (
+        <div className="rf-conv-card-body">
+          <div className="rf-conv-card-subbar">
+            <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", flexWrap: "wrap", gap: 8 }}>
+              <span>发件人：{item.header.from_addr}</span>
+              <span>收件人：{item.header.to_addrs}</span>
+              {item.header.cc_addrs && <span>抄送：{item.header.cc_addrs}</span>}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="回复此封" onClick={() => onReplyItem("reply", item)}>
+                <Reply size={12} strokeWidth={strokeW} />
+              </button>
+              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="全部回复" onClick={() => onReplyItem("reply_all", item)}>
+                <ReplyAll size={12} strokeWidth={strokeW} />
+              </button>
+              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="转发此封" onClick={() => onReplyItem("forward", item)}>
+                <Forward size={12} strokeWidth={strokeW} />
+              </button>
+              {onViewSourceItem && (
+                <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="查看原始源码" onClick={() => onViewSourceItem(item)}>
+                  <FileCode size={12} strokeWidth={strokeW} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="rf-icon-btn"
+                style={{ width: 24, height: 24 }}
+                title="导出为 .eml"
+                onClick={() => onExportEml(item.header.id, item.header.subject)}
+              >
+                <FileDown size={12} strokeWidth={strokeW} />
+              </button>
+            </div>
+          </div>
+
+          {item.attachments.length > 0 && (
+            <div style={{ padding: "6px 14px", borderBottom: "1px solid var(--edge)" }}>
+              <AttachmentStrip
+                messageId={item.header.id}
+                attachments={item.attachments}
+                strokeW={strokeW}
+                onPreview={onPreviewAttachment}
+              />
+            </div>
+          )}
+
+          <iframe
+            ref={cardIframeRef}
+            className={`rf-conv-iframe${darkPaper ? " dark-paper" : ""}`}
+            title={`会话邮件 ${item.header.subject}`}
+            sandbox="allow-same-origin"
+            srcDoc={srcDoc}
+            onLoad={() => onBindIframeEvents(cardIframeRef.current, true)}
+          />
+        </div>
+      )}
+    </article>
+  );
 }
 
 export function ReadingPane({
@@ -122,6 +487,8 @@ export function ReadingPane({
   fontSize,
   collapseQuotesDefault = true,
   confirmShortcutSend = false,
+  conversationMode = false,
+  highlightQuery = "",
   isStandaloneTab = false,
   labelMenuTrigger = 0,
   onZoom,
@@ -142,6 +509,7 @@ export function ReadingPane({
   const [darkSafePaper, setDarkSafePaper] = useState(false);
   const [collapseQuotes, setCollapseQuotes] = useState(collapseQuotesDefault);
   const [showThreadList, setShowThreadList] = useState(true);
+  const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [quickLabelInput, setQuickLabelInput] = useState("");
   const [quickReply, setQuickReply] = useState("");
@@ -150,6 +518,7 @@ export function ReadingPane({
   const [allowRemoteForMsg, setAllowRemoteForMsg] = useState(false);
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<{ messageId: string; att: AttachmentMeta } | null>(null);
   const draftTimerRef = useRef<number | null>(null);
   const hadQuickDraftRef = useRef(false);
   const quickEditedRef = useRef(false);
@@ -158,6 +527,24 @@ export function ReadingPane({
   const onMailtoRef = useRef(onMailto);
   onMailtoRef.current = onMailto;
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  const isStackedConv = Boolean(conversationMode && detail && detail.thread.length > 1);
+  const highlightTerms = useMemo(() => extractHighlightTerms(highlightQuery), [highlightQuery]);
+
+  // Initialize stacked conversation card expansion: unread + selected + latest expanded; older read collapsed.
+  useEffect(() => {
+    if (!detail || !conversationMode || detail.thread.length <= 1) {
+      setExpandedCards({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    detail.thread.forEach((item, idx) => {
+      const isLatest = idx === detail.thread.length - 1;
+      const isCurrent = item.header.id === detail.header.id;
+      next[item.header.id] = isLatest || isCurrent || !item.header.is_read;
+    });
+    setExpandedCards(next);
+  }, [detail?.header.thread_id, detail?.header.id, detail?.thread.length, conversationMode]);
 
   useEffect(() => {
     setCollapseQuotes(collapseQuotesDefault);
@@ -232,25 +619,33 @@ export function ReadingPane({
 
   const hasQuote = useMemo(() => {
     if (!detail) return false;
+    if (isStackedConv) {
+      return detail.thread.some((item) => item.sanitized_html?.includes("<blockquote"));
+    }
     return Boolean(detail.sanitized_html?.includes("<blockquote"));
-  }, [detail]);
+  }, [detail, isStackedConv]);
 
   const remoteImageUrls = useMemo(() => {
-    if (!detail?.sanitized_html) return [] as string[];
-    try {
-      const doc = new DOMParser().parseFromString(detail.sanitized_html, "text/html");
-      const seen = new Set<string>();
-      doc.querySelectorAll("img[src]").forEach((img) => {
-        const src = (img.getAttribute("src") ?? "").trim();
-        if (/^https?:\/\//i.test(src)) {
-          seen.add(src);
-        }
-      });
-      return Array.from(seen);
-    } catch {
-      return [] as string[];
+    if (!detail) return [] as string[];
+    const htmlSources = isStackedConv
+      ? detail.thread.map((t) => t.sanitized_html).filter((x): x is string => Boolean(x))
+      : detail.sanitized_html
+        ? [detail.sanitized_html]
+        : [];
+    const seen = new Set<string>();
+    for (const html of htmlSources) {
+      try {
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        doc.querySelectorAll("img[src]").forEach((img) => {
+          const src = (img.getAttribute("src") ?? "").trim();
+          if (/^https?:\/\//i.test(src)) seen.add(src);
+        });
+      } catch {
+        // ignore parse errors
+      }
     }
-  }, [detail?.sanitized_html]);
+    return Array.from(seen);
+  }, [detail, isStackedConv]);
 
   const senderTrusted = Boolean(
     detail && trustedSenders.some((s) => s.toLowerCase() === detail.header.from_addr.trim().toLowerCase()),
@@ -278,45 +673,29 @@ export function ReadingPane({
   }, [shouldLoadRemote, remoteImageUrls]);
 
   const srcDoc = useMemo(() => {
-    if (!detail) return "";
-    if (detail.sanitized_html) {
-      let htmlInput = detail.sanitized_html;
-      if (remoteImageUrls.length > 0) {
-        try {
-          const doc = new DOMParser().parseFromString(detail.sanitized_html, "text/html");
-          doc.querySelectorAll("img[src]").forEach((img) => {
-            const origSrc = (img.getAttribute("src") ?? "").trim();
-            if (!/^https?:\/\//i.test(origSrc)) return;
-            const resolved = shouldLoadRemote ? resolvedImages[origSrc] : undefined;
-            if (resolved) {
-              img.setAttribute("src", resolved);
-            } else {
-              img.removeAttribute("src");
-              if (!img.getAttribute("alt")) {
-                img.setAttribute("alt", "[已拦截远程图片]");
-              }
-            }
-          });
-          htmlInput = doc.body.innerHTML;
-        } catch {
-          // fallback to original sanitized_html
-        }
-      }
-      return buildSandboxedSrcDoc(htmlInput, fontSize, effectiveDarkPaper, collapseQuotes);
-    }
-    const escaped = detail.text_body
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/\n/g, "<br/>");
-    return buildSandboxedSrcDoc(`<p>${escaped}</p>`, fontSize, effectiveDarkPaper, false);
-  }, [detail, fontSize, effectiveDarkPaper, collapseQuotes, remoteImageUrls.length, shouldLoadRemote, resolvedImages]);
+    if (!detail || isStackedConv) return "";
+    const { html, isPlainText } = prepareBodyHtmlWithRemoteImages(
+      detail.sanitized_html,
+      detail.text_body,
+      shouldLoadRemote,
+      resolvedImages,
+    );
+    return buildSandboxedSrcDoc(html, fontSize, effectiveDarkPaper, isPlainText ? false : collapseQuotes, highlightTerms);
+  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadRemote, resolvedImages, highlightTerms]);
 
-  // Intercept link clicks (including middle-click auxclick) inside the srcdoc iframe.
-  const handleIframeLoad = () => {
+  const bindIframeEvents = useCallback((iframe: HTMLIFrameElement | null, autoResize: boolean) => {
     try {
-      const doc = iframeRef.current?.contentDocument;
+      const doc = iframe?.contentDocument;
       if (!doc) return;
+      if (autoResize && iframe) {
+        const updateHeight = () => {
+          const h = Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight ?? 0, 90);
+          iframe.style.height = `${Math.min(h + 8, 3000)}px`;
+        };
+        updateHeight();
+        window.setTimeout(updateHeight, 120);
+      }
+
       const handleAnchorEvent = (evt: MouseEvent) => {
         if (evt.type === "auxclick" && evt.button === 2) return;
         const target = evt.target as HTMLElement | null;
@@ -369,7 +748,7 @@ export function ReadingPane({
             ["Delete", "Backspace", "Escape", "F3", "F5", "F9", "Insert", "Enter"].includes(evt.key) ||
             (evt.shiftKey && evt.key === "Delete"));
         const isAppModifier =
-          (ctrl && !evt.altKey && ["k", "w", "n", "r", "q", "u", "e", "f", "tab", ","].includes(lower)) ||
+          (ctrl && !evt.altKey && ["k", "w", "n", "r", "q", "u", "e", "f", "p", "tab", ","].includes(lower)) ||
           (ctrl && !evt.altKey && /^[1-9]$/.test(evt.key)) ||
           (ctrl && !evt.altKey && evt.shiftKey && ["l", "r", ">", ".", "<", ","].includes(lower)) ||
           (ctrl && evt.altKey && lower === "u");
@@ -393,9 +772,47 @@ export function ReadingPane({
       };
       doc.addEventListener("keydown", handleIframeKeyDown);
     } catch {
-      // Sandboxed iframe without allow-popups blocks navigation by default.
+      // Sandboxed iframe blocks cross-origin navigation by default.
     }
-  };
+  }, []);
+
+  const handleExportEml = useCallback(async (messageId: string, subject: string) => {
+    try {
+      const dest = await api.pickSaveEmlPath(safeEmlFilename(subject, messageId));
+      if (!dest) return;
+      const saved = await api.exportMessageEml(messageId, dest);
+      toast.success(`已导出 .eml 至 ${saved}`);
+    } catch (err) {
+      toast.error(`导出 .eml 失败：${String(err)}`);
+    }
+  }, []);
+
+  const handlePrint = useCallback(() => {
+    if (!detail) return;
+    try {
+      if (!isStackedConv && iframeRef.current?.contentWindow) {
+        iframeRef.current.contentWindow.focus();
+        iframeRef.current.contentWindow.print();
+        return;
+      }
+    } catch {
+      // fall back to window.print()
+    }
+    window.print();
+  }, [detail, isStackedConv]);
+
+  // Ctrl+P prints the currently displayed message
+  useEffect(() => {
+    if (!detail) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        handlePrint();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [detail, handlePrint]);
 
   const handleQuickReplySubmit = async () => {
     if (!detail || !quickReply.trim() || sendingQuick) return;
@@ -438,7 +855,7 @@ export function ReadingPane({
         <div className="rf-empty-state">
           <div>选择一封邮件查看正文，双击或中键点击可在独立标签页打开</div>
           <div className="mono" style={{ fontSize: 11 }}>
-            Ctrl+K 命令面板 · Ctrl+N 写邮件 · L 贴标签 · S 星标 · Ctrl+W 关闭标签
+            Ctrl+K 命令面板 · Ctrl+N 写邮件 · Ctrl+P 打印 · L 贴标签 · S 星标 · Ctrl+W 关闭标签
           </div>
         </div>
       </section>
@@ -446,6 +863,16 @@ export function ReadingPane({
   }
 
   const attachedNames = new Set(detail.labels.map((l) => l.name.toLowerCase()));
+
+  const toRenderedFromItem = (item: ThreadItem): RenderedMessage => ({
+    header: item.header,
+    text_body: item.text_body,
+    sanitized_html: item.sanitized_html,
+    attachments: item.attachments,
+    labels: item.header.id === detail.header.id ? detail.labels : [],
+    thread: detail.thread,
+    reply_to: item.header.id === detail.header.id ? detail.reply_to : null,
+  });
 
   return (
     <section className="rf-reading-pane">
@@ -565,6 +992,24 @@ export function ReadingPane({
           >
             <Trash2 size={14} strokeWidth={strokeW} />
           </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => void handleExportEml(detail.header.id, detail.header.subject)}
+            aria-label="导出为 .eml"
+            title="导出为 .eml"
+          >
+            <FileDown size={14} strokeWidth={strokeW} />
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={handlePrint}
+            aria-label="打印邮件"
+            title="打印 (Ctrl+P)"
+          >
+            <Printer size={14} strokeWidth={strokeW} />
+          </button>
           {onViewSource && (
             <button
               type="button"
@@ -590,6 +1035,27 @@ export function ReadingPane({
         </div>
 
         <div className="rf-reading-actions">
+          {highlightTerms.length > 0 && (
+            <span className="rf-badge-tag" title={`正文高亮关键词：${highlightTerms.join("、")}`}>
+              高亮 {highlightTerms.length} 词
+            </span>
+          )}
+          {isStackedConv && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              onClick={() => {
+                const allOpen = detail.thread.every((t) => expandedCards[t.header.id]);
+                const next: Record<string, boolean> = {};
+                detail.thread.forEach((t, idx) => {
+                  next[t.header.id] = allOpen ? idx === detail.thread.length - 1 : true;
+                });
+                setExpandedCards(next);
+              }}
+            >
+              {detail.thread.every((t) => expandedCards[t.header.id]) ? "折叠历史" : "全部展开"}
+            </button>
+          )}
           {hasQuote && (
             <button
               type="button"
@@ -624,7 +1090,14 @@ export function ReadingPane({
 
       <div className="rf-reading-head">
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-          <h1 className="rf-reading-subject">{detail.header.subject}</h1>
+          <h1 className="rf-reading-subject">
+            {detail.header.subject}
+            {isStackedConv && (
+              <span className="rf-thread-count-badge mono tabular" style={{ marginLeft: 8, verticalAlign: "middle" }}>
+                {detail.thread.length} 封会话
+              </span>
+            )}
+          </h1>
           {detail.labels.length > 0 && (
             <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
               {detail.labels.map((lbl) => (
@@ -657,46 +1130,32 @@ export function ReadingPane({
           )}
         </div>
 
-        <div className="rf-reading-meta">
-          <span>
-            发件人：<strong>{detail.header.from_name || detail.header.from_addr}</strong> &lt;
-            {detail.header.from_addr}&gt;
-          </span>
-          <span>收件人：{detail.header.to_addrs}</span>
-          {detail.header.cc_addrs && <span>抄送：{detail.header.cc_addrs}</span>}
-          <span className="tabular mono">{formatDateTime(detail.header.date_ts)}</span>
-          <span className="mono" style={{ color: "var(--ink-tertiary)" }}>
-            {detail.header.imap_uid === null ? "本地归档" : "已同步"}
-          </span>
-        </div>
+        {!isStackedConv && (
+          <>
+            <div className="rf-reading-meta">
+              <span>
+                发件人：<strong>{detail.header.from_name || detail.header.from_addr}</strong> &lt;
+                {detail.header.from_addr}&gt;
+              </span>
+              <span>收件人：{detail.header.to_addrs}</span>
+              {detail.header.cc_addrs && <span>抄送：{detail.header.cc_addrs}</span>}
+              <span className="tabular mono">{formatDateTime(detail.header.date_ts)}</span>
+              <span className="mono" style={{ color: "var(--ink-tertiary)" }}>
+                {detail.header.imap_uid === null ? "本地归档" : "已同步"}
+              </span>
+            </div>
 
-        {detail.attachments.length > 0 && (
-          <div className="rf-attachments">
-            {detail.attachments.map((att) => (
-              <button
-                key={att.id}
-                type="button"
-                className="rf-attach-chip"
-                onClick={() => {
-                  void api
-                    .extractAttachment(detail.header.id, att.part_index, att.filename)
-                    .then((dest) => toast.success(`已提取附件至 ${dest}`))
-                    .catch((err) => toast.error(`附件提取失败：${String(err)}`));
-                }}
-              >
-                <Paperclip size={12} strokeWidth={strokeW} />
-                <span>{att.filename}</span>
-                <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
-                  {formatSize(att.size_bytes)}
-                </span>
-                <Download size={11} />
-              </button>
-            ))}
-          </div>
+            <AttachmentStrip
+              messageId={detail.header.id}
+              attachments={detail.attachments}
+              strokeW={strokeW}
+              onPreview={(mid, att) => setPreviewTarget({ messageId: mid, att })}
+            />
+          </>
         )}
       </div>
 
-      {detail.thread.length > 1 && (
+      {!isStackedConv && detail.thread.length > 1 && (
         <div className="rf-thread-strip">
           <button
             type="button"
@@ -784,16 +1243,47 @@ export function ReadingPane({
         </div>
       )}
 
-      <div className="rf-reading-body">
-        <iframe
-          ref={iframeRef}
-          className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
-          title="邮件正文"
-          sandbox="allow-same-origin"
-          srcDoc={srcDoc}
-          onLoad={handleIframeLoad}
-        />
-      </div>
+      {isStackedConv ? (
+        <div className="rf-conv-stack">
+          {detail.thread.map((item) => (
+            <StackedThreadCard
+              key={item.header.id}
+              item={item}
+              expanded={Boolean(expandedCards[item.header.id])}
+              isCurrent={item.header.id === detail.header.id}
+              fontSize={fontSize}
+              darkPaper={effectiveDarkPaper}
+              collapseQuotes={collapseQuotes}
+              highlightTerms={highlightTerms}
+              strokeW={strokeW}
+              shouldLoadRemote={shouldLoadRemote}
+              resolvedImages={resolvedImages}
+              onToggleExpand={() =>
+                setExpandedCards((prev) => ({
+                  ...prev,
+                  [item.header.id]: !prev[item.header.id],
+                }))
+              }
+              onReplyItem={(mode, it) => onReply(mode, toRenderedFromItem(it))}
+              onViewSourceItem={onViewSource ? (it) => onViewSource(toRenderedFromItem(it)) : undefined}
+              onExportEml={(mid, subj) => void handleExportEml(mid, subj)}
+              onPreviewAttachment={(mid, att) => setPreviewTarget({ messageId: mid, att })}
+              onBindIframeEvents={bindIframeEvents}
+            />
+          ))}
+        </div>
+      ) : (
+        <div className="rf-reading-body">
+          <iframe
+            ref={iframeRef}
+            className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
+            title="邮件正文"
+            sandbox="allow-same-origin"
+            srcDoc={srcDoc}
+            onLoad={() => bindIframeEvents(iframeRef.current, false)}
+          />
+        </div>
+      )}
 
       <div className="rf-quick-reply">
         <input
@@ -853,6 +1343,14 @@ export function ReadingPane({
           setConfirmQuickSendOpen(false);
           void handleQuickReplySubmit();
         }}
+      />
+
+      <AttachmentPreviewModal
+        open={previewTarget !== null}
+        messageId={previewTarget?.messageId ?? null}
+        partIndex={previewTarget?.att.part_index ?? null}
+        filename={previewTarget?.att.filename ?? ""}
+        onClose={() => setPreviewTarget(null)}
       />
     </section>
   );

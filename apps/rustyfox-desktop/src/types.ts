@@ -69,7 +69,14 @@ export interface LabelWithCounts extends Label {
 }
 
 export type FilterMatchMode = "all" | "any";
-export type FilterField = "from" | "to" | "subject" | "body" | "has_attachment" | "account";
+export type FilterField =
+  | "from"
+  | "to"
+  | "subject"
+  | "body"
+  | "has_attachment"
+  | "account"
+  | "size_kb";
 export type FilterOp =
   | "contains"
   | "not_contains"
@@ -77,7 +84,9 @@ export type FilterOp =
   | "starts_with"
   | "ends_with"
   | "is_true"
-  | "is_false";
+  | "is_false"
+  | "greater_than"
+  | "less_than";
 
 export interface FilterCondition {
   field: FilterField;
@@ -87,11 +96,13 @@ export interface FilterCondition {
 
 export type FilterAction =
   | { type: "mark_read" }
+  | { type: "mark_unread" }
   | { type: "star" }
   | { type: "add_label"; label_name: string }
   | { type: "move_to_folder"; folder_id: string }
   | { type: "archive" }
-  | { type: "move_to_trash" };
+  | { type: "move_to_trash" }
+  | { type: "move_to_junk" };
 
 export interface FilterRule {
   id: string;
@@ -173,11 +184,61 @@ export interface RenderedMessage {
   reply_to?: string | null;
 }
 
+export type MailSortBy = "date_desc" | "date_asc" | "from_asc" | "subject_asc" | "size_desc";
+
+export interface ThreadSummary {
+  thread_id: string;
+  latest_message: MessageHeader;
+  thread_count: number;
+  unread_count: number;
+  participants: string[];
+  has_attachment: boolean;
+  any_starred: boolean;
+  message_ids: string[];
+}
+
 export interface MessageListPage {
   items: MessageHeader[];
+  threads: ThreadSummary[];
   total: number;
   offset: number;
   has_more: boolean;
+}
+
+export type AttachmentKindFilter = "all" | "pdf" | "doc" | "sheet" | "image" | "archive" | "other";
+export type AttachmentSortBy = "date_desc" | "date_asc" | "size_desc" | "size_asc" | "name_asc";
+
+export interface AttachmentCenterItem {
+  id: string;
+  message_id: string;
+  account_id: string;
+  folder_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  content_id: string | null;
+  part_index: number;
+  subject: string;
+  from_name: string | null;
+  from_addr: string;
+  date_ts: number;
+}
+
+export interface AttachmentCenterPage {
+  items: AttachmentCenterItem[];
+  total: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface AttachmentPreviewPayload {
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  kind: "image" | "pdf" | "text" | "unsupported";
+  data_uri: string | null;
+  text_content: string | null;
+  message: string | null;
 }
 
 export interface Draft {
@@ -386,6 +447,7 @@ export type WorkspaceTab =
       section: "accounts" | "archive";
     }
   | { id: "tab_contacts"; kind: "contacts"; title: string; closable: true }
+  | { id: "tab_attachments"; kind: "attachments"; title: string; closable: true }
   | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true }
   | {
       id: "tab_settings";

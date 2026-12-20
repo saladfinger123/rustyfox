@@ -14,11 +14,11 @@ use rustyfox_core::{
     eml::{ParseEmlParams, extract_attachment_bytes, extract_reply_to, parse_eml_bytes},
     filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
     html::{build_reply_quote, resolve_cid_images, sanitize_email_html},
-    mime::{encode_mutf7_folder, sanitize_windows_filename},
+    mime::{decode_bytes_with_charset, encode_mutf7_folder, sanitize_windows_filename},
     model::{
-        Account, AccountKind, AttachmentMeta, Contact, ContactSuggestion, Draft,
-        DraftAttachmentMeta, Folder, FolderRole, Label, LabelWithCounts, MessageDetail,
-        MessageHeader, Signature, TlsMode,
+        Account, AccountKind, AttachmentCenterPage, AttachmentMeta, Contact, ContactSuggestion,
+        Draft, DraftAttachmentMeta, Folder, FolderRole, Label, LabelWithCounts, MessageDetail,
+        MessageHeader, MessageSortBy, Signature, ThreadSummary, TlsMode,
     },
     presets::{ProviderPreset, PROVIDER_PRESETS, lookup_preset_by_email},
     vcard::{export_vcard, parse_vcard},
@@ -109,9 +109,22 @@ struct RenderedMessage {
 #[derive(Debug, Serialize)]
 struct MessageListPage {
     items: Vec<MessageHeader>,
+    threads: Vec<ThreadSummary>,
     total: usize,
     offset: usize,
     has_more: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AttachmentPreviewPayload {
+    filename: String,
+    content_type: String,
+    size_bytes: u64,
+    /// "image" | "pdf" | "text" | "unsupported"
+    kind: &'static str,
+    data_uri: Option<String>,
+    text_content: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1251,12 +1264,15 @@ async fn move_messages_to_folder(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn search_messages(
     state: State<'_, AppState>,
     query: String,
     account_id: Option<String>,
     folder_id: Option<String>,
     special_view: Option<String>,
+    sort_by: Option<String>,
+    group_by_thread: Option<bool>,
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<MessageListPage, String> {
@@ -1264,6 +1280,8 @@ fn search_messages(
     let page_size = limit.unwrap_or(100).clamp(1, 500);
     let page_offset = offset.unwrap_or(0);
     let trimmed = query.trim();
+    let sort = MessageSortBy::from_opt(sort_by.as_deref());
+    let grouped = group_by_thread.unwrap_or(false);
 
     let is_global_view = matches!(special_view.as_deref(), Some("all" | "unread" | "starred"))
         || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
@@ -1279,18 +1297,10 @@ fn search_messages(
         folder_id.as_deref().filter(|s| !s.is_empty())
     };
 
-    let (items, total) = if !trimmed.is_empty() {
-        store
-            .search_messages_page(
-                trimmed,
-                effective_account,
-                effective_folder,
-                page_size,
-                page_offset,
-            )
-            .map_err(|e| e.to_string())?
+    let effective_query: String = if !trimmed.is_empty() {
+        trimmed.to_string()
     } else if let Some(ref view) = special_view {
-        let view_query = if let Some(label_name) = view.strip_prefix("label:") {
+        if let Some(label_name) = view.strip_prefix("label:") {
             if label_name.contains(' ') {
                 format!("label:\"{label_name}\"")
             } else {
@@ -1302,31 +1312,88 @@ fn search_messages(
                 "unread" => "is:unread".to_string(),
                 _ => String::new(),
             }
-        };
-        store
-            .search_messages_page(&view_query, None, None, page_size, page_offset)
-            .map_err(|e| e.to_string())?
-    } else if let Some(fid) = effective_folder {
-        let total = store
-            .count_folder_messages(fid)
-            .map_err(|e| e.to_string())?;
-        let items = store
-            .list_folder_messages(fid, page_size, page_offset)
-            .map_err(|e| e.to_string())?;
-        (items, total)
+        }
     } else {
-        store
-            .search_messages_page("", effective_account, None, page_size, page_offset)
-            .map_err(|e| e.to_string())?
+        String::new()
     };
+
+    if grouped {
+        let (threads, total) = store
+            .search_threads_page(
+                &effective_query,
+                effective_account,
+                effective_folder,
+                sort,
+                page_size,
+                page_offset,
+            )
+            .map_err(|e| e.to_string())?;
+        let items: Vec<MessageHeader> = threads.iter().map(|t| t.latest_message.clone()).collect();
+        let has_more = page_offset.saturating_add(threads.len()) < total;
+        return Ok(MessageListPage {
+            items,
+            threads,
+            total,
+            offset: page_offset,
+            has_more,
+        });
+    }
+
+    let (items, total) = store
+        .search_messages_page_sorted(
+            &effective_query,
+            effective_account,
+            effective_folder,
+            sort,
+            page_size,
+            page_offset,
+        )
+        .map_err(|e| e.to_string())?;
 
     let has_more = page_offset.saturating_add(items.len()) < total;
     Ok(MessageListPage {
         items,
+        threads: Vec::new(),
         total,
         offset: page_offset,
         has_more,
     })
+}
+
+#[tauri::command]
+fn list_thread_headers(
+    state: State<'_, AppState>,
+    thread_id: String,
+) -> Result<Vec<MessageHeader>, String> {
+    let store = state.open_store()?;
+    store
+        .list_thread_headers(&thread_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_attachments_center(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    kind: Option<String>,
+    account_id: Option<String>,
+    sort_by: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+) -> Result<AttachmentCenterPage, String> {
+    let store = state.open_store()?;
+    let page_size = limit.unwrap_or(100).clamp(1, 500);
+    let page_offset = offset.unwrap_or(0);
+    store
+        .list_attachments_center(
+            query.as_deref().unwrap_or(""),
+            kind.as_deref(),
+            account_id.as_deref(),
+            sort_by.as_deref(),
+            page_size,
+            page_offset,
+        )
+        .map_err(|e| e.to_string())
 }
 
 fn render_html_with_cids(
@@ -1559,6 +1626,7 @@ async fn move_messages_to_role(
     let (imap_name, display_name, role) = match target_role.as_str() {
         "archive" => ("Archive", "归档", FolderRole::Archive),
         "trash" => ("Trash", "已删除", FolderRole::Trash),
+        "junk" => ("Junk", "垃圾邮件", FolderRole::Junk),
         "inbox" => ("INBOX", "收件箱", FolderRole::Inbox),
         other => return Err(format!("不支持的目标角色: {other}")),
     };
@@ -2650,6 +2718,158 @@ fn write_attachment_safely(dir: &Path, raw_filename: &str, bytes: &[u8]) -> Resu
     Err("Too many colliding attachment filenames in Downloads".to_string())
 }
 
+fn write_bytes_with_motw(dest: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(dest, bytes).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        let mut ads = dest.as_os_str().to_os_string();
+        ads.push(":Zone.Identifier");
+        let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+    Ok(dest.to_path_buf())
+}
+
+fn build_attachment_preview(
+    filename: String,
+    content_type: String,
+    bytes: &[u8],
+) -> AttachmentPreviewPayload {
+    const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
+    let size_bytes = bytes.len() as u64;
+    if bytes.len() > MAX_PREVIEW_BYTES {
+        return AttachmentPreviewPayload {
+            filename,
+            content_type,
+            size_bytes,
+            kind: "unsupported",
+            data_uri: None,
+            text_content: None,
+            message: Some("附件超过 5 MB 预览上限，请使用「另存为…」保存后查看".to_string()),
+        };
+    }
+
+    let ct_lower = content_type.to_lowercase();
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+
+    // Block SVG from inline image/data-URI preview to avoid embedded script vectors.
+    if ct_lower.contains("svg") || ext == "svg" {
+        let txt = std::str::from_utf8(bytes)
+            .map(str::to_string)
+            .unwrap_or_else(|_| decode_bytes_with_charset(bytes, "gb18030"));
+        return AttachmentPreviewPayload {
+            filename,
+            content_type,
+            size_bytes,
+            kind: "text",
+            data_uri: None,
+            text_content: Some(txt),
+            message: Some("出于安全考虑，SVG 以纯源码方式预览".to_string()),
+        };
+    }
+
+    let safe_img_ct = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        "avif" => Some("image/avif"),
+        _ if ct_lower.starts_with("image/") && !ct_lower.contains("svg") => {
+            Some(content_type.as_str())
+        }
+        _ => None,
+    };
+    if let Some(img_ct) = safe_img_ct {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return AttachmentPreviewPayload {
+            filename,
+            content_type: img_ct.to_string(),
+            size_bytes,
+            kind: "image",
+            data_uri: Some(format!("data:{img_ct};base64,{b64}")),
+            text_content: None,
+            message: None,
+        };
+    }
+
+    if ct_lower.contains("pdf") || ext == "pdf" {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        return AttachmentPreviewPayload {
+            filename,
+            content_type: "application/pdf".to_string(),
+            size_bytes,
+            kind: "pdf",
+            data_uri: Some(format!("data:application/pdf;base64,{b64}")),
+            text_content: None,
+            message: None,
+        };
+    }
+
+    let is_text = ct_lower.starts_with("text/")
+        || ct_lower.contains("json")
+        || ct_lower.contains("xml")
+        || matches!(
+            ext.as_str(),
+            "txt"
+                | "md"
+                | "markdown"
+                | "csv"
+                | "tsv"
+                | "json"
+                | "log"
+                | "xml"
+                | "yaml"
+                | "yml"
+                | "toml"
+                | "ini"
+                | "conf"
+                | "rs"
+                | "ts"
+                | "tsx"
+                | "js"
+                | "py"
+                | "sql"
+                | "sh"
+                | "ps1"
+                | "vcf"
+                | "ics"
+        );
+    if is_text {
+        let text = match std::str::from_utf8(bytes) {
+            Ok(s) => s.to_string(),
+            Err(_) => decode_bytes_with_charset(bytes, "gb18030"),
+        };
+        return AttachmentPreviewPayload {
+            filename,
+            content_type,
+            size_bytes,
+            kind: "text",
+            data_uri: None,
+            text_content: Some(text),
+            message: None,
+        };
+    }
+
+    AttachmentPreviewPayload {
+        filename,
+        content_type,
+        size_bytes,
+        kind: "unsupported",
+        data_uri: None,
+        text_content: None,
+        message: Some("暂不支持在应用内直接预览该格式，请点击「另存为…」保存后用本地应用打开".to_string()),
+    }
+}
+
 #[tauri::command]
 fn extract_attachment_to_downloads(
     state: State<'_, AppState>,
@@ -2678,6 +2898,142 @@ fn extract_attachment_to_downloads(
         filename.as_str()
     };
     let dest = write_attachment_safely(&downloads, requested, &bytes)?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn extract_attachment_to_path(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    dest_path: String,
+) -> Result<String, String> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err("保存路径不能为空".to_string());
+    }
+    let store = state.open_store()?;
+    let detail = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该邮件".to_string())?;
+    let raw = state
+        .eml_store()?
+        .read_eml(&detail.header.eml_rel_path)
+        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+    let (_, bytes) = extract_attachment_bytes(&raw, part_index)
+        .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+    let saved = write_bytes_with_motw(Path::new(trimmed), &bytes)?;
+    Ok(saved.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn extract_all_attachments_to_dir(
+    state: State<'_, AppState>,
+    message_id: String,
+    dest_dir: String,
+) -> Result<Vec<String>, String> {
+    let trimmed = dest_dir.trim();
+    if trimmed.is_empty() {
+        return Err("目标目录不能为空".to_string());
+    }
+    let store = state.open_store()?;
+    let detail = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该邮件".to_string())?;
+    let raw = state
+        .eml_store()?
+        .read_eml(&detail.header.eml_rel_path)
+        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+
+    let non_inline: Vec<&AttachmentMeta> = detail
+        .attachments
+        .iter()
+        .filter(|a| a.content_id.is_none())
+        .collect();
+    let targets: Vec<&AttachmentMeta> = if non_inline.is_empty() {
+        detail.attachments.iter().collect()
+    } else {
+        non_inline
+    };
+    if targets.is_empty() {
+        return Err("该邮件没有可保存的附件".to_string());
+    }
+
+    let dir_path = Path::new(trimmed);
+    let mut saved = Vec::with_capacity(targets.len());
+    for att in targets {
+        if let Some((part_name, bytes)) = extract_attachment_bytes(&raw, att.part_index) {
+            let name = if att.filename.trim().is_empty() {
+                part_name.as_str()
+            } else {
+                att.filename.as_str()
+            };
+            let path = write_attachment_safely(dir_path, name, &bytes)?;
+            saved.push(path.to_string_lossy().to_string());
+        }
+    }
+    Ok(saved)
+}
+
+#[tauri::command]
+fn read_attachment_preview(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+) -> Result<AttachmentPreviewPayload, String> {
+    let store = state.open_store()?;
+    let detail = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该邮件".to_string())?;
+    let meta = detail
+        .attachments
+        .iter()
+        .find(|a| a.part_index == part_index);
+    let raw = state
+        .eml_store()?
+        .read_eml(&detail.header.eml_rel_path)
+        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+    let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
+        .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+    let filename = meta
+        .map(|m| m.filename.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(part_name);
+    let content_type = meta
+        .map(|m| m.content_type.clone())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    Ok(build_attachment_preview(filename, content_type, &bytes))
+}
+
+#[tauri::command]
+fn export_message_eml(
+    state: State<'_, AppState>,
+    message_id: String,
+    dest_path: String,
+) -> Result<String, String> {
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err("导出路径不能为空".to_string());
+    }
+    let store = state.open_store()?;
+    let detail = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该邮件".to_string())?;
+    let raw = state
+        .eml_store()?
+        .read_eml(&detail.header.eml_rel_path)
+        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+    let dest = Path::new(trimmed);
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(dest, &raw).map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -3350,8 +3706,11 @@ pub fn run() {
             mark_folder_all_read,
             empty_trash_folder,
             search_messages,
+            list_thread_headers,
+            list_attachments_center,
             get_message_detail,
             get_message_raw_source,
+            export_message_eml,
             set_message_flags,
             move_messages_to_role,
             move_messages_to_folder,
@@ -3379,6 +3738,9 @@ pub fn run() {
             export_mbox_ui,
             rebuild_index_ui,
             extract_attachment_to_downloads,
+            extract_attachment_to_path,
+            extract_all_attachments_to_dir,
+            read_attachment_preview,
             fetch_remote_images,
             list_trusted_remote_senders,
             trust_remote_sender,
@@ -3456,6 +3818,25 @@ mod tests {
 
         let reserved = write_attachment_safely(&dir, "CON.txt", b"x").unwrap();
         assert_eq!(reserved.file_name().unwrap().to_str().unwrap(), "_CON.txt");
+
+        let exact = write_bytes_with_motw(&dir.join("custom.txt"), b"hello").unwrap();
+        assert_eq!(std::fs::read(&exact).unwrap(), b"hello");
+
+        let img_preview = build_attachment_preview("pic.png".into(), "image/png".into(), b"\x89PNG");
+        assert_eq!(img_preview.kind, "image");
+        assert!(img_preview.data_uri.unwrap().starts_with("data:image/png;base64,"));
+
+        let svg_preview = build_attachment_preview(
+            "vector.svg".into(),
+            "image/svg+xml".into(),
+            b"<svg><script>alert(1)</script></svg>",
+        );
+        assert_eq!(svg_preview.kind, "text");
+        assert!(svg_preview.data_uri.is_none());
+
+        let huge = vec![0u8; 5 * 1024 * 1024 + 1];
+        let huge_preview = build_attachment_preview("big.pdf".into(), "application/pdf".into(), &huge);
+        assert_eq!(huge_preview.kind, "unsupported");
 
         #[cfg(target_os = "windows")]
         {

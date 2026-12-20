@@ -75,7 +75,7 @@ interface SettingsTabProps {
   onTrustSender: (addr: string) => Promise<void>;
   onUntrustSender: (addr: string) => Promise<void>;
   onRebuildIndex: () => Promise<void>;
-  onJumpToWorkspaceTab: (kind: "accounts_archive" | "filters_labels" | "mcp" | "contacts", sub?: "accounts" | "archive") => void;
+  onJumpToWorkspaceTab: (kind: "accounts_archive" | "filters_labels" | "mcp" | "contacts" | "attachments", sub?: "accounts" | "archive") => void;
 }
 
 interface ShortcutItem {

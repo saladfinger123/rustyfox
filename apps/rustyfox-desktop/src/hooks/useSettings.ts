@@ -4,6 +4,7 @@ import type {
   AccentMode,
   ComposeAutoSaveSecs,
   DensityMode,
+  MailSortBy,
   MarkReadOnSelectMode,
   PaneLayout,
   ResolvedTheme,
@@ -71,10 +72,10 @@ function readDefaultSendAccountId(): string | null {
 }
 
 interface UseSettingsOptions {
-  micaApplied: boolean;
+  micaApplied?: boolean;
 }
 
-export function useSettings({ micaApplied }: UseSettingsOptions) {
+export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const qp = getPreviewQueryParam("theme");
     if (qp === "light" || qp === "dark" || qp === "system") return qp;
@@ -118,6 +119,12 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
   const [composeAutoSaveSecs, setComposeAutoSaveSecs] = useState<ComposeAutoSaveSecs>(readAutoSaveSecs);
   const [undoSendSecs, setUndoSendSecs] = useState<UndoSendSecs>(readUndoSendSecs);
   const [defaultSendAccountId, setDefaultSendAccountId] = useState<string | null>(readDefaultSendAccountId);
+  const [conversationMode, setConversationMode] = useState<boolean>(() =>
+    readBooleanStored("rf.conversationMode", false),
+  );
+  const [mailSort, setMailSort] = useState<MailSortBy>(() =>
+    readStored("rf.mailSort", ["date_desc", "date_asc", "from_asc", "subject_asc", "size_desc"] as const, "date_desc"),
+  );
 
   // Listen to OS dark/light theme changes
   useEffect(() => {
@@ -148,6 +155,8 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
       localStorage.setItem("rf.undoSendSecs", String(undoSendSecs));
+      localStorage.setItem("rf.conversationMode", String(conversationMode));
+      localStorage.setItem("rf.mailSort", mailSort);
       if (defaultSendAccountId) {
         localStorage.setItem("rf.defaultSendAccountId", defaultSendAccountId);
       } else {
@@ -170,6 +179,8 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     confirmShortcutSend,
     composeAutoSaveSecs,
     undoSendSecs,
+    conversationMode,
+    mailSort,
     defaultSendAccountId,
     micaApplied,
   ]);
@@ -202,6 +213,10 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     setShortcutScheme((s) => (s === "default" ? "outlook" : s === "outlook" ? "gmail" : "default"));
   }, []);
 
+  const toggleConversationMode = useCallback(() => {
+    setConversationMode((v) => !v);
+  }, []);
+
   const resetPreferences = useCallback(() => {
     setThemePref("system");
     setAccent("blue");
@@ -214,6 +229,8 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
     setUndoSendSecs(5);
+    setConversationMode(false);
+    setMailSort("date_desc");
     setDefaultSendAccountId(null);
   }, []);
 
@@ -231,6 +248,8 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     confirmShortcutSend,
     composeAutoSaveSecs,
     undoSendSecs,
+    conversationMode,
+    mailSort,
     defaultSendAccountId,
     setThemePref,
     setAccent,
@@ -243,6 +262,9 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     setConfirmShortcutSend,
     setComposeAutoSaveSecs,
     setUndoSendSecs,
+    setConversationMode,
+    toggleConversationMode,
+    setMailSort,
     setDefaultSendAccountId,
     zoomFont,
     cycleTheme,

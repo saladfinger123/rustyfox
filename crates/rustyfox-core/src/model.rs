@@ -211,3 +211,63 @@ pub struct DraftAttachmentMeta {
     pub content_id: Option<String>,
     pub is_inline: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSortBy {
+    #[default]
+    DateDesc,
+    DateAsc,
+    FromAsc,
+    SubjectAsc,
+    SizeDesc,
+}
+
+impl MessageSortBy {
+    pub fn from_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).unwrap_or("date_desc") {
+            "date_asc" => Self::DateAsc,
+            "from_asc" => Self::FromAsc,
+            "subject_asc" => Self::SubjectAsc,
+            "size_desc" => Self::SizeDesc,
+            _ => Self::DateDesc,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    pub thread_id: String,
+    pub latest_message: MessageHeader,
+    pub thread_count: u32,
+    pub unread_count: u32,
+    pub participants: Vec<String>,
+    pub has_attachment: bool,
+    pub any_starred: bool,
+    pub message_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentCenterItem {
+    pub id: String,
+    pub message_id: String,
+    pub account_id: String,
+    pub folder_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub content_id: Option<String>,
+    pub part_index: usize,
+    pub subject: String,
+    pub from_name: Option<String>,
+    pub from_addr: String,
+    pub date_ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentCenterPage {
+    pub items: Vec<AttachmentCenterItem>,
+    pub total: usize,
+    pub offset: usize,
+    pub has_more: bool,
+}

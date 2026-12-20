@@ -2,6 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   Account,
+  AttachmentCenterPage,
+  AttachmentKindFilter,
+  AttachmentPreviewPayload,
+  AttachmentSortBy,
   AuditLogEntry,
   Contact,
   ContactSuggestion,
@@ -17,6 +21,7 @@ import type {
   ImportStats,
   Label,
   LabelWithCounts,
+  MailSortBy,
   McpPolicy,
   McpSettingsSnapshot,
   MessageHeader,
@@ -26,6 +31,7 @@ import type {
   ShellStatus,
   Signature,
   SyncSummary,
+  ThreadSummary,
 } from "./types";
 
 declare global {
@@ -682,17 +688,23 @@ export const api = {
     accountId?: string | null;
     folderId?: string | null;
     specialView?: string | null;
+    sortBy?: MailSortBy;
+    groupByThread?: boolean;
     limit?: number;
     offset?: number;
   }): Promise<MessageListPage> {
     const limit = params.limit ?? 100;
     const offset = params.offset ?? 0;
+    const sortBy = params.sortBy ?? "date_desc";
+    const groupByThread = Boolean(params.groupByThread);
     if (isTauriRuntime()) {
       return invoke<MessageListPage>("search_messages", {
         query: params.query,
         accountId: params.accountId ?? null,
         folderId: params.folderId ?? null,
         specialView: params.specialView ?? null,
+        sortBy,
+        groupByThread,
         limit,
         offset,
       });
@@ -730,13 +742,124 @@ export const api = {
         return `${m.subject} ${m.from_name ?? ""} ${m.from_addr} ${m.snippet}`.toLowerCase().includes(textTerms);
       });
     }
-    const sorted = rows.sort((a, b) => b.date_ts - a.date_ts);
+    const compareMsg = (a: MessageHeader, b: MessageHeader): number => {
+      switch (sortBy) {
+        case "date_asc":
+          return a.date_ts - b.date_ts;
+        case "from_asc":
+          return (a.from_name || a.from_addr).localeCompare(b.from_name || b.from_addr);
+        case "subject_asc":
+          return a.subject.localeCompare(b.subject);
+        case "size_desc":
+          return b.size_bytes - a.size_bytes;
+        default:
+          return b.date_ts - a.date_ts;
+      }
+    };
+
+    if (groupByThread) {
+      const map = new Map<string, MessageHeader[]>();
+      for (const m of rows) {
+        const list = map.get(m.thread_id) ?? [];
+        list.push(m);
+        map.set(m.thread_id, list);
+      }
+      const allThreads: ThreadSummary[] = Array.from(map.entries()).map(([tid, list]) => {
+        const asc = [...list].sort((a, b) => a.date_ts - b.date_ts);
+        const latest = asc[asc.length - 1];
+        const parts = Array.from(new Set(asc.map((x) => x.from_name || x.from_addr)));
+        return {
+          thread_id: tid,
+          latest_message: latest,
+          thread_count: asc.length,
+          unread_count: asc.filter((x) => !x.is_read).length,
+          participants: parts,
+          has_attachment: asc.some((x) => x.has_attachment),
+          any_starred: asc.some((x) => x.is_starred),
+          message_ids: asc.map((x) => x.id),
+        };
+      });
+      allThreads.sort((a, b) => compareMsg(a.latest_message, b.latest_message));
+      const pagedThreads = allThreads.slice(offset, offset + limit);
+      return {
+        items: pagedThreads.map((t) => t.latest_message),
+        threads: pagedThreads,
+        total: allThreads.length,
+        offset,
+        has_more: offset + pagedThreads.length < allThreads.length,
+      };
+    }
+
+    const sorted = rows.sort(compareMsg);
     const items = sorted.slice(offset, offset + limit);
     return {
       items,
+      threads: [],
       total: sorted.length,
       offset,
       has_more: offset + items.length < sorted.length,
+    };
+  },
+
+  async listThreadHeaders(threadId: string): Promise<MessageHeader[]> {
+    if (isTauriRuntime()) return invoke<MessageHeader[]>("list_thread_headers", { threadId });
+    return Object.values(previewDetails)
+      .map((d) => d.header)
+      .filter((h) => h.thread_id === threadId)
+      .sort((a, b) => a.date_ts - b.date_ts);
+  },
+
+  async listAttachmentsCenter(params: {
+    query?: string;
+    kind?: AttachmentKindFilter;
+    accountId?: string | null;
+    sortBy?: AttachmentSortBy;
+    limit?: number;
+    offset?: number;
+  }): Promise<AttachmentCenterPage> {
+    const limit = params.limit ?? 100;
+    const offset = params.offset ?? 0;
+    if (isTauriRuntime()) {
+      return invoke<AttachmentCenterPage>("list_attachments_center", {
+        query: params.query ?? "",
+        kind: params.kind ?? "all",
+        accountId: params.accountId ?? null,
+        sortBy: params.sortBy ?? "date_desc",
+        limit,
+        offset,
+      });
+    }
+    const items = Object.values(previewDetails)
+      .flatMap((d) =>
+        d.attachments.map((a) => ({
+          id: a.id,
+          message_id: d.header.id,
+          account_id: d.header.account_id,
+          folder_id: d.header.folder_id,
+          filename: a.filename,
+          content_type: a.content_type,
+          size_bytes: a.size_bytes,
+          content_id: a.content_id,
+          part_index: a.part_index,
+          subject: d.header.subject,
+          from_name: d.header.from_name,
+          from_addr: d.header.from_addr,
+          date_ts: d.header.date_ts,
+        })),
+      )
+      .filter((x) => {
+        if (params.accountId && x.account_id !== params.accountId) return false;
+        const q = (params.query ?? "").trim().toLowerCase();
+        if (q && !`${x.filename} ${x.subject} ${x.from_name ?? ""} ${x.from_addr}`.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      });
+    return {
+      items: items.slice(offset, offset + limit),
+      total: items.length,
+      offset,
+      has_more: offset + limit < items.length,
     };
   },
 
@@ -773,9 +896,19 @@ export const api = {
     return messageIds.length;
   },
 
-  async moveMessagesToRole(messageIds: string[], targetRole: "archive" | "trash" | "inbox"): Promise<number> {
+  async moveMessagesToRole(
+    messageIds: string[],
+    targetRole: "archive" | "trash" | "inbox" | "junk",
+  ): Promise<number> {
     if (isTauriRuntime()) return invoke<number>("move_messages_to_role", { messageIds, targetRole });
-    const targetFolder = targetRole === "archive" ? "demo_archive" : targetRole === "trash" ? "demo_trash" : "demo_inbox";
+    const targetFolder =
+      targetRole === "archive"
+        ? "demo_archive"
+        : targetRole === "trash"
+          ? "demo_trash"
+          : targetRole === "junk"
+            ? "demo_junk"
+            : "demo_inbox";
     for (const id of messageIds) {
       if (previewDetails[id]) previewDetails[id].header.folder_id = targetFolder;
     }
@@ -1144,6 +1277,67 @@ export const api = {
       return invoke<string>("extract_attachment_to_downloads", { messageId, partIndex, filename });
     }
     return `%USERPROFILE%\\Downloads\\${filename}`;
+  },
+
+  async extractAttachmentToPath(messageId: string, partIndex: number, destPath: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("extract_attachment_to_path", { messageId, partIndex, destPath });
+    }
+    return destPath;
+  },
+
+  async extractAllAttachmentsToDir(messageId: string, destDir: string): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return invoke<string[]>("extract_all_attachments_to_dir", { messageId, destDir });
+    }
+    return [`${destDir}\\demo_attachment.pdf`];
+  },
+
+  async readAttachmentPreview(messageId: string, partIndex: number): Promise<AttachmentPreviewPayload> {
+    if (isTauriRuntime()) {
+      return invoke<AttachmentPreviewPayload>("read_attachment_preview", { messageId, partIndex });
+    }
+    return {
+      filename: "preview_demo.txt",
+      content_type: "text/plain",
+      size_bytes: 128,
+      kind: "text",
+      data_uri: null,
+      text_content: "预览模式占位内容（在 Tauri 桌面环境中将直接从 SSOT .eml 实时解码预览图片、PDF 与文本）。",
+      message: null,
+    };
+  },
+
+  async exportMessageEml(messageId: string, destPath: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("export_message_eml", { messageId, destPath });
+    }
+    return destPath;
+  },
+
+  async pickSaveAttachmentPath(defaultName: string): Promise<string | null> {
+    if (!isTauriRuntime()) return `C:\\Users\\demo\\Downloads\\${defaultName}`;
+    const res = await saveDialog({
+      title: "附件另存为",
+      defaultPath: defaultName,
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  async pickSaveEmlPath(defaultName: string): Promise<string | null> {
+    if (!isTauriRuntime()) return `C:\\Users\\demo\\Downloads\\${defaultName}`;
+    const res = await saveDialog({
+      title: "导出邮件为 .eml",
+      defaultPath: defaultName.endsWith(".eml") ? defaultName : `${defaultName}.eml`,
+      filters: [{ name: "EML 邮件文件", extensions: ["eml"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  async pickDirectory(title = "选择保存目录"): Promise<string | null> {
+    if (!isTauriRuntime()) return "C:\\Users\\demo\\Downloads";
+    const res = await openDialog({ directory: true, multiple: false, title });
+    return typeof res === "string" ? res : null;
   },
 
   async fetchRemoteImages(urls: string[]): Promise<Record<string, string>> {

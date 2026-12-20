@@ -10,6 +10,7 @@ import {
   Inbox,
   Mail,
   MailOpen,
+  Paperclip,
   Plus,
   Send,
   Settings,
@@ -43,7 +44,7 @@ interface SidebarProps {
   onSelectFolder: (accountId: string, folderId: string) => void;
   onJumpToLabel: (labelName: string) => void;
   onOpenSingletonTab: (
-    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts",
+    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts" | "attachments",
     section?: "accounts" | "archive",
   ) => void;
   onOpenSettings: (section?: SettingsSection) => void;
@@ -265,6 +266,17 @@ export function Sidebar({
       </div>
 
       <div className="rf-rail-footer">
+        <button
+          type="button"
+          className="rf-nav-item"
+          onClick={() => onOpenSingletonTab("attachments")}
+          title="附件管理中心（按类型浏览、预览与另存历史附件）"
+        >
+          <span className="rf-nav-left">
+            <Paperclip size={15} strokeWidth={strokeW} />
+            {!railCollapsed && <span className="rf-nav-label">附件中心</span>}
+          </span>
+        </button>
         <button
           type="button"
           className="rf-nav-item"
