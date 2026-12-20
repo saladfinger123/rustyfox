@@ -10,5 +10,8 @@ pub use db::{
     SendSlotReservation, StorageError, StorageStore,
 };
 pub use eml_store::EmlStore;
-pub use mbox::{ImportOptions, ImportStats, export_mbox_folder, import_eml_dir, import_mbox_path, rebuild_index};
+pub use mbox::{
+    ImportOptions, ImportProgress, ImportStats, export_mbox_folder, import_eml_dir,
+    import_eml_dir_with_progress, import_mbox_path, import_mbox_path_with_progress, rebuild_index,
+};
 pub use secrets::{MemorySecretStore, SecretStore, WindowsCredentialStore};

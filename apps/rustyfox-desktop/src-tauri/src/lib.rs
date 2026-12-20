@@ -35,8 +35,8 @@ use rustyfox_proto::{
 };
 use rustyfox_storage::{
     AuditLogEntry, EmlStore, FilterRunReport, ImportOptions, ImportStats, McpAuditRecord,
-    SecretStore, StorageStore, WindowsCredentialStore, export_mbox_folder, import_eml_dir,
-    import_mbox_path, rebuild_index,
+    SecretStore, StorageStore, WindowsCredentialStore, export_mbox_folder,
+    import_eml_dir_with_progress, import_mbox_path_with_progress, rebuild_index,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State};
@@ -651,6 +651,40 @@ fn get_message_detail(
         thread,
         reply_to,
     }))
+}
+
+#[tauri::command]
+async fn get_message_raw_source(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<String, String> {
+    const MAX_RAW_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+            .map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&message_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("message not found: {message_id}"))?;
+        let raw = eml_store
+            .read_eml(&detail.header.eml_rel_path)
+            .map_err(|e| e.to_string())?;
+        if raw.len() > MAX_RAW_SOURCE_BYTES {
+            let mut end = MAX_RAW_SOURCE_BYTES;
+            while end > 0 && (raw[end] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+            }
+            let mut out = String::from_utf8_lossy(&raw[..end]).into_owned();
+            out.push_str("\n\n--- [已截断：原始邮件超过 2 MB，仅显示前 2 MB 内容] ---");
+            Ok(out)
+        } else {
+            Ok(String::from_utf8_lossy(&raw).into_owned())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1462,6 +1496,7 @@ async fn sync_account_ui(
 
 #[tauri::command]
 async fn import_mbox_ui(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     source_path: String,
     archive_name: String,
@@ -1483,7 +1518,10 @@ async fn import_mbox_ui(
         let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
             .map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        import_mbox_path(&store, &eml_store, &src, &opts).map_err(|e| e.to_string())
+        import_mbox_path_with_progress(&store, &eml_store, &src, &opts, |progress| {
+            let _ = app.emit("import-progress", progress);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1491,6 +1529,7 @@ async fn import_mbox_ui(
 
 #[tauri::command]
 async fn import_eml_ui(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     source_dir: String,
     archive_name: String,
@@ -1512,7 +1551,10 @@ async fn import_eml_ui(
         let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
             .map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        import_eml_dir(&store, &eml_store, &src, &opts).map_err(|e| e.to_string())
+        import_eml_dir_with_progress(&store, &eml_store, &src, &opts, |progress| {
+            let _ = app.emit("import-progress", progress);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2168,6 +2210,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_decorum::init())
         .setup(move |app| {
             let mut mica_applied = false;
@@ -2264,6 +2307,7 @@ pub fn run() {
             list_folders,
             search_messages,
             get_message_detail,
+            get_message_raw_source,
             set_message_flags,
             move_messages_to_role,
             restore_messages_to_folders,

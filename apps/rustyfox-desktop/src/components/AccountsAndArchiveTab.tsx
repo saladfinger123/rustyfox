@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import { Database, FolderInput, HardDriveDownload, MailPlus, Server } from "lucide-react";
+import { listen } from "@tauri-apps/api/event";
+import { Database, FolderInput, FolderOpen, HardDriveDownload, MailPlus, Server } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "../api";
-import type { Account, Folder, ImportStats, ProviderPreset } from "../types";
+import { api, isTauriRuntime } from "../api";
+import type { Account, Folder, ImportProgress, ImportStats, ProviderPreset } from "../types";
 
 interface AccountsAndArchiveTabProps {
   section: "accounts" | "archive";
@@ -41,8 +42,27 @@ export function AccountsAndArchiveTab({
   const [exportFolderId, setExportFolderId] = useState("");
   const [exportDestPath, setExportDestPath] = useState("");
   const [lastStats, setLastStats] = useState<ImportStats | null>(null);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [sigDrafts, setSigDrafts] = useState<Record<string, string>>({});
   const [savingSigId, setSavingSigId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<ImportProgress>("import-progress", (event) => {
+      setImportProgress(event.payload);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     setSigDrafts((prev) => {
@@ -111,10 +131,11 @@ export function AccountsAndArchiveTab({
 
   const handleImportMbox = async () => {
     if (!mboxSource.trim()) {
-      toast.error("请填写 Thunderbird mbox 文件或目录路径");
+      toast.error("请先选择或填写 Thunderbird mbox 文件 / 目录路径");
       return;
     }
     setBusy(true);
+    setImportProgress(null);
     try {
       const stats = await api.importMbox(mboxSource, archiveName, mergeAccountId || undefined);
       setLastStats(stats);
@@ -129,17 +150,18 @@ export function AccountsAndArchiveTab({
 
   const handleImportEml = async () => {
     if (!mboxSource.trim()) {
-      toast.error("请填写 .eml 目录路径");
+      toast.error("请先选择或填写标准邮件目录路径");
       return;
     }
     setBusy(true);
+    setImportProgress(null);
     try {
       const stats = await api.importEml(mboxSource, archiveName, mergeAccountId || undefined);
       setLastStats(stats);
-      toast.success(`已导入 ${stats.imported} 封标准 .eml 邮件`);
+      toast.success(`已导入 ${stats.imported} 封邮件`);
       onDataChanged();
     } catch (err) {
-      toast.error(`导入 .eml 失败：${String(err)}`);
+      toast.error(`导入邮件目录失败：${String(err)}`);
     } finally {
       setBusy(false);
     }
@@ -150,7 +172,7 @@ export function AccountsAndArchiveTab({
     try {
       const stats = await api.rebuildIndex();
       setLastStats(stats);
-      toast.success(`已从 .eml 目录树重建 SQLite/FTS5 索引（${stats.imported} 封）`);
+      toast.success(`已重建邮件全文索引（共 ${stats.imported} 封）`);
       onDataChanged();
     } catch (err) {
       toast.error(`重建索引失败：${String(err)}`);
@@ -356,20 +378,48 @@ export function AccountsAndArchiveTab({
           <div className="rf-page-grid">
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>Thunderbird mbox / 标准 .eml 流式导入</span>
+                <span>Thunderbird mbox / 标准邮件目录流式导入</span>
               </div>
               <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                基于 <code>BufReader</code> 逐封流式切分（支持 20 GB+ 单文件）、自动保留 <code>.sbd</code> 子目录层级、解析{" "}
-                <code>X-Mozilla-Status</code> 并跳过 <code>0x0008</code> 已删残留；每 500 封批量提交 SQLite/FTS5。
+                支持 20 GB 以上大型归档逐行流式读取，自动保留子目录层级并跳过 Thunderbird 已删残留邮件；导入过程分段提交以保障数据安全。
               </div>
               <div className="rf-field">
-                <label>源路径（单个 mbox 文件、Thunderbird Mail 目录或 .eml 目录）</label>
-                <input
-                  className="rf-input mono"
-                  value={mboxSource}
-                  onChange={(e) => setMboxSource(e.target.value)}
-                  placeholder="D:\Backup\Thunderbird\Profiles\xxx\Mail"
-                />
+                <label>源路径（单个 mbox 文件、Thunderbird Mail 目录或邮件文件夹）</label>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <input
+                    className="rf-input mono"
+                    style={{ flex: 1, minWidth: 220 }}
+                    value={mboxSource}
+                    onChange={(e) => setMboxSource(e.target.value)}
+                    placeholder="D:\Backup\Thunderbird\Profiles\xxx\Mail"
+                  />
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      void api.pickPath("mbox-file").then((picked) => {
+                        if (picked) setMboxSource(picked);
+                      });
+                    }}
+                  >
+                    <FolderOpen size={13} />
+                    <span>选择文件</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      void api.pickPath("folder").then((picked) => {
+                        if (picked) setMboxSource(picked);
+                      });
+                    }}
+                  >
+                    <FolderOpen size={13} />
+                    <span>选择目录</span>
+                  </button>
+                </div>
               </div>
               <div className="rf-field">
                 <label>导入目标</label>
@@ -377,7 +427,7 @@ export function AccountsAndArchiveTab({
                   <option value="">新建/追加到独立本地归档账户（与在线 IMAP 隔离）</option>
                   {imapAccounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      按 Message-ID 去重合并至：{a.email}
+                      按邮件唯一标识去重合并至：{a.email}
                     </option>
                   ))}
                 </select>
@@ -394,22 +444,35 @@ export function AccountsAndArchiveTab({
                   <span>流式导入 mbox</span>
                 </button>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleImportEml()}>
-                  <span>导入 .eml 目录</span>
+                  <span>导入邮件目录</span>
                 </button>
               </div>
+              {importProgress && !importProgress.done && (
+                <div className="rf-rule-row" role="status" aria-live="polite" style={{ fontSize: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                    <strong>正在导入：{importProgress.current_folder || "准备中"}</strong>
+                    <span className="mono tabular">已导入 {importProgress.imported} 封</span>
+                  </div>
+                  <div style={{ color: "var(--ink-secondary)" }}>
+                    目录数 {importProgress.folders_touched} · 跳过重复 {importProgress.skipped_duplicates} · 跳过已删{" "}
+                    {importProgress.skipped_expunged} · 异常 {importProgress.errors}
+                  </div>
+                </div>
+              )}
               {lastStats && (
-                <pre className="rf-code-block">
-                  {`account: ${lastStats.account_id} | folders: ${lastStats.folders_touched}\nimported: ${lastStats.imported} | skipped_expunged: ${lastStats.skipped_expunged} | duplicates: ${lastStats.skipped_duplicates} | errors: ${lastStats.errors}`}
-                </pre>
+                <div className="rf-code-block">
+                  导入完成：目录 {lastStats.folders_touched} 个 · 新增 {lastStats.imported} 封 · 跳过已删{" "}
+                  {lastStats.skipped_expunged} 封 · 跳过重复 {lastStats.skipped_duplicates} 封 · 异常 {lastStats.errors}
+                </div>
               )}
             </div>
 
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>零锁定标准导出（export-mbox）与索引重建</span>
+                <span>开放归档导出与索引重建</span>
               </div>
               <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                所有邮件以标准 RFC 5322 <code>.eml</code> 文件树存盘，可随时无损导出为 <code>mbox</code> 或删除数据库后一键重建 SQLite/FTS5 索引。
+                所有邮件均以开放标准格式存盘，可随时无损导出为通用归档文件或重新扫描重建全文索引。
               </div>
               <div className="rf-field">
                 <label>选择导出文件夹</label>
@@ -423,22 +486,38 @@ export function AccountsAndArchiveTab({
                 </select>
               </div>
               <div className="rf-field">
-                <label>导出目标 mbox 路径</label>
-                <input
-                  className="rf-input mono"
-                  value={exportDestPath}
-                  onChange={(e) => setExportDestPath(e.target.value)}
-                  placeholder="D:\Export\Inbox.mbox"
-                />
+                <label>导出保存路径</label>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="rf-input mono"
+                    style={{ flex: 1 }}
+                    value={exportDestPath}
+                    onChange={(e) => setExportDestPath(e.target.value)}
+                    placeholder="D:\Export\Inbox.mbox"
+                  />
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    disabled={busy}
+                    onClick={() => {
+                      void api.pickPath("save-mbox").then((picked) => {
+                        if (picked) setExportDestPath(picked);
+                      });
+                    }}
+                  >
+                    <FolderOpen size={13} />
+                    <span>选择保存位置</span>
+                  </button>
+                </div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleExportMbox()}>
                   <HardDriveDownload size={13} />
-                  <span>无损导出 mbox</span>
+                  <span>导出归档</span>
                 </button>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleRebuildIndex()}>
                   <Database size={13} />
-                  <span>从 .eml 目录重建索引</span>
+                  <span>重建全文索引</span>
                 </button>
               </div>
             </div>

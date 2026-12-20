@@ -101,14 +101,14 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                 <div className="rf-section-heading">
                   <span>Streamable HTTP 与 stdio 双模连接</span>
                   <span className="mono" style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                    {snapshot.running ? "LISTENING" : "STOPPED"} · {snapshot.mode_badge}
+                    {snapshot.running ? "运行中" : "已停止"} · {snapshot.mode_badge}
                   </span>
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                  Endpoint: http://{snapshot.endpoint}/mcp
+                  服务地址：http://{snapshot.endpoint}/mcp
                 </div>
                 <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                  Policy: {snapshot.policy_path}
+                  策略文件：{snapshot.policy_path}
                 </div>
 
                 <div className="rf-field">
@@ -331,7 +331,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                         <td>{a.tool_name}</td>
                         <td style={{ color: "var(--ink-secondary)" }}>{a.args_digest}</td>
                         <td className={a.allowed ? "rf-audit-ok" : "rf-audit-deny"}>
-                          {a.allowed ? a.outcome : "DENIED"}
+                          {a.allowed ? a.outcome : "已拦截"}
                         </td>
                         <td style={{ color: "var(--ink-secondary)" }}>{a.detail}</td>
                       </tr>

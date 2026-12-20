@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  FileCode,
   Forward,
   MailOpen,
   Paperclip,
@@ -24,17 +25,22 @@ import {
 import { toast } from "sonner";
 import { api } from "../api";
 import type { LabelWithCounts, RenderedMessage, ResolvedTheme } from "../types";
+import { buildReplySubject } from "../utils/mail";
 
 interface ReadingPaneProps {
   detail: RenderedMessage | null;
+  loading?: boolean;
+  error?: string | null;
   allLabels: LabelWithCounts[];
   trustedSenders: string[];
   resolvedTheme: ResolvedTheme;
   fontSize: number;
   isStandaloneTab?: boolean;
+  labelMenuTrigger?: number;
   onZoom: (delta: number) => void;
   onSelectMessage: (id: string) => void;
   onOpenInTab?: (id: string, subject: string) => void;
+  onViewSource?: (detail: RenderedMessage) => void;
   onReply: (mode: "reply" | "reply_all" | "forward", detail: RenderedMessage) => void;
   onMailto: (to: string, subject?: string) => void;
   onQuickSend: (detail: RenderedMessage, text: string) => Promise<void>;
@@ -103,14 +109,18 @@ function buildSandboxedSrcDoc(
 
 export function ReadingPane({
   detail,
+  loading = false,
+  error = null,
   allLabels,
   trustedSenders,
   resolvedTheme,
   fontSize,
   isStandaloneTab = false,
+  labelMenuTrigger = 0,
   onZoom,
   onSelectMessage,
   onOpenInTab,
+  onViewSource,
   onReply,
   onMailto,
   onQuickSend,
@@ -134,10 +144,17 @@ export function ReadingPane({
   const draftTimerRef = useRef<number | null>(null);
   const hadQuickDraftRef = useRef(false);
   const quickEditedRef = useRef(false);
+  const quickLabelInputRef = useRef<HTMLInputElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const onMailtoRef = useRef(onMailto);
   onMailtoRef.current = onMailto;
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  useEffect(() => {
+    if (labelMenuTrigger <= 0 || !detail) return;
+    setLabelMenuOpen(true);
+    window.setTimeout(() => quickLabelInputRef.current?.focus(), 0);
+  }, [labelMenuTrigger, detail]);
 
   useEffect(() => {
     setQuickReply("");
@@ -188,9 +205,7 @@ export function ReadingPane({
         id: `qr_${detail.header.id}`,
         account_id: detail.header.account_id,
         to_addrs: detail.reply_to?.trim() || detail.header.from_addr,
-        subject: detail.header.subject.startsWith("回复")
-          ? detail.header.subject
-          : `回复：${detail.header.subject}`,
+        subject: buildReplySubject(detail.header.subject, "reply"),
         text_body: quickReply,
         in_reply_to: detail.header.rfc_message_id,
       });
@@ -326,6 +341,44 @@ export function ReadingPane({
       };
       doc.addEventListener("click", handleAnchorEvent, true);
       doc.addEventListener("auxclick", handleAnchorEvent, true);
+
+      const handleIframeKeyDown = (evt: KeyboardEvent) => {
+        const t = evt.target as HTMLElement | null;
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+          return;
+        }
+        const ctrl = evt.ctrlKey || evt.metaKey;
+        const lower = evt.key.toLowerCase();
+        const isSingleKey =
+          !ctrl &&
+          !evt.altKey &&
+          (["j", "k", "r", "a", "f", "s", "e", "l", "c", "o", "/", "#"].includes(lower) ||
+            ["Delete", "Backspace", "Escape", "F3", "F5", "F9", "Insert", "Enter"].includes(evt.key) ||
+            (evt.shiftKey && evt.key === "Delete"));
+        const isAppModifier =
+          (ctrl && !evt.altKey && ["k", "w", "n", "r", "q", "u", "e", "f", "tab"].includes(lower)) ||
+          (ctrl && !evt.altKey && /^[1-9]$/.test(evt.key)) ||
+          (ctrl && !evt.altKey && evt.shiftKey && ["l", "r", ">", ".", "<", ","].includes(lower)) ||
+          (ctrl && evt.altKey && lower === "u");
+        if (!isSingleKey && !isAppModifier) return;
+
+        const forwarded = new KeyboardEvent("keydown", {
+          key: evt.key,
+          code: evt.code,
+          ctrlKey: evt.ctrlKey,
+          metaKey: evt.metaKey,
+          shiftKey: evt.shiftKey,
+          altKey: evt.altKey,
+          bubbles: true,
+          cancelable: true,
+        });
+        window.dispatchEvent(forwarded);
+        if (forwarded.defaultPrevented) {
+          evt.preventDefault();
+          evt.stopPropagation();
+        }
+      };
+      doc.addEventListener("keydown", handleIframeKeyDown);
     } catch {
       // Sandboxed iframe without allow-popups blocks navigation by default.
     }
@@ -339,18 +392,40 @@ export function ReadingPane({
       hadQuickDraftRef.current = false;
       quickEditedRef.current = false;
       setQuickReply("");
+    } catch (err) {
+      toast.error(`发送快速回复失败：${String(err)}`);
     } finally {
       setSendingQuick(false);
     }
   };
 
+  if (loading && !detail) {
+    return (
+      <section className="rf-reading-pane" aria-label="邮件正文">
+        <div className="rf-empty-state" role="status" aria-live="polite">
+          <div>正在读取邮件正文...</div>
+        </div>
+      </section>
+    );
+  }
+
+  if (error && !detail) {
+    return (
+      <section className="rf-reading-pane" aria-label="邮件正文">
+        <div className="rf-empty-state" role="alert">
+          <div style={{ color: "var(--status-danger)" }}>加载邮件正文失败：{error}</div>
+        </div>
+      </section>
+    );
+  }
+
   if (!detail) {
     return (
-      <section className="rf-reading-pane">
+      <section className="rf-reading-pane" aria-label="邮件正文">
         <div className="rf-empty-state">
           <div>选择一封邮件查看正文，双击或中键点击可在独立标签页打开</div>
           <div className="mono" style={{ fontSize: 11 }}>
-            Ctrl+K 命令面板 · Ctrl+N 写邮件 · L 贴标签 · Ctrl+W 关闭标签
+            Ctrl+K 命令面板 · Ctrl+N 写邮件 · L 贴标签 · S 星标 · Ctrl+W 关闭标签
           </div>
         </div>
       </section>
@@ -402,6 +477,7 @@ export function ReadingPane({
             <button
               type="button"
               className={`rf-btn-secondary${labelMenuOpen ? " active" : ""}`}
+              aria-expanded={labelMenuOpen}
               onClick={() => setLabelMenuOpen((v) => !v)}
               title="贴标签 (L)"
             >
@@ -411,6 +487,7 @@ export function ReadingPane({
             {labelMenuOpen && (
               <div
                 className="rf-popover-menu"
+                role="menu"
                 style={{ position: "absolute", top: 30, left: 0, width: 210 }}
                 onClick={(e) => e.stopPropagation()}
               >
@@ -420,6 +497,7 @@ export function ReadingPane({
                     <button
                       key={lbl.id}
                       type="button"
+                      role="menuitem"
                       className="rf-popover-item"
                       onClick={() => void onToggleLabel(detail.header.id, lbl.name, !has)}
                     >
@@ -434,7 +512,9 @@ export function ReadingPane({
                 <div className="rf-popover-sep" />
                 <div style={{ display: "flex", gap: 4, padding: "4px 4px 2px" }}>
                   <input
+                    ref={quickLabelInputRef}
                     className="rf-input"
+                    aria-label="新建并贴标"
                     style={{ height: 24, flex: 1, fontSize: 11.5 }}
                     placeholder="新建并贴标..."
                     value={quickLabelInput}
@@ -444,6 +524,8 @@ export function ReadingPane({
                         const name = quickLabelInput.trim();
                         setQuickLabelInput("");
                         void onToggleLabel(detail.header.id, name, true);
+                      } else if (e.key === "Escape") {
+                        setLabelMenuOpen(false);
                       }
                     }}
                   />
@@ -456,6 +538,7 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onMoveRole(detail.header.id, "archive")}
+            aria-label="归档"
             title="归档 (E)"
           >
             <Archive size={14} strokeWidth={strokeW} />
@@ -464,15 +547,28 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onMoveRole(detail.header.id, "trash")}
+            aria-label="移至已删除"
             title="移至已删除 (Del)"
           >
             <Trash2 size={14} strokeWidth={strokeW} />
           </button>
+          {onViewSource && (
+            <button
+              type="button"
+              className="rf-icon-btn"
+              onClick={() => onViewSource(detail)}
+              aria-label="查看原始邮件源码"
+              title="查看原始邮件源码 (Ctrl+Alt+U)"
+            >
+              <FileCode size={14} strokeWidth={strokeW} />
+            </button>
+          )}
           {!isStandaloneTab && onOpenInTab && (
             <button
               type="button"
               className="rf-icon-btn"
               onClick={() => onOpenInTab(detail.header.id, detail.header.subject)}
+              aria-label="在独立标签页中打开"
               title="在独立标签页中打开"
             >
               <ExternalLink size={14} strokeWidth={strokeW} />
@@ -522,21 +618,26 @@ export function ReadingPane({
                 <span
                   key={lbl.id}
                   className="rf-label-pill"
-                  style={{ ["--lbl-color" as string]: lbl.color, cursor: "pointer" }}
-                  onClick={() => onClickLabelFilter(lbl.name)}
+                  style={{ ["--lbl-color" as string]: lbl.color }}
                 >
-                  <span className="rf-label-dot" style={{ width: 6, height: 6, background: lbl.color }} />
-                  <span>{lbl.name}</span>
-                  <span
-                    style={{ display: "inline-flex", marginLeft: 2 }}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void onToggleLabel(detail.header.id, lbl.name, false);
-                    }}
+                  <button
+                    type="button"
+                    className="rf-label-pill-btn"
+                    onClick={() => onClickLabelFilter(lbl.name)}
+                    title={`按标签「${lbl.name}」筛选`}
+                  >
+                    <span className="rf-label-dot" style={{ width: 6, height: 6, background: lbl.color }} />
+                    <span>{lbl.name}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rf-label-pill-remove"
+                    onClick={() => void onToggleLabel(detail.header.id, lbl.name, false)}
+                    aria-label={`移除标签 ${lbl.name}`}
                     title="移除标签"
                   >
                     <X size={10} />
-                  </span>
+                  </button>
                 </span>
               ))}
             </div>
@@ -551,8 +652,8 @@ export function ReadingPane({
           <span>收件人：{detail.header.to_addrs}</span>
           {detail.header.cc_addrs && <span>抄送：{detail.header.cc_addrs}</span>}
           <span className="tabular mono">{formatDateTime(detail.header.date_ts)}</span>
-          <span className="mono" style={{ color: "var(--ink-tertiary)" }} title={detail.header.eml_rel_path}>
-            {detail.header.imap_uid === null ? "本地归档 .eml" : `UID ${detail.header.imap_uid}`}
+          <span className="mono" style={{ color: "var(--ink-tertiary)" }}>
+            {detail.header.imap_uid === null ? "本地归档" : "已同步"}
           </span>
         </div>
 
@@ -597,9 +698,11 @@ export function ReadingPane({
           </button>
           {showThreadList &&
             detail.thread.map((item) => (
-              <div
+              <button
                 key={item.header.id}
+                type="button"
                 className={`rf-thread-card${item.header.id === detail.header.id ? " current" : ""}`}
+                aria-current={item.header.id === detail.header.id ? "true" : undefined}
                 onClick={() => onSelectMessage(item.header.id)}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
@@ -611,7 +714,7 @@ export function ReadingPane({
                 <div style={{ color: "var(--ink-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {item.header.snippet}
                 </div>
-              </div>
+              </button>
             ))}
         </div>
       )}

@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type {
   Account,
   AuditLogEntry,
@@ -972,6 +973,46 @@ export const api = {
     } else {
       window.open(url, "_blank", "noopener,noreferrer");
     }
+  },
+
+  async getMessageRawSource(messageId: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("get_message_raw_source", { messageId });
+    }
+    const found = previewDetails[messageId];
+    if (!found) {
+      return "Subject: (预览邮件)\r\n\r\n无法找到演示邮件源码。";
+    }
+    return [
+      `From: ${found.header.from_name ? `"${found.header.from_name}" <${found.header.from_addr}>` : found.header.from_addr}`,
+      `To: ${found.header.to_addrs}`,
+      found.header.cc_addrs ? `Cc: ${found.header.cc_addrs}` : "",
+      `Subject: ${found.header.subject}`,
+      found.header.rfc_message_id ? `Message-ID: ${found.header.rfc_message_id}` : "",
+      `Content-Type: text/plain; charset="utf-8"`,
+      "",
+      found.text_body,
+    ]
+      .filter(Boolean)
+      .join("\r\n");
+  },
+
+  async pickPath(kind: "mbox-file" | "folder" | "save-mbox"): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    if (kind === "save-mbox") {
+      const picked = await saveDialog({
+        title: "选择导出 mbox 保存路径",
+        defaultPath: "export.mbox",
+        filters: [{ name: "MBOX 归档", extensions: ["mbox"] }],
+      });
+      return typeof picked === "string" ? picked : null;
+    }
+    const picked = await openDialog({
+      title: kind === "folder" ? "选择文件夹" : "选择 mbox 邮件归档文件",
+      directory: kind === "folder",
+      multiple: false,
+    });
+    return typeof picked === "string" ? picked : null;
   },
 
   async buildReplyQuote(input: {

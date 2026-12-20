@@ -254,7 +254,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
         })),
         draft_id: data.draftId ?? null,
       });
-      toast.success(`邮件已发送（${res.mode} · ${res.eml_rel_path}）`);
+      toast.success(res.mode === "demo" ? "演示模式：邮件已模拟发送" : "邮件已发送");
       if (res.warning) {
         toast.warning(res.warning);
       }
@@ -345,7 +345,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
           )}
         </div>
         <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-          RFC 5322 · SMTP TLS
+          加密传输 · 已就绪
         </span>
       </div>
 

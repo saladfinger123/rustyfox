@@ -50,7 +50,7 @@ const FIELD_LABELS: Record<FilterField, string> = {
   subject: "主题",
   body: "正文关键字",
   has_attachment: "是否含附件",
-  account: "所属账户 ID",
+  account: "所属账户",
 };
 
 const OP_LABELS: Record<FilterOp, string> = {
@@ -117,8 +117,12 @@ export function FiltersAndLabelsTab({
   const [busy, setBusy] = useState(false);
 
   const loadFilters = async () => {
-    const list = await api.listFilters();
-    setFilters(list);
+    try {
+      const list = await api.listFilters();
+      setFilters(list);
+    } catch (err) {
+      toast.error(`加载过滤规则失败：${String(err)}`);
+    }
   };
 
   useEffect(() => {
@@ -214,8 +218,12 @@ export function FiltersAndLabelsTab({
   };
 
   const handleToggleRule = async (r: FilterRule) => {
-    await api.upsertFilter({ ...r, enabled: !r.enabled });
-    await loadFilters();
+    try {
+      await api.upsertFilter({ ...r, enabled: !r.enabled });
+      await loadFilters();
+    } catch (err) {
+      toast.error(`切换规则状态失败：${String(err)}`);
+    }
   };
 
   const handleMoveRule = async (index: number, delta: -1 | 1) => {
@@ -224,15 +232,23 @@ export function FiltersAndLabelsTab({
     const copy = [...filters];
     const [item] = copy.splice(index, 1);
     copy.splice(nextIdx, 0, item);
-    await api.reorderFilters(copy.map((f) => f.id));
-    await loadFilters();
+    try {
+      await api.reorderFilters(copy.map((f) => f.id));
+      await loadFilters();
+    } catch (err) {
+      toast.error(`调整优先级失败：${String(err)}`);
+    }
   };
 
   const handleDeleteRule = async (id: string) => {
-    await api.deleteFilter(id);
-    if (editingRuleId === id) resetRuleEditor();
-    toast.success("已删除规则");
-    await loadFilters();
+    try {
+      await api.deleteFilter(id);
+      if (editingRuleId === id) resetRuleEditor();
+      toast.success("已删除规则");
+      await loadFilters();
+    } catch (err) {
+      toast.error(`删除规则失败：${String(err)}`);
+    }
   };
 
   const handleRunFilters = async (dryRun: boolean) => {
@@ -354,14 +370,15 @@ export function FiltersAndLabelsTab({
                 labels.map((l) => (
                   <div key={l.id} className="rf-rule-row" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span
+                      <button
+                        type="button"
                         className="rf-label-pill"
-                        style={{ ["--lbl-color" as string]: l.color, cursor: "pointer" }}
+                        style={{ ["--lbl-color" as string]: l.color }}
                         onClick={() => onJumpToLabel(l.name)}
                       >
                         <span className="rf-label-dot" style={{ width: 6, height: 6, background: l.color }} />
                         <span>{l.name}</span>
-                      </span>
+                      </button>
                       <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                         {l.total_count} 封（未读 {l.unread_count}）
                       </span>
@@ -426,7 +443,7 @@ export function FiltersAndLabelsTab({
               {runReport && (
                 <div style={{ marginTop: 4 }}>
                   <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginBottom: 6 }}>
-                    [{runReport.dry_run ? "DRY RUN 预览" : "已正式执行"}] 扫描 {runReport.scanned} 封 · 命中 {runReport.matched} 封
+                    [{runReport.dry_run ? "试运行预览" : "已正式执行"}] 扫描 {runReport.scanned} 封 · 命中 {runReport.matched} 封
                   </div>
                   {runReport.previews.length > 0 && (
                     <table className="rf-audit-table">
@@ -520,8 +537,8 @@ export function FiltersAndLabelsTab({
                   <div className="rf-field">
                     <label>匹配逻辑</label>
                     <select className="rf-input" value={matchMode} onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)}>
-                      <option value="all">满足全部条件 (AND)</option>
-                      <option value="any">满足任一条件 (OR)</option>
+                      <option value="all">满足全部条件（且）</option>
+                      <option value="any">满足任一条件（或）</option>
                     </select>
                   </div>
                   <div className="rf-field">
@@ -710,7 +727,7 @@ export function FiltersAndLabelsTab({
                 </div>
 
                 <label className="rf-toggle-row">
-                  <span>命中此规则后停止执行后续规则（stop_processing）</span>
+                  <span>命中此规则后停止执行后续规则</span>
                   <input type="checkbox" checked={stopProcessing} onChange={(e) => setStopProcessing(e.target.checked)} />
                 </label>
 

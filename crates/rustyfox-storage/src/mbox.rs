@@ -54,6 +54,33 @@ pub struct ImportStats {
     pub errors: usize,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportProgress {
+    pub phase: String,
+    pub current_folder: String,
+    pub folders_touched: usize,
+    pub imported: usize,
+    pub skipped_expunged: usize,
+    pub skipped_duplicates: usize,
+    pub errors: usize,
+    pub done: bool,
+}
+
+impl ImportProgress {
+    fn from_stats(phase: &str, current_folder: &str, stats: &ImportStats, done: bool) -> Self {
+        Self {
+            phase: phase.to_string(),
+            current_folder: current_folder.to_string(),
+            folders_touched: stats.folders_touched,
+            imported: stats.imported,
+            skipped_expunged: stats.skipped_expunged,
+            skipped_duplicates: stats.skipped_duplicates,
+            errors: stats.errors,
+            done,
+        }
+    }
+}
+
 /// Ignored non-mbox sidecar extensions commonly found in Thunderbird Mail profiles.
 const SKIP_MBOX_EXTENSIONS: &[&str] = &[
     "msf", "dat", "json", "sqlite", "sqlite-wal", "sqlite-shm", "db", "ini", "txt", "html", "htm",
@@ -90,6 +117,17 @@ pub fn import_mbox_path(
     source_path: &Path,
     opts: &ImportOptions,
 ) -> Result<ImportStats, StorageError> {
+    import_mbox_path_with_progress(store, eml_store, source_path, opts, |_| {})
+}
+
+/// Stream-import Thunderbird `mbox` archive(s) while reporting incremental [`ImportProgress`] snapshots.
+pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    source_path: &Path,
+    opts: &ImportOptions,
+    mut on_progress: F,
+) -> Result<ImportStats, StorageError> {
     let account_id = ensure_target_account(store, opts)?;
     let mut stats = ImportStats {
         account_id: account_id.clone(),
@@ -119,8 +157,11 @@ pub fn import_mbox_path(
     } else {
         opts.max_message_bytes.max(1024)
     };
+    let mut last_folder = String::new();
     for (mbox_file, folder_path) in targets {
         stats.folders_touched += 1;
+        last_folder = folder_path.clone();
+        on_progress(&ImportProgress::from_stats("mbox", &folder_path, &stats, false));
         import_single_mbox_streaming(
             store,
             eml_store,
@@ -130,10 +171,12 @@ pub fn import_mbox_path(
             batch_size,
             max_msg_bytes,
             &mut stats,
+            &mut on_progress,
         )?;
     }
 
     store.refresh_folder_unread_counts()?;
+    on_progress(&ImportProgress::from_stats("mbox", &last_folder, &stats, true));
     Ok(stats)
 }
 
@@ -258,6 +301,7 @@ fn import_single_mbox_streaming(
     batch_size: usize,
     max_message_bytes: usize,
     stats: &mut ImportStats,
+    on_progress: &mut dyn FnMut(&ImportProgress),
 ) -> Result<(), StorageError> {
     let role = infer_folder_role(folder_path, &[]);
     let folder = store.get_or_create_folder(account_id, folder_path, role)?;
@@ -271,6 +315,7 @@ fn import_single_mbox_streaming(
     let mut skipping_oversized = false;
     let mut in_tx = false;
     let mut pending_in_batch = 0usize;
+    let mut processed = 0usize;
 
     let flush_msg = |raw_eml: &[u8],
                      in_tx: &mut bool,
@@ -363,6 +408,10 @@ fn import_single_mbox_streaming(
                     }
                     return Err(e);
                 }
+                processed += 1;
+                if processed.is_multiple_of(50) || pending_in_batch == 0 {
+                    on_progress(&ImportProgress::from_stats("mbox", folder_path, stats, false));
+                }
                 msg_buf.clear();
             }
             in_message = true;
@@ -416,6 +465,17 @@ pub fn import_eml_dir(
     source_dir: &Path,
     opts: &ImportOptions,
 ) -> Result<ImportStats, StorageError> {
+    import_eml_dir_with_progress(store, eml_store, source_dir, opts, |_| {})
+}
+
+/// Import standard `.eml` files while reporting incremental [`ImportProgress`] snapshots.
+pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    source_dir: &Path,
+    opts: &ImportOptions,
+    mut on_progress: F,
+) -> Result<ImportStats, StorageError> {
     let account_id = ensure_target_account(store, opts)?;
     let mut stats = ImportStats {
         account_id: account_id.clone(),
@@ -428,13 +488,16 @@ pub fn import_eml_dir(
     let mut in_tx = false;
     let mut pending = 0usize;
     let mut seen_folders = std::collections::HashSet::new();
+    let mut last_folder = String::new();
 
-    for (eml_path, folder_path) in files {
+    for (idx, (eml_path, folder_path)) in files.into_iter().enumerate() {
         let raw_eml = std::fs::read(&eml_path)?;
         let role = infer_folder_role(&folder_path, &[]);
         let folder = store.get_or_create_folder(&account_id, &folder_path, role)?;
+        last_folder = folder_path.clone();
         if seen_folders.insert(folder.id.clone()) {
             stats.folders_touched += 1;
+            on_progress(&ImportProgress::from_stats("eml", &folder_path, &stats, false));
         }
 
         let moz = parse_x_mozilla_status(&raw_eml);
@@ -487,11 +550,15 @@ pub fn import_eml_dir(
             in_tx = false;
             pending = 0;
         }
+        if (idx + 1).is_multiple_of(50) || pending == 0 {
+            on_progress(&ImportProgress::from_stats("eml", &folder_path, &stats, false));
+        }
     }
     if in_tx {
         store.commit_tx()?;
     }
     store.refresh_folder_unread_counts()?;
+    on_progress(&ImportProgress::from_stats("eml", &last_folder, &stats, true));
     Ok(stats)
 }
 
@@ -980,6 +1047,68 @@ mod tests {
         let detail = store.get_message_detail(&hits[0].id).unwrap().unwrap();
         assert!(detail.text_body.contains("From our engineering review yesterday"));
         assert_eq!(store.search_messages("Trailing valid", 10).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emits_progress_events_during_mbox_and_eml_import() {
+        let root = make_temp_dir("mbox_progress");
+        let mbox_file = root.join("Inbox");
+        std::fs::write(
+            &mbox_file,
+            "From a@qq.com Fri Dec 20 08:00:00 2026\nFrom: a@qq.com\nTo: b@qq.com\nMessage-ID: <p1@qq.com>\nSubject: One\n\nBody1\n\nFrom c@qq.com Fri Dec 20 09:00:00 2026\nFrom: c@qq.com\nTo: b@qq.com\nMessage-ID: <p2@qq.com>\nSubject: Two\n\nBody2\n",
+        )
+        .unwrap();
+
+        let eml_dir = root.join("eml_src").join("Work");
+        std::fs::create_dir_all(&eml_dir).unwrap();
+        std::fs::write(
+            eml_dir.join("msg1.eml"),
+            b"From: d@qq.com\r\nTo: b@qq.com\r\nMessage-ID: <e1@qq.com>\r\nSubject: Eml1\r\n\r\nHello\r\n",
+        )
+        .unwrap();
+
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        let mut mbox_events = Vec::new();
+        let mbox_stats = import_mbox_path_with_progress(
+            &store,
+            &eml_store,
+            &mbox_file,
+            &ImportOptions {
+                archive_name: "Prog".into(),
+                batch_size: 1,
+                ..ImportOptions::default()
+            },
+            |p| mbox_events.push(p.clone()),
+        )
+        .unwrap();
+        assert_eq!(mbox_stats.imported, 2);
+        assert!(mbox_events.len() >= 2);
+        assert!(mbox_events.last().unwrap().done);
+        assert_eq!(mbox_events.last().unwrap().imported, 2);
+        assert_eq!(mbox_events.last().unwrap().phase, "mbox");
+
+        let mut eml_events = Vec::new();
+        let eml_stats = import_eml_dir_with_progress(
+            &store,
+            &eml_store,
+            &root.join("eml_src"),
+            &ImportOptions {
+                archive_name: "ProgEml".into(),
+                batch_size: 1,
+                ..ImportOptions::default()
+            },
+            |p| eml_events.push(p.clone()),
+        )
+        .unwrap();
+        assert_eq!(eml_stats.imported, 1);
+        assert!(eml_events.len() >= 2);
+        assert!(eml_events.last().unwrap().done);
+        assert_eq!(eml_events.last().unwrap().phase, "eml");
 
         let _ = std::fs::remove_dir_all(&root);
     }

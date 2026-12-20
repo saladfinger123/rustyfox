@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Command } from "cmdk";
 import type { AccentMode, DensityMode, PaneLayout, ShortcutScheme, ThemePreference } from "../types";
 
@@ -9,8 +10,10 @@ interface CommandPaletteProps {
   accent: AccentMode;
   layout: PaneLayout;
   shortcutScheme: ShortcutScheme;
+  canViewRawSource?: boolean;
   onCompose: () => void;
   onSync: () => void;
+  onViewRawSource?: () => void;
   onCycleTheme: () => void;
   onToggleDensity: () => void;
   onToggleAccent: () => void;
@@ -25,8 +28,8 @@ interface CommandPaletteProps {
 
 const THEME_LABELS: Record<ThemePreference, string> = {
   system: "跟随系统",
-  light: "浅色 (Macro Light)",
-  dark: "深色 (Macro Dark)",
+  light: "浅色",
+  dark: "深色",
 };
 
 const SCHEME_LABELS: Record<ShortcutScheme, string> = {
@@ -43,8 +46,10 @@ export function CommandPalette({
   accent,
   layout,
   shortcutScheme,
+  canViewRawSource = false,
   onCompose,
   onSync,
+  onViewRawSource,
   onCycleTheme,
   onToggleDensity,
   onToggleAccent,
@@ -56,6 +61,16 @@ export function CommandPalette({
   onOpenFiltersTab,
   onRebuildIndex,
 }: CommandPaletteProps) {
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    return () => {
+      previousFocusRef.current?.focus();
+    };
+  }, [open]);
+
   if (!open) return null;
 
   const run = (fn: () => void) => {
@@ -65,7 +80,13 @@ export function CommandPalette({
 
   return (
     <div className="rf-cmdk-backdrop" onClick={onClose}>
-      <div className="rf-cmdk-dialog" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="rf-cmdk-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
+        onClick={(e) => e.stopPropagation()}
+      >
         <Command label="RustyFox 命令面板">
           <Command.Input autoFocus placeholder="输入命令、工作区标签或设置（ESC 关闭）..." />
           <Command.List>
@@ -78,10 +99,16 @@ export function CommandPalette({
               </Command.Item>
               <Command.Item onSelect={() => run(onSync)}>
                 <span>立即同步当前 IMAP 账户</span>
-                <span className="rf-search-kbd">F9</span>
+                <span className="rf-search-kbd">{shortcutScheme === "outlook" ? "F9" : "F5"}</span>
               </Command.Item>
+              {canViewRawSource && onViewRawSource && (
+                <Command.Item onSelect={() => run(onViewRawSource)}>
+                  <span>查看当前邮件原始源码</span>
+                  <span className="rf-search-kbd">Ctrl+Alt+U</span>
+                </Command.Item>
+              )}
               <Command.Item onSelect={() => run(onOpenFiltersTab)}>
-                <span>打开过滤器（邮件规则）与标签管理标签页</span>
+                <span>打开过滤器（邮件规则）与标签管理</span>
               </Command.Item>
             </Command.Group>
 
@@ -90,10 +117,10 @@ export function CommandPalette({
                 <span>切换主题模式（当前：{THEME_LABELS[themePref]}）</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onToggleDensity)}>
-                <span>切换列表密度（当前：{density === "compact" ? "紧凑 46px" : "舒适 74px"}）</span>
+                <span>切换列表密度（当前：{density === "compact" ? "紧凑" : "舒适"}）</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onToggleAccent)}>
-                <span>切换强调色（当前：{accent === "blue" ? "Macro 蓝" : "锈狐铜"}）</span>
+                <span>切换强调色（当前：{accent === "blue" ? "静谧蓝" : "锈狐铜"}）</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onToggleLayout)}>
                 <span>切换阅读区布局（当前：{layout === "right" ? "右侧预览" : "底部预览"}）</span>
@@ -104,18 +131,18 @@ export function CommandPalette({
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="MCP 与开放存储">
+            <Command.Group heading="MCP 与归档管理">
               <Command.Item onSelect={() => run(onOpenMcpTab)}>
-                <span>打开 MCP 本地服务与审计日志标签页</span>
+                <span>打开 MCP 本地服务与审计日志</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onOpenAccountsTab)}>
-                <span>打开 IMAP / SMTP 账户配置标签页</span>
+                <span>打开邮箱账户配置</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onOpenArchiveTab)}>
-                <span>打开 Thunderbird mbox / 标准 .eml 归档标签页</span>
+                <span>打开导入与本地归档管理</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onRebuildIndex)}>
-                <span>从标准 .eml 目录树重建 SQLite / FTS5 索引</span>
+                <span>重建本地邮件全文索引</span>
               </Command.Item>
             </Command.Group>
           </Command.List>

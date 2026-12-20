@@ -202,6 +202,17 @@ export interface ImportStats {
   errors: number;
 }
 
+export interface ImportProgress {
+  phase: string;
+  current_folder: string;
+  folders_touched: number;
+  imported: number;
+  skipped_expunged: number;
+  skipped_duplicates: number;
+  errors: number;
+  done: boolean;
+}
+
 export interface SyncSummary {
   account_id: string;
   folders_synced: number;
