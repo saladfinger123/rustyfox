@@ -1,15 +1,19 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   ArrowRight,
   BookOpen,
   Check,
   Copy,
   Database,
+  Download,
+  ExternalLink,
   FolderOpen,
   HardDrive,
   Keyboard,
   Palette,
   PenLine,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
@@ -18,7 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { toast } from "sonner";
-import { api } from "../api";
+import { api, isTauriRuntime } from "../api";
 import type {
   AccentMode,
   Account,
@@ -33,6 +37,8 @@ import type {
   Signature,
   ThemePreference,
   UndoSendSecs,
+  UpdateCheckResult,
+  UpdateProgressEvent,
 } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { SignatureManager } from "./SignatureManager";
@@ -58,7 +64,11 @@ interface SettingsTabProps {
   undoSendSecs: UndoSendSecs;
   closeToTray: boolean;
   desktopNotifications: boolean;
+  autoCheckUpdates: boolean;
   defaultSendAccountId: string | null;
+  hasDirtyComposeTabs?: boolean;
+  initialUpdateInfo?: UpdateCheckResult | null;
+  updateCheckTrigger?: number;
   onChangeSection: (section: SettingsSection) => void;
   onSetThemePref: (v: ThemePreference) => void;
   onSetAccent: (v: AccentMode) => void;
@@ -73,6 +83,7 @@ interface SettingsTabProps {
   onSetUndoSendSecs: (v: UndoSendSecs) => void;
   onSetCloseToTray: (v: boolean) => void;
   onSetDesktopNotifications: (v: boolean) => void;
+  onSetAutoCheckUpdates: (v: boolean) => void;
   onSetDefaultSendAccountId: (v: string | null) => void;
   onResetPreferences: () => void;
   onRefreshSignatures: () => Promise<void>;
@@ -190,7 +201,11 @@ export function SettingsTab({
   undoSendSecs,
   closeToTray,
   desktopNotifications,
+  autoCheckUpdates,
   defaultSendAccountId,
+  hasDirtyComposeTabs = false,
+  initialUpdateInfo = null,
+  updateCheckTrigger = 0,
   onChangeSection,
   onSetThemePref,
   onSetAccent,
@@ -205,6 +220,7 @@ export function SettingsTab({
   onSetUndoSendSecs,
   onSetCloseToTray,
   onSetDesktopNotifications,
+  onSetAutoCheckUpdates,
   onSetDefaultSendAccountId,
   onResetPreferences,
   onRefreshSignatures,
@@ -222,6 +238,84 @@ export function SettingsTab({
   const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
   const [rebuilding, setRebuilding] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(initialUpdateInfo);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [confirmUpdateRestartOpen, setConfirmUpdateRestartOpen] = useState(false);
+  const lastTriggerRef = useRef(0);
+
+  useEffect(() => {
+    if (initialUpdateInfo) {
+      setUpdateInfo(initialUpdateInfo);
+      setUpdateError(null);
+    }
+  }, [initialUpdateInfo]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<UpdateProgressEvent>("update-progress", (evt) => {
+      if (!cancelled && evt.payload) {
+        setUpdateProgress(evt.payload);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  const handleCheckUpdate = useCallback(async () => {
+    if (checkingUpdate || installingUpdate) return;
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const res = await api.checkForUpdate();
+      setUpdateInfo(res);
+      if (res.available && res.version) {
+        toast.info(`发现新版本 v${res.version}`);
+      } else {
+        toast.success(`当前已是最新版本 v${res.current_version}`);
+      }
+    } catch (err) {
+      const msg = String(err);
+      setUpdateError(msg);
+      toast.error(msg);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [checkingUpdate, installingUpdate]);
+
+  useEffect(() => {
+    if (updateCheckTrigger > 0 && updateCheckTrigger !== lastTriggerRef.current) {
+      lastTriggerRef.current = updateCheckTrigger;
+      void handleCheckUpdate();
+    }
+  }, [updateCheckTrigger, handleCheckUpdate]);
+
+  const performInstallUpdate = async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    setUpdateProgress(null);
+    try {
+      await api.installPendingUpdate();
+    } catch (err) {
+      const msg = String(err);
+      setUpdateError(msg);
+      toast.error(msg);
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
 
   const imapAccounts = useMemo(() => accounts.filter((a) => a.kind === "imap"), [accounts]);
   const archiveAccounts = useMemo(() => accounts.filter((a) => a.kind === "local_archive"), [accounts]);
@@ -317,6 +411,7 @@ export function SettingsTab({
   const showPathsRow = (isSearching || section === "storage_about") && matchesKeyword("数据目录 策略文件 mcp_policy.toml 存储 路径 path");
   const showRebuildRow = (isSearching || section === "storage_about") && matchesKeyword("重建本地索引 索引 全文 search rebuild index");
   const showQuickJumpsRow = (isSearching || section === "storage_about") && matchesKeyword("账户与归档 过滤器与标签 MCP 审计 快捷入口");
+  const showUpdateRow = (isSearching || section === "storage_about") && matchesKeyword("更新 检查更新 自动更新 版本升级 软件更新 update");
   const showAboutRow = (isSearching || section === "storage_about") && matchesKeyword("关于 版本 架构 Mica Decorum 诊断信息 about");
   const showResetRow = (isSearching || section === "storage_about") && matchesKeyword("恢复默认偏好 重置 reset preferences");
 
@@ -325,7 +420,7 @@ export function SettingsTab({
   const anySignaturesVisible = showSignaturesSection;
   const anyPrivacyVisible = showTrustedSendersRow || showSecurityNotesRow;
   const anyShortcutsVisible = showShortcutSchemeRow || showShortcutTableRow;
-  const anyStorageVisible = showPathsRow || showRebuildRow || showQuickJumpsRow || showAboutRow || showResetRow;
+  const anyStorageVisible = showPathsRow || showRebuildRow || showQuickJumpsRow || showUpdateRow || showAboutRow || showResetRow;
   const anyMatchAtAll =
     anyGeneralVisible ||
     anyReadingVisible ||
@@ -339,11 +434,13 @@ export function SettingsTab({
       ? defaultSendAccountId
       : "";
 
+  const currentVersion = status?.app_version ?? "0.0.2";
+
   const buildDiagnosticsPayload = () =>
     JSON.stringify(
       {
         app: status?.app_name ?? "RustyFox",
-        version: "0.0.1",
+        version: currentVersion,
         arch: status?.arch ?? "aarch64",
         demo_mode: status?.demo_mode ?? false,
         mica_applied: status?.mica_applied ?? false,
@@ -1203,12 +1300,136 @@ export function SettingsTab({
                     </div>
                   )}
 
+                  {showUpdateRow && (
+                    <div className="rf-setting-row vertical">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%" }}>
+                        <div className="rf-setting-info">
+                          <span className="rf-setting-title">软件更新</span>
+                          <span className="rf-setting-desc">
+                            从 GitHub Releases 校验 minisign 签名并安全升级客户端（当前版本 <span className="mono">v{currentVersion}</span>）
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="rf-btn-secondary"
+                          disabled={checkingUpdate || installingUpdate}
+                          onClick={() => void handleCheckUpdate()}
+                        >
+                          <RefreshCw size={12} />
+                          <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+                        </button>
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 12,
+                          paddingTop: 6,
+                          borderTop: "1px solid var(--edge)",
+                        }}
+                      >
+                        <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>启动时自动检查更新</span>
+                        <SettingSwitch
+                          checked={autoCheckUpdates}
+                          onToggle={onSetAutoCheckUpdates}
+                          label="启动时自动检查更新"
+                        />
+                      </div>
+
+                      {updateInfo && !updateInfo.available && !updateError && (
+                        <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                          当前已是最新版本 v{updateInfo.current_version}
+                        </div>
+                      )}
+
+                      {updateInfo?.available && updateInfo.version && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            padding: "8px 10px",
+                            border: "1px solid var(--edge)",
+                            borderRadius: 4,
+                            background: "var(--surface-0)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              发现新版本 <span className="mono">v{updateInfo.version}</span>
+                            </span>
+                            <button
+                              type="button"
+                              className="rf-btn-primary"
+                              disabled={installingUpdate || checkingUpdate}
+                              onClick={() => {
+                                if (hasDirtyComposeTabs) {
+                                  setConfirmUpdateRestartOpen(true);
+                                } else {
+                                  void performInstallUpdate();
+                                }
+                              }}
+                            >
+                              <Download size={12} />
+                              <span>{installingUpdate ? "更新中..." : "下载并安装"}</span>
+                            </button>
+                          </div>
+                          {updateInfo.notes && (
+                            <div style={{ fontSize: 12, color: "var(--ink-secondary)", whiteSpace: "pre-wrap" }}>
+                              {updateInfo.notes}
+                            </div>
+                          )}
+                          {updateProgress && (
+                            <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                              {updateProgress.stage === "installing"
+                                ? "已完成下载，正在启动安装并重启..."
+                                : updateProgress.total
+                                  ? `正在下载：${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}% (${Math.round(updateProgress.downloaded / 1024)} / ${Math.round(updateProgress.total / 1024)} KB)`
+                                  : `正在下载：${Math.round(updateProgress.downloaded / 1024)} KB`}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {updateError && (
+                        <div
+                          role="alert"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                            fontSize: 12,
+                            color: "var(--status-danger)",
+                          }}
+                        >
+                          <span>{updateError}</span>
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            onClick={() => {
+                              void api
+                                .openExternalUrl("https://github.com/saladfinger123/rustyfox/releases")
+                                .catch((err) => toast.error(`无法打开浏览器：${String(err)}`));
+                            }}
+                          >
+                            <ExternalLink size={12} />
+                            <span>前往 GitHub Releases</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {showAboutRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
                         <span className="rf-setting-title">关于 RustyFox 与运行环境</span>
                         <span className="rf-setting-desc">
-                          版本 0.0.1 · 架构 <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
+                          版本 {currentVersion} · 架构 <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
                           {status?.demo_mode ? "演示数据集模式" : "正常存储模式"}
                         </span>
                         <span className="rf-setting-desc mono" style={{ fontSize: 11.5 }}>
@@ -1281,6 +1502,21 @@ export function SettingsTab({
           onResetPreferences();
           setConfirmResetOpen(false);
           toast.success("已恢复默认界面偏好");
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmUpdateRestartOpen}
+        title="确认安装更新并重启？"
+        description="检测到存在未保存的写信标签页。更新安装完成后将自动重启 RustyFox，未保存正文将会丢失，建议先存为草稿。"
+        cancelLabel="取消并保留编辑"
+        confirmLabel="继续安装更新"
+        confirmDanger
+        busy={installingUpdate}
+        onCancel={() => setConfirmUpdateRestartOpen(false)}
+        onConfirm={() => {
+          setConfirmUpdateRestartOpen(false);
+          void performInstallUpdate();
         }}
       />
     </div>

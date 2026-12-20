@@ -86,6 +86,8 @@ export const commands = {
 	openExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_external_url", { url }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
 	buildReplyQuoteUi: (chineseLocale: boolean, from: string, dateDisplay: string, to: string, subject: string, originalHtml: string | null, originalText: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("build_reply_quote_ui", { chineseLocale, from, dateDisplay, to, subject, originalHtml, originalText }, options),
+	checkForUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("check_for_update", undefined, options),
+	installPendingUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<null>("install_pending_update", undefined, options),
 };
 
 /** Built-in Tauri events */
@@ -904,6 +906,7 @@ export type SendEmailOutput_Serialize = {
 
 export type ShellStatus = {
 	app_name: string,
+	app_version: string,
 	arch: string,
 	demo_mode: boolean,
 	data_dir: string,
@@ -1043,6 +1046,24 @@ export type ThreadSummary_Serialize = {
 };
 
 export type TlsMode = "implicit_tls" | "start_tls";
+
+export type UpdateCheckResult = UpdateCheckResult_Serialize | UpdateCheckResult_Deserialize;
+
+export type UpdateCheckResult_Deserialize = {
+	current_version: string,
+	available: boolean,
+	version?: string | null,
+	date?: string | null,
+	notes?: string | null,
+};
+
+export type UpdateCheckResult_Serialize = {
+	current_version: string,
+	available: boolean,
+	version: string | null,
+	date: string | null,
+	notes: string | null,
+};
 
 export type UpdateImapAccountInput = UpdateImapAccountInput_Serialize | UpdateImapAccountInput_Deserialize;
 
@@ -1188,6 +1209,8 @@ export type MockCommandHandlers = {
     openExternalUrl: (args: { url: string }) => null | Promise<null>,
     openDataDir: () => null | Promise<null>,
     buildReplyQuoteUi: (args: { chineseLocale: boolean; from: string; dateDisplay: string; to: string; subject: string; originalHtml: string | null; originalText: string }) => string | Promise<string>,
+    checkForUpdate: () => UpdateCheckResult_Serialize | Promise<UpdateCheckResult_Serialize>,
+    installPendingUpdate: () => null | Promise<null>,
 };
 
 /**
@@ -1351,6 +1374,8 @@ export function mockCommands(handlers: Partial<MockCommandHandlers> = {}): MockC
             case "open_external_url": calls.push({ command: "openExternalUrl", args }); return mockCommandHandler(mockHandlers.openExternalUrl, "open_external_url", args);
             case "open_data_dir": calls.push({ command: "openDataDir", args }); return mockCommandHandler(mockHandlers.openDataDir, "open_data_dir", args);
             case "build_reply_quote_ui": calls.push({ command: "buildReplyQuoteUi", args }); return mockCommandHandler(mockHandlers.buildReplyQuoteUi, "build_reply_quote_ui", args);
+            case "check_for_update": calls.push({ command: "checkForUpdate", args }); return mockCommandHandler(mockHandlers.checkForUpdate, "check_for_update", args);
+            case "install_pending_update": calls.push({ command: "installPendingUpdate", args }); return mockCommandHandler(mockHandlers.installPendingUpdate, "install_pending_update", args);
             default:
                 calls.push({ command: cmd, args });
                 throw new Error(`No mock handler registered for command '${cmd}'`);

@@ -10,7 +10,7 @@
 flowchart LR
   UI["React 19 UI (App / Sidebar / MailList / ReadingPane / ComposeTab / ContactsTab / AttachmentsTab / SettingsTab)"] --> Hooks["Hooks (useMailbox / useSettings / useShortcuts)"]
   Hooks --> API["IPC 封装 (src/api.ts -> tauri-specta src/bindings.ts + plugin-dialog)"]
-  API --> Host["Tauri 2 宿主 (src-tauri/src/lib.rs · 79 IPC + 6 Events)"]
+  API --> Host["Tauri 2 宿主 (src-tauri/src/lib.rs · 81 IPC + 7 Events)"]
   Host --> Core["rustyfox-core (MIME / MUTF-7 / vCard / EML / 搜索 DSL / 会话 / 过滤 / HTML 消毒)"]
   Host --> Storage["rustyfox-storage (EmlStore SSOT / StoragePool + SQLite WAL+FTS5 / mbox / CredMan)"]
   Host --> Proto["rustyfox-proto (rustls / IMAP 同步+写回+IDLE+目录管理 / SMTP / 远程图片代理)"]
@@ -32,14 +32,14 @@ flowchart LR
 | **文件夹管理与拖拽归档** | `Sidebar.tsx`, `MailList.tsx`, `App.tsx`, `useMailbox.ts` | `list_folders`, `create_folder`, `rename_folder`, `delete_folder`, `mark_folder_all_read`, `empty_trash_folder`, `move_messages_to_folder` | `rustyfox-core::mime::encode_mutf7_folder`, `rustyfox-proto::imap`（`CREATE`/`RENAME`/`DELETE`/`STORE`/`MOVE`/`EXPUNGE`）, `rustyfox-storage::db` & `eml_store` | 重命名/删除/清空废纸篓同步维护磁盘 `.eml` 目录树与 `imap_pending_ops` | `mime::tests::encodes_and_decodes_mutf7_folders_roundtrip`, `imap::tests::folder_crud_helpers_...`, `src-tauri` `validates_folder_leaf_names_safely` |
 | **IMAP 同步、StartTLS、IDLE 与双向写回** | `TitleBar.tsx`, `useMailbox.ts`, `useShortcuts.ts` | `sync_account_ui`, Event `mailbox-updated`, `set_message_flags`, `move_messages_to_role`, `move_messages_to_folder`, `restore_messages_to_folders`, `delete_messages_permanently` | `rustyfox-proto::imap`（`StartTls`/`ImplicitTls`、`STORE`/`MOVE`/`COPY`+`EXPUNGE`/`APPEND`、写回上限防阻塞）, `sync.rs`（两阶段拉取+`UID FETCH` 失败保护+`UIDVALIDITY` 重建）, `idle.rs`（25m 续期+指数退避） | `folders.uid_validity/last_uid`, `imap_pending_ops`（写回失败重试队列） | `rustyfox-proto` `imap::tests::*`, `sync::tests::*` |
 | **写信、回复/转发、草稿附件、内嵌贴图与 5s 撤回** | `ComposeTab.tsx`, `RecipientInput.tsx`, `ReadingPane.tsx`, `App.tsx`, `utils/signatures.ts` | `send_email_ui`, `save_draft`, `get_draft`, `list_drafts`, `delete_draft`, `list_draft_attachments`, `build_reply_quote_ui` | `rustyfox-proto::smtp`（`OutgoingEmail`/`OutgoingAttachment`、Mixed + Related `cid:` + Alternative MIME）, `rustyfox-storage::eml_store`（`DraftStaging/` 安全暂存与自动清理）, `rustyfox-core::html::build_reply_quote` | 发送后按真实 `sent_folder` 目录落盘 `.eml` 并入库 `messages`，`auto_append_sent=true` 时 IMAP `APPEND`；`drafts` + `draft_attachments` 持久化附件；支持 `Ctrl+V` 贴图、5/10 秒撤回发送、快速回复弹出写信 | `smtp::tests::*`, `html::tests::builds_reply_quote_...`, `db::tests::signatures_contacts_suggestions_...`, `app-gates/mail-send` |
-| **邮件列表、会话模式、排序分组与多选** | `MailList.tsx`, `TitleBar.tsx`, `useMailbox.ts`, `useSettings.ts` | `search_messages`（`sort_by`, `group_by_thread`）, `list_thread_headers` | `rustyfox-core::search`, `threading.rs`, `db.rs::search_messages_page_sorted` & `search_threads_page` | `messages` + `messages_fts`（FTS5 `trigram` + 1-2 字兜底）；支持会话模式折叠展开、日期分组、Shift 范围多选/Ctrl+A、垃圾邮件与一键拒收发件人 | `db::tests::searches_...`, `db::tests::conversation_mode_sorting_attachments_center_...`, `oracles/search-query` |
+| **邮件列表、会话模式、排序分组与多选** | `MailList.tsx`, `TitleBar.tsx`, `useMailbox.ts`, `useSettings.ts` | `search_messages`（`sort_by`, `group_by_thread`）, `list_thread_headers` | `rustyfox-core::search`, `threading.rs`, `db/messages_search.rs`（`search_messages_page_sorted` & `search_threads_page`） | `messages` + `messages_fts`（FTS5 `trigram` 与 `messages.rowid` 对齐 + 1-2 字兜底）；支持会话模式折叠展开、日期分组、Shift 范围多选/Ctrl+A、垃圾邮件与一键拒收发件人 | `db::tests::searches_...`, `db::tests::conversation_mode_sorting_attachments_center_...`, `oracles/search-query` |
 | **阅读窗格、堆叠会话、高亮、打印与 `.eml` 导出** | `ReadingPane.tsx`, `RawSourceModal.tsx`, `src-tauri/src/lib.rs` | `get_message_detail`, `get_message_raw_source`, `export_message_eml`, `fetch_remote_images`, `list_trusted_remote_senders`, `trust_remote_sender`, `untrust_remote_sender`, `open_external_url` | `rustyfox-core::html`, `rustyfox-proto::remote_img`（SSRF 屏蔽 + 相对重定向 + 拦截 SVG） | `trusted_remote_senders` 表；会话模式支持纵向堆叠阅读与按卡回复；安全文本节点搜索词高亮、导出 SSOT `.eml`、`Ctrl+P` 打印 | `html::tests::strips_scripts_...`, `remote_img::tests::*`, `src-tauri` `validates_external_urls_and_mcp_policy` |
 | **全局附件管理中心、应用内预览与安全导出** | `AttachmentsTab.tsx`, `AttachmentPreviewModal.tsx`, `ReadingPane.tsx` | `list_attachments_center`, `read_attachment_preview`, `read_attachment_binary`（二进制 `tauri::ipc::Response`）, `extract_attachment_to_downloads`, `extract_attachment_to_path`, `extract_all_attachments_to_dir` | `rustyfox-storage::db::list_attachments_center`, `rustyfox-core::eml::extract_attachment_bytes`, `src-tauri::build_attachment_preview` & `write_attachment_safely` | 按分类（PDF/文档/表格/图片/压缩包）浏览全部附件；支持图片/PDF/文本 5 MB 安全预览（图片/PDF 经二进制 IPC → Blob URL 免 base64 膨胀；SVG 强制源码隔离）、另存为、全部保存并写 `:Zone.Identifier` | `db::tests::conversation_mode_sorting_attachments_center_...`, `src-tauri` `attachment_write_sanitizes_deduplicates_and_writes_motw` |
 | **彩色标签与自动化邮件规则（Filters）** | `FiltersAndLabelsTab.tsx`, `Sidebar.tsx`, `ReadingPane.tsx`, `MailList.tsx` | `list_labels`, `upsert_label`, `delete_label`, `get_labels_for_messages`, `set_messages_label`, `list_filters`, `upsert_filter`, `delete_filter`, `reorder_filters`, `run_filters_on_folder` | `rustyfox-core::filters`（All/Any 条件含 `SizeKb` + 动作含 `MarkUnread`/`MoveToJunk`）, `rustyfox-storage::db`（规则优先级与试运行预览） | `labels`, `message_labels`, `filters` 表；同步拉新时自动触发规则 | `filters::tests::evaluates_...`, `db::tests::labels_and_filters_crud_dry_run_and_apply`, `db::tests::conversation_mode_sorting_attachments_center_...` |
 | **开放 `.eml` SSOT、mbox 流式导入与索引重建** | `AccountsAndArchiveTab.tsx`, `api.ts` | `import_mbox_ui`, `import_eml_ui`, `export_mbox_ui`, `rebuild_index_ui`, Event `import-progress`, `@tauri-apps/plugin-dialog` | `rustyfox-storage::eml_store`（NTFS 安全路径/原子移动/删除/目录清理）, `mbox.rs`（`BufReader` 流式切分、严格 `From` 判定、128 MB 保护、进度回调、`rebuild_index`） | `<data_dir>/Mail/<account>/<folder>/<YYYY-MM>/<ts>_<id>.eml` 为单一事实来源 | `eml_store::tests::*`, `db::tests::moves_and_deletes_eml_ssot_consistently_...`, `mbox::tests::*` |
 | **双模 MCP 服务、策略边界与审计限流** | `McpTab.tsx`, `TitleBar.tsx` | `get_mcp_settings`, `save_mcp_policy_ui`, `list_mcp_audit_log` | `rustyfox-mcp-core`（`http.rs` 本地回环+Origin/Host 校验+HMAC `/health`、`policy.rs`、`router.rs` 19 工具+3 资源+`resources/templates/list`+IMAP 写回入队）, `rustyfox-mcp`（stdio 代理/WAL 回退） | `mcp_policy.toml`（写开关默认 `false`）、`mcp_audit_log`（SQLite `BEGIN IMMEDIATE` 原子预占与滚动 1h 限流） | `mcp-core` `http::tests::*` + `router::tests::*`, `rustyfox-mcp` `tests::*`, `app-gates/mcp-policy` |
 | **系统托盘驻留、单实例、多屏记忆与系统 `mailto:` 接管** | `App.tsx`, `SettingsTab.tsx`, `useSettings.ts`, `api.ts` | `set_app_behavior_prefs`, `update_tray_unread_count`, `send_test_notification`, `quit_app`, `take_pending_mailto`, Events `tray-action` / `open-message` / `new-mail-arrived` / `open-mailto` | `src-tauri/src/lib.rs`（`tauri-plugin-single-instance`、`tauri-plugin-deep-link`、`tauri-plugin-window-state`、`TrayIconBuilder`、`tauri-plugin-notification`、debug-only `tauri-plugin-mcp-bridge` 回环调试桥）, `sync.rs::newly_fetched_inbox_ids` | `localStorage` `rf.closeToTray` / `rf.desktopNotifications`；单实例唤醒主窗并转发 Windows `mailto:` 参数；窗口位置/尺寸/最大化跨重启记忆 | `src-tauri` `parses_mailto_uris_safely_...`、`attachment_write_sanitizes_...` |
-| **多标签工作区、软件设置、快捷键、防丢与无障碍** | `App.tsx`, `TitleBar.tsx`, `Sidebar.tsx`, `MailList.tsx`, `SettingsTab.tsx`, `ConfirmDialog.tsx`, `CommandPalette.tsx`, `useSettings.ts`, `tokens.css` | `get_shell_status`, `set_window_theme`, `open_data_dir`, `untrust_remote_sender`, `rebuild_index_ui` | `src-tauri/src/lib.rs`（`window-vibrancy` Mica、Decorum Snap 悬浮、Demo 临时目录与 `.rustyfox-demo` 标记隔离） | 15 项 UI/阅读/写信/托盘/通知偏好统一持久化到 `localStorage`（`rf.*`）；`check_ui_hygiene.py` + `tokens.css` `:focus-visible` 与对比度修复 | `npm test`（Vitest 前端单测）、`npm run build`（Vite `manualChunks` 零 >500 kB 警告）, `check_ui_hygiene.py`, `src-tauri` `demo_mode_...` |
+| **多标签工作区、软件设置、在线更新、快捷键与无障碍** | `App.tsx`, `TitleBar.tsx`, `Sidebar.tsx`, `MailList.tsx`, `SettingsTab.tsx`, `ConfirmDialog.tsx`, `CommandPalette.tsx`, `useSettings.ts`, `tokens.css` | `get_shell_status`, `set_window_theme`, `open_data_dir`, `untrust_remote_sender`, `rebuild_index_ui`, `check_for_update`, `install_pending_update`, Event `update-progress` | `src-tauri/src/lib.rs` & `commands/updater.rs`（`window-vibrancy` Mica、Decorum Snap 悬浮、`tauri-plugin-updater` pure-Rust TLS + minisign 验签、Demo 标记隔离） | 16 项 UI/阅读/写信/更新偏好持久化到 `localStorage`（`rf.*`）；更新前检测未保存写信防丢弹窗；`check_ui_hygiene.py` | `npm test`（Vitest 前端单测 30 项含 `UpdaterFlow.test.tsx`）、`npm run build`, `check_ui_hygiene.py`, `src-tauri` `demo_mode_...` |
 
 ---
 
@@ -47,8 +47,8 @@ flowchart LR
 
 定义于 [`apps/rustyfox-desktop/src-tauri/src/lib.rs`](../apps/rustyfox-desktop/src-tauri/src/lib.rs)，前端统一通过 [`apps/rustyfox-desktop/src/api.ts`](../apps/rustyfox-desktop/src/api.ts) 调用。
 
-### 3.1 IPC 命令（共 79 个，由 `tauri-specta` 自动生成 `apps/rustyfox-desktop/src/bindings.ts`）
-- **窗口、托盘、通知、Deep Link 与工具（10）**：`get_shell_status`、`set_window_theme`、`set_app_behavior_prefs`、`update_tray_unread_count`、`send_test_notification`、`quit_app`、`take_pending_mailto`、`open_external_url`、`open_data_dir`、`build_reply_quote_ui`
+### 3.1 IPC 命令（共 81 个，由 `tauri-specta` 自动生成 `apps/rustyfox-desktop/src/bindings.ts`）
+- **窗口、托盘、通知、Deep Link、在线更新与工具（12）**：`get_shell_status`、`set_window_theme`、`set_app_behavior_prefs`、`update_tray_unread_count`、`send_test_notification`、`quit_app`、`take_pending_mailto`、`open_external_url`、`open_data_dir`、`build_reply_quote_ui`、`check_for_update`、`install_pending_update`
 - **账户与自定义签名（13）**：`list_presets`、`lookup_preset`、`list_accounts`、`test_imap_connection`、`add_imap_account`、`update_imap_account`、`delete_account`、`list_account_signatures`、`set_account_signature`、`list_signatures`、`upsert_signature`、`delete_signature`、`set_default_signature`
 - **通讯录与联系人（6）**：`list_contacts`、`upsert_contact`、`delete_contact`、`suggest_contacts`、`import_contacts_vcf`、`export_contacts_vcf`
 - **文件夹管理（6）**：`list_folders`、`create_folder`、`rename_folder`、`delete_folder`、`mark_folder_all_read`、`empty_trash_folder`
@@ -57,19 +57,20 @@ flowchart LR
 - **草稿、发信、同步与导入导出（11）**：`save_draft`、`get_draft`、`list_drafts`、`delete_draft`、`list_draft_attachments`、`send_email_ui`、`sync_account_ui`、`import_mbox_ui`、`import_eml_ui`、`export_mbox_ui`、`rebuild_index_ui`
 - **MCP 控制与审计（3）**：`get_mcp_settings`、`save_mcp_policy_ui`、`list_mcp_audit_log`
 
-### 3.2 后端推送事件（共 6 个）
+### 3.2 后端推送事件（共 7 个）
 - `mailbox-updated`：后台 `IMAP IDLE` 同步到新邮件后触发，[`useMailbox.ts`](../apps/rustyfox-desktop/src/hooks/useMailbox.ts) 防抖刷新目录与列表。
 - `import-progress`：`import_mbox_ui` / `import_eml_ui` 导入期间按阶段推送进度（`ImportProgress`），[`AccountsAndArchiveTab.tsx`](../apps/rustyfox-desktop/src/components/AccountsAndArchiveTab.tsx) 实时展示。
 - `tray-action`：系统托盘右键菜单触发 `sync_all` / `compose` / `quit`，[`App.tsx`](../apps/rustyfox-desktop/src/App.tsx) 响应并执行未保存草稿保护。
 - `open-message`：点击托盘唤醒且存在最新后台通知邮件时直达该邮件。
 - `new-mail-arrived`：后台增量同步捕获到收件箱未读新邮件时推送摘要与定位载荷，配合 Windows 原生通知提醒。
 - `open-mailto`：单实例转发或系统 `mailto:` Deep Link 触发时推送解析后的 RFC 6068 载荷（`to`/`cc`/`bcc`/`subject`/`body`），直达写信标签页。
+- `update-progress`：在线更新包下载与安装阶段推送进度（`stage` / `downloaded` / `total`），[`SettingsTab.tsx`](../apps/rustyfox-desktop/src/components/SettingsTab.tsx) 实时渲染下载百分比。
 
 ---
 
 ## 4. MCP 工具（19 个）与资源（3 类 URI）权限映射
 
-定义于 [`crates/rustyfox-mcp-core/src/router.rs`](../crates/rustyfox-mcp-core/src/router.rs) 与 [`policy.rs`](../crates/rustyfox-mcp-core/src/policy.rs)。桌面端内嵌监听 `127.0.0.1:47291`；独立 `rustyfox-mcp` 先探测 `/health`（HMAC-SHA256 nonce 校验）并走 HTTP 代理，仅桌面未运行时直连本地 WAL 模式（发信类工具禁止代理失败后盲目本地回退重发）。
+定义于 [`crates/rustyfox-mcp-core/src/router/mod.rs`](../crates/rustyfox-mcp-core/src/router/mod.rs) 与 [`policy.rs`](../crates/rustyfox-mcp-core/src/policy.rs)。桌面端内嵌监听 `127.0.0.1:47291`；独立 `rustyfox-mcp` 先探测 `/health`（HMAC-SHA256 nonce 校验）并走 HTTP 代理，仅桌面未运行时直连本地 WAL 模式（发信类工具禁止代理失败后盲目本地回退重发）。
 
 | 工具 / 资源 | 所需 `mcp_policy.toml` 开关 | 默认值 | 安全守卫与行为说明 |
 | :--- | :--- | :--- | :--- |
@@ -111,8 +112,9 @@ flowchart LR
   - [`0002_filters_and_labels.sql`](../crates/rustyfox-storage/migrations/0002_filters_and_labels.sql)：`filters`
   - [`0003_phase2_sync_and_prefs.sql`](../crates/rustyfox-storage/migrations/0003_phase2_sync_and_prefs.sql)：`imap_pending_ops`, `trusted_remote_senders`, `account_signatures`
   - [`0004_signatures_contacts_draft_atts.sql`](../crates/rustyfox-storage/migrations/0004_signatures_contacts_draft_atts.sql)：`signatures`, `contacts`, `draft_attachments`
+  - [`0005_threading_and_search_indexes.sql`](../crates/rustyfox-storage/migrations/0005_threading_and_search_indexes.sql)：`messages.norm_subject`、线程双索引（`idx_messages_acct_in_reply_to`、`idx_messages_acct_norm_subject`）及 `messages_fts.rowid` 对齐
 - **工程脚本与测试门禁**：
   - 构建/校验脚本：[`cargo-arm64.ps1`](../scripts/cargo-arm64.ps1)、[`check-all.ps1`](../scripts/check-all.ps1)、[`verify_pe_arm64.py`](../scripts/verify_pe_arm64.py)、[`check_ui_hygiene.py`](../scripts/check_ui_hygiene.py)、[`bootstrap-env.ps1`](../scripts/bootstrap-env.ps1)
   - 单元门禁（`specs/oracles/`）：`mime-headers`、`search-query`
   - 整应用行为门禁（`specs/app-gates/`）：`mail-send`（CLI 发信 + SMTP/SQLite 验证）、`mcp-policy`（MCP 策略鉴权 + 限流验证）
-  - Workspace 与宿主单测：Workspace 75 项（含安全单测与 8 组 `proptest`）+ `src-tauri` 6 项 + 前端 Vitest 10 项（共 91 项）
+  - Workspace 与宿主单测：Workspace 85 项（含安全单测、8 组 `proptest`、IMAP IDLE 断连重连/SMTP 回环与 Migration `0005` 查询计划校验）+ `src-tauri` 8 项 + 前端 Vitest 30 项（共 123 项）

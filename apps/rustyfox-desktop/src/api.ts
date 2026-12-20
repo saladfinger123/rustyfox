@@ -34,6 +34,7 @@ import type {
   Signature,
   SyncSummary,
   ThreadSummary,
+  UpdateCheckResult,
 } from "./types";
 
 declare global {
@@ -457,6 +458,7 @@ export const api = {
         : "RO";
     return {
       app_name: "RustyFox",
+      app_version: "0.0.2",
       arch: "aarch64",
       demo_mode: true,
       data_dir: "%LOCALAPPDATA%\\RustyFox",
@@ -1697,6 +1699,25 @@ export const api = {
       return commands.takePendingMailto();
     }
     return null;
+  },
+
+  async checkForUpdate(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return commands.checkForUpdate();
+    }
+    return {
+      current_version: "0.0.2",
+      available: false,
+      version: null,
+      date: null,
+      notes: null,
+    };
+  },
+
+  async installPendingUpdate(): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.installPendingUpdate();
+    }
   },
 };
 

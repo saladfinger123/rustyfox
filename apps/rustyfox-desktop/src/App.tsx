@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster, toast } from "sonner";
-import { api } from "./api";
+import { api, isTauriRuntime } from "./api";
 import { AccountsAndArchiveTab } from "./components/AccountsAndArchiveTab";
 import { AttachmentsTab } from "./components/AttachmentsTab";
 import { ComposeTab } from "./components/ComposeTab";
@@ -32,6 +32,7 @@ import type {
   DragMessagesPayload,
   RenderedMessage,
   SettingsSection,
+  UpdateCheckResult,
   WorkspaceTab,
 } from "./types";
 import {
@@ -159,6 +160,8 @@ export function App() {
   const [permDeleteTarget, setPermDeleteTarget] = useState<{ ids: string[]; subject: string } | null>(null);
   const [rawSourceTarget, setRawSourceTarget] = useState<{ id: string; subject: string } | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState(() => getPreviewQueryParam("cmdk") === "1");
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [updateCheckTrigger, setUpdateCheckTrigger] = useState(0);
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -756,6 +759,34 @@ export function App() {
     onOpenRawSource: (msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject }),
   });
 
+  // Silent one-shot startup update check (5s after mount) when enabled in real Tauri runtime
+  useEffect(() => {
+    if (!isTauriRuntime() || !settings.autoCheckUpdates || !mailbox.status || mailbox.status.demo_mode) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api
+        .checkForUpdate()
+        .then((res) => {
+          if (cancelled || !res.available || !res.version) return;
+          setAvailableUpdate(res);
+          toast(`发现 RustyFox 新版本 v${res.version}`, {
+            description: "可前往设置 -> 存储与关于查看说明并安装更新。",
+            action: {
+              label: "查看更新",
+              onClick: () => openSettingsTab("storage_about"),
+            },
+          });
+        })
+        .catch(() => {});
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [settings.autoCheckUpdates, mailbox.status?.demo_mode, openSettingsTab]);
+
   const currentCommandDetail =
     activeTab?.kind === "message" ? (mailbox.tabDetails[activeTab.messageId] ?? null) : mailbox.detail;
 
@@ -937,7 +968,11 @@ export function App() {
             undoSendSecs={settings.undoSendSecs}
             closeToTray={settings.closeToTray}
             desktopNotifications={settings.desktopNotifications}
+            autoCheckUpdates={settings.autoCheckUpdates}
             defaultSendAccountId={settings.defaultSendAccountId}
+            hasDirtyComposeTabs={tabs.some((t) => t.kind === "compose" && t.compose.dirty)}
+            initialUpdateInfo={availableUpdate}
+            updateCheckTrigger={updateCheckTrigger}
             onChangeSection={(sec) =>
               setTabs((prev) =>
                 prev.map((t) => (t.id === activeTab.id && t.kind === "settings" ? { ...t, section: sec } : t)),
@@ -956,6 +991,7 @@ export function App() {
             onSetUndoSendSecs={settings.setUndoSendSecs}
             onSetCloseToTray={settings.setCloseToTray}
             onSetDesktopNotifications={settings.setDesktopNotifications}
+            onSetAutoCheckUpdates={settings.setAutoCheckUpdates}
             onSetDefaultSendAccountId={settings.setDefaultSendAccountId}
             onResetPreferences={settings.resetPreferences}
             onRefreshSignatures={mailbox.refreshSignatures}
@@ -1183,6 +1219,10 @@ export function App() {
         onOpenAttachmentsTab={() => openSingletonTab("attachments")}
         onOpenSettings={openSettingsTab}
         onRebuildIndex={() => void mailbox.handleRebuildIndex()}
+        onCheckUpdate={() => {
+          openSettingsTab("storage_about");
+          setUpdateCheckTrigger((n) => n + 1);
+        }}
       />
     </div>
   );

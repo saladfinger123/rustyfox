@@ -94,6 +94,7 @@ export interface WorkspaceModalsProps {
   onOpenAttachmentsTab: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onRebuildIndex: () => void;
+  onCheckUpdate?: () => void;
 }
 
 export function WorkspaceModals({
@@ -144,6 +145,7 @@ export function WorkspaceModals({
   onOpenAttachmentsTab,
   onOpenSettings,
   onRebuildIndex,
+  onCheckUpdate,
 }: WorkspaceModalsProps) {
   const [savingFolderModal, setSavingFolderModal] = useState(false);
   const [deletingFolder, setDeletingFolder] = useState(false);
@@ -424,6 +426,7 @@ export function WorkspaceModals({
         onOpenAttachmentsTab={onOpenAttachmentsTab}
         onOpenSettings={onOpenSettings}
         onRebuildIndex={onRebuildIndex}
+        onCheckUpdate={onCheckUpdate}
       />
     </>
   );

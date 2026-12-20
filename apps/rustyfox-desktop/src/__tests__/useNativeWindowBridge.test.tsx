@@ -39,6 +39,7 @@ function makeFolder(id: string, role: Folder["role"], unread: number): Folder {
 
 const BASE_STATUS: ShellStatus = {
   app_name: "RustyFox",
+  app_version: "0.0.2",
   arch: "aarch64",
   demo_mode: false,
   data_dir: "C:\\demo",

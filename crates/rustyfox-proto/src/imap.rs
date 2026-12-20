@@ -159,7 +159,7 @@ where
         let _ = session
             .id([
                 ("name", Some("RustyFox")),
-                ("version", Some("0.0.1")),
+                ("version", Some(env!("CARGO_PKG_VERSION"))),
                 ("vendor", Some("RustyFox")),
             ])
             .await

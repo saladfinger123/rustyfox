@@ -131,6 +131,9 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
   const [desktopNotifications, setDesktopNotifications] = useState<boolean>(() =>
     readBooleanStored("rf.desktopNotifications", true),
   );
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() =>
+    readBooleanStored("rf.autoCheckUpdates", true),
+  );
 
   // Listen to OS dark/light theme changes
   useEffect(() => {
@@ -165,6 +168,7 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
       localStorage.setItem("rf.mailSort", mailSort);
       localStorage.setItem("rf.closeToTray", String(closeToTray));
       localStorage.setItem("rf.desktopNotifications", String(desktopNotifications));
+      localStorage.setItem("rf.autoCheckUpdates", String(autoCheckUpdates));
       if (defaultSendAccountId) {
         localStorage.setItem("rf.defaultSendAccountId", defaultSendAccountId);
       } else {
@@ -192,6 +196,7 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     mailSort,
     closeToTray,
     desktopNotifications,
+    autoCheckUpdates,
     defaultSendAccountId,
     micaApplied,
   ]);
@@ -244,6 +249,7 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     setMailSort("date_desc");
     setCloseToTray(true);
     setDesktopNotifications(true);
+    setAutoCheckUpdates(true);
     setDefaultSendAccountId(null);
   }, []);
 
@@ -265,6 +271,7 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     mailSort,
     closeToTray,
     desktopNotifications,
+    autoCheckUpdates,
     defaultSendAccountId,
     setThemePref,
     setAccent,
@@ -282,6 +289,7 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     setMailSort,
     setCloseToTray,
     setDesktopNotifications,
+    setAutoCheckUpdates,
     setDefaultSendAccountId,
     zoomFont,
     cycleTheme,

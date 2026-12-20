@@ -119,6 +119,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::org_mcp::open_external_url,
             commands::org_mcp::open_data_dir,
             commands::messages::build_reply_quote_ui,
+            commands::updater::check_for_update,
+            commands::updater::install_pending_update,
         ])
         .dangerously_cast_bigints_to_number()
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
@@ -177,7 +179,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_decorum::init());
+        .plugin(tauri_plugin_decorum::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
 
     #[cfg(debug_assertions)]
     {
@@ -239,6 +242,7 @@ pub fn run() {
                 desktop_notifications: AtomicBool::new(true),
                 last_notified_message: Mutex::new(None),
                 pending_mailto: Mutex::new(cold_mailto),
+                pending_update: Mutex::new(None),
             });
 
             let deep_link_handle = app.handle().clone();

@@ -39,6 +39,7 @@ pub(crate) struct AppState {
     pub(crate) desktop_notifications: AtomicBool,
     pub(crate) last_notified_message: Mutex<Option<NewMailTarget>>,
     pub(crate) pending_mailto: Mutex<Option<MailtoPayload>>,
+    pub(crate) pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -71,6 +72,7 @@ impl AppState {
 #[derive(Debug, Serialize, specta::Type)]
 pub(crate) struct ShellStatus {
     pub(crate) app_name: &'static str,
+    pub(crate) app_version: &'static str,
     pub(crate) arch: &'static str,
     pub(crate) demo_mode: bool,
     pub(crate) data_dir: String,
@@ -81,6 +83,22 @@ pub(crate) struct ShellStatus {
     pub(crate) mcp_running: bool,
     pub(crate) mcp_mode: String,
     pub(crate) policy_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct UpdateCheckResult {
+    pub(crate) current_version: String,
+    pub(crate) available: bool,
+    pub(crate) version: Option<String>,
+    pub(crate) date: Option<String>,
+    pub(crate) notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct UpdateProgressEvent {
+    pub(crate) stage: &'static str,
+    pub(crate) downloaded: u64,
+    pub(crate) total: Option<u64>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

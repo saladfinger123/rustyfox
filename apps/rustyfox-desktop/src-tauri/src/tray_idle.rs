@@ -26,6 +26,7 @@ pub(crate) fn get_shell_status(state: State<'_, AppState>) -> ShellStatus {
     let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
     ShellStatus {
         app_name: "RustyFox",
+        app_version: env!("CARGO_PKG_VERSION"),
         arch: std::env::consts::ARCH,
         demo_mode: state.demo_mode,
         data_dir: state.data_dir.to_string_lossy().to_string(),

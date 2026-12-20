@@ -27,6 +27,7 @@ interface CommandPaletteProps {
   onOpenAttachmentsTab: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onRebuildIndex: () => void;
+  onCheckUpdate?: () => void;
 }
 
 const THEME_LABELS: Record<ThemePreference, string> = {
@@ -66,6 +67,7 @@ export function CommandPalette({
   onOpenAttachmentsTab,
   onOpenSettings,
   onRebuildIndex,
+  onCheckUpdate,
 }: CommandPaletteProps) {
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -182,6 +184,11 @@ export function CommandPalette({
               <Command.Item onSelect={() => run(onRebuildIndex)}>
                 <span>重建本地邮件全文索引</span>
               </Command.Item>
+              {onCheckUpdate && (
+                <Command.Item onSelect={() => run(onCheckUpdate)}>
+                  <span>检查软件更新</span>
+                </Command.Item>
+              )}
             </Command.Group>
           </Command.List>
         </Command>

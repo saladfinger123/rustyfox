@@ -4,6 +4,7 @@ export type FolderRole = "inbox" | "sent" | "drafts" | "trash" | "junk" | "archi
 
 export interface ShellStatus {
   app_name: string;
+  app_version: string;
   arch: string;
   demo_mode: boolean;
   data_dir: string;
@@ -401,6 +402,20 @@ export interface DragMessagesPayload {
   accountId: string;
   folderId: string;
   ids: string[];
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  available: boolean;
+  version: string | null;
+  date: string | null;
+  notes: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "installing";
+  downloaded: number;
+  total: number | null;
 }
 
 export interface MailtoPayload {
