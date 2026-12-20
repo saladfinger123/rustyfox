@@ -25,6 +25,7 @@ const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_filters_and_labels.sql");
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_phase2_sync_and_prefs.sql");
 const MIGRATION_0004: &str = include_str!("../../migrations/0004_signatures_contacts_draft_atts.sql");
+const MIGRATION_0005: &str = include_str!("../../migrations/0005_threading_and_search_indexes.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -74,7 +75,7 @@ impl StorageStore {
             conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 4 {
+        if version < 5 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -122,6 +123,54 @@ impl StorageStore {
                         )?;
                     }
                     conn.execute_batch("PRAGMA user_version = 4;")?;
+                }
+                if cur < 5 {
+                    conn.execute_batch(MIGRATION_0005)?;
+                    let mut backfill_rows: Vec<(i64, String)> = Vec::new();
+                    {
+                        let mut stmt = conn
+                            .prepare("SELECT rowid, subject FROM messages WHERE subject != ''")?;
+                        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                        for row in mapped {
+                            let (rowid, subj): (i64, String) = row?;
+                            let norm =
+                                rustyfox_core::threading::normalize_subject(&subj).to_lowercase();
+                            if !norm.is_empty() {
+                                backfill_rows.push((rowid, norm));
+                            }
+                        }
+                    }
+                    {
+                        let mut upd = conn
+                            .prepare("UPDATE messages SET norm_subject = ?1 WHERE rowid = ?2")?;
+                        for (rowid, norm) in backfill_rows {
+                            upd.execute(params![norm, rowid])?;
+                        }
+                    }
+                    conn.execute_batch(
+                        "DELETE FROM messages_fts;
+                         INSERT INTO messages_fts (
+                             rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names
+                         )
+                         SELECT
+                             m.rowid,
+                             m.id,
+                             m.subject,
+                             CASE
+                                 WHEN m.from_name IS NOT NULL AND m.from_name != ''
+                                     THEN m.from_name || ' ' || m.from_addr
+                                 ELSE m.from_addr
+                             END,
+                             m.to_addrs,
+                             COALESCE(b.text_body, ''),
+                             COALESCE(
+                                 (SELECT GROUP_CONCAT(a.filename, ' ') FROM attachments a WHERE a.message_id = m.id),
+                                 ''
+                             )
+                         FROM messages m
+                         LEFT JOIN message_bodies b ON b.message_id = m.id;
+                         PRAGMA user_version = 5;",
+                    )?;
                 }
                 Ok(())
             })();

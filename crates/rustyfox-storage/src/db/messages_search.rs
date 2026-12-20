@@ -118,18 +118,15 @@ impl StorageStore {
         let norm = normalize_subject(subject).to_lowercase();
         if !norm.is_empty() {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT thread_id, subject FROM messages
-                 WHERE account_id = ?1 AND LOWER(subject) LIKE ?2 ESCAPE '\\'
-                 ORDER BY date_ts ASC LIMIT 50",
+                "SELECT thread_id FROM messages
+                 WHERE account_id = ?1 AND norm_subject = ?2
+                 ORDER BY date_ts ASC LIMIT 1",
             )?;
-            let pattern = like_contains(&norm);
-            let mut rows = stmt.query(params![account_id, pattern])?;
-            while let Some(row) = rows.next()? {
-                let tid: String = row.get(0)?;
-                let subj: String = row.get(1)?;
-                if normalize_subject(&subj).to_lowercase() == norm {
-                    return Ok(tid);
-                }
+            if let Some(tid) = stmt
+                .query_row(params![account_id, norm], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(tid);
             }
         }
 
@@ -146,6 +143,7 @@ impl StorageStore {
             &h.subject,
             &h.thread_id,
         )?;
+        let norm_subject = normalize_subject(&h.subject).to_lowercase();
         let refs_json = serde_json::to_string(&h.references)?;
         let att_names: String = detail
             .attachments
@@ -165,17 +163,33 @@ impl StorageStore {
         )
         .to_lowercase();
 
-        self.conn.execute(
-            "INSERT OR REPLACE INTO messages (
-                id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
-                references_json, thread_id, subject, from_name, from_addr, to_addrs,
-                cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
-                size_bytes, eml_rel_path, content_sha256, search_norm
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
-             )",
-            params![
+        // Remove any prior FTS5 row by aligned rowid before INSERT OR REPLACE assigns a fresh rowid.
+        let existing_rowid: Option<i64> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT rowid FROM messages WHERE id = ?1")?;
+            stmt.query_row(params![h.id], |r| r.get(0)).optional()?
+        };
+        if let Some(old_rowid) = existing_rowid {
+            let mut del_fts = self
+                .conn
+                .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?;
+            del_fts.execute(params![old_rowid])?;
+        }
+
+        {
+            let mut ins_msg = self.conn.prepare_cached(
+                "INSERT OR REPLACE INTO messages (
+                    id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                    references_json, thread_id, subject, from_name, from_addr, to_addrs,
+                    cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
+                    size_bytes, eml_rel_path, content_sha256, search_norm, norm_subject
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
+                 )",
+            )?;
+            ins_msg.execute(params![
                 h.id,
                 h.account_id,
                 h.folder_id,
@@ -198,29 +212,40 @@ impl StorageStore {
                 h.eml_rel_path,
                 h.content_sha256,
                 search_norm,
-            ],
-        )?;
+                norm_subject,
+            ])?;
+        }
+        let msg_rowid = self.conn.last_insert_rowid();
+
         if let Some(mid) = h.rfc_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            self.conn.execute(
+            let mut upd_thr = self.conn.prepare_cached(
                 "UPDATE messages SET thread_id = ?1
                  WHERE account_id = ?2 AND in_reply_to = ?3 AND thread_id != ?1",
-                params![resolved_thread_id, h.account_id, mid],
             )?;
+            upd_thr.execute(params![resolved_thread_id, h.account_id, mid])?;
         }
 
-        self.conn.execute(
-            "INSERT OR REPLACE INTO message_bodies (message_id, text_body, html_body)
-             VALUES (?1, ?2, ?3)",
-            params![h.id, detail.text_body, detail.html_body],
-        )?;
+        {
+            let mut ins_body = self.conn.prepare_cached(
+                "INSERT OR REPLACE INTO message_bodies (message_id, text_body, html_body)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            ins_body.execute(params![h.id, detail.text_body, detail.html_body])?;
+        }
 
-        self.conn
-            .execute("DELETE FROM attachments WHERE message_id = ?1", params![h.id])?;
-        for att in &detail.attachments {
-            self.conn.execute(
+        {
+            let mut del_att = self
+                .conn
+                .prepare_cached("DELETE FROM attachments WHERE message_id = ?1")?;
+            del_att.execute(params![h.id])?;
+        }
+        if !detail.attachments.is_empty() {
+            let mut ins_att = self.conn.prepare_cached(
                 "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
+            )?;
+            for att in &detail.attachments {
+                ins_att.execute(params![
                     att.id,
                     att.message_id,
                     att.filename,
@@ -228,29 +253,30 @@ impl StorageStore {
                     att.size_bytes as i64,
                     att.content_id,
                     att.part_index as i64
-                ],
-            )?;
+                ])?;
+            }
         }
 
-        // Sync FTS5 trigram row
-        self.conn
-            .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![h.id])?;
+        // Sync FTS5 trigram row aligned to `messages.rowid`
         let from_combined = match &h.from_name {
             Some(n) if !n.is_empty() => format!("{n} {}", h.from_addr),
             _ => h.from_addr.clone(),
         };
-        self.conn.execute(
-            "INSERT INTO messages_fts (message_id, subject, from_addr, to_addrs, text_body, attachment_names)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
+        {
+            let mut ins_fts = self.conn.prepare_cached(
+                "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            ins_fts.execute(params![
+                msg_rowid,
                 h.id,
                 h.subject,
                 from_combined,
                 h.to_addrs,
                 detail.text_body,
                 att_names
-            ],
-        )?;
+            ])?;
+        }
 
         Ok(())
     }
@@ -449,7 +475,7 @@ impl StorageStore {
 
         let fts_expr = compile_fts5_trigram_match(&q.fts_terms);
         if !fts_expr.is_empty() {
-            joins.push_str(" INNER JOIN messages_fts f ON f.message_id = m.id");
+            joins.push_str(" INNER JOIN messages_fts f ON f.rowid = m.rowid");
             args.push(Value::Text(fts_expr));
             wheres.push(format!("messages_fts MATCH ?{}", args.len()));
         }
@@ -925,30 +951,31 @@ impl StorageStore {
     }
 
     pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {
-        let eml_rel_path: Option<String> = self
+        let target: Option<(i64, String)> = self
             .conn
-            .query_row(
-                "SELECT eml_rel_path FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT rowid, eml_rel_path FROM messages WHERE id = ?1")?
+            .query_row(params![message_id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let own_tx = self.conn.is_autocommit();
         if own_tx {
             self.begin_tx()?;
         }
         let op = (|| -> Result<bool, StorageError> {
+            let Some((msg_rowid, eml_rel_path)) = target else {
+                return Ok(false);
+            };
             self.conn
-                .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![message_id])?;
+                .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
+                .execute(params![msg_rowid])?;
             let n = self
                 .conn
-                .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+                .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
+                .execute(params![msg_rowid])?;
             if n > 0
-                && let Some(ref rel) = eml_rel_path
-                && !rel.is_empty()
+                && !eml_rel_path.is_empty()
                 && let Some(eml_store) = self.eml_store()
             {
-                eml_store.delete_eml(rel)?;
+                eml_store.delete_eml(&eml_rel_path)?;
             }
             Ok(n > 0)
         })();

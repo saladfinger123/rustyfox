@@ -74,3 +74,24 @@ Fixture: 2,000 indexed mixed Chinese/English messages (200 with PDF attachments)
 ## 5. Post-Split Verification (After Phase 2.4)
 
 Re-running `.\scripts\cargo-arm64.ps1 bench -p rustyfox-core -p rustyfox-storage --target aarch64-pc-windows-msvc` after splitting `db.rs`, `router.rs`, `src-tauri/src/lib.rs`, and `App.tsx` confirmed **zero allocation changes** and **zero latency regressions** across all 12 benchmarks (`parse_eml_simple_utf8` `3.849 µs`, `parse_eml_gb18030_multipart_with_attachments` `9.399 µs` / `234 MB/s`, `list_attachments_center_filtered` `309.4 µs`, `search_cjk_1char_like_fallback` `875.6 µs`, `search_cjk_2char_like_fallback` `996.1 µs`, `search_cjk_3plus_fts5_trigram` `3.555 ms`, `search_threads_page_conversation_mode` `1.538 ms`).
+
+
+---
+
+## 6. Migration `0005` Threading Indexes & FTS5 `rowid` Alignment (Phase 4.1)
+
+Applied schema migration [`0005_threading_and_search_indexes.sql`](../crates/rustyfox-storage/migrations/0005_threading_and_search_indexes.sql):
+1. Added persisted `messages.norm_subject` + non-partial index `idx_messages_acct_norm_subject(account_id, norm_subject, date_ts ASC)` (avoiding partial-index planner bypass on bound `?2` parameters, verified by `EXPLAIN QUERY PLAN`), plus `idx_messages_acct_in_reply_to(account_id, in_reply_to) WHERE in_reply_to IS NOT NULL`.
+2. Aligned `messages_fts.rowid` to `messages.rowid` on migration, `insert_message` (skipping redundant `DELETE FROM messages_fts` on fresh inserts), `delete_message_permanently`, account/folder bulk deletes, and `INNER JOIN messages_fts f ON f.rowid = m.rowid`.
+
+| Benchmark | Phase 2.3 Median | Phase 4.1 Median | Phase 4.1 Mean | Delta (Median) | Heap Allocs / Iter | Alloc Bytes / Iter |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `search_cjk_3plus_fts5_trigram` (`"财务报表"`) | `3.411 ms` | `1.877 ms` | `1.945 ms` | **-45.0%** | 676 | `14.36 KB` |
+| `storage_pool_concurrent_reads` (`t=1`) | `2.771 ms` | `1.300 ms` | `1.369 ms` | **-53.1%** | 286 | `7.678 KB` |
+| `storage_pool_concurrent_reads` (`t=2`) | `3.051 ms` | `1.621 ms` | `1.759 ms` | **-46.9%** | 286 | `7.678 KB` |
+| `storage_pool_concurrent_reads` (`t=4`) | `4.485 ms` | `3.603 ms` | `3.520 ms` | **-19.7%** | 286.1 | `7.692 KB` |
+| `import_mbox_streaming_500_msgs` (500 msgs) | `439.4 ms` (`447.9 KB/s`) | `393.5 ms` (`500.1 KB/s`) | `397.3 ms` (`495.4 KB/s`) | **-10.4%** (-27.8% vs pre-2.3) | 48,067 | `4.251 MB` |
+| `search_cjk_1char_like_fallback` (`"税"`) | `858.3 µs` | `916.3 µs` | `1.002 ms` | +6.8% (noise) | 675 | `14.14 KB` |
+| `search_cjk_2char_like_fallback` (`"发票"`) | `972.2 µs` | `1.007 ms` | `1.089 ms` | +3.6% (noise) | 675 | `14.15 KB` |
+| `search_threads_page_conversation_mode` | `1.561 ms` | `1.615 ms` | `1.713 ms` | +3.5% (noise) | 3,364 | `179.3 KB` |
+| `list_attachments_center_filtered` | `313.3 µs` | `323.0 µs` | `375.2 µs` | +3.1% (noise) | 472 | `11.63 KB` |

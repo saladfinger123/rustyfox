@@ -75,7 +75,7 @@ impl StorageStore {
         self.begin_tx()?;
         let op = (|| -> Result<bool, StorageError> {
             self.conn.execute(
-                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE account_id = ?1)",
                 params![account_id],
             )?;
             self.conn
@@ -240,7 +240,7 @@ impl StorageStore {
         self.begin_tx()?;
         let op = (|| -> Result<(), StorageError> {
             self.conn.execute(
-                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE folder_id = ?1)",
                 params![folder_id],
             )?;
             self.conn.execute(
@@ -321,7 +321,7 @@ impl StorageStore {
         self.begin_tx()?;
         let op = (|| -> Result<(), StorageError> {
             self.conn.execute(
-                "DELETE FROM messages_fts WHERE message_id IN (SELECT id FROM messages WHERE folder_id = ?1)",
+                "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE folder_id = ?1)",
                 params![folder_id],
             )?;
             self.conn

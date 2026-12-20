@@ -1021,3 +1021,189 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn migrates_v4_database_to_v5_backfilling_norm_subject_and_fts_rowid() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_v4_v5_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(MIGRATION_0001).unwrap();
+            raw.execute_batch(MIGRATION_0002).unwrap();
+            raw.execute_batch(MIGRATION_0003).unwrap();
+            raw.execute_batch(MIGRATION_0004).unwrap();
+            raw.execute_batch("PRAGMA user_version = 4;").unwrap();
+
+            raw.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, created_at)
+                 VALUES ('acc_v4', 'local_archive', 'archive@local', 'Legacy Archive', 100)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                 VALUES ('fld_v4', 'acc_v4', 'INBOX', '收件箱', 'inbox')",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO messages (
+                    id, account_id, folder_id, thread_id, subject, from_name, from_addr,
+                    to_addrs, date_ts, search_norm
+                 ) VALUES (
+                    'legacy_1', 'acc_v4', 'fld_v4', 'thr_legacy_1',
+                    '回复：Re[2]: 季度合同审计', '法务部', 'legal@partner.cn',
+                    'alice@qq.com', 1000, '回复：re[2]: 季度合同审计 法务部 增值税税率'
+                 )",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_bodies (message_id, text_body, html_body)
+                 VALUES ('legacy_1', '请确认增值税发票与季度合同审计。', NULL)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, part_index)
+                 VALUES ('att_v4', 'legacy_1', 'budget_audit.pdf', 'application/pdf', 1024, 0)",
+                [],
+            )
+            .unwrap();
+            // Intentionally insert unaligned FTS rowid = 999 to verify v5 re-alignment.
+            raw.execute(
+                "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
+                 VALUES (999, 'legacy_1', 'old stale', 'legal@partner.cn', 'alice@qq.com', 'old text', '')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 5);
+
+        let (norm_subj, msg_rowid): (String, i64) = store
+            .conn
+            .query_row(
+                "SELECT norm_subject, rowid FROM messages WHERE id = 'legacy_1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(norm_subj, "季度合同审计");
+
+        let fts_rowid: i64 = store
+            .conn
+            .query_row(
+                "SELECT rowid FROM messages_fts WHERE message_id = 'legacy_1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_rowid, msg_rowid);
+
+        // Both 1-char CJK LIKE fallback and >=3-char FTS5 trigram match migrated row including attachment
+        assert_eq!(store.search_messages("税", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("增值税", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("budget_audit.pdf", 10).unwrap().len(), 1);
+
+        // Subject fallback threading hits indexed norm_subject
+        let followup = MessageDetail {
+            header: MessageHeader {
+                id: "legacy_2".into(),
+                account_id: "acc_v4".into(),
+                folder_id: "fld_v4".into(),
+                imap_uid: None,
+                rfc_message_id: Some("<leg2@partner.cn>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_should_be_replaced".into(),
+                subject: "Fwd: 季度合同审计".into(),
+                from_name: None,
+                from_addr: "ops@partner.cn".into(),
+                to_addrs: "alice@qq.com".into(),
+                cc_addrs: "".into(),
+                date_ts: 2000,
+                snippet: "跟进".into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 500,
+                eml_rel_path: "".into(),
+                content_sha256: "sha_leg2".into(),
+            },
+            text_body: "新的审计批复文件已到达。".into(),
+            html_body: None,
+            attachments: vec![],
+        };
+        store.insert_message(&followup).unwrap();
+        assert_eq!(
+            store.get_message_detail("legacy_2").unwrap().unwrap().header.thread_id,
+            "thr_legacy_1"
+        );
+
+        // Replacing same message ID updates FTS cleanly without duplicate rows
+        let mut updated = followup.clone();
+        updated.text_body = "修订后的审计最终结论。".into();
+        store.insert_message(&updated).unwrap();
+        assert!(store.search_messages("审计批复", 10).unwrap().is_empty());
+        assert_eq!(store.search_messages("最终结论", 10).unwrap().len(), 1);
+
+        // Permanent deletion removes aligned FTS row immediately
+        assert!(store.delete_message_permanently("legacy_2").unwrap());
+        assert!(store.search_messages("最终结论", 10).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_plans_use_v5_threading_and_fts_rowid_indexes() {
+        let store = seed_store();
+        let explain = |sql: &str, args: &[&str]| -> String {
+            let mut stmt = store.conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let lines: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            lines.join(" | ")
+        };
+
+        let plan_irt = explain(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND in_reply_to = ?2 ORDER BY date_ts ASC LIMIT 1",
+            &["acc1", "<x@qq.com>"],
+        );
+        assert!(
+            plan_irt.contains("idx_messages_acct_in_reply_to"),
+            "expected idx_messages_acct_in_reply_to in plan: {plan_irt}"
+        );
+        assert!(!plan_irt.contains("SCAN messages"), "unexpected scan: {plan_irt}");
+
+        let plan_subj = explain(
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND norm_subject = ?2 ORDER BY date_ts ASC LIMIT 1",
+            &["acc1", "预算"],
+        );
+        assert!(
+            plan_subj.contains("idx_messages_acct_norm_subject"),
+            "expected idx_messages_acct_norm_subject in plan: {plan_subj}"
+        );
+        assert!(!plan_subj.contains("SCAN messages"), "unexpected scan: {plan_subj}");
+        assert!(!plan_subj.contains("TEMP B-TREE"), "unexpected temp b-tree: {plan_subj}");
+
+        let plan_fts = explain(
+            "SELECT m.id FROM messages m INNER JOIN messages_fts f ON f.rowid = m.rowid WHERE messages_fts MATCH ?1",
+            &["增值税"],
+        );
+        assert!(
+            plan_fts.contains("INTEGER PRIMARY KEY (rowid=?)") || plan_fts.contains("USING INTEGER PRIMARY KEY"),
+            "expected direct rowid lookup in plan: {plan_fts}"
+        );
+        assert!(!plan_fts.contains("SCAN messages"), "unexpected scan: {plan_fts}");
+    }
