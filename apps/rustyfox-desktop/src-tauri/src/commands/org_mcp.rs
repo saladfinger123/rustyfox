@@ -1,0 +1,372 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use chrono::Utc;
+use rustyfox_core::{
+    filters::FilterRule,
+    html::sanitize_email_html,
+    model::{Contact, ContactSuggestion, Label, LabelWithCounts, Signature},
+    vcard::{export_vcard, parse_vcard},
+};
+use rustyfox_mcp_core::{McpPolicy, policy::load_or_default_policy, policy::save_policy};
+use rustyfox_storage::{AuditLogEntry, FilterRunReport};
+use tauri::State;
+use tauri_plugin_opener::OpenerExt;
+use uuid::Uuid;
+
+use crate::state::{
+    AppState, ContactInput, FilterRuleInput, McpSettingsSnapshot, SignatureInput, VcardImportResult,
+};
+
+#[tauri::command]
+pub(crate) fn list_labels(state: State<'_, AppState>) -> Result<Vec<LabelWithCounts>, String> {
+    let store = state.open_store()?;
+    store.list_labels_with_counts().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn upsert_label(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    color: String,
+) -> Result<Label, String> {
+    if name.trim().is_empty() {
+        return Err("标签名称不能为空".into());
+    }
+    let store = state.open_store()?;
+    store
+        .upsert_label(id.as_deref(), &name, &color)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn delete_label(state: State<'_, AppState>, label_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_label(&label_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn get_labels_for_messages(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+) -> Result<HashMap<String, Vec<Label>>, String> {
+    let store = state.open_store()?;
+    store
+        .get_labels_for_messages(&message_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn set_messages_label(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    label_name: String,
+    attach: bool,
+) -> Result<usize, String> {
+    let store = state.open_store()?;
+    store
+        .set_messages_label(&message_ids, &label_name, attach)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn list_filters(state: State<'_, AppState>) -> Result<Vec<FilterRule>, String> {
+    let store = state.open_store()?;
+    store.list_filters().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn upsert_filter(
+    state: State<'_, AppState>,
+    input: FilterRuleInput,
+) -> Result<FilterRule, String> {
+    if input.name.trim().is_empty() {
+        return Err("规则名称不能为空".into());
+    }
+    if input.conditions.is_empty() {
+        return Err("请至少配置一个匹配条件".into());
+    }
+    if input.actions.is_empty() {
+        return Err("请至少配置一个执行动作".into());
+    }
+    let store = state.open_store()?;
+    let existing = store.list_filters().map_err(|e| e.to_string())?;
+    let now = Utc::now().timestamp();
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("flt_{}", Uuid::new_v4().simple()));
+    let existing_rule = existing.iter().find(|r| r.id == id);
+    let priority = input.priority.unwrap_or_else(|| {
+        existing_rule
+            .map(|r| r.priority)
+            .unwrap_or(((existing.len() + 1) * 10) as i32)
+    });
+    let rule = FilterRule {
+        id,
+        name: input.name.trim().to_string(),
+        enabled: input.enabled,
+        priority,
+        match_mode: input.match_mode,
+        account_id: input.account_id.filter(|s| !s.trim().is_empty()),
+        conditions: input.conditions,
+        actions: input.actions,
+        stop_processing: input.stop_processing,
+        created_at: existing_rule.map(|r| r.created_at).unwrap_or(now),
+        updated_at: now,
+    };
+    store.upsert_filter(&rule).map_err(|e| e.to_string())?;
+    Ok(rule)
+}
+
+#[tauri::command]
+pub(crate) fn delete_filter(state: State<'_, AppState>, filter_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_filter(&filter_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn reorder_filters(state: State<'_, AppState>, ordered_ids: Vec<String>) -> Result<(), String> {
+    let store = state.open_store()?;
+    store
+        .reorder_filters(&ordered_ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn run_filters_on_folder(
+    state: State<'_, AppState>,
+    folder_id: String,
+    filter_ids: Option<Vec<String>>,
+    dry_run: bool,
+) -> Result<FilterRunReport, String> {
+    let store = state.open_store()?;
+    store
+        .run_filters_on_folder(&folder_id, filter_ids.as_deref(), dry_run)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn list_account_signatures(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+    let store = state.open_store()?;
+    store.list_account_signatures().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn set_account_signature(
+    state: State<'_, AppState>,
+    account_id: String,
+    signature_text: String,
+) -> Result<(), String> {
+    let store = state.open_store()?;
+    store
+        .set_account_signature(&account_id, &signature_text)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Signature>, String> {
+    let store = state.open_store()?;
+    store.list_signatures().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn upsert_signature(
+    state: State<'_, AppState>,
+    input: SignatureInput,
+) -> Result<Signature, String> {
+    let store = state.open_store()?;
+    let sig = Signature {
+        id: input.id.unwrap_or_default(),
+        name: input.name,
+        account_id: input.account_id.filter(|s| !s.trim().is_empty()),
+        html_body: sanitize_email_html(&input.html_body),
+        text_body: input.text_body,
+        is_default_new: input.is_default_new.unwrap_or(false),
+        is_default_reply: input.is_default_reply.unwrap_or(false),
+        updated_at: Utc::now().timestamp(),
+    };
+    store.upsert_signature(&sig).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn delete_signature(state: State<'_, AppState>, signature_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store
+        .delete_signature(&signature_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn set_default_signature(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    kind: String,
+    signature_id: Option<String>,
+) -> Result<(), String> {
+    let store = state.open_store()?;
+    store
+        .set_default_signature(account_id.as_deref(), &kind, signature_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn list_contacts(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    group_name: Option<String>,
+) -> Result<Vec<Contact>, String> {
+    let store = state.open_store()?;
+    store
+        .list_contacts(query.as_deref(), group_name.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn upsert_contact(state: State<'_, AppState>, input: ContactInput) -> Result<Contact, String> {
+    let store = state.open_store()?;
+    let contact = Contact {
+        id: input.id.unwrap_or_default(),
+        display_name: input.display_name,
+        email: input.email,
+        group_name: input.group_name.unwrap_or_default(),
+        notes: input.notes.unwrap_or_default(),
+        frequency: 0,
+        last_used_at: 0,
+        created_at: Utc::now().timestamp(),
+    };
+    store.upsert_contact(&contact).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn delete_contact(state: State<'_, AppState>, contact_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_contact(&contact_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn suggest_contacts(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<ContactSuggestion>, String> {
+    let store = state.open_store()?;
+    store
+        .suggest_contacts(&query, limit.unwrap_or(10))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn import_contacts_vcf(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<VcardImportResult, String> {
+    let path = PathBuf::from(source_path.trim());
+    let raw = std::fs::read(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
+    let parsed = parse_vcard(&raw);
+    if parsed.is_empty() {
+        return Err("未在 .vcf 文件中解析到有效邮箱联系人".into());
+    }
+    let store = state.open_store()?;
+    let (imported, updated) = store
+        .import_contacts_batch(&parsed)
+        .map_err(|e| e.to_string())?;
+    Ok(VcardImportResult { imported, updated })
+}
+
+#[tauri::command]
+pub(crate) fn export_contacts_vcf(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<usize, String> {
+    let store = state.open_store()?;
+    let contacts = store.list_contacts(None, None).map_err(|e| e.to_string())?;
+    let vcf = export_vcard(&contacts);
+    let path = PathBuf::from(dest_path.trim());
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, vcf.as_bytes()).map_err(|e| format!("写入 vCard 文件失败: {e}"))?;
+    Ok(contacts.len())
+}
+
+#[tauri::command]
+pub(crate) fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, String> {
+    let policy = load_or_default_policy(&state.policy_path).map_err(|e| e.to_string())?;
+    let endpoint = state
+        .mcp_endpoint
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| policy.server.http_bind.clone());
+    let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
+    let stdio_config_json = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
+            "rustyfox": {
+                "command": "rustyfox-mcp.exe",
+                "args": []
+            }
+        }
+    }))
+    .unwrap_or_default();
+    Ok(McpSettingsSnapshot {
+        mode_badge: if !policy.server.http_enabled {
+            "OFF".into()
+        } else {
+            policy.mode_badge().into()
+        },
+        policy,
+        bearer_token: state.mcp_bearer_token.clone(),
+        token_warning: state.mcp_token_warning.clone(),
+        endpoint,
+        running,
+        policy_path: state.policy_path.to_string_lossy().to_string(),
+        stdio_config_json,
+    })
+}
+
+#[tauri::command]
+pub(crate) fn save_mcp_policy_ui(state: State<'_, AppState>, policy: McpPolicy) -> Result<McpPolicy, String> {
+    policy.validate()?;
+    save_policy(&state.policy_path, &policy).map_err(|e| e.to_string())?;
+    Ok(policy)
+}
+
+#[tauri::command]
+pub(crate) fn list_mcp_audit_log(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<AuditLogEntry>, String> {
+    let store = state.open_store()?;
+    store
+        .list_mcp_audit_log(limit.unwrap_or(50).clamp(1, 500))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Blocked malformed external URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(format!("Blocked unsupported external URL scheme: {trimmed}"));
+    }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
+    app.opener()
+        .open_url(&safe_url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn open_data_dir(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    std::fs::create_dir_all(&state.data_dir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(state.data_dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| e.to_string())
+}

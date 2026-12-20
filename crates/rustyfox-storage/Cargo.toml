@@ -18,4 +18,9 @@ thiserror.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+divan.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "storage_bench"
+harness = false

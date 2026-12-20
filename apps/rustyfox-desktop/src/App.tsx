@@ -1,35 +1,35 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster, toast } from "sonner";
-import { api, isTauriRuntime } from "./api";
+import { api } from "./api";
 import { AccountsAndArchiveTab } from "./components/AccountsAndArchiveTab";
 import { AttachmentsTab } from "./components/AttachmentsTab";
-import { CommandPalette } from "./components/CommandPalette";
 import { ComposeTab } from "./components/ComposeTab";
-import { ConfirmDialog } from "./components/ConfirmDialog";
 import { ContactsTab } from "./components/ContactsTab";
 import { FiltersAndLabelsTab } from "./components/FiltersAndLabelsTab";
 import { MailList } from "./components/MailList";
 import { McpTab } from "./components/McpTab";
-import { RawSourceModal } from "./components/RawSourceModal";
 import { ReadingPane } from "./components/ReadingPane";
 import { SettingsTab } from "./components/SettingsTab";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import {
+  WorkspaceContextMenus,
+  type FolderContextMenuState,
+  type MailContextMenuState,
+  type TabContextMenuState,
+} from "./components/WorkspaceContextMenus";
+import { WorkspaceModals, type FolderNameModalState } from "./components/WorkspaceModals";
 import { useMailbox } from "./hooks/useMailbox";
+import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
 import { useShortcuts } from "./hooks/useShortcuts";
 import type {
-  Account,
   ComposeAttachment,
   ComposeData,
   Draft,
   DragMessagesPayload,
-  Folder,
-  MessageHeader,
   RenderedMessage,
   SettingsSection,
   WorkspaceTab,
@@ -46,7 +46,6 @@ import {
   applySignatureToHtml,
   buildSignatureBlockText,
   hydrateDraftInlineImages,
-  prepareHtmlForCidSend,
   resolveDefaultSignature,
 } from "./utils/signatures";
 
@@ -142,54 +141,33 @@ export function App() {
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? tabs[0], [tabs, activeTabId]);
 
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
-  const [tabContextMenu, setTabContextMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
-  const [mailContextMenu, setMailContextMenu] = useState<{
-    msg: MessageHeader;
-    x: number;
-    y: number;
-    threadIds?: string[];
-  } | null>(null);
-  const [folderContextMenu, setFolderContextMenu] = useState<{
-    account: Account;
-    folder: Folder;
-    x: number;
-    y: number;
-  } | null>(null);
+  const [tabContextMenu, setTabContextMenu] = useState<TabContextMenuState | null>(null);
+  const [mailContextMenu, setMailContextMenu] = useState<MailContextMenuState | null>(null);
+  const [folderContextMenu, setFolderContextMenu] = useState<FolderContextMenuState | null>(null);
   const [draggingPayload, setDraggingPayload] = useState<DragMessagesPayload | null>(null);
-  const [folderNameModal, setFolderNameModal] = useState<
-    | { mode: "create"; accountId: string; parentFolder: Folder | null; value: string }
-    | { mode: "rename"; folder: Folder; value: string }
-    | null
+  const [folderNameModal, setFolderNameModal] = useState<FolderNameModalState | null>(null);
+  const [folderDeleteTarget, setFolderDeleteTarget] = useState<
+    import("./types").Folder | null
   >(null);
-  const [savingFolderModal, setSavingFolderModal] = useState(false);
-  const [folderDeleteTarget, setFolderDeleteTarget] = useState<Folder | null>(null);
-  const [deletingFolder, setDeletingFolder] = useState(false);
-  const [emptyTrashTarget, setEmptyTrashTarget] = useState<Folder | null>(null);
-  const [emptyingTrash, setEmptyingTrash] = useState(false);
+  const [emptyTrashTarget, setEmptyTrashTarget] = useState<
+    import("./types").Folder | null
+  >(null);
   const [bulkLabelMenuOpen, setBulkLabelMenuOpen] = useState(false);
   const [singleLabelMenuTrigger, setSingleLabelMenuTrigger] = useState(0);
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
-  const [savingDirtyTab, setSavingDirtyTab] = useState(false);
   const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(false);
-  const [savingWindowClose, setSavingWindowClose] = useState(false);
   const [permDeleteTarget, setPermDeleteTarget] = useState<{ ids: string[]; subject: string } | null>(null);
-  const [deletingPerm, setDeletingPerm] = useState(false);
   const [rawSourceTarget, setRawSourceTarget] = useState<{ id: string; subject: string } | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState(() => getPreviewQueryParam("cmdk") === "1");
-  const [isMaximized, setIsMaximized] = useState(false);
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
-  const allowWindowCloseRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
-  const snapTimerRef = useRef<number | null>(null);
   const markReadTimerRef = useRef<number | null>(null);
   const selectedIdRef = useRef<string | null>(null);
 
   const settings = useSettings();
-  const closeToTrayRef = useRef(settings.closeToTray);
-  closeToTrayRef.current = settings.closeToTray;
 
   const mailbox = useMailbox({
     activeMessageTabId: activeTab?.kind === "message" ? activeTab.messageId : null,
@@ -197,22 +175,6 @@ export function App() {
     mailSort: settings.mailSort,
   });
   selectedIdRef.current = mailbox.selectedId;
-
-  useEffect(() => {
-    document.documentElement.setAttribute(
-      "data-mica",
-      mailbox.status?.mica_applied && isTauriRuntime() ? "true" : "false",
-    );
-  }, [mailbox.status?.mica_applied]);
-
-  // Keep Windows system tray tooltip synced with total unread count (excluding Trash/Junk/Drafts)
-  useEffect(() => {
-    const totalUnread = mailbox.allFolders.reduce((sum, f) => {
-      if (f.role === "trash" || f.role === "junk" || f.role === "drafts") return sum;
-      return sum + (f.unread_count || 0);
-    }, 0);
-    void api.updateTrayUnreadCount(totalUnread).catch(() => {});
-  }, [mailbox.allFolders]);
 
   // Cancel any pending delayed mark-read timer on folder/view/mode change or unmount
   useEffect(() => {
@@ -256,45 +218,6 @@ export function App() {
     },
     [mailbox, settings.markReadOnSelect],
   );
-
-  // Track Tauri window maximize state + intercept close when unsaved compose tabs exist
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    const win = getCurrentWindow();
-    void win.isMaximized().then(setIsMaximized).catch(() => {});
-    let unlistenResize: (() => void) | undefined;
-    let unlistenClose: (() => void) | undefined;
-    void win
-      .onResized(() => {
-        void win.isMaximized().then(setIsMaximized).catch(() => {});
-      })
-      .then((fn) => {
-        unlistenResize = fn;
-      })
-      .catch(() => {});
-    void win
-      .onCloseRequested((event) => {
-        if (allowWindowCloseRef.current) return;
-        if (closeToTrayRef.current) {
-          event.preventDefault();
-          void win.hide();
-          return;
-        }
-        const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
-        if (hasDirty) {
-          event.preventDefault();
-          setWindowCloseConfirmOpen(true);
-        }
-      })
-      .then((fn) => {
-        unlistenClose = fn;
-      })
-      .catch(() => {});
-    return () => {
-      if (unlistenResize) unlistenResize();
-      if (unlistenClose) unlistenClose();
-    };
-  }, []);
 
   // Dismiss context menus on outside click
   useEffect(() => {
@@ -759,126 +682,27 @@ export function App() {
     [mailbox],
   );
 
-  // Listen for Windows system tray menu actions, tray wake-to-message, and new-mail-arrived events
-  const openComposeTabRef = useRef(openComposeTab);
-  openComposeTabRef.current = openComposeTab;
-  const syncAllAccountsRef = useRef<() => void>(() => {});
-  syncAllAccountsRef.current = () => {
-    const imaps = mailbox.accounts.filter((a) => a.kind === "imap");
-    if (imaps.length === 0) {
-      void mailbox.handleSyncActive();
-      return;
-    }
-    void Promise.allSettled(imaps.map((a) => api.syncAccount(a.id))).then(() => {
-      void mailbox.refreshShellAndAccounts();
-      void mailbox.refreshMessages();
-    });
-  };
-  const jumpToMessageTargetRef = useRef(jumpToMessageTarget);
-  jumpToMessageTargetRef.current = jumpToMessageTarget;
-  const openMailtoPayloadRef = useRef<(payload: {
-    to: string;
-    cc: string;
-    bcc: string;
-    subject: string;
-    body: string;
-  }) => void>(() => {});
-  openMailtoPayloadRef.current = (payload) => {
-    const htmlBody = payload.body.trim()
-      ? `<p>${escapeHtmlInline(payload.body).replace(/\r?\n/g, "<br/>")}</p>`
-      : "<p></p>";
-    openComposeTabRef.current({
-      to: payload.to,
-      cc: payload.cc,
-      bcc: payload.bcc,
-      subject: payload.subject,
-      htmlBody,
-      textBody: payload.body,
-    });
-  };
-  const coldMailtoDrainedRef = useRef(false);
-
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let cancelled = false;
-    const unlisteners: (() => void)[] = [];
-    void Promise.all([
-      listen<string>("tray-action", (evt) => {
-        const action = evt.payload;
-        if (action === "compose") {
-          openComposeTabRef.current();
-        } else if (action === "sync_all") {
-          syncAllAccountsRef.current();
-          toast.info("正在后台同步全部 IMAP 账户...");
-        } else if (action === "quit") {
-          const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
-          if (hasDirty) {
-            const win = getCurrentWindow();
-            void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});
-            setWindowCloseConfirmOpen(true);
-          } else {
-            allowWindowCloseRef.current = true;
-            void api.quitApp();
-          }
-        }
-      }),
-      listen<{ account_id: string; folder_id: string; message_id: string }>("open-message", (evt) => {
-        if (evt.payload?.message_id) {
-          jumpToMessageTargetRef.current(evt.payload);
-        }
-      }),
-      listen<{ to: string; cc: string; bcc: string; subject: string; body: string }>(
-        "open-mailto",
-        (evt) => {
-          if (evt.payload) {
-            openMailtoPayloadRef.current(evt.payload);
-          }
-        },
-      ),
-      listen<{
-        count: number;
-        account_id: string;
-        folder_id: string;
-        message_id: string;
-        title: string;
-        body: string;
-      }>("new-mail-arrived", (evt) => {
-        const p = evt.payload;
-        if (!p?.message_id) return;
-        toast(p.title, {
-          description: p.body,
-          action: {
-            label: "查看",
-            onClick: () => jumpToMessageTargetRef.current(p),
-          },
-        });
-      }),
-    ]).then((fns) => {
-      if (cancelled) {
-        fns.forEach((fn) => fn());
-      } else {
-        unlisteners.push(...fns);
-      }
-    });
-    return () => {
-      cancelled = true;
-      unlisteners.forEach((fn) => fn());
-    };
-  }, []);
-
-  // Drain any cold-start `mailto:` deep-link once shell & accounts have initialized
-  useEffect(() => {
-    if (!isTauriRuntime() || !mailbox.status || coldMailtoDrainedRef.current) return;
-    coldMailtoDrainedRef.current = true;
-    void api
-      .takePendingMailto()
-      .then((payload) => {
-        if (payload) {
-          openMailtoPayloadRef.current(payload);
-        }
-      })
-      .catch(() => {});
-  }, [mailbox.status]);
+  const {
+    isMaximized,
+    allowWindowCloseRef,
+    handleMinimize,
+    handleToggleMax,
+    handleMaximizeMouseEnter,
+    handleMaximizeMouseLeave,
+    handleClose,
+  } = useNativeWindowBridge({
+    status: mailbox.status,
+    accounts: mailbox.accounts,
+    allFolders: mailbox.allFolders,
+    tabsRef,
+    closeToTray: settings.closeToTray,
+    onOpenComposeTab: openComposeTab,
+    onSyncActive: mailbox.handleSyncActive,
+    onRefreshShellAndAccounts: mailbox.refreshShellAndAccounts,
+    onRefreshMessages: mailbox.refreshMessages,
+    onJumpToMessageTarget: jumpToMessageTarget,
+    onRequestWindowCloseConfirm: () => setWindowCloseConfirmOpen(true),
+  });
 
   useShortcuts({
     activeTab,
@@ -932,32 +756,6 @@ export function App() {
     onOpenRawSource: (msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject }),
   });
 
-  // Window control handlers
-  const handleMinimize = () => {
-    if (isTauriRuntime()) void getCurrentWindow().minimize();
-  };
-  const handleToggleMax = () => {
-    if (snapTimerRef.current) window.clearTimeout(snapTimerRef.current);
-    if (isTauriRuntime()) void getCurrentWindow().toggleMaximize();
-  };
-  const handleClose = () => {
-    if (isTauriRuntime()) void getCurrentWindow().close();
-  };
-  const handleMaximizeMouseEnter = () => {
-    if (!isTauriRuntime()) return;
-    if (snapTimerRef.current) window.clearTimeout(snapTimerRef.current);
-    snapTimerRef.current = window.setTimeout(() => {
-      void getCurrentWindow()
-        .setFocus()
-        .then(() => api.showSnapOverlay())
-        .catch(() => {});
-    }, 620);
-  };
-  const handleMaximizeMouseLeave = () => {
-    if (snapTimerRef.current) window.clearTimeout(snapTimerRef.current);
-  };
-
-  const dirtyTab = tabs.find((t) => t.id === dirtyCloseTabId && t.kind === "compose");
   const currentCommandDetail =
     activeTab?.kind === "message" ? (mailbox.tabDetails[activeTab.messageId] ?? null) : mailbox.detail;
 
@@ -1303,597 +1101,68 @@ export function App() {
         )}
       </div>
 
-      {/* Tab Right-Click Context Menu */}
-      {tabContextMenu && (
-        <div
-          className="rf-popover-menu"
-          role="menu"
-          style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            disabled={tabContextMenu.tabId === "mail"}
-            onClick={() => {
-              requestCloseTab(tabContextMenu.tabId);
-              setTabContextMenu(null);
-            }}
-          >
-            <span>关闭当前标签</span>
-            <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>Ctrl+W</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              closeOtherTabs(tabContextMenu.tabId);
-              setTabContextMenu(null);
-            }}
-          >
-            <span>关闭其他标签</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              closeTabsToRight(tabContextMenu.tabId);
-              setTabContextMenu(null);
-            }}
-          >
-            <span>关闭右侧标签</span>
-          </button>
-        </div>
-      )}
-
-      {/* Mail List Row Right-Click Context Menu */}
-      {mailContextMenu && (
-        <div
-          className="rf-popover-menu"
-          role="menu"
-          style={{ left: mailContextMenu.x, top: mailContextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              openMessageTab(mailContextMenu.msg.id, mailContextMenu.msg.subject);
-              setMailContextMenu(null);
-            }}
-          >
-            <span>在新标签页中打开</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              setRawSourceTarget({ id: mailContextMenu.msg.id, subject: mailContextMenu.msg.subject });
-              setMailContextMenu(null);
-            }}
-          >
-            <span>查看原始源码</span>
-            <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>Ctrl+Alt+U</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              void mailbox.handleToggleRead(mailContextMenu.msg.id, !mailContextMenu.msg.is_read);
-              setMailContextMenu(null);
-            }}
-          >
-            <span>{mailContextMenu.msg.is_read ? "标为未读" : "标为已读"}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              void mailbox.handleToggleStar(mailContextMenu.msg.id, !mailContextMenu.msg.is_starred);
-              setMailContextMenu(null);
-            }}
-          >
-            <span>{mailContextMenu.msg.is_starred ? "取消星标" : "加星标"}</span>
-          </button>
-          <div className="rf-popover-sep" />
-          {mailbox.labels.slice(0, 5).map((lbl) => {
-            const has = (mailbox.labelsByMsg[mailContextMenu.msg.id] ?? []).some((x) => x.id === lbl.id);
-            return (
-              <button
-                key={lbl.id}
-                type="button"
-                role="menuitem"
-                className="rf-popover-item"
-                onClick={() => {
-                  void mailbox.handleToggleLabel([mailContextMenu.msg.id], lbl.name, !has);
-                  setMailContextMenu(null);
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span className="rf-label-dot" style={{ background: lbl.color }} />
-                  <span>{has ? `移除「${lbl.name}」` : `贴标「${lbl.name}」`}</span>
-                </span>
-              </button>
-            );
-          })}
-          <div className="rf-popover-sep" />
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
-              void mailbox.handleMoveRole(ids, "archive");
-              setMailContextMenu(null);
-            }}
-          >
-            <span>{mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1 ? `归档整个会话 (${mailContextMenu.threadIds.length})` : "归档"}</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
-              void mailbox.handleMoveRole(ids, "junk");
-              setMailContextMenu(null);
-            }}
-          >
-            <span>标为垃圾邮件（移入 Junk）</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              const msg = mailContextMenu.msg;
-              setMailContextMenu(null);
-              void mailbox.handleRejectSender(msg);
-            }}
-          >
-            <span>拒收此发件人（建规则并移入垃圾邮件）</span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
-              void mailbox.handleMoveRole(ids, "trash");
-              setMailContextMenu(null);
-            }}
-          >
-            <span>{mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1 ? `删除整个会话 (${mailContextMenu.threadIds.length})` : "移至已删除"}</span>
-          </button>
-          {mailbox.activeFolder?.role === "trash" && (
-            <button
-              type="button"
-              role="menuitem"
-              className="rf-popover-item"
-              onClick={() => {
-                setPermDeleteTarget({
-                  ids: [mailContextMenu.msg.id],
-                  subject: mailContextMenu.msg.subject,
-                });
-                setMailContextMenu(null);
-              }}
-            >
-              <span>彻底删除</span>
-            </button>
-          )}
-        </div>
-      )}
-
-      {/* Folder Right-Click Context Menu */}
-      {folderContextMenu && (
-        <div
-          className="rf-popover-menu"
-          role="menu"
-          style={{ left: folderContextMenu.x, top: folderContextMenu.y }}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              const target = folderContextMenu;
-              setFolderContextMenu(null);
-              setFolderNameModal({
-                mode: "create",
-                accountId: target.account.id,
-                parentFolder: target.folder.role === "custom" ? target.folder : null,
-                value: "",
-              });
-            }}
-          >
-            <span>
-              {folderContextMenu.folder.role === "custom" ? "在此目录下新建子文件夹" : "新建文件夹"}
-            </span>
-          </button>
-          <button
-            type="button"
-            role="menuitem"
-            className="rf-popover-item"
-            onClick={() => {
-              const fid = folderContextMenu.folder.id;
-              setFolderContextMenu(null);
-              void mailbox.handleMarkFolderAllRead(fid);
-            }}
-          >
-            <span>全部标为已读</span>
-          </button>
-          {folderContextMenu.folder.role === "custom" && (
-            <>
-              <div className="rf-popover-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                className="rf-popover-item"
-                onClick={() => {
-                  const fld = folderContextMenu.folder;
-                  const leaf = fld.display_name.split("/").pop() ?? fld.display_name;
-                  setFolderContextMenu(null);
-                  setFolderNameModal({ mode: "rename", folder: fld, value: leaf });
-                }}
-              >
-                <span>重命名文件夹</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                className="rf-popover-item"
-                onClick={() => {
-                  const fld = folderContextMenu.folder;
-                  setFolderContextMenu(null);
-                  setFolderDeleteTarget(fld);
-                }}
-              >
-                <span>删除文件夹</span>
-              </button>
-            </>
-          )}
-          {folderContextMenu.folder.role === "trash" && (
-            <>
-              <div className="rf-popover-sep" />
-              <button
-                type="button"
-                role="menuitem"
-                className="rf-popover-item"
-                onClick={() => {
-                  const fld = folderContextMenu.folder;
-                  setFolderContextMenu(null);
-                  setEmptyTrashTarget(fld);
-                }}
-              >
-                <span>清空已删除</span>
-              </button>
-            </>
-          )}
-        </div>
-      )}
-
-      {/* Create / Rename Folder Modal */}
-      {folderNameModal && (
-        <div
-          className="rf-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="rf-folder-modal-title"
-          onClick={() => !savingFolderModal && setFolderNameModal(null)}
-        >
-          <div className="rf-modal-box" onClick={(e) => e.stopPropagation()}>
-            <strong id="rf-folder-modal-title" style={{ fontSize: 14 }}>
-              {folderNameModal.mode === "create"
-                ? folderNameModal.parentFolder
-                  ? `在「${folderNameModal.parentFolder.display_name}」下新建子文件夹`
-                  : "新建文件夹"
-                : `重命名文件夹「${folderNameModal.folder.display_name}」`}
-            </strong>
-            <input
-              autoFocus
-              className="rf-input"
-              aria-label="文件夹名称"
-              value={folderNameModal.value}
-              disabled={savingFolderModal}
-              placeholder="输入文件夹名称（不含 / 或 \\）"
-              onChange={(e) =>
-                setFolderNameModal((prev) => (prev ? { ...prev, value: e.target.value } : null))
-              }
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  if (!savingFolderModal) setFolderNameModal(null);
-                } else if (e.key === "Enter") {
-                  e.preventDefault();
-                  const trimmed = folderNameModal.value.trim();
-                  if (!trimmed || savingFolderModal) return;
-                  setSavingFolderModal(true);
-                  const op =
-                    folderNameModal.mode === "create"
-                      ? mailbox.handleCreateFolder(
-                          folderNameModal.accountId,
-                          trimmed,
-                          folderNameModal.parentFolder?.id ?? null,
-                        )
-                      : mailbox.handleRenameFolder(folderNameModal.folder.id, trimmed);
-                  void op
-                    .then(() => setFolderNameModal(null))
-                    .catch((err) => toast.error(`操作失败：${String(err)}`))
-                    .finally(() => setSavingFolderModal(false));
-                }
-              }}
-            />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
-                type="button"
-                className="rf-btn-secondary"
-                disabled={savingFolderModal}
-                onClick={() => setFolderNameModal(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="rf-btn-primary"
-                disabled={savingFolderModal || !folderNameModal.value.trim()}
-                onClick={() => {
-                  const trimmed = folderNameModal.value.trim();
-                  if (!trimmed) return;
-                  setSavingFolderModal(true);
-                  const op =
-                    folderNameModal.mode === "create"
-                      ? mailbox.handleCreateFolder(
-                          folderNameModal.accountId,
-                          trimmed,
-                          folderNameModal.parentFolder?.id ?? null,
-                        )
-                      : mailbox.handleRenameFolder(folderNameModal.folder.id, trimmed);
-                  void op
-                    .then(() => setFolderNameModal(null))
-                    .catch((err) => toast.error(`操作失败：${String(err)}`))
-                    .finally(() => setSavingFolderModal(false));
-                }}
-              >
-                {savingFolderModal ? "处理中..." : folderNameModal.mode === "create" ? "创建" : "重命名"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Custom Folder Confirmation */}
-      <ConfirmDialog
-        open={Boolean(folderDeleteTarget)}
-        title="确认删除文件夹？"
-        description={
-          folderDeleteTarget
-            ? `将从本地与服务器删除文件夹「${folderDeleteTarget.display_name}」及其中的全部邮件，删除后不可恢复。`
-            : ""
-        }
-        cancelLabel="取消"
-        confirmLabel={deletingFolder ? "删除中..." : "确认删除"}
-        confirmDanger
-        busy={deletingFolder}
-        onCancel={() => setFolderDeleteTarget(null)}
-        onConfirm={() => {
-          if (!folderDeleteTarget) return;
-          setDeletingFolder(true);
-          void mailbox
-            .handleDeleteFolder(folderDeleteTarget.id)
-            .then(() => setFolderDeleteTarget(null))
-            .catch((err) => toast.error(`删除文件夹失败：${String(err)}`))
-            .finally(() => setDeletingFolder(false));
-        }}
+      <WorkspaceContextMenus
+        tabContextMenu={tabContextMenu}
+        mailContextMenu={mailContextMenu}
+        folderContextMenu={folderContextMenu}
+        labels={mailbox.labels}
+        labelsByMsg={mailbox.labelsByMsg}
+        activeFolderRole={mailbox.activeFolder?.role}
+        onDismissTabMenu={() => setTabContextMenu(null)}
+        onDismissMailMenu={() => setMailContextMenu(null)}
+        onDismissFolderMenu={() => setFolderContextMenu(null)}
+        onRequestCloseTab={requestCloseTab}
+        onCloseOtherTabs={closeOtherTabs}
+        onCloseTabsToRight={closeTabsToRight}
+        onOpenMessageTab={openMessageTab}
+        onViewRawSource={setRawSourceTarget}
+        onToggleRead={mailbox.handleToggleRead}
+        onToggleStar={mailbox.handleToggleStar}
+        onToggleLabel={mailbox.handleToggleLabel}
+        onMoveRole={mailbox.handleMoveRole}
+        onRejectSender={mailbox.handleRejectSender}
+        onRequestPermDelete={setPermDeleteTarget}
+        onOpenFolderNameModal={setFolderNameModal}
+        onMarkFolderAllRead={mailbox.handleMarkFolderAllRead}
+        onRequestDeleteFolder={setFolderDeleteTarget}
+        onRequestEmptyTrash={setEmptyTrashTarget}
       />
 
-      {/* Empty Trash Confirmation */}
-      <ConfirmDialog
-        open={Boolean(emptyTrashTarget)}
-        title="确认清空废纸篓？"
-        description={
-          emptyTrashTarget
-            ? `将永久清空「${emptyTrashTarget.display_name}」中的全部邮件，删除后不可恢复。`
-            : ""
-        }
-        cancelLabel="取消"
-        confirmLabel={emptyingTrash ? "清空中..." : "清空已删除"}
-        confirmDanger
-        busy={emptyingTrash}
-        onCancel={() => setEmptyTrashTarget(null)}
-        onConfirm={() => {
-          if (!emptyTrashTarget) return;
-          setEmptyingTrash(true);
-          void mailbox
-            .handleEmptyTrashFolder(emptyTrashTarget.id)
-            .then(() => setEmptyTrashTarget(null))
-            .catch((err) => toast.error(`清空废纸篓失败：${String(err)}`))
-            .finally(() => setEmptyingTrash(false));
-        }}
-      />
-
-      {/* Unsaved Compose Tab Close Confirmation */}
-      <ConfirmDialog
-        open={Boolean(dirtyTab && dirtyTab.kind === "compose")}
-        title="草稿尚未保存"
-        description={
-          dirtyTab && dirtyTab.kind === "compose"
-            ? `标签页「${dirtyTab.title}」存在未保存的编辑内容，关闭前是否存入草稿箱？`
-            : ""
-        }
-        cancelLabel="取消"
-        secondaryLabel="丢弃并关闭"
-        secondaryDanger
-        confirmLabel={savingDirtyTab ? "保存中..." : "存草稿并关闭"}
-        busy={savingDirtyTab}
-        onCancel={() => setDirtyCloseTabId(null)}
-        onSecondary={() => {
-          if (!dirtyTab) return;
-          const id = dirtyTab.id;
-          setDirtyCloseTabId(null);
-          forceCloseTab(id);
-        }}
-        onConfirm={() => {
-          if (!dirtyTab || dirtyTab.kind !== "compose") return;
-          const c = dirtyTab.compose;
-          const id = dirtyTab.id;
-          setSavingDirtyTab(true);
-          void api
-            .saveDraft({
-              id: c.draftId ?? null,
-              account_id: c.accountId,
-              to_addrs: c.to,
-              cc_addrs: c.cc,
-              bcc_addrs: c.bcc,
-              subject: c.subject,
-              html_body: prepareHtmlForCidSend(c.htmlBody, c.attachments),
-              text_body: c.textBody,
-              in_reply_to: c.inReplyTo ?? null,
-              attachments: c.attachments.map((att) => ({
-                id: att.id,
-                filename: att.filename,
-                content_type: att.content_type,
-                base64: att.draft_attachment_id ? undefined : att.base64,
-                source_message_id: att.source_message_id,
-                source_part_index: att.source_part_index,
-                draft_attachment_id: att.draft_attachment_id,
-                content_id: att.content_id,
-                is_inline: att.is_inline,
-              })),
-            })
-            .then(() => {
-              toast.success("已存入草稿箱");
-              setDirtyCloseTabId(null);
-              forceCloseTab(id);
-              void mailbox.refreshMessages();
-            })
-            .catch((err) => {
-              toast.error(`保存草稿失败，标签页未关闭：${String(err)}`);
-            })
-            .finally(() => {
-              setSavingDirtyTab(false);
-            });
-        }}
-      />
-
-      {/* Window Close Unsaved Drafts Confirmation */}
-      <ConfirmDialog
-        open={windowCloseConfirmOpen}
-        title="存在未保存的写信标签页"
-        description={`当前有 ${tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length} 个写信标签页包含未保存内容，是否在退出前全部存入草稿箱？`}
-        cancelLabel="取消"
-        secondaryLabel="丢弃全部并退出"
-        secondaryDanger
-        confirmLabel={savingWindowClose ? "保存中..." : "全部存草稿并退出"}
-        busy={savingWindowClose}
-        onCancel={() => setWindowCloseConfirmOpen(false)}
-        onSecondary={() => {
-          allowWindowCloseRef.current = true;
-          setWindowCloseConfirmOpen(false);
-          if (isTauriRuntime()) void api.quitApp();
-        }}
-        onConfirm={() => {
-          const dirtyCompose = tabs.filter(
-            (t): t is Extract<WorkspaceTab, { kind: "compose" }> =>
-              t.kind === "compose" && t.compose.dirty,
-          );
-          setSavingWindowClose(true);
-          void (async () => {
-            try {
-              for (const t of dirtyCompose) {
-                const c = t.compose;
-                await api.saveDraft({
-                  id: c.draftId ?? null,
-                  account_id: c.accountId,
-                  to_addrs: c.to,
-                  cc_addrs: c.cc,
-                  bcc_addrs: c.bcc,
-                  subject: c.subject,
-                  html_body: prepareHtmlForCidSend(c.htmlBody, c.attachments),
-                  text_body: c.textBody,
-                  in_reply_to: c.inReplyTo ?? null,
-                  attachments: c.attachments.map((att) => ({
-                    id: att.id,
-                    filename: att.filename,
-                    content_type: att.content_type,
-                    base64: att.draft_attachment_id ? undefined : att.base64,
-                    source_message_id: att.source_message_id,
-                    source_part_index: att.source_part_index,
-                    draft_attachment_id: att.draft_attachment_id,
-                    content_id: att.content_id,
-                    is_inline: att.is_inline,
-                  })),
-                });
-              }
-              allowWindowCloseRef.current = true;
-              setWindowCloseConfirmOpen(false);
-              if (isTauriRuntime()) await api.quitApp();
-            } catch (err) {
-              toast.error(`保存草稿失败，已取消退出：${String(err)}`);
-            } finally {
-              setSavingWindowClose(false);
-            }
-          })();
-        }}
-      />
-
-      {/* Permanent Delete Confirmation (Shift+Delete / Trash Context Menu) */}
-      <ConfirmDialog
-        open={Boolean(permDeleteTarget)}
-        title="确认彻底删除邮件？"
-        description={
-          permDeleteTarget
-            ? `此操作将从本地与服务器永久删除「${permDeleteTarget.subject || "(无主题)"}」，删除后不可恢复。`
-            : ""
-        }
-        cancelLabel="取消"
-        confirmLabel={deletingPerm ? "删除中..." : "彻底删除"}
-        confirmDanger
-        busy={deletingPerm}
-        onCancel={() => setPermDeleteTarget(null)}
-        onConfirm={() => {
-          if (!permDeleteTarget) return;
-          const ids = permDeleteTarget.ids;
-          setDeletingPerm(true);
-          void mailbox
-            .handleDeletePermanently(ids)
-            .then(() => {
-              setPermDeleteTarget(null);
-            })
-            .finally(() => {
-              setDeletingPerm(false);
-            });
-        }}
-      />
-
-      {/* Raw Email Source Modal (Ctrl+Alt+U) */}
-      <RawSourceModal
-        open={Boolean(rawSourceTarget)}
-        messageId={rawSourceTarget?.id ?? null}
-        subject={rawSourceTarget?.subject ?? ""}
-        onClose={() => setRawSourceTarget(null)}
-      />
-
-      {/* Command Palette (Ctrl+K) */}
-      <CommandPalette
-        open={cmdkOpen}
-        onClose={() => setCmdkOpen(false)}
+      <WorkspaceModals
+        folderNameModal={folderNameModal}
+        setFolderNameModal={setFolderNameModal}
+        folderDeleteTarget={folderDeleteTarget}
+        setFolderDeleteTarget={setFolderDeleteTarget}
+        emptyTrashTarget={emptyTrashTarget}
+        setEmptyTrashTarget={setEmptyTrashTarget}
+        dirtyCloseTabId={dirtyCloseTabId}
+        setDirtyCloseTabId={setDirtyCloseTabId}
+        windowCloseConfirmOpen={windowCloseConfirmOpen}
+        setWindowCloseConfirmOpen={setWindowCloseConfirmOpen}
+        permDeleteTarget={permDeleteTarget}
+        setPermDeleteTarget={setPermDeleteTarget}
+        rawSourceTarget={rawSourceTarget}
+        setRawSourceTarget={setRawSourceTarget}
+        cmdkOpen={cmdkOpen}
+        setCmdkOpen={setCmdkOpen}
+        tabs={tabs}
+        allowWindowCloseRef={allowWindowCloseRef}
         themePref={settings.themePref}
         density={settings.density}
         accent={settings.accent}
         layout={settings.layout}
         shortcutScheme={settings.shortcutScheme}
         canViewRawSource={Boolean(currentCommandDetail)}
+        onCreateFolder={mailbox.handleCreateFolder}
+        onRenameFolder={mailbox.handleRenameFolder}
+        onDeleteFolder={mailbox.handleDeleteFolder}
+        onEmptyTrashFolder={mailbox.handleEmptyTrashFolder}
+        onForceCloseTab={forceCloseTab}
+        onRefreshMessages={mailbox.refreshMessages}
+        onDeletePermanently={mailbox.handleDeletePermanently}
         onCompose={() => openComposeTab()}
         onSync={() => void mailbox.handleSyncActive()}
-        onViewRawSource={() => {
+        onViewCurrentRawSource={() => {
           if (currentCommandDetail) {
             setRawSourceTarget({
               id: currentCommandDetail.header.id,

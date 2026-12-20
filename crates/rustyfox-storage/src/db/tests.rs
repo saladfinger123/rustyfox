@@ -1,0 +1,1023 @@
+use rustyfox_core::{
+    filters::{FilterAction, FilterCondition, FilterMatchMode, FilterRule},
+    model::{
+        Account, AccountKind, AttachmentMeta, Draft, DraftAttachmentMeta, Folder,
+        FolderRole, MessageDetail, MessageHeader, MessageSortBy, Signature, TlsMode,
+    },
+};
+
+use super::*;
+use crate::EmlStore;
+
+    fn seed_store() -> StorageStore {
+        let store = StorageStore::open_in_memory().expect("open in-memory db");
+        store
+            .upsert_account(&Account {
+                id: "acc1".into(),
+                kind: AccountKind::Imap,
+                email: "alice@qq.com".into(),
+                display_name: "Alice".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.qq.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "alice@qq.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .expect("upsert account");
+        store
+            .upsert_folder(&Folder {
+                id: "fld_inbox".into(),
+                account_id: "acc1".into(),
+                imap_name: "INBOX".into(),
+                display_name: "收件箱".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 10,
+                unread_count: 2,
+            })
+            .expect("upsert folder");
+
+        let msgs = vec![
+            MessageDetail {
+                header: MessageHeader {
+                    id: "m1".into(),
+                    account_id: "acc1".into(),
+                    folder_id: "fld_inbox".into(),
+                    imap_uid: Some(1),
+                    rfc_message_id: Some("<m1@qq.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_m1".into(),
+                    subject: "2026年Q3增值税专用发票确认".into(),
+                    from_name: Some("财务部".into()),
+                    from_addr: "finance@partner.cn".into(),
+                    to_addrs: "alice@qq.com".into(),
+                    cc_addrs: "".into(),
+                    date_ts: 1_782_000_000,
+                    snippet: "请查收附件中的增值税发票与采购合同".into(),
+                    is_read: false,
+                    is_starred: true,
+                    has_attachment: true,
+                    size_bytes: 24_000,
+                    eml_rel_path: "Mail/acc1/INBOX/2026-06/1782000000_m1.eml".into(),
+                    content_sha256: "sha_m1".into(),
+                },
+                text_body: "你好，请核对 2026预算 以及增值税发票金额。".into(),
+                html_body: None,
+                attachments: vec![AttachmentMeta {
+                    id: "a1".into(),
+                    message_id: "m1".into(),
+                    filename: "2026预算清单.xlsx".into(),
+                    content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+                    size_bytes: 18_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            },
+            MessageDetail {
+                header: MessageHeader {
+                    id: "m2".into(),
+                    account_id: "acc1".into(),
+                    folder_id: "fld_inbox".into(),
+                    imap_uid: None, // Offline imported message coexisting in same folder
+                    rfc_message_id: Some("<m2@163.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_m2".into(),
+                    subject: "ARM64 Rust 客户端架构评审".into(),
+                    from_name: Some("王工".into()),
+                    from_addr: "wang@163.com".into(),
+                    to_addrs: "alice@qq.com".into(),
+                    cc_addrs: "".into(),
+                    date_ts: 1_782_100_000,
+                    snippet: "讨论 RustyFox 的 IMAP IDLE 与 MCP 并发设计".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 5_200,
+                    eml_rel_path: "Mail/acc1/INBOX/2026-06/1782100000_m2.eml".into(),
+                    content_sha256: "sha_m2".into(),
+                },
+                text_body: "RustyFox 在 Windows ARM64 原生运行良好，待确认 163 邮箱 ID 握手。".into(),
+                html_body: None,
+                attachments: vec![],
+            },
+        ];
+
+        for m in msgs {
+            store.insert_message(&m).expect("insert msg");
+        }
+        store
+    }
+
+    #[test]
+    fn searches_1_char_2_char_3plus_char_cjk_and_mixed_queries() {
+        let store = seed_store();
+
+        assert_eq!(store.search_messages("税", 20).expect("1-char").len(), 1);
+        assert_eq!(store.search_messages("发票", 20).expect("2-char").len(), 1);
+        assert_eq!(store.search_messages("增值税", 20).expect("3-char").len(), 1);
+        assert_eq!(
+            store
+                .search_messages("has:attachment is:unread 2026预算 发票", 20)
+                .expect("mixed")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_messages("from:163.com ARM64 握手", 20)
+                .expect("latin+cjk")
+                .len(),
+            1
+        );
+        let neg = store.search_messages("-发票", 20).expect("neg");
+        assert_eq!(neg.len(), 1);
+        assert_eq!(neg[0].id, "m2");
+    }
+
+    #[test]
+    fn allows_multiple_null_imap_uids_in_same_folder() {
+        let store = seed_store();
+        let m3 = MessageDetail {
+            header: MessageHeader {
+                id: "m3".into(),
+                account_id: "acc1".into(),
+                folder_id: "fld_inbox".into(),
+                imap_uid: None,
+                rfc_message_id: Some("<m3@local>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_m3".into(),
+                subject: "离线导入第二封".into(),
+                from_name: None,
+                from_addr: "archive@local".into(),
+                to_addrs: "alice@qq.com".into(),
+                cc_addrs: "".into(),
+                date_ts: 1_782_200_000,
+                snippet: "测试多封 NULL imap_uid 共存".into(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 100,
+                eml_rel_path: "Mail/acc1/INBOX/2026-06/1782200000_m3.eml".into(),
+                content_sha256: "sha_m3".into(),
+            },
+            text_body: "测试多封 NULL imap_uid 共存".into(),
+            html_body: None,
+            attachments: vec![],
+        };
+        store.insert_message(&m3).expect("insert second null uid");
+        assert_eq!(store.search_messages("离线导入", 10).expect("q").len(), 1);
+    }
+
+    #[test]
+    fn counts_mcp_sends_in_rolling_window() {
+        let store = seed_store();
+        store
+            .record_mcp_audit(&McpAuditRecord {
+                ts: 1000,
+                transport: "stdio",
+                tool_name: "send_email",
+                account_id: Some("acc1"),
+                args_digest: "d1",
+                allowed: true,
+                outcome: "ok",
+                detail: "",
+            })
+            .expect("audit 1");
+        store
+            .record_mcp_audit(&McpAuditRecord {
+                ts: 2000,
+                transport: "http",
+                tool_name: "reply_email",
+                account_id: Some("acc1"),
+                args_digest: "d2",
+                allowed: true,
+                outcome: "ok",
+                detail: "",
+            })
+            .expect("audit 2");
+        store
+            .record_mcp_audit(&McpAuditRecord {
+                ts: 2100,
+                transport: "stdio",
+                tool_name: "send_email",
+                account_id: Some("acc1"),
+                args_digest: "d3",
+                allowed: false,
+                outcome: "denied",
+                detail: "",
+            })
+            .expect("audit 3");
+        assert_eq!(store.count_recent_mcp_sends(1500).expect("window"), 1);
+        assert_eq!(store.count_recent_mcp_sends(500).expect("window"), 2);
+    }
+
+    #[test]
+    fn labels_and_filters_crud_dry_run_and_apply() {
+        use rustyfox_core::filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule};
+
+        let store = seed_store();
+        let lbl = store.upsert_label(None, "财务", "#d97706").expect("upsert label");
+        assert_eq!(lbl.color, "#d97706");
+
+        let rule = FilterRule {
+            id: "flt_1".into(),
+            name: "发票自动归类".into(),
+            enabled: true,
+            priority: 10,
+            match_mode: FilterMatchMode::All,
+            account_id: None,
+            conditions: vec![FilterCondition {
+                field: FilterField::Subject,
+                op: FilterOp::Contains,
+                value: "发票".into(),
+            }],
+            actions: vec![
+                FilterAction::AddLabel { label_name: "财务".into() },
+                FilterAction::Star,
+            ],
+            stop_processing: true,
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.upsert_filter(&rule).expect("upsert filter");
+        assert_eq!(store.list_filters().expect("list filters").len(), 1);
+
+        // Dry run previews hit without mutating DB
+        let dry = store
+            .run_filters_on_folder("fld_inbox", None, true)
+            .expect("dry run");
+        assert!(dry.dry_run);
+        assert_eq!(dry.matched, 1);
+        assert_eq!(store.list_labels_with_counts().expect("counts")[0].total_count, 0);
+
+        // Real execution applies label + star
+        let real = store
+            .run_filters_on_folder("fld_inbox", None, false)
+            .expect("real run");
+        assert!(!real.dry_run);
+        assert_eq!(real.matched, 1);
+        let counts = store.list_labels_with_counts().expect("counts after");
+        assert_eq!(counts[0].total_count, 1);
+        assert_eq!(store.search_messages("label:财务", 10).expect("label search").len(), 1);
+
+        // Delete label cleans up message_labels via cascade
+        assert!(store.delete_label(&lbl.id).expect("del label"));
+        assert!(store.list_labels_with_counts().expect("empty labels").is_empty());
+    }
+
+    #[test]
+    fn reserves_send_slot_atomically_and_updates_outcome() {
+        let store = seed_store();
+        let rec = McpAuditRecord {
+            ts: 2000,
+            transport: "stdio",
+            tool_name: "send_email",
+            account_id: Some("acc1"),
+            args_digest: "d1",
+            allowed: true,
+            outcome: "pending",
+            detail: "sending",
+        };
+        let r1 = store
+            .reserve_mcp_send_slot(1000, 1, &rec)
+            .expect("reserve 1");
+        let audit_id = match r1 {
+            SendSlotReservation::Reserved { audit_id } => audit_id,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+
+        let r2 = store
+            .reserve_mcp_send_slot(1000, 1, &rec)
+            .expect("reserve 2");
+        assert_eq!(r2, SendSlotReservation::RateLimited { recent_sends: 1 });
+
+        store
+            .update_mcp_audit_outcome(audit_id, false, "smtp_error", "timeout")
+            .expect("mark smtp_error");
+        let r3 = store
+            .reserve_mcp_send_slot(1000, 1, &rec)
+            .expect("reserve 3 after error");
+        assert!(matches!(r3, SendSlotReservation::Reserved { .. }));
+    }
+
+    #[test]
+    fn moves_and_deletes_eml_ssot_consistently_with_rebuild_index() {
+        use crate::mbox::rebuild_index;
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_ssot_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        store
+            .upsert_account(&Account {
+                id: "acc1".into(),
+                kind: AccountKind::Imap,
+                email: "a@qq.com".into(),
+                display_name: "A".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.qq.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "a@qq.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .unwrap();
+        let inbox = store.get_or_create_folder("acc1", "INBOX", FolderRole::Inbox).unwrap();
+        let mut archive = store.get_or_create_folder("acc1", "Archive", FolderRole::Archive).unwrap();
+        archive.display_name = "Archive".into();
+        store.upsert_folder(&archive).unwrap();
+
+        let raw1 = b"From: x@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <ssot1@qq.com>\r\nSubject: KeepMoved\r\nDate: Fri, 20 Dec 2026 08:00:00 +0000\r\n\r\nBody1\r\n";
+        let (rel1, sha1) = eml_store.write_eml("acc1", "INBOX", 1_797_753_600, "m1", raw1).unwrap();
+        let d1 = parse_eml_bytes(
+            raw1,
+            ParseEmlParams {
+                id: "m1".into(),
+                account_id: "acc1",
+                folder_id: &inbox.id,
+                imap_uid: Some(10),
+                eml_rel_path: rel1.clone(),
+                content_sha256: sha1,
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d1).unwrap();
+
+        let raw2 = b"From: y@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <ssot2@qq.com>\r\nSubject: DeleteForever\r\nDate: Fri, 20 Dec 2026 09:00:00 +0000\r\n\r\nBody2\r\n";
+        let (rel2, sha2) = eml_store.write_eml("acc1", "INBOX", 1_797_757_200, "m2", raw2).unwrap();
+        let d2 = parse_eml_bytes(
+            raw2,
+            ParseEmlParams {
+                id: "m2".into(),
+                account_id: "acc1",
+                folder_id: &inbox.id,
+                imap_uid: Some(11),
+                eml_rel_path: rel2.clone(),
+                content_sha256: sha2,
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d2).unwrap();
+
+        // Move m1 -> Archive: old .eml gone, new .eml exists in Archive tree, imap_uid cleared
+        assert!(store.move_message_to_folder("m1", &archive.id).unwrap());
+        let moved_d1 = store.get_message_detail("m1").unwrap().unwrap();
+        assert_eq!(moved_d1.header.folder_id, archive.id);
+        assert!(moved_d1.header.imap_uid.is_none());
+        assert_ne!(moved_d1.header.eml_rel_path, rel1);
+        assert!(!eml_store.resolve_rel_path(&rel1).unwrap().exists());
+        assert!(eml_store.resolve_rel_path(&moved_d1.header.eml_rel_path).unwrap().is_file());
+
+        // Permanently delete m2: .eml removed from disk
+        assert!(store.delete_message_permanently("m2").unwrap());
+        assert!(!eml_store.resolve_rel_path(&rel2).unwrap().exists());
+
+        // Rebuild index from disk SSOT: only m1 survives and lands in Archive
+        drop(store);
+        std::fs::remove_file(&db_path).unwrap();
+        let fresh = StorageStore::open_file(&db_path).unwrap();
+        fresh
+            .upsert_account(&Account {
+                id: "acc1".into(),
+                kind: AccountKind::Imap,
+                email: "a@qq.com".into(),
+                display_name: "A".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.qq.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "a@qq.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .unwrap();
+        let rebuilt = rebuild_index(&fresh, &eml_store, 100).unwrap();
+        assert_eq!(rebuilt.imported, 1);
+        let hits = fresh.search_messages("KeepMoved", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        let rebuilt_folder = fresh.get_folder(&hits[0].folder_id).unwrap().unwrap();
+        assert_eq!(rebuilt_folder.role, FolderRole::Archive);
+        assert!(fresh.search_messages("DeleteForever", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aggregates_reply_threads_and_paginates_search() {
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+
+        let store = seed_store();
+        let root_raw = b"From: alice@qq.com\r\nTo: bob@163.com\r\nMessage-ID: <root@qq.com>\r\nSubject: Q4 Budget\r\nDate: Fri, 20 Dec 2026 08:00:00 +0000\r\n\r\nInitial\r\n";
+        let reply_raw = b"From: bob@163.com\r\nTo: alice@qq.com\r\nMessage-ID: <rep1@163.com>\r\nIn-Reply-To: <root@qq.com>\r\nReferences: <root@qq.com>\r\nSubject: Re: Q4 Budget\r\nDate: Fri, 20 Dec 2026 09:00:00 +0000\r\n\r\nReply 1\r\n";
+        let subj_raw = b"From: carol@qq.com\r\nTo: alice@qq.com\r\nMessage-ID: <rep2@qq.com>\r\nSubject: =?UTF-8?B?5Zue5aSN77yaUTQgQnVkZ2V0?=\r\nDate: Fri, 20 Dec 2026 10:00:00 +0000\r\n\r\nReply 2\r\n";
+
+        for (id, raw, ts) in [("tr_1", root_raw.as_slice(), 100), ("tr_2", reply_raw.as_slice(), 200), ("tr_3", subj_raw.as_slice(), 300)] {
+            let mut d = parse_eml_bytes(
+                raw,
+                ParseEmlParams {
+                    id: id.into(),
+                    account_id: "acc1",
+                    folder_id: "fld_inbox",
+                    imap_uid: None,
+                    eml_rel_path: format!("Mail/acc1/INBOX/2026-12/{ts}_{id}.eml"),
+                    content_sha256: id.into(),
+                    is_read: true,
+                    is_starred: false,
+                },
+            );
+            d.header.date_ts = ts;
+            store.insert_message(&d).unwrap();
+        }
+
+        let m1 = store.get_message_detail("tr_1").unwrap().unwrap();
+        let m2 = store.get_message_detail("tr_2").unwrap().unwrap();
+        let m3 = store.get_message_detail("tr_3").unwrap().unwrap();
+        assert_eq!(m1.header.thread_id, m2.header.thread_id);
+        assert_eq!(m1.header.thread_id, m3.header.thread_id);
+        assert_eq!(store.get_thread_messages(&m1.header.thread_id).unwrap().len(), 3);
+
+        let (p1, total) = store.search_messages_page("Budget", Some("acc1"), Some("fld_inbox"), 2, 0).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(p1.len(), 2);
+        let (p2, total2) = store.search_messages_page("Budget", Some("acc1"), Some("fld_inbox"), 2, 2).unwrap();
+        assert_eq!(total2, 3);
+        assert_eq!(p2.len(), 1);
+    }
+
+    #[test]
+    fn account_and_folder_lifecycle_preserves_ssot_through_rebuild_index() {
+        use crate::rebuild_index;
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_m1b_life_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct1 = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "Alice".into(),
+            imap_host: "imap.qq.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.qq.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        let acct2 = Account::new_local_archive("acc2", "Archive2");
+        store.upsert_account(&acct1).unwrap();
+        store.upsert_account(&acct2).unwrap();
+
+        let mut custom_fld = store.get_or_create_folder("acc1", "Projects", FolderRole::Custom).unwrap();
+        custom_fld.display_name = "项目旧名".into();
+        store.upsert_folder(&custom_fld).unwrap();
+
+        let mut trash_fld = store.get_or_create_folder("acc1", "Trash", FolderRole::Trash).unwrap();
+        trash_fld.display_name = "已删除".into();
+        store.upsert_folder(&trash_fld).unwrap();
+
+        let mut del_fld = store.get_or_create_folder("acc1", "Temp", FolderRole::Custom).unwrap();
+        del_fld.display_name = "临时目录".into();
+        store.upsert_folder(&del_fld).unwrap();
+
+        let raw_keep = b"From: x@qq.com\r\nTo: a@qq.com\r\nSubject: RenameKeep\r\n\r\nBody keep\r\n";
+        let (rel1, sha1) = eml_store.write_eml("acc1", "项目旧名", 1_700_000_000, "m_keep", raw_keep).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_keep,
+                ParseEmlParams {
+                    id: "m_keep".into(),
+                    account_id: "acc1",
+                    folder_id: &custom_fld.id,
+                    imap_uid: Some(11),
+                    eml_rel_path: rel1.clone(),
+                    content_sha256: sha1,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        let raw_trash = b"From: x@qq.com\r\nTo: a@qq.com\r\nSubject: TrashGone\r\n\r\nBody trash\r\n";
+        let (rel2, sha2) = eml_store.write_eml("acc1", "已删除", 1_700_000_001, "m_trash", raw_trash).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_trash,
+                ParseEmlParams {
+                    id: "m_trash".into(),
+                    account_id: "acc1",
+                    folder_id: &trash_fld.id,
+                    imap_uid: Some(12),
+                    eml_rel_path: rel2.clone(),
+                    content_sha256: sha2,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        let raw_del = b"From: x@qq.com\r\nTo: a@qq.com\r\nSubject: FolderGone\r\n\r\nBody temp\r\n";
+        let (rel3, sha3) = eml_store.write_eml("acc1", "临时目录", 1_700_000_002, "m_del", raw_del).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_del,
+                ParseEmlParams {
+                    id: "m_del".into(),
+                    account_id: "acc1",
+                    folder_id: &del_fld.id,
+                    imap_uid: Some(13),
+                    eml_rel_path: rel3.clone(),
+                    content_sha256: sha3,
+                    is_read: false,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        // 1. mark_folder_all_read
+        let (marked, unread_uids) = store.mark_folder_all_read(&custom_fld.id).unwrap();
+        assert_eq!(marked, 1);
+        assert_eq!(unread_uids, vec![11]);
+        assert!(store.get_message_detail("m_keep").unwrap().unwrap().header.is_read);
+
+        // 2. rename_folder moves .eml on disk & updates eml_rel_path
+        let renamed = store.rename_folder(&custom_fld.id, "ProjectsNew", "项目新名").unwrap();
+        assert_eq!(renamed.display_name, "项目新名");
+        let after_rename = store.get_message_detail("m_keep").unwrap().unwrap();
+        assert!(after_rename.header.eml_rel_path.contains("项目新名"));
+        assert!(!eml_store.resolve_rel_path(&rel1).unwrap().exists());
+        assert!(eml_store.resolve_rel_path(&after_rename.header.eml_rel_path).unwrap().is_file());
+
+        // 3. empty_trash_folder rejects custom folder, succeeds on Trash & removes .eml
+        assert!(store.empty_trash_folder(&custom_fld.id).is_err());
+        let (emptied, trash_uids) = store.empty_trash_folder(&trash_fld.id).unwrap();
+        assert_eq!(emptied, 1);
+        assert_eq!(trash_uids, vec![12]);
+        assert!(!eml_store.resolve_rel_path(&rel2).unwrap().exists());
+
+        // 4. delete_folder deletes SQLite + FTS + .eml
+        let del_count = store.delete_folder(&del_fld.id).unwrap();
+        assert_eq!(del_count, 1);
+        assert!(!eml_store.resolve_rel_path(&rel3).unwrap().exists());
+        assert!(store.search_messages("FolderGone", 10).unwrap().is_empty());
+
+        // 5. rebuild_index sees ONLY m_keep under 项目新名, no resurrection
+        let fresh_db = dir.join("rebuilt.db");
+        let fresh = StorageStore::open_file(&fresh_db).unwrap();
+        let stats = rebuild_index(&fresh, &eml_store, 100).unwrap();
+        assert_eq!(stats.imported, 1);
+        assert_eq!(fresh.search_messages("RenameKeep", 10).unwrap().len(), 1);
+        assert!(fresh.search_messages("TrashGone", 10).unwrap().is_empty());
+        assert!(fresh.search_messages("FolderGone", 10).unwrap().is_empty());
+        let rebuilt_folders = fresh.list_folders("acc1").unwrap();
+        assert_eq!(rebuilt_folders.len(), 1);
+        assert_eq!(rebuilt_folders[0].display_name, "项目新名");
+        drop(fresh);
+
+        // 6. delete_account: delete_local_emls=false keeps Mail/acc1; true deletes Mail/acc2
+        let raw_a2 = b"From: b@qq.com\r\nTo: c@qq.com\r\nSubject: Acc2Msg\r\n\r\nBody2\r\n";
+        let (rel_a2, sha_a2) = eml_store.write_eml("acc2", "INBOX", 1_700_000_003, "m_a2", raw_a2).unwrap();
+        let a2_fld = store.get_or_create_folder("acc2", "INBOX", FolderRole::Inbox).unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_a2,
+                ParseEmlParams {
+                    id: "m_a2".into(),
+                    account_id: "acc2",
+                    folder_id: &a2_fld.id,
+                    imap_uid: None,
+                    eml_rel_path: rel_a2.clone(),
+                    content_sha256: sha_a2,
+                    is_read: true,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        assert!(store.delete_account("acc1", false).unwrap());
+        assert!(store.get_account("acc1").unwrap().is_none());
+        assert!(eml_store.resolve_rel_path(&after_rename.header.eml_rel_path).unwrap().is_file());
+
+        assert!(store.delete_account("acc2", true).unwrap());
+        assert!(store.get_account("acc2").unwrap().is_none());
+        assert!(!eml_store.mail_root().join("acc2").exists());
+        assert!(store.search_messages("Acc2Msg", 10).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signatures_contacts_suggestions_and_draft_attachments_work_end_to_end() {
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+        use rustyfox_core::vcard::parse_vcard;
+        use uuid::Uuid;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_m2_db_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_m2".into(),
+            kind: AccountKind::Imap,
+            email: "me@qq.com".into(),
+            display_name: "Me".into(),
+            imap_host: "imap.qq.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.qq.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // 1. Named signatures + exclusive defaults per account
+        let s1 = store
+            .upsert_signature(&Signature {
+                id: String::new(),
+                name: "正式商务".into(),
+                account_id: Some("acc_m2".into()),
+                html_body: "<p><b>Me</b> | RustyFox</p>".into(),
+                text_body: "Me | RustyFox".into(),
+                is_default_new: true,
+                is_default_reply: false,
+                updated_at: 0,
+            })
+            .unwrap();
+        let s2 = store
+            .upsert_signature(&Signature {
+                id: String::new(),
+                name: "回复简洁".into(),
+                account_id: Some("acc_m2".into()),
+                html_body: "<p>Best, Me</p>".into(),
+                text_body: "Best, Me".into(),
+                is_default_new: false,
+                is_default_reply: true,
+                updated_at: 0,
+            })
+            .unwrap();
+        store
+            .set_default_signature(Some("acc_m2"), "new", Some(&s2.id))
+            .unwrap();
+        let sigs = store.list_signatures().unwrap();
+        assert_eq!(sigs.len(), 2);
+        assert!(!sigs.iter().find(|s| s.id == s1.id).unwrap().is_default_new);
+        assert!(sigs.iter().find(|s| s.id == s2.id).unwrap().is_default_new);
+        assert!(store.delete_signature(&s1.id).unwrap());
+
+        // 2. Contacts vCard import + usage tracking + history merge suggestions
+        let vcf = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:\xE5\xBC\xA0\xE4\xB8\x89\r\nEMAIL:zhang@partner.cn\r\nCATEGORIES:\xE8\xB4\xA2\xE5\x8A\xA1\r\nEND:VCARD\r\n";
+        let (imp, upd) = store.import_contacts_batch(&parse_vcard(vcf)).unwrap();
+        assert_eq!((imp, upd), (1, 0));
+        store
+            .record_contact_usage(&["张三 <zhang@partner.cn>".into(), "bob@163.com".into()])
+            .unwrap();
+
+        let inbox = store
+            .get_or_create_folder("acc_m2", "INBOX", FolderRole::Inbox)
+            .unwrap();
+        let raw_msg = b"From: Carol <carol@example.com>\r\nTo: me@qq.com\r\nSubject: Hi\r\n\r\nHello\r\n";
+        let (rel, sha) = eml_store
+            .write_eml("acc_m2", "INBOX", 1_700_000_000, "m_hist", raw_msg)
+            .unwrap();
+        store
+            .insert_message(&parse_eml_bytes(
+                raw_msg,
+                ParseEmlParams {
+                    id: "m_hist".into(),
+                    account_id: "acc_m2",
+                    folder_id: &inbox.id,
+                    imap_uid: Some(1),
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: true,
+                    is_starred: false,
+                },
+            ))
+            .unwrap();
+
+        let hist_sug = store.suggest_contacts("carol", 10).unwrap();
+        assert_eq!(hist_sug.len(), 1);
+        assert_eq!(hist_sug[0].email, "carol@example.com");
+        assert!(!hist_sug[0].is_saved_contact);
+
+        let saved_sug = store.suggest_contacts("zhang", 10).unwrap();
+        assert_eq!(saved_sug.len(), 1);
+        assert!(saved_sug[0].is_saved_contact);
+        assert!(saved_sug[0].frequency >= 2);
+
+        // 3. Draft attachments staging + replace cleanup + delete_draft dir cleanup
+        let draft = Draft {
+            id: "dr_att_1".into(),
+            account_id: "acc_m2".into(),
+            to_addrs: "bob@163.com".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "With Attachment".into(),
+            html_body: "<p>Hi</p>".into(),
+            text_body: "Hi".into(),
+            in_reply_to: None,
+            updated_at: 1_700_000_000,
+        };
+        store.save_draft(&draft).unwrap();
+        let rel_a = eml_store
+            .write_draft_attachment("dr_att_1", "da1", "spec.pdf", b"%PDF-1.4")
+            .unwrap();
+        let rel_b = eml_store
+            .write_draft_attachment("dr_att_1", "da2", "clip.png", b"PNGDATA")
+            .unwrap();
+        store
+            .replace_draft_attachments(
+                "dr_att_1",
+                &[
+                    DraftAttachmentMeta {
+                        id: "da1".into(),
+                        draft_id: "dr_att_1".into(),
+                        filename: "spec.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size_bytes: 8,
+                        staging_rel_path: rel_a.clone(),
+                        content_id: None,
+                        is_inline: false,
+                    },
+                    DraftAttachmentMeta {
+                        id: "da2".into(),
+                        draft_id: "dr_att_1".into(),
+                        filename: "clip.png".into(),
+                        content_type: "image/png".into(),
+                        size_bytes: 7,
+                        staging_rel_path: rel_b.clone(),
+                        content_id: Some("cid1@rf".into()),
+                        is_inline: true,
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(store.list_draft_attachments("dr_att_1").unwrap().len(), 2);
+
+        // Removing da1 deletes its staging file while keeping da2
+        store
+            .replace_draft_attachments(
+                "dr_att_1",
+                &[DraftAttachmentMeta {
+                    id: "da2".into(),
+                    draft_id: "dr_att_1".into(),
+                    filename: "clip.png".into(),
+                    content_type: "image/png".into(),
+                    size_bytes: 7,
+                    staging_rel_path: rel_b.clone(),
+                    content_id: Some("cid1@rf".into()),
+                    is_inline: true,
+                }],
+            )
+            .unwrap();
+        assert!(!eml_store.resolve_rel_path(&rel_a).unwrap().exists());
+        assert!(eml_store.resolve_rel_path(&rel_b).unwrap().is_file());
+
+        // Deleting draft cleans up entire DraftStaging/<draft_id> directory
+        assert!(store.delete_draft("dr_att_1").unwrap());
+        assert!(!eml_store.draft_staging_root().join("dr_att_1").exists());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_mode_sorting_attachments_center_and_new_filters_work() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_m3", "M3");
+        store.upsert_account(&acct).unwrap();
+        let inbox = store
+            .get_or_create_folder("acc_m3", "INBOX", FolderRole::Inbox)
+            .unwrap();
+
+        let mk_msg = |id: &str,
+                      rfc: &str,
+                      reply_to: Option<&str>,
+                      subject: &str,
+                      from_name: &str,
+                      from_addr: &str,
+                      date_ts: i64,
+                      is_read: bool,
+                      is_starred: bool,
+                      size_bytes: u64,
+                      atts: Vec<AttachmentMeta>| MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: "acc_m3".into(),
+                folder_id: inbox.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some(rfc.into()),
+                in_reply_to: reply_to.map(Into::into),
+                references: reply_to.map(|r| vec![r.into()]).unwrap_or_default(),
+                thread_id: format!("thr_{id}"),
+                subject: subject.into(),
+                from_name: Some(from_name.into()),
+                from_addr: from_addr.into(),
+                to_addrs: "me@rustyfox.local".into(),
+                cc_addrs: String::new(),
+                date_ts,
+                snippet: subject.into(),
+                is_read,
+                is_starred,
+                has_attachment: !atts.is_empty(),
+                size_bytes,
+                eml_rel_path: format!("Mail/acc_m3/INBOX/2026-12/{id}.eml"),
+                content_sha256: format!("sha_{id}"),
+            },
+            text_body: format!("body of {subject}"),
+            html_body: None,
+            attachments: atts,
+        };
+
+        store
+            .insert_message(&mk_msg(
+                "m_a1",
+                "<a1@ex.com>",
+                None,
+                "季度报表核对",
+                "Alice",
+                "alice@ex.com",
+                1_797_700_000,
+                true,
+                false,
+                50 * 1024,
+                vec![AttachmentMeta {
+                    id: "att_pdf".into(),
+                    message_id: "m_a1".into(),
+                    filename: "Q4_Report.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size_bytes: 200_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            ))
+            .unwrap();
+        store
+            .insert_message(&mk_msg(
+                "m_a2",
+                "<a2@ex.com>",
+                Some("<a1@ex.com>"),
+                "Re: 季度报表核对",
+                "Bob",
+                "bob@ex.com",
+                1_797_700_500,
+                false,
+                true,
+                150 * 1024,
+                vec![AttachmentMeta {
+                    id: "att_xlsx".into(),
+                    message_id: "m_a2".into(),
+                    filename: "budget.xlsx".into(),
+                    content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+                    size_bytes: 80_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            ))
+            .unwrap();
+        store
+            .insert_message(&mk_msg(
+                "m_b1",
+                "<b1@ex.com>",
+                None,
+                "活动照片分享",
+                "Charlie",
+                "charlie@ex.com",
+                1_797_700_200,
+                true,
+                false,
+                300 * 1024,
+                vec![AttachmentMeta {
+                    id: "att_png".into(),
+                    message_id: "m_b1".into(),
+                    filename: "team.png".into(),
+                    content_type: "image/png".into(),
+                    size_bytes: 500_000,
+                    content_id: None,
+                    part_index: 0,
+                }],
+            ))
+            .unwrap();
+
+        // 1. Conversation mode aggregation
+        let (threads, total_threads) = store
+            .search_threads_page("", Some("acc_m3"), Some(&inbox.id), MessageSortBy::DateDesc, 20, 0)
+            .unwrap();
+        assert_eq!(total_threads, 2);
+        assert_eq!(threads.len(), 2);
+        assert_eq!(threads[0].latest_message.id, "m_a2");
+        assert_eq!(threads[0].thread_count, 2);
+        assert_eq!(threads[0].unread_count, 1);
+        assert!(threads[0].any_starred);
+        assert!(threads[0].has_attachment);
+        assert_eq!(threads[0].participants, vec!["Alice", "Bob"]);
+        assert_eq!(threads[0].message_ids, vec!["m_a1", "m_a2"]);
+
+        // 2. Sorting by size descending
+        let (sorted_size, _) = store
+            .search_messages_page_sorted("", Some("acc_m3"), None, MessageSortBy::SizeDesc, 10, 0)
+            .unwrap();
+        assert_eq!(sorted_size[0].id, "m_b1");
+        assert_eq!(sorted_size[1].id, "m_a2");
+
+        // 3. Attachments Center queries
+        let all_atts = store
+            .list_attachments_center("", Some("all"), Some("acc_m3"), Some("size_desc"), 20, 0)
+            .unwrap();
+        assert_eq!(all_atts.total, 3);
+        assert_eq!(all_atts.items[0].filename, "team.png");
+
+        let only_pdf = store
+            .list_attachments_center("", Some("pdf"), Some("acc_m3"), None, 20, 0)
+            .unwrap();
+        assert_eq!(only_pdf.total, 1);
+        assert_eq!(only_pdf.items[0].filename, "Q4_Report.pdf");
+
+        let only_sheet = store
+            .list_attachments_center("budget", Some("sheet"), None, None, 20, 0)
+            .unwrap();
+        assert_eq!(only_sheet.total, 1);
+        assert_eq!(only_sheet.items[0].message_id, "m_a2");
+
+        // 4. Filter SizeKb + MarkUnread + MoveToJunk
+        use rustyfox_core::filters::{FilterField, FilterOp};
+        let rule = FilterRule {
+            id: "flt_junk_big".into(),
+            name: "大体积标记未读并入垃圾箱".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: FilterMatchMode::All,
+            account_id: Some("acc_m3".into()),
+            conditions: vec![FilterCondition {
+                field: FilterField::SizeKb,
+                op: FilterOp::GreaterThan,
+                value: "200".into(),
+            }],
+            actions: vec![FilterAction::MarkUnread, FilterAction::MoveToJunk],
+            stop_processing: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_filter(&rule).unwrap();
+        let report = store.run_filters_on_folder(&inbox.id, None, false).unwrap();
+        assert_eq!(report.matched, 1);
+        let updated_b1 = store.get_message_detail("m_b1").unwrap().unwrap();
+        assert!(!updated_b1.header.is_read);
+        let junk_fld = store.get_folder(&updated_b1.header.folder_id).unwrap().unwrap();
+        assert_eq!(junk_fld.role, FolderRole::Junk);
+    }
+
+    #[test]
+    fn configures_sqlite_performance_and_integrity_pragmas() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_pragmas_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
+
+        let fk: i64 = store.conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0)).unwrap();
+        let sync: i64 = store.conn.query_row("PRAGMA synchronous;", [], |r| r.get(0)).unwrap();
+        let temp: i64 = store.conn.query_row("PRAGMA temp_store;", [], |r| r.get(0)).unwrap();
+        let cache: i64 = store.conn.query_row("PRAGMA cache_size;", [], |r| r.get(0)).unwrap();
+        let journal: String = store.conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).unwrap();
+        let mmap: i64 = store.conn.query_row("PRAGMA mmap_size;", [], |r| r.get(0)).unwrap();
+
+        assert_eq!(fk, 1);
+        assert_eq!(sync, 1); // NORMAL
+        assert_eq!(temp, 2); // MEMORY
+        assert_eq!(cache, -64000);
+        assert_eq!(journal.to_lowercase(), "wal");
+        assert!(mmap >= 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

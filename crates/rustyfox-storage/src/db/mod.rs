@@ -1,0 +1,301 @@
+use std::path::{Path, PathBuf};
+
+use chrono::{NaiveDate, TimeZone, Utc};
+use rusqlite::{Connection, params};
+use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader, TlsMode};
+use thiserror::Error;
+
+use crate::eml_store::EmlStore;
+
+mod accounts_folders;
+mod contacts_signatures;
+mod drafts_imap;
+mod filters_labels;
+mod mcp_audit;
+mod messages_search;
+
+#[cfg(test)]
+mod tests;
+
+pub use drafts_imap::PendingImapOp;
+pub use filters_labels::{FilterMatchPreview, FilterRunReport};
+pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};
+
+const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../../migrations/0002_filters_and_labels.sql");
+const MIGRATION_0003: &str = include_str!("../../migrations/0003_phase2_sync_and_prefs.sql");
+const MIGRATION_0004: &str = include_str!("../../migrations/0004_signatures_contacts_draft_atts.sql");
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub struct StorageStore {
+    pub(super) conn: Connection,
+    pub(super) data_dir: Option<PathBuf>,
+}
+
+impl StorageStore {
+    pub fn open_file(path: &Path) -> Result<Self, StorageError> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let data_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let conn = Connection::open(path)?;
+        Self::init(conn, data_dir)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StorageError> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn, None)
+    }
+
+    fn init(conn: Connection, data_dir: Option<PathBuf>) -> Result<Self, StorageError> {
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -64000;",
+        )?;
+        if data_dir.is_some() {
+            conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
+        }
+        let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        if version < 4 {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let migrate = (|| -> Result<(), rusqlite::Error> {
+                let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if cur < 1 {
+                    conn.execute_batch(MIGRATION_0001)?;
+                    conn.execute_batch("PRAGMA user_version = 1;")?;
+                }
+                if cur < 2 {
+                    conn.execute_batch(MIGRATION_0002)?;
+                    conn.execute_batch("PRAGMA user_version = 2;")?;
+                }
+                if cur < 3 {
+                    conn.execute_batch(MIGRATION_0003)?;
+                    conn.execute_batch("PRAGMA user_version = 3;")?;
+                }
+                if cur < 4 {
+                    conn.execute_batch(MIGRATION_0004)?;
+                    // Migrate any existing non-empty legacy account_signatures rows into `signatures`.
+                    let mut legacy_rows: Vec<(String, String, i64)> = Vec::new();
+                    {
+                        let mut stmt = conn.prepare(
+                            "SELECT account_id, signature_text, updated_at FROM account_signatures WHERE TRIM(signature_text) != ''",
+                        )?;
+                        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                        for row in mapped {
+                            legacy_rows.push(row?);
+                        }
+                    }
+                    for (acct_id, text_body, updated_at) in legacy_rows {
+                        let sig_id = format!("sig_legacy_{acct_id}");
+                        let html_body = format!(
+                            "<p>{}</p>",
+                            text_body
+                                .replace('&', "&amp;")
+                                .replace('<', "&lt;")
+                                .replace('>', "&gt;")
+                                .replace("\r\n", "\n")
+                                .replace('\n', "<br/>")
+                        );
+                        conn.execute(
+                            "INSERT OR IGNORE INTO signatures (
+                                id, name, account_id, html_body, text_body, is_default_new, is_default_reply, updated_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, ?6)",
+                            params![sig_id, "默认签名", acct_id, html_body, text_body, updated_at],
+                        )?;
+                    }
+                    conn.execute_batch("PRAGMA user_version = 4;")?;
+                }
+                Ok(())
+            })();
+            match migrate {
+                Ok(()) => conn.execute_batch("COMMIT;")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(Self { conn, data_dir })
+    }
+
+    fn eml_store(&self) -> Option<EmlStore> {
+        self.data_dir
+            .as_ref()
+            .and_then(|dir| EmlStore::new(dir).ok())
+    }
+
+    pub fn begin_tx(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(())
+    }
+
+    pub fn commit_tx(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch("COMMIT;")?;
+        Ok(())
+    }
+
+    pub fn rollback_tx(&self) -> Result<(), StorageError> {
+        let _ = self.conn.execute_batch("ROLLBACK;");
+        Ok(())
+    }
+}
+
+pub(super) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
+    Ok(Account {
+        id: r.get(0)?,
+        kind: str_to_kind(&r.get::<_, String>(1)?),
+        email: r.get(2)?,
+        display_name: r.get(3)?,
+        imap_host: r.get(4)?,
+        imap_port: r.get(5)?,
+        imap_tls: str_to_tls(&r.get::<_, String>(6)?),
+        smtp_host: r.get(7)?,
+        smtp_port: r.get(8)?,
+        smtp_tls: str_to_tls(&r.get::<_, String>(9)?),
+        username: r.get(10)?,
+        send_imap_id: r.get::<_, i32>(11)? != 0,
+        auto_append_sent: r.get::<_, i32>(12)? != 0,
+    })
+}
+
+pub(super) fn row_to_message_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageHeader> {
+    let refs_raw: String = r.get(6)?;
+    let references: Vec<String> = serde_json::from_str(&refs_raw).unwrap_or_default();
+    Ok(MessageHeader {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        folder_id: r.get(2)?,
+        imap_uid: r.get(3)?,
+        rfc_message_id: r.get(4)?,
+        in_reply_to: r.get(5)?,
+        references,
+        thread_id: r.get(7)?,
+        subject: r.get(8)?,
+        from_name: r.get(9)?,
+        from_addr: r.get(10)?,
+        to_addrs: r.get(11)?,
+        cc_addrs: r.get(12)?,
+        date_ts: r.get(13)?,
+        snippet: r.get(14)?,
+        is_read: r.get::<_, i32>(15)? != 0,
+        is_starred: r.get::<_, i32>(16)? != 0,
+        has_attachment: r.get::<_, i32>(17)? != 0,
+        size_bytes: r.get::<_, i64>(18)?.max(0) as u64,
+        eml_rel_path: r.get(19)?,
+        content_sha256: r.get(20)?,
+    })
+}
+
+pub(super) fn like_contains(term: &str) -> String {
+    let escaped = term
+        .to_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+pub(super) fn iso_date_start_ts(iso: &str) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+    Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?).timestamp())
+}
+
+pub(super) fn iso_date_end_ts(iso: &str) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+    Some(Utc.from_utc_datetime(&d.and_hms_opt(23, 59, 59)?).timestamp())
+}
+
+pub(super) fn kind_to_str(k: AccountKind) -> &'static str {
+    match k {
+        AccountKind::Imap => "imap",
+        AccountKind::LocalArchive => "local_archive",
+    }
+}
+
+pub(super) fn str_to_kind(s: &str) -> AccountKind {
+    match s {
+        "local_archive" => AccountKind::LocalArchive,
+        _ => AccountKind::Imap,
+    }
+}
+
+pub(super) fn tls_to_str(t: TlsMode) -> &'static str {
+    match t {
+        TlsMode::ImplicitTls => "implicit_tls",
+        TlsMode::StartTls => "start_tls",
+    }
+}
+
+pub(super) fn str_to_tls(s: &str) -> TlsMode {
+    match s {
+        "start_tls" => TlsMode::StartTls,
+        _ => TlsMode::ImplicitTls,
+    }
+}
+
+pub(super) fn role_to_str(r: FolderRole) -> &'static str {
+    match r {
+        FolderRole::Inbox => "inbox",
+        FolderRole::Sent => "sent",
+        FolderRole::Drafts => "drafts",
+        FolderRole::Trash => "trash",
+        FolderRole::Junk => "junk",
+        FolderRole::Archive => "archive",
+        FolderRole::Custom => "custom",
+    }
+}
+
+pub(super) fn str_to_role(s: &str) -> FolderRole {
+    match s {
+        "inbox" => FolderRole::Inbox,
+        "sent" => FolderRole::Sent,
+        "drafts" => FolderRole::Drafts,
+        "trash" => FolderRole::Trash,
+        "junk" => FolderRole::Junk,
+        "archive" => FolderRole::Archive,
+        _ => FolderRole::Custom,
+    }
+}
+
+pub(super) fn extract_email_pairs(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for segment in raw.split([',', ';']) {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let (Some(lt), Some(gt)) = (seg.rfind('<'), seg.rfind('>'))
+            && lt < gt
+        {
+            let email = seg[lt + 1..gt].trim().to_lowercase();
+            let name = seg[..lt].trim().trim_matches('"').trim().to_string();
+            if email.contains('@') && !email.contains(char::is_whitespace) {
+                out.push((name, email));
+            }
+        } else {
+            let email = seg.trim_matches(['"', '<', '>']).trim().to_lowercase();
+            if email.contains('@') && !email.contains(char::is_whitespace) {
+                out.push((String::new(), email));
+            }
+        }
+    }
+    out
+}

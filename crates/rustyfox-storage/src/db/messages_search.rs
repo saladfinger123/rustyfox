@@ -1,0 +1,973 @@
+use std::collections::HashMap;
+
+use rusqlite::{OptionalExtension, params, types::Value};
+use rustyfox_core::{
+    model::{
+        AttachmentCenterItem, AttachmentCenterPage, AttachmentMeta, MessageDetail, MessageHeader,
+        MessageSortBy, ThreadSummary,
+    },
+    search::{compile_fts5_trigram_match, parse_search_query},
+    threading::normalize_subject,
+};
+
+use super::{
+    StorageError, StorageStore, iso_date_end_ts, iso_date_start_ts, like_contains,
+    row_to_message_header,
+};
+
+impl StorageStore {
+    /// Check whether a message already exists in this account/folder using
+    /// `rfc_message_id` first, then `(folder_id, subject, date_ts)` fallback.
+    pub fn is_duplicate_message(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        rfc_message_id: Option<&str>,
+        subject: &str,
+        date_ts: i64,
+    ) -> Result<bool, StorageError> {
+        if let Some(mid) = rfc_message_id
+            && !mid.trim().is_empty()
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2 LIMIT 1",
+            )?;
+            let found: Option<i64> = stmt.query_row(params![account_id, mid], |r| r.get(0)).optional()?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM messages WHERE folder_id = ?1 AND subject = ?2 AND date_ts = ?3 LIMIT 1",
+        )?;
+        let fallback: Option<i64> = stmt
+            .query_row(params![folder_id, subject, date_ts], |r| r.get(0))
+            .optional()?;
+        Ok(fallback.is_some())
+    }
+
+    pub fn clear_message_index(&self) -> Result<(), StorageError> {
+        self.conn.execute_batch(
+            "DELETE FROM attachments;
+             DELETE FROM message_bodies;
+             DELETE FROM message_labels;
+             DELETE FROM messages_fts;
+             DELETE FROM messages;
+             DELETE FROM folders;",
+        )?;
+        Ok(())
+    }
+
+    pub fn resolve_thread_id(
+        &self,
+        account_id: &str,
+        rfc_message_id: Option<&str>,
+        in_reply_to: Option<&str>,
+        references: &[String],
+        subject: &str,
+        fallback_thread_id: &str,
+    ) -> Result<String, StorageError> {
+        if let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT thread_id FROM messages
+                 WHERE account_id = ?1 AND rfc_message_id = ?2
+                 ORDER BY date_ts ASC LIMIT 1",
+            )?;
+            if let Some(tid) = stmt
+                .query_row(params![account_id, irt], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(tid);
+            }
+        }
+
+        if !references.is_empty() {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT thread_id FROM messages
+                 WHERE account_id = ?1 AND rfc_message_id = ?2
+                 ORDER BY date_ts ASC LIMIT 1",
+            )?;
+            for r in references.iter().rev() {
+                let trimmed = r.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(tid) = stmt
+                    .query_row(params![account_id, trimmed], |r| r.get::<_, String>(0))
+                    .optional()?
+                {
+                    return Ok(tid);
+                }
+            }
+        }
+
+        if let Some(mid) = rfc_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT thread_id FROM messages
+                 WHERE account_id = ?1 AND in_reply_to = ?2
+                 ORDER BY date_ts ASC LIMIT 1",
+            )?;
+            if let Some(tid) = stmt
+                .query_row(params![account_id, mid], |r| r.get::<_, String>(0))
+                .optional()?
+            {
+                return Ok(tid);
+            }
+        }
+
+        let norm = normalize_subject(subject).to_lowercase();
+        if !norm.is_empty() {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT thread_id, subject FROM messages
+                 WHERE account_id = ?1 AND LOWER(subject) LIKE ?2 ESCAPE '\\'
+                 ORDER BY date_ts ASC LIMIT 50",
+            )?;
+            let pattern = like_contains(&norm);
+            let mut rows = stmt.query(params![account_id, pattern])?;
+            while let Some(row) = rows.next()? {
+                let tid: String = row.get(0)?;
+                let subj: String = row.get(1)?;
+                if normalize_subject(&subj).to_lowercase() == norm {
+                    return Ok(tid);
+                }
+            }
+        }
+
+        Ok(fallback_thread_id.to_string())
+    }
+
+    pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
+        let h = &detail.header;
+        let resolved_thread_id = self.resolve_thread_id(
+            &h.account_id,
+            h.rfc_message_id.as_deref(),
+            h.in_reply_to.as_deref(),
+            &h.references,
+            &h.subject,
+            &h.thread_id,
+        )?;
+        let refs_json = serde_json::to_string(&h.references)?;
+        let att_names: String = detail
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let search_norm = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            h.subject,
+            h.from_name.as_deref().unwrap_or(""),
+            h.from_addr,
+            h.to_addrs,
+            h.cc_addrs,
+            detail.text_body,
+            att_names
+        )
+        .to_lowercase();
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO messages (
+                id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                references_json, thread_id, subject, from_name, from_addr, to_addrs,
+                cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
+                size_bytes, eml_rel_path, content_sha256, search_norm
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22
+             )",
+            params![
+                h.id,
+                h.account_id,
+                h.folder_id,
+                h.imap_uid,
+                h.rfc_message_id,
+                h.in_reply_to,
+                refs_json,
+                resolved_thread_id,
+                h.subject,
+                h.from_name,
+                h.from_addr,
+                h.to_addrs,
+                h.cc_addrs,
+                h.date_ts,
+                h.snippet,
+                i32::from(h.is_read),
+                i32::from(h.is_starred),
+                i32::from(h.has_attachment),
+                h.size_bytes as i64,
+                h.eml_rel_path,
+                h.content_sha256,
+                search_norm,
+            ],
+        )?;
+        if let Some(mid) = h.rfc_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE messages SET thread_id = ?1
+                 WHERE account_id = ?2 AND in_reply_to = ?3 AND thread_id != ?1",
+                params![resolved_thread_id, h.account_id, mid],
+            )?;
+        }
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO message_bodies (message_id, text_body, html_body)
+             VALUES (?1, ?2, ?3)",
+            params![h.id, detail.text_body, detail.html_body],
+        )?;
+
+        self.conn
+            .execute("DELETE FROM attachments WHERE message_id = ?1", params![h.id])?;
+        for att in &detail.attachments {
+            self.conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    att.id,
+                    att.message_id,
+                    att.filename,
+                    att.content_type,
+                    att.size_bytes as i64,
+                    att.content_id,
+                    att.part_index as i64
+                ],
+            )?;
+        }
+
+        // Sync FTS5 trigram row
+        self.conn
+            .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![h.id])?;
+        let from_combined = match &h.from_name {
+            Some(n) if !n.is_empty() => format!("{n} {}", h.from_addr),
+            _ => h.from_addr.clone(),
+        };
+        self.conn.execute(
+            "INSERT INTO messages_fts (message_id, subject, from_addr, to_addrs, text_body, attachment_names)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                h.id,
+                h.subject,
+                from_combined,
+                h.to_addrs,
+                detail.text_body,
+                att_names
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn get_message_detail(&self, message_id: &str) -> Result<Option<MessageDetail>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256,
+                    b.text_body, b.html_body
+             FROM messages m
+             LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE m.id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![message_id], |r| {
+                let header = row_to_message_header(r)?;
+                let text_body: String = r.get::<_, Option<String>>(21)?.unwrap_or_default();
+                let html_body: Option<String> = r.get(22)?;
+                Ok((header, text_body, html_body))
+            })
+            .optional()?;
+        let Some((header, text_body, html_body)) = row else {
+            return Ok(None);
+        };
+        let attachments = self.list_attachments(&header.id)?;
+        Ok(Some(MessageDetail {
+            header,
+            text_body,
+            html_body,
+            attachments,
+        }))
+    }
+
+    pub fn list_folder_messages(
+        &self,
+        folder_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                    references_json, thread_id, subject, from_name, from_addr,
+                    to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred,
+                    has_attachment, size_bytes, eml_rel_path, content_sha256
+             FROM messages
+             WHERE folder_id = ?1
+             ORDER BY date_ts DESC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![folder_id, limit.max(1) as i64, offset as i64],
+            row_to_message_header,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn count_folder_messages(&self, folder_id: &str) -> Result<usize, StorageError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+            params![folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn set_message_flags_quiet(
+        &self,
+        message_id: &str,
+        is_read: Option<bool>,
+        is_starred: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        let updated = match (is_read, is_starred) {
+            (Some(r), Some(s)) => self.conn.execute(
+                "UPDATE messages SET is_read = ?1, is_starred = ?2 WHERE id = ?3",
+                params![i32::from(r), i32::from(s), message_id],
+            )?,
+            (Some(r), None) => self.conn.execute(
+                "UPDATE messages SET is_read = ?1 WHERE id = ?2",
+                params![i32::from(r), message_id],
+            )?,
+            (None, Some(s)) => self.conn.execute(
+                "UPDATE messages SET is_starred = ?1 WHERE id = ?2",
+                params![i32::from(s), message_id],
+            )?,
+            (None, None) => 0,
+        };
+        Ok(updated > 0)
+    }
+
+    pub fn set_message_flags(
+        &self,
+        message_id: &str,
+        is_read: Option<bool>,
+        is_starred: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        let updated = self.set_message_flags_quiet(message_id, is_read, is_starred)?;
+        if updated {
+            self.refresh_folder_unread_counts()?;
+        }
+        Ok(updated)
+    }
+
+    pub fn move_message_to_folder(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+    ) -> Result<bool, StorageError> {
+        let current: Option<(String, String, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT account_id, folder_id, date_ts, eml_rel_path FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((account_id, old_folder_id, date_ts, old_eml_rel_path)) = current else {
+            return Ok(false);
+        };
+        if old_folder_id == target_folder_id {
+            return Ok(true);
+        }
+        let Some(target_folder) = self.get_folder(target_folder_id)? else {
+            return Ok(false);
+        };
+
+        let target_folder_seg = if !target_folder.display_name.trim().is_empty() {
+            target_folder.display_name.as_str()
+        } else {
+            target_folder.imap_name.as_str()
+        };
+
+        let moved_disk_rel = if let Some(eml_store) = self.eml_store()
+            && !old_eml_rel_path.is_empty()
+            && eml_store
+                .resolve_rel_path(&old_eml_rel_path)
+                .is_ok_and(|p| p.is_file())
+        {
+            Some((
+                eml_store.clone(),
+                eml_store.move_eml(
+                    &old_eml_rel_path,
+                    &account_id,
+                    target_folder_seg,
+                    date_ts,
+                    message_id,
+                )?,
+            ))
+        } else {
+            None
+        };
+
+        let new_rel = moved_disk_rel
+            .as_ref()
+            .map(|(_, rel)| rel.as_str())
+            .unwrap_or(old_eml_rel_path.as_str());
+
+        let db_res = self.conn.execute(
+            "UPDATE messages SET folder_id = ?1, eml_rel_path = ?2, imap_uid = NULL WHERE id = ?3",
+            params![target_folder_id, new_rel, message_id],
+        );
+        let updated = match db_res {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some((ref store, ref rel)) = moved_disk_rel {
+                    store.rollback_move_eml(rel, &old_eml_rel_path);
+                }
+                return Err(e.into());
+            }
+        };
+        if updated > 0 {
+            self.refresh_folder_unread_counts()?;
+        }
+        Ok(updated > 0)
+    }
+
+    fn build_search_filter(
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> (String, String, Vec<Value>) {
+        let q = parse_search_query(raw_query);
+        let mut joins = String::new();
+        let mut wheres: Vec<String> = Vec::new();
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(Value::Text(aid.to_string()));
+            wheres.push(format!("m.account_id = ?{}", args.len()));
+        }
+        if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(Value::Text(fid.to_string()));
+            wheres.push(format!("m.folder_id = ?{}", args.len()));
+        }
+
+        let fts_expr = compile_fts5_trigram_match(&q.fts_terms);
+        if !fts_expr.is_empty() {
+            joins.push_str(" INNER JOIN messages_fts f ON f.message_id = m.id");
+            args.push(Value::Text(fts_expr));
+            wheres.push(format!("messages_fts MATCH ?{}", args.len()));
+        }
+
+        if let Some(ref folder) = q.folder {
+            joins.push_str(" INNER JOIN folders fld ON fld.id = m.folder_id");
+            args.push(Value::Text(folder.to_lowercase()));
+            wheres.push(format!(
+                "(LOWER(fld.display_name) = ?{n} OR LOWER(fld.imap_name) = ?{n} OR LOWER(fld.role) = ?{n})",
+                n = args.len()
+            ));
+        }
+
+        if let Some(ref label) = q.label {
+            joins.push_str(
+                " INNER JOIN message_labels ml ON ml.message_id = m.id
+                  INNER JOIN labels lb ON lb.id = ml.label_id",
+            );
+            args.push(Value::Text(label.to_lowercase()));
+            wheres.push(format!("LOWER(lb.name) = ?{}", args.len()));
+        }
+
+        for term in &q.short_terms {
+            args.push(Value::Text(like_contains(term)));
+            wheres.push(format!("m.search_norm LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for term in &q.exclude_terms {
+            args.push(Value::Text(like_contains(term)));
+            wheres.push(format!("m.search_norm NOT LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for from in &q.from {
+            args.push(Value::Text(like_contains(from)));
+            wheres.push(format!(
+                "(LOWER(m.from_addr) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name, '')) LIKE ?{n} ESCAPE '\\')",
+                n = args.len()
+            ));
+        }
+
+        for ex_from in &q.exclude_from {
+            args.push(Value::Text(like_contains(ex_from)));
+            wheres.push(format!(
+                "LOWER(m.from_addr) NOT LIKE ?{} ESCAPE '\\'",
+                args.len()
+            ));
+        }
+
+        for to in &q.to {
+            args.push(Value::Text(like_contains(to)));
+            wheres.push(format!("LOWER(m.to_addrs) LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for cc in &q.cc {
+            args.push(Value::Text(like_contains(cc)));
+            wheres.push(format!("LOWER(m.cc_addrs) LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        for subj in &q.subject {
+            args.push(Value::Text(like_contains(subj)));
+            wheres.push(format!("LOWER(m.subject) LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+
+        if let Some(has_att) = q.has_attachment {
+            args.push(Value::Integer(i64::from(has_att)));
+            wheres.push(format!("m.has_attachment = ?{}", args.len()));
+        }
+
+        if let Some(is_unread) = q.is_unread {
+            args.push(Value::Integer(i64::from(!is_unread)));
+            wheres.push(format!("m.is_read = ?{}", args.len()));
+        }
+
+        if let Some(is_starred) = q.is_starred {
+            args.push(Value::Integer(i64::from(is_starred)));
+            wheres.push(format!("m.is_starred = ?{}", args.len()));
+        }
+
+        if let Some(ref after) = q.after
+            && let Some(ts) = iso_date_start_ts(after)
+        {
+            args.push(Value::Integer(ts));
+            wheres.push(format!("m.date_ts >= ?{}", args.len()));
+        }
+
+        if let Some(ref before) = q.before
+            && let Some(ts) = iso_date_end_ts(before)
+        {
+            args.push(Value::Integer(ts));
+            wheres.push(format!("m.date_ts <= ?{}", args.len()));
+        }
+
+        let where_clause = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", wheres.join(" AND "))
+        };
+        (joins, where_clause, args)
+    }
+
+    pub fn search_messages(
+        &self,
+        raw_query: &str,
+        limit: usize,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        self.search_messages_page(raw_query, None, None, limit, 0)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn search_messages_page(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        self.search_messages_page_sorted(
+            raw_query,
+            account_id,
+            folder_id,
+            MessageSortBy::DateDesc,
+            limit,
+            offset,
+        )
+    }
+
+    pub fn search_messages_page_sorted(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        sort_by: MessageSortBy,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m";
+        let (joins, where_clause, mut args) =
+            Self::build_search_filter(raw_query, account_id, folder_id);
+
+        let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
+        let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
+        let total_i64: i64 =
+            count_stmt.query_row(rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+
+        let order_clause = match sort_by {
+            MessageSortBy::DateDesc => "ORDER BY m.date_ts DESC, m.id DESC",
+            MessageSortBy::DateAsc => "ORDER BY m.date_ts ASC, m.id ASC",
+            MessageSortBy::FromAsc => {
+                "ORDER BY LOWER(COALESCE(NULLIF(m.from_name, ''), m.from_addr)) ASC, m.date_ts DESC"
+            }
+            MessageSortBy::SubjectAsc => "ORDER BY LOWER(m.subject) ASC, m.date_ts DESC",
+            MessageSortBy::SizeDesc => "ORDER BY m.size_bytes DESC, m.date_ts DESC",
+        };
+
+        args.push(Value::Integer(limit.max(1) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
+        let page_sql = format!(
+            "{select_cols}{joins}{where_clause} {order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = self.conn.prepare_cached(&page_sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows, total))
+    }
+
+    /// Conversation Mode: aggregate matching messages by `thread_id` with full pagination,
+    /// sorting, unread counts, participants list, and member message IDs.
+    pub fn search_threads_page(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        sort_by: MessageSortBy,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ThreadSummary>, usize), StorageError> {
+        let (joins, where_clause, mut args) =
+            Self::build_search_filter(raw_query, account_id, folder_id);
+
+        let count_sql =
+            format!("SELECT COUNT(DISTINCT m.thread_id) FROM messages m{joins}{where_clause}");
+        let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
+        let total_i64: i64 =
+            count_stmt.query_row(rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+        if total == 0 {
+            return Ok((Vec::new(), 0));
+        }
+
+        let order_clause = match sort_by {
+            MessageSortBy::DateDesc => "ORDER BY MAX(m.date_ts) DESC, m.thread_id DESC",
+            MessageSortBy::DateAsc => "ORDER BY MAX(m.date_ts) ASC, m.thread_id ASC",
+            MessageSortBy::FromAsc => {
+                "ORDER BY MIN(LOWER(COALESCE(NULLIF(m.from_name, ''), m.from_addr))) ASC, MAX(m.date_ts) DESC"
+            }
+            MessageSortBy::SubjectAsc => "ORDER BY MIN(LOWER(m.subject)) ASC, MAX(m.date_ts) DESC",
+            MessageSortBy::SizeDesc => "ORDER BY SUM(m.size_bytes) DESC, MAX(m.date_ts) DESC",
+        };
+
+        args.push(Value::Integer(limit.max(1) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
+
+        let thread_ids_sql = format!(
+            "SELECT m.thread_id FROM messages m{joins}{where_clause}
+             GROUP BY m.thread_id {order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        let mut id_stmt = self.conn.prepare_cached(&thread_ids_sql)?;
+        let thread_ids: Vec<String> = id_stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if thread_ids.is_empty() {
+            return Ok((Vec::new(), total));
+        }
+
+        // Fetch all messages belonging to the selected page of threads (ordered ascending by date).
+        // When scoped to a specific folder/account, restrict membership to that scope if folder_id
+        // is Trash/Junk/Drafts, otherwise include full thread rows within the account so replies in
+        // Sent & Inbox unify cleanly.
+        let placeholders = (1..=thread_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut fetch_args: Vec<Value> = thread_ids.iter().cloned().map(Value::Text).collect();
+        let mut extra_filter = String::new();
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            fetch_args.push(Value::Text(aid.to_string()));
+            extra_filter.push_str(&format!(" AND m.account_id = ?{}", fetch_args.len()));
+        }
+        let member_sql = format!(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m
+             WHERE m.thread_id IN ({placeholders}){extra_filter}
+             ORDER BY m.date_ts ASC, m.id ASC"
+        );
+        let mut member_stmt = self.conn.prepare(&member_sql)?;
+        let members = member_stmt
+            .query_map(rusqlite::params_from_iter(fetch_args), row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut grouped: HashMap<String, Vec<MessageHeader>> = HashMap::new();
+        for msg in members {
+            grouped.entry(msg.thread_id.clone()).or_default().push(msg);
+        }
+
+        let mut out = Vec::with_capacity(thread_ids.len());
+        for tid in thread_ids {
+            let Some(mut msgs) = grouped.remove(&tid) else {
+                continue;
+            };
+            if msgs.is_empty() {
+                continue;
+            }
+            // If folder_id is specified and there are messages in that folder, prefer the latest
+            // message in that folder as the display representative, otherwise the absolute latest.
+            let latest_message = if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+                msgs.iter()
+                    .rev()
+                    .find(|m| m.folder_id == fid)
+                    .cloned()
+                    .unwrap_or_else(|| msgs.last().expect("non-empty").clone())
+            } else {
+                msgs.last().expect("non-empty").clone()
+            };
+            let thread_count = msgs.len() as u32;
+            let unread_count = msgs.iter().filter(|m| !m.is_read).count() as u32;
+            let has_attachment = msgs.iter().any(|m| m.has_attachment);
+            let any_starred = msgs.iter().any(|m| m.is_starred);
+            let mut participants: Vec<String> = Vec::new();
+            let mut seen_parts: Vec<String> = Vec::new();
+            for m in &msgs {
+                let label = m
+                    .from_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(m.from_addr.as_str())
+                    .to_string();
+                let key = m.from_addr.trim().to_lowercase();
+                if !seen_parts.contains(&key) {
+                    seen_parts.push(key);
+                    participants.push(label);
+                }
+            }
+            let message_ids = msgs.drain(..).map(|m| m.id).collect();
+            out.push(ThreadSummary {
+                thread_id: tid,
+                latest_message,
+                thread_count,
+                unread_count,
+                participants,
+                has_attachment,
+                any_starred,
+                message_ids,
+            });
+        }
+        Ok((out, total))
+    }
+
+    pub fn list_thread_headers(&self, thread_id: &str) -> Result<Vec<MessageHeader>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m
+             WHERE m.thread_id = ?1
+             ORDER BY m.date_ts ASC, m.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id], row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Global Attachment Management Center query across all indexed messages.
+    pub fn list_attachments_center(
+        &self,
+        query: &str,
+        kind: Option<&str>,
+        account_id: Option<&str>,
+        sort_by: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<AttachmentCenterPage, StorageError> {
+        let mut wheres: Vec<String> = vec![
+            // Exclude tiny inline CID logos/icons (< 4 KB), while keeping real attachments and large pasted screenshots.
+            "(a.content_id IS NULL OR a.size_bytes >= 4096)".to_string(),
+        ];
+        let mut args: Vec<Value> = Vec::new();
+
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(Value::Text(aid.to_string()));
+            wheres.push(format!("m.account_id = ?{}", args.len()));
+        }
+
+        let trimmed_q = query.trim();
+        if !trimmed_q.is_empty() {
+            let pat = like_contains(trimmed_q);
+            args.push(Value::Text(pat));
+            let n = args.len();
+            wheres.push(format!(
+                "(LOWER(a.filename) LIKE ?{n} ESCAPE '\\' OR LOWER(m.subject) LIKE ?{n} ESCAPE '\\' OR LOWER(m.from_addr) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name, '')) LIKE ?{n} ESCAPE '\\')"
+            ));
+        }
+
+        let pdf_cond = "(LOWER(a.content_type) LIKE '%pdf%' OR LOWER(a.filename) LIKE '%.pdf')";
+        let doc_cond = "(LOWER(a.filename) LIKE '%.doc' OR LOWER(a.filename) LIKE '%.docx' OR LOWER(a.filename) LIKE '%.odt' OR LOWER(a.filename) LIKE '%.rtf' OR LOWER(a.filename) LIKE '%.txt' OR LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.ppt' OR LOWER(a.filename) LIKE '%.pptx' OR LOWER(a.content_type) LIKE '%word%' OR LOWER(a.content_type) LIKE '%presentation%')";
+        let sheet_cond = "(LOWER(a.filename) LIKE '%.xls' OR LOWER(a.filename) LIKE '%.xlsx' OR LOWER(a.filename) LIKE '%.csv' OR LOWER(a.filename) LIKE '%.ods' OR LOWER(a.content_type) LIKE '%excel%' OR LOWER(a.content_type) LIKE '%spreadsheet%')";
+        let image_cond = "(LOWER(a.content_type) LIKE 'image/%' OR LOWER(a.filename) LIKE '%.png' OR LOWER(a.filename) LIKE '%.jpg' OR LOWER(a.filename) LIKE '%.jpeg' OR LOWER(a.filename) LIKE '%.gif' OR LOWER(a.filename) LIKE '%.webp' OR LOWER(a.filename) LIKE '%.bmp')";
+        let archive_cond = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
+
+        match kind.map(str::trim).unwrap_or("all") {
+            "pdf" => wheres.push(pdf_cond.to_string()),
+            "doc" => wheres.push(doc_cond.to_string()),
+            "sheet" => wheres.push(sheet_cond.to_string()),
+            "image" => wheres.push(image_cond.to_string()),
+            "archive" => wheres.push(archive_cond.to_string()),
+            "other" => wheres.push(format!(
+                "NOT ({pdf_cond} OR {doc_cond} OR {sheet_cond} OR {image_cond} OR {archive_cond})"
+            )),
+            _ => {}
+        }
+
+        let where_clause = format!(" WHERE {}", wheres.join(" AND "));
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM attachments a INNER JOIN messages m ON m.id = a.message_id{where_clause}"
+        );
+        let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
+        let total_i64: i64 =
+            count_stmt.query_row(rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+
+        let order_clause = match sort_by.map(str::trim).unwrap_or("date_desc") {
+            "date_asc" => "ORDER BY m.date_ts ASC, a.id ASC",
+            "size_desc" => "ORDER BY a.size_bytes DESC, m.date_ts DESC",
+            "size_asc" => "ORDER BY a.size_bytes ASC, m.date_ts DESC",
+            "name_asc" => "ORDER BY LOWER(a.filename) ASC, m.date_ts DESC",
+            _ => "ORDER BY m.date_ts DESC, a.id DESC",
+        };
+
+        args.push(Value::Integer(limit.max(1) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
+
+        let sql = format!(
+            "SELECT a.id, a.message_id, m.account_id, m.folder_id, a.filename, a.content_type,
+                    a.size_bytes, a.content_id, a.part_index, m.subject, m.from_name, m.from_addr, m.date_ts
+             FROM attachments a
+             INNER JOIN messages m ON m.id = a.message_id
+             {where_clause}
+             {order_clause}
+             LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let items = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                Ok(AttachmentCenterItem {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    account_id: r.get(2)?,
+                    folder_id: r.get(3)?,
+                    filename: r.get(4)?,
+                    content_type: r.get(5)?,
+                    size_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+                    content_id: r.get(7)?,
+                    part_index: r.get::<_, i64>(8)?.max(0) as usize,
+                    subject: r.get(9)?,
+                    from_name: r.get(10)?,
+                    from_addr: r.get(11)?,
+                    date_ts: r.get(12)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let has_more = offset.saturating_add(items.len()) < total;
+        Ok(AttachmentCenterPage {
+            items,
+            total,
+            offset,
+            has_more,
+        })
+    }
+
+    pub fn list_attachments(&self, message_id: &str) -> Result<Vec<AttachmentMeta>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, message_id, filename, content_type, size_bytes, content_id, part_index
+             FROM attachments WHERE message_id = ?1 ORDER BY part_index ASC",
+        )?;
+        let rows = stmt.query_map(params![message_id], |r| {
+            Ok(AttachmentMeta {
+                id: r.get(0)?,
+                message_id: r.get(1)?,
+                filename: r.get(2)?,
+                content_type: r.get(3)?,
+                size_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                content_id: r.get(5)?,
+                part_index: r.get::<_, i64>(6)?.max(0) as usize,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_thread_messages(&self, thread_id: &str) -> Result<Vec<MessageDetail>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM messages WHERE thread_id = ?1 ORDER BY date_ts ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![thread_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(detail) = self.get_message_detail(&id)? {
+                out.push(detail);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {
+        let eml_rel_path: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT eml_rel_path FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let op = (|| -> Result<bool, StorageError> {
+            self.conn
+                .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![message_id])?;
+            let n = self
+                .conn
+                .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+            if n > 0
+                && let Some(ref rel) = eml_rel_path
+                && !rel.is_empty()
+                && let Some(eml_store) = self.eml_store()
+            {
+                eml_store.delete_eml(rel)?;
+            }
+            Ok(n > 0)
+        })();
+        match op {
+            Ok(deleted) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                if deleted && own_tx {
+                    self.refresh_folder_unread_counts()?;
+                }
+                Ok(deleted)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+}

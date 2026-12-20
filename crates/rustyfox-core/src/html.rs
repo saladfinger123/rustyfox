@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::LazyLock,
+};
 
-/// Sanitize untrusted HTML email bodies on the Rust side before handing them to
-/// the sandboxed WebView2 reading iframe. Strips scripts, event handlers, forms,
-/// and unsafe protocols while preserving email layout tables, inline styles, and `cid:` images.
-pub fn sanitize_email_html(raw_html: &str) -> String {
+static EMAIL_HTML_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
     let mut builder = ammonia::Builder::default();
     let mut url_schemes = HashSet::new();
     url_schemes.insert("http");
@@ -19,7 +19,14 @@ pub fn sanitize_email_html(raw_html: &str) -> String {
     builder.add_tag_attributes("th", ["bgcolor", "colspan", "rowspan"]);
     builder.add_tag_attributes("table", ["bgcolor", "cellpadding", "cellspacing", "border"]);
     builder.link_rel(Some("noopener noreferrer"));
-    builder.clean(raw_html).to_string()
+    builder
+});
+
+/// Sanitize untrusted HTML email bodies on the Rust side before handing them to
+/// the sandboxed WebView2 reading iframe. Strips scripts, event handlers, forms,
+/// and unsafe protocols while preserving email layout tables, inline styles, and `cid:` images.
+pub fn sanitize_email_html(raw_html: &str) -> String {
+    EMAIL_HTML_SANITIZER.clean(raw_html).to_string()
 }
 
 /// Replace `src="cid:<id>"` references with resolved `data:` URIs for inline images.

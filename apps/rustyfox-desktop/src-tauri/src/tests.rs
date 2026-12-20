@@ -1,0 +1,283 @@
+use std::path::{Path, PathBuf};
+
+use rustyfox_core::model::MessageHeader;
+use rustyfox_mcp_core::McpPolicy;
+use uuid::Uuid;
+
+use crate::{
+    commands::{
+        accounts_folders::validate_folder_leaf_name,
+        attachments::{
+            build_attachment_preview, build_attachment_preview_with_mode,
+            validate_binary_attachment_preview, write_attachment_safely, write_bytes_with_motw,
+        },
+        org_mcp::validate_external_http_url,
+    },
+    mailto::{extract_mailto_from_args, parse_mailto_uri},
+    specta_builder,
+    state::{DEMO_MARKER_FILE, prepare_demo_dir, resolve_bearer_token_with, resolve_data_dir},
+    tray_idle::{format_new_mail_notification, format_tray_tooltip},
+};
+
+    #[test]
+    fn demo_mode_ignores_custom_data_dir_and_requires_marker_before_wipe() {
+        let resolved = resolve_data_dir(true, Some("D:\\RealMailbox"), Some("C:\\Users\\x\\AppData\\Local"));
+        assert!(resolved.starts_with(std::env::temp_dir()));
+        assert_ne!(resolved, PathBuf::from("D:\\RealMailbox"));
+
+        let prod = resolve_data_dir(false, Some("D:\\RealMailbox"), Some("C:\\Users\\x\\AppData\\Local"));
+        assert_eq!(prod, PathBuf::from("D:\\RealMailbox"));
+
+        let real_dir = std::env::temp_dir().join(format!("rustyfox_real_guard_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sentinel = real_dir.join("precious.db");
+        std::fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let err = prepare_demo_dir(&real_dir).expect_err("must refuse deleting dir without marker");
+        assert!(err.contains(DEMO_MARKER_FILE));
+        assert!(sentinel.is_file());
+        let _ = std::fs::remove_dir_all(&real_dir);
+
+        let demo_dir = std::env::temp_dir().join(format!("rustyfox_demo_guard_{}", Uuid::new_v4().simple()));
+        prepare_demo_dir(&demo_dir).expect("initial create");
+        assert!(demo_dir.join(DEMO_MARKER_FILE).is_file());
+        std::fs::write(demo_dir.join("stale.txt"), b"old").unwrap();
+        prepare_demo_dir(&demo_dir).expect("marked dir resets cleanly");
+        assert!(!demo_dir.join("stale.txt").exists());
+        assert!(demo_dir.join(DEMO_MARKER_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&demo_dir);
+    }
+
+    #[test]
+    fn attachment_write_sanitizes_deduplicates_and_writes_motw() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_dl_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = write_attachment_safely(&dir, "report.pdf", b"first").unwrap();
+        let p2 = write_attachment_safely(&dir, "report.pdf", b"second").unwrap();
+        assert_eq!(p1.file_name().unwrap().to_str().unwrap(), "report.pdf");
+        assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "report (1).pdf");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second");
+
+        let ads = write_attachment_safely(&dir, "foo.pdf:evil.exe", b"x").unwrap();
+        assert!(!ads.file_name().unwrap().to_str().unwrap().contains(':'));
+
+        let reserved = write_attachment_safely(&dir, "CON.txt", b"x").unwrap();
+        assert_eq!(reserved.file_name().unwrap().to_str().unwrap(), "_CON.txt");
+
+        let exact = write_bytes_with_motw(&dir.join("custom.txt"), b"hello").unwrap();
+        assert_eq!(std::fs::read(&exact).unwrap(), b"hello");
+
+        let img_preview = build_attachment_preview("pic.png".into(), "image/png".into(), b"\x89PNG");
+        assert_eq!(img_preview.kind, "image");
+        assert!(img_preview.data_uri.unwrap().starts_with("data:image/png;base64,"));
+
+        let svg_preview = build_attachment_preview(
+            "vector.svg".into(),
+            "image/svg+xml".into(),
+            b"<svg><script>alert(1)</script></svg>",
+        );
+        assert_eq!(svg_preview.kind, "text");
+        assert!(svg_preview.data_uri.is_none());
+
+        let huge = vec![0u8; 5 * 1024 * 1024 + 1];
+        let huge_preview = build_attachment_preview("big.pdf".into(), "application/pdf".into(), &huge);
+        assert_eq!(huge_preview.kind, "unsupported");
+
+        assert_eq!(format_tray_tooltip(0), "RustyFox · 全部已读");
+        assert_eq!(format_tray_tooltip(7), "RustyFox · 7 封未读");
+        assert!(format_new_mail_notification(&[]).is_none());
+
+        let sample_hdr = |id: &str, name: Option<&str>, subj: &str, snippet: &str| MessageHeader {
+            id: id.into(),
+            account_id: "a1".into(),
+            folder_id: "f1".into(),
+            imap_uid: Some(1),
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: vec![],
+            thread_id: id.into(),
+            subject: subj.into(),
+            from_name: name.map(Into::into),
+            from_addr: "alice@example.com".into(),
+            to_addrs: "me@example.com".into(),
+            cc_addrs: String::new(),
+            date_ts: 1_797_700_000,
+            snippet: snippet.into(),
+            is_read: false,
+            is_starred: false,
+            has_attachment: false,
+            size_bytes: 128,
+            eml_rel_path: "Mail/a1/INBOX/2026-12/m.eml".into(),
+            content_sha256: "sha".into(),
+        };
+        let (t1, b1) = format_new_mail_notification(&[sample_hdr("m1", Some("周明"), "发票核对", "请查看附件")]).unwrap();
+        assert_eq!(t1, "周明");
+        assert!(b1.contains("发票核对") && b1.contains("请查看附件"));
+
+        let (t2, b2) = format_new_mail_notification(&[
+            sample_hdr("m1", Some("周明"), "发票核对", ""),
+            sample_hdr("m2", None, "会议纪要", ""),
+            sample_hdr("m3", Some("李雷"), "项目进度", ""),
+        ])
+        .unwrap();
+        assert_eq!(t2, "RustyFox · 收到 3 封新邮件");
+        assert!(b2.contains("周明: 发票核对") && b2.contains("alice@example.com: 会议纪要"));
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut z = p1.as_os_str().to_os_string();
+            z.push(":Zone.Identifier");
+            let motw = std::fs::read_to_string(PathBuf::from(z)).unwrap();
+            assert!(motw.contains("ZoneId=3"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_external_urls_and_mcp_policy() {
+        assert!(validate_external_http_url("https://example.com/a?x=1").is_ok());
+        assert!(validate_external_http_url("HTTP://localhost:8080").is_ok());
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "mailto:alice@qq.com",
+            "ms-msdt:/id",
+            "https://",
+        ] {
+            assert!(validate_external_http_url(bad).is_err(), "expected reject for {bad}");
+        }
+
+        let mut p = McpPolicy::default();
+        assert!(p.validate().is_ok());
+        p.server.http_bind = "0.0.0.0:47291".into();
+        assert!(p.validate().is_err());
+
+        p.server.http_bind = "127.0.0.1:47291".into();
+        p.limits.max_sends_per_hour = 0;
+        assert!(p.validate().is_err());
+
+        p.limits.max_sends_per_hour = 20;
+        p.limits.allowed_recipient_domains = vec!["bad@domain.com".into()];
+        assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn validates_mcp_bearer_token_length_and_reports_credman_write_failure() {
+        let valid_cred = "k".repeat(40);
+        // Short RUSTYFOX_MCP_TOKEN is rejected with warning and falls back to valid credential store token
+        let (tok1, warn1) = resolve_bearer_token_with(
+            Some("short-token"),
+            || Ok(valid_cred.clone()),
+            |_| panic!("should not overwrite existing valid cred"),
+        );
+        assert_eq!(tok1, valid_cred);
+        assert!(warn1.as_deref().unwrap_or("").contains("RUSTYFOX_MCP_TOKEN"));
+
+        // Valid >=32-byte RUSTYFOX_MCP_TOKEN succeeds with zero warnings
+        let valid_env = "e".repeat(32);
+        let (tok2, warn2) = resolve_bearer_token_with(
+            Some(&valid_env),
+            || Err("missing".into()),
+            |_| panic!("should not write when valid env token provided"),
+        );
+        assert_eq!(tok2, valid_env);
+        assert!(warn2.is_none());
+
+        // Missing cred + write failure generates 64-char token and surfaces warning
+        let (tok3, warn3) = resolve_bearer_token_with(
+            None,
+            || Err("not found".into()),
+            |_| Err("Access denied".into()),
+        );
+        assert_eq!(tok3.len(), 64);
+        assert!(warn3.as_deref().unwrap_or("").contains("Windows 凭据管理器"));
+    }
+
+    #[test]
+    fn validates_folder_leaf_names_safely() {
+        assert_eq!(validate_folder_leaf_name(" 项目归档 ").unwrap(), "项目归档");
+        assert_eq!(validate_folder_leaf_name("Q4-Bills").unwrap(), "Q4-Bills");
+        for bad in ["", "   ", ".", "..", "a..b", "a/b", "a\\b", "a*b", "a%b", "bad\nname"] {
+            assert!(validate_folder_leaf_name(bad).is_err(), "expected reject for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn parses_mailto_uris_safely_with_rfc6068_and_crlf_scrubbing() {
+        let parsed = parse_mailto_uri(
+            "MAILTO:alice+work@example.com?cc=bob%40example.com&bcc=sec@example.com&subject=2026%E5%8F%91%E7%A5%A8%0D%0ABcc:evil&body=Line1%0ALine2",
+        )
+        .expect("valid mailto");
+        assert_eq!(parsed.to, "alice+work@example.com");
+        assert_eq!(parsed.cc, "bob@example.com");
+        assert_eq!(parsed.bcc, "sec@example.com");
+        assert_eq!(parsed.subject, "2026发票Bcc:evil");
+        assert_eq!(parsed.body, "Line1\nLine2");
+
+        // Non-mailto and multi-byte UTF-8 args must safely return None without panicking
+        assert!(parse_mailto_uri("https://example.com").is_none());
+        assert!(parse_mailto_uri("中文路径参数").is_none());
+        assert!(parse_mailto_uri("𐀀0ࠀ").is_none());
+
+        let args = vec![
+            "rustyfox.exe".to_string(),
+            "--flag".to_string(),
+            "mailto:finance@partner.cn?subject=Hello%20World".to_string(),
+        ];
+        let found = extract_mailto_from_args(&args).expect("should extract from argv");
+        assert_eq!(found.to, "finance@partner.cn");
+        assert_eq!(found.subject, "Hello World");
+    }
+
+    #[test]
+    fn binary_attachment_preview_skips_base64_and_enforces_svg_and_size_guards() {
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let bin_img = build_attachment_preview_with_mode(
+            "photo.png".into(),
+            "image/png".into(),
+            png_bytes,
+            true,
+        );
+        assert_eq!(bin_img.kind, "image");
+        assert!(bin_img.data_uri.is_none(), "binary mode must skip base64 encoding");
+
+        let bin_pdf = build_attachment_preview_with_mode(
+            "invoice.pdf".into(),
+            "application/pdf".into(),
+            b"%PDF-1.4",
+            true,
+        );
+        assert_eq!(bin_pdf.kind, "pdf");
+        assert!(bin_pdf.data_uri.is_none(), "binary PDF must defer bytes to read_attachment_binary");
+
+        // SVG stays forced to plain-text source preview even when binary_transfer=true
+        let svg_preview = build_attachment_preview_with_mode(
+            "diagram.svg".into(),
+            "image/svg+xml".into(),
+            b"<svg><script>alert(1)</script></svg>",
+            true,
+        );
+        assert_eq!(svg_preview.kind, "text");
+        assert!(svg_preview.data_uri.is_none());
+
+        assert!(validate_binary_attachment_preview("diagram.svg", "image/svg+xml", 64).is_err());
+        assert!(validate_binary_attachment_preview("x.png", "image/svg+xml", 64).is_err());
+        assert!(validate_binary_attachment_preview("big.pdf", "application/pdf", 5 * 1024 * 1024 + 1).is_err());
+        assert!(validate_binary_attachment_preview("ok.pdf", "application/pdf", 5 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn exports_typescript_bindings_for_all_ipc_commands() {
+        let bindings_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
+        specta_builder()
+            .export(specta_typescript::Typescript::default(), &bindings_path)
+            .expect("tauri-specta should export valid TypeScript bindings");
+        let generated = std::fs::read_to_string(&bindings_path).expect("bindings.ts readable");
+        assert!(generated.contains("getShellStatus"));
+        assert!(generated.contains("readAttachmentBinary"));
+        assert!(generated.contains("getMessageRawSource"));
+        assert!(generated.contains("takePendingMailto"));
+    }

@@ -1,0 +1,412 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{Mutex, atomic::AtomicBool},
+};
+
+use rustyfox_core::{
+    filters::{FilterAction, FilterCondition, FilterMatchMode},
+    model::{AttachmentMeta, Label, MessageHeader, ThreadSummary},
+};
+use rustyfox_mcp_core::{McpPolicy, http::validate_bearer_token};
+use rustyfox_storage::{EmlStore, PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+pub(crate) struct MailtoPayload {
+    pub(crate) to: String,
+    pub(crate) cc: String,
+    pub(crate) bcc: String,
+    pub(crate) subject: String,
+    pub(crate) body: String,
+}
+
+pub(crate) struct AppState {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) policy_path: PathBuf,
+    pub(crate) db_pool: StoragePool,
+    pub(crate) demo_mode: bool,
+    pub(crate) mica_applied: bool,
+    pub(crate) mica_status: String,
+    pub(crate) decorum_status: String,
+    pub(crate) mcp_bearer_token: String,
+    pub(crate) mcp_token_warning: Option<String>,
+    pub(crate) mcp_endpoint: Mutex<String>,
+    pub(crate) mcp_running: Mutex<bool>,
+    pub(crate) idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    pub(crate) close_to_tray: AtomicBool,
+    pub(crate) desktop_notifications: AtomicBool,
+    pub(crate) last_notified_message: Mutex<Option<NewMailTarget>>,
+    pub(crate) pending_mailto: Mutex<Option<MailtoPayload>>,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct NewMailTarget {
+    pub(crate) account_id: String,
+    pub(crate) folder_id: String,
+    pub(crate) message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct NewMailArrivedEvent {
+    pub(crate) count: usize,
+    pub(crate) account_id: String,
+    pub(crate) folder_id: String,
+    pub(crate) message_id: String,
+    pub(crate) title: String,
+    pub(crate) body: String,
+}
+
+impl AppState {
+    pub(crate) fn open_store(&self) -> Result<PooledStorage, String> {
+        self.db_pool.get().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn eml_store(&self) -> Result<EmlStore, String> {
+        EmlStore::new(&self.data_dir).map_err(|e| e.to_string())
+    }
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct ShellStatus {
+    pub(crate) app_name: &'static str,
+    pub(crate) arch: &'static str,
+    pub(crate) demo_mode: bool,
+    pub(crate) data_dir: String,
+    pub(crate) mica_applied: bool,
+    pub(crate) mica_status: String,
+    pub(crate) decorum_status: String,
+    pub(crate) mcp_endpoint: String,
+    pub(crate) mcp_running: bool,
+    pub(crate) mcp_mode: String,
+    pub(crate) policy_path: String,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct ThreadItem {
+    pub(crate) header: MessageHeader,
+    pub(crate) text_body: String,
+    pub(crate) sanitized_html: Option<String>,
+    pub(crate) attachments: Vec<AttachmentMeta>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct RenderedMessage {
+    pub(crate) header: MessageHeader,
+    pub(crate) text_body: String,
+    pub(crate) sanitized_html: Option<String>,
+    pub(crate) attachments: Vec<AttachmentMeta>,
+    pub(crate) labels: Vec<Label>,
+    pub(crate) thread: Vec<ThreadItem>,
+    pub(crate) reply_to: Option<String>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct MessageListPage {
+    pub(crate) items: Vec<MessageHeader>,
+    pub(crate) threads: Vec<ThreadSummary>,
+    pub(crate) total: usize,
+    pub(crate) offset: usize,
+    pub(crate) has_more: bool,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct AttachmentPreviewPayload {
+    pub(crate) filename: String,
+    pub(crate) content_type: String,
+    pub(crate) size_bytes: u64,
+    /// "image" | "pdf" | "text" | "unsupported"
+    pub(crate) kind: &'static str,
+    pub(crate) data_uri: Option<String>,
+    pub(crate) text_content: Option<String>,
+    pub(crate) message: Option<String>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct RestoreFolderItem {
+    pub(crate) message_id: String,
+    pub(crate) folder_id: String,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct AddImapAccountInput {
+    pub(crate) email: String,
+    pub(crate) display_name: String,
+    pub(crate) password: String,
+    pub(crate) imap_host: Option<String>,
+    pub(crate) imap_port: Option<u16>,
+    pub(crate) imap_tls: Option<String>,
+    pub(crate) smtp_host: Option<String>,
+    pub(crate) smtp_port: Option<u16>,
+    pub(crate) smtp_tls: Option<String>,
+    pub(crate) send_imap_id: Option<bool>,
+    pub(crate) auto_append_sent: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct TestImapConnectionInput {
+    pub(crate) account_id: Option<String>,
+    pub(crate) email: String,
+    pub(crate) password: Option<String>,
+    pub(crate) imap_host: Option<String>,
+    pub(crate) imap_port: Option<u16>,
+    pub(crate) imap_tls: Option<String>,
+    pub(crate) send_imap_id: Option<bool>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct ImapConnectionTestResult {
+    pub(crate) ok: bool,
+    pub(crate) idle_supported: bool,
+    pub(crate) id_handshake_sent: bool,
+    pub(crate) folder_count: usize,
+    pub(crate) capabilities: Vec<String>,
+    pub(crate) sample_folders: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct UpdateImapAccountInput {
+    pub(crate) id: String,
+    pub(crate) display_name: String,
+    pub(crate) password: Option<String>,
+    pub(crate) imap_host: Option<String>,
+    pub(crate) imap_port: Option<u16>,
+    pub(crate) imap_tls: Option<String>,
+    pub(crate) smtp_host: Option<String>,
+    pub(crate) smtp_port: Option<u16>,
+    pub(crate) smtp_tls: Option<String>,
+    pub(crate) send_imap_id: Option<bool>,
+    pub(crate) auto_append_sent: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct DraftAttachmentInput {
+    pub(crate) id: Option<String>,
+    pub(crate) filename: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) base64: Option<String>,
+    pub(crate) source_message_id: Option<String>,
+    pub(crate) source_part_index: Option<usize>,
+    pub(crate) draft_attachment_id: Option<String>,
+    pub(crate) content_id: Option<String>,
+    pub(crate) is_inline: Option<bool>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct DraftAttachmentView {
+    pub(crate) id: String,
+    pub(crate) draft_id: String,
+    pub(crate) filename: String,
+    pub(crate) content_type: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) content_id: Option<String>,
+    pub(crate) is_inline: bool,
+    pub(crate) data_uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct DraftInput {
+    pub(crate) id: Option<String>,
+    pub(crate) account_id: String,
+    pub(crate) to_addrs: String,
+    pub(crate) cc_addrs: Option<String>,
+    pub(crate) bcc_addrs: Option<String>,
+    pub(crate) subject: String,
+    pub(crate) html_body: Option<String>,
+    pub(crate) text_body: String,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) attachments: Option<Vec<DraftAttachmentInput>>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct SendAttachmentInput {
+    pub(crate) filename: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) base64: Option<String>,
+    pub(crate) source_message_id: Option<String>,
+    pub(crate) source_part_index: Option<usize>,
+    pub(crate) draft_attachment_id: Option<String>,
+    pub(crate) content_id: Option<String>,
+    pub(crate) is_inline: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct SignatureInput {
+    pub(crate) id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) account_id: Option<String>,
+    pub(crate) html_body: String,
+    pub(crate) text_body: String,
+    pub(crate) is_default_new: Option<bool>,
+    pub(crate) is_default_reply: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct ContactInput {
+    pub(crate) id: Option<String>,
+    pub(crate) display_name: String,
+    pub(crate) email: String,
+    pub(crate) group_name: Option<String>,
+    pub(crate) notes: Option<String>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct VcardImportResult {
+    pub(crate) imported: usize,
+    pub(crate) updated: usize,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct SendEmailInput {
+    pub(crate) account_id: String,
+    pub(crate) to: Vec<String>,
+    pub(crate) cc: Option<Vec<String>>,
+    pub(crate) bcc: Option<Vec<String>>,
+    pub(crate) subject: String,
+    pub(crate) text_body: String,
+    pub(crate) html_body: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
+    pub(crate) references: Option<Vec<String>>,
+    pub(crate) attachments: Option<Vec<SendAttachmentInput>>,
+    pub(crate) draft_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct SendEmailOutput {
+    pub(crate) message_id: String,
+    pub(crate) eml_rel_path: String,
+    pub(crate) mode: &'static str,
+    pub(crate) warning: Option<String>,
+}
+
+#[derive(Debug, Serialize, specta::Type)]
+pub(crate) struct McpSettingsSnapshot {
+    pub(crate) policy: McpPolicy,
+    pub(crate) bearer_token: String,
+    pub(crate) token_warning: Option<String>,
+    pub(crate) endpoint: String,
+    pub(crate) running: bool,
+    pub(crate) mode_badge: String,
+    pub(crate) policy_path: String,
+    pub(crate) stdio_config_json: String,
+}
+
+#[derive(Debug, Deserialize, specta::Type)]
+pub(crate) struct FilterRuleInput {
+    pub(crate) id: Option<String>,
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) priority: Option<i32>,
+    pub(crate) match_mode: FilterMatchMode,
+    pub(crate) account_id: Option<String>,
+    pub(crate) conditions: Vec<FilterCondition>,
+    pub(crate) actions: Vec<FilterAction>,
+    pub(crate) stop_processing: bool,
+}
+
+pub(crate) const DEMO_MARKER_FILE: &str = ".rustyfox-demo";
+
+pub(crate) fn resolve_data_dir(
+    demo_mode: bool,
+    custom_data_dir: Option<&str>,
+    local_appdata: Option<&str>,
+) -> PathBuf {
+    // Demo mode MUST ignore RUSTYFOX_DATA_DIR so a stray env var never points seed_demo_data at real mail.
+    if demo_mode {
+        return std::env::temp_dir().join("rustyfox-demo-data");
+    }
+    if let Some(custom) = custom_data_dir
+        && !custom.trim().is_empty()
+    {
+        return PathBuf::from(custom);
+    }
+    if let Some(local) = local_appdata
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("RustyFox");
+    }
+    PathBuf::from(".rustyfox-data")
+}
+
+pub(crate) fn default_data_dir(demo_mode: bool) -> PathBuf {
+    let custom = std::env::var("RUSTYFOX_DATA_DIR").ok();
+    let local = std::env::var("LOCALAPPDATA").ok();
+    resolve_data_dir(demo_mode, custom.as_deref(), local.as_deref())
+}
+
+pub(crate) fn prepare_demo_dir(data_dir: &Path) -> Result<(), String> {
+    if data_dir.exists() {
+        let marker = data_dir.join(DEMO_MARKER_FILE);
+        if !marker.is_file() {
+            return Err(format!(
+                "Refusing to delete non-demo directory missing {DEMO_MARKER_FILE}: {}",
+                data_dir.display()
+            ));
+        }
+        std::fs::remove_dir_all(data_dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join(DEMO_MARKER_FILE), b"rustyfox-demo\n").map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn resolve_bearer_token_with<FGet, FSet>(
+    env_token: Option<&str>,
+    get_cred: FGet,
+    set_cred: FSet,
+) -> (String, Option<String>)
+where
+    FGet: FnOnce() -> Result<String, String>,
+    FSet: FnOnce(&str) -> Result<(), String>,
+{
+    let mut warnings = Vec::new();
+    if let Some(raw) = env_token
+        && !raw.trim().is_empty()
+    {
+        match validate_bearer_token(raw) {
+            Ok(()) => return (raw.to_string(), None),
+            Err(err) => {
+                eprintln!("[rustyfox-mcp] ignoring invalid RUSTYFOX_MCP_TOKEN: {err}");
+                warnings.push(
+                    "环境变量 RUSTYFOX_MCP_TOKEN 不符合安全要求（需不少于 32 字节且不含空白/控制字符），已忽略并改用自动管理的令牌"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Ok(existing) = get_cred()
+        && validate_bearer_token(&existing).is_ok()
+    {
+        let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+        return (existing, warning);
+    }
+    let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    if let Err(err) = set_cred(&generated) {
+        eprintln!(
+            "[rustyfox-mcp] failed to persist mcp:bearer_token to Windows Credential Manager: {err}"
+        );
+        warnings.push(format!(
+            "无法将 MCP Bearer Token 写入 Windows 凭据管理器（{err}），当前会话将使用临时令牌，stdio 代理无法自动读取"
+        ));
+    }
+    let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+    (generated, warning)
+}
+
+pub(crate) fn load_or_create_bearer_token() -> (String, Option<String>) {
+    let env_tok = std::env::var("RUSTYFOX_MCP_TOKEN").ok();
+    resolve_bearer_token_with(
+        env_tok.as_deref(),
+        || {
+            WindowsCredentialStore
+                .get("mcp:bearer_token")
+                .map_err(|e| e.to_string())
+        },
+        |tok| {
+            WindowsCredentialStore
+                .set("mcp:bearer_token", tok)
+                .map_err(|e| e.to_string())
+        },
+    )
+}
