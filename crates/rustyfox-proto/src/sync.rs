@@ -13,8 +13,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use crate::imap::{
-    ImapError, connect_imap_tls, flush_pending_imap_ops_on_session, format_uid_set,
-    login_and_prepare_session,
+    ImapError, MAX_PENDING_IMAP_OP_ATTEMPTS, connect_imap_tls, flush_pending_imap_ops_on_session,
+    format_uid_set, login_and_prepare_session, map_imap_err,
 };
 
 const SYNC_BATCH_SIZE: usize = 32;
@@ -80,17 +80,35 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     // Flush any offline local writebacks before fetching remote state so local edits win cleanly.
-    let _ = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await;
+    if let Err(err) = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await {
+        if matches!(err, ImapError::Io(_) | ImapError::Tls(_)) {
+            return Err(err);
+        }
+        eprintln!(
+            "[imap] flush_pending_imap_ops warning for account {}: {}",
+            account.id, err
+        );
+    }
+
+    let pending_uids_by_folder: HashMap<String, HashSet<u32>> = store
+        .list_pending_imap_ops(&account.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?
+        .into_iter()
+        .filter(|op| op.attempts < MAX_PENDING_IMAP_OP_ATTEMPTS)
+        .fold(HashMap::new(), |mut acc, op| {
+            acc.entry(op.src_folder_imap).or_default().insert(op.uid);
+            acc
+        });
 
     let raw_folders: Vec<_> = {
         let stream = session
             .list(Some(""), Some("*"))
             .await
-            .map_err(|e| ImapError::Protocol(format!("LIST failed: {e}")))?;
+            .map_err(|e| map_imap_err("LIST failed", e))?;
         stream
             .try_collect()
             .await
-            .map_err(|e| ImapError::Protocol(format!("LIST collect failed: {e}")))?
+            .map_err(|e| map_imap_err("LIST collect failed", e))?
     };
 
     let mut summary = SyncSummary {
@@ -121,7 +139,13 @@ where
 
         let mailbox = match session.select(&imap_name).await {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(e) => {
+                let mapped = map_imap_err(&format!("SELECT '{imap_name}' failed"), e);
+                if matches!(mapped, ImapError::Io(_) | ImapError::Tls(_)) {
+                    return Err(mapped);
+                }
+                continue;
+            }
         };
 
         if folder.uid_validity.is_some() && folder.uid_validity != mailbox.uid_validity {
@@ -147,14 +171,18 @@ where
         let mut remote_max_uid = folder.last_uid;
 
         if mailbox.exists > 0 {
-            let meta_fetches: Vec<_> = match session.uid_fetch("1:*", "(UID FLAGS)").await {
-                Ok(s) => s
+            let meta_fetches: Vec<_> = {
+                let stream = session
+                    .uid_fetch("1:*", "(UID FLAGS)")
+                    .await
+                    .map_err(|e| map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e))?;
+                stream
                     .try_collect()
                     .await
-                    .map_err(|e| ImapError::Protocol(format!("UID FLAGS fetch failed: {e}")))?,
-                Err(_) => Vec::new(),
+                    .map_err(|e| map_imap_err(&format!("UID FLAGS collect failed for '{imap_name}'"), e))?
             };
 
+            let pending_uids = pending_uids_by_folder.get(&imap_name);
             let mut remote_uids = HashSet::with_capacity(meta_fetches.len());
             let mut flag_updates: Vec<(String, bool, bool)> = Vec::new();
 
@@ -164,14 +192,24 @@ where
                 };
                 remote_uids.insert(uid);
                 remote_max_uid = remote_max_uid.max(uid);
+                let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
                 let (remote_read, remote_starred) = flags_to_bools(item.flags());
                 if let Some((msg_id, local_read, local_starred)) = local_by_uid.get(&uid) {
-                    if *local_read != remote_read || *local_starred != remote_starred {
+                    if !is_pending
+                        && (*local_read != remote_read || *local_starred != remote_starred)
+                    {
                         flag_updates.push((msg_id.clone(), remote_read, remote_starred));
                     }
-                } else {
+                } else if !is_pending {
                     missing_uids.push(uid);
                 }
+            }
+
+            if remote_uids.is_empty() {
+                return Err(ImapError::Protocol(format!(
+                    "UID FLAGS fetch returned no UIDs for non-empty folder '{imap_name}' (exists={})",
+                    mailbox.exists
+                )));
             }
 
             let expunged_ids: Vec<String> = local_by_uid
@@ -242,11 +280,11 @@ where
                 let stream = session
                     .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
                     .await
-                    .map_err(|e| ImapError::Protocol(format!("UID BODY.PEEK[] failed: {e}")))?;
+                    .map_err(|e| map_imap_err("UID BODY.PEEK[] failed", e))?;
                 stream
                     .try_collect()
                     .await
-                    .map_err(|e| ImapError::Protocol(format!("UID BODY.PEEK[] collect failed: {e}")))?
+                    .map_err(|e| map_imap_err("UID BODY.PEEK[] collect failed", e))?
             };
 
             store
@@ -352,9 +390,15 @@ mod tests {
         raw: Vec<u8>,
     }
 
+    #[derive(Default)]
     struct MockInboxState {
         uid_validity: u32,
         msgs: Vec<MockMsg>,
+        fail_uid_fetch_no: bool,
+        drop_on_uid_fetch: bool,
+        fail_select_folders: HashSet<String>,
+        fail_uid_store_uids: HashSet<u32>,
+        recorded_store_cmds: Vec<String>,
     }
 
     async fn spawn_stateful_sync_server(state: Arc<Mutex<MockInboxState>>) -> std::net::SocketAddr {
@@ -392,23 +436,44 @@ mod tests {
                                 let _ = wr.write_all(format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes()).await;
                             }
                             "SELECT" => {
-                                let (uv, exists) = {
+                                let folder_arg = rest.trim().trim_matches('"');
+                                let (fail_sel, uv, exists) = {
                                     let st = state.lock().unwrap();
-                                    (st.uid_validity, st.msgs.len())
+                                    (
+                                        st.fail_select_folders.contains(folder_arg),
+                                        st.uid_validity,
+                                        st.msgs.len(),
+                                    )
                                 };
+                                if fail_sel {
+                                    let _ = wr.write_all(format!("{tag} NO Mailbox does not exist\r\n").as_bytes()).await;
+                                    continue;
+                                }
                                 let resp = format!(
                                     "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {uv}] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n"
                                 );
                                 let _ = wr.write_all(resp.as_bytes()).await;
                             }
                             "UID" => {
-                                // rest looks like: FETCH <set> (<items>)
+                                // rest looks like: FETCH <set> (<items>) | STORE <set> ...
                                 let mut rparts = rest.splitn(3, ' ');
                                 let sub = rparts.next().unwrap_or("").to_ascii_uppercase();
                                 let uid_set = rparts.next().unwrap_or("");
                                 let items = rparts.next().unwrap_or("");
                                 if sub == "FETCH" {
-                                    let snapshot = state.lock().unwrap().msgs.clone();
+                                    let (fail_no, drop_conn, snapshot) = {
+                                        let st = state.lock().unwrap();
+                                        (st.fail_uid_fetch_no, st.drop_on_uid_fetch, st.msgs.clone())
+                                    };
+                                    if drop_conn && !items.to_ascii_uppercase().contains("BODY") {
+                                        break;
+                                    }
+                                    if fail_no && !items.to_ascii_uppercase().contains("BODY") {
+                                        let _ = wr
+                                            .write_all(format!("{tag} NO UID FETCH temporary failure\r\n").as_bytes())
+                                            .await;
+                                        continue;
+                                    }
                                     let want_body = items.to_ascii_uppercase().contains("BODY");
                                     let allowed_uids = parse_uid_set_for_mock(uid_set, &snapshot);
                                     for (seq_idx, m) in snapshot.iter().enumerate() {
@@ -441,6 +506,22 @@ mod tests {
                                         }
                                     }
                                     let _ = wr.write_all(format!("{tag} OK UID FETCH completed\r\n").as_bytes()).await;
+                                } else if sub == "STORE" {
+                                    let should_fail = {
+                                        let mut st = state.lock().unwrap();
+                                        st.recorded_store_cmds.push(trimmed.to_string());
+                                        let target_uids = parse_uid_set_for_mock(uid_set, &st.msgs);
+                                        target_uids.iter().any(|u| st.fail_uid_store_uids.contains(u))
+                                    };
+                                    if should_fail {
+                                        let _ = wr
+                                            .write_all(format!("{tag} NO UID STORE rejected\r\n").as_bytes())
+                                            .await;
+                                    } else {
+                                        let _ = wr
+                                            .write_all(format!("{tag} OK UID STORE completed\r\n").as_bytes())
+                                            .await;
+                                    }
                                 } else {
                                     let _ = wr.write_all(format!("{tag} OK UID\r\n").as_bytes()).await;
                                 }
@@ -498,6 +579,7 @@ mod tests {
                 make_msg(2, false, "MiddleTwo"),
                 make_msg(3, true, "NewestThree"),
             ],
+            ..Default::default()
         }));
         let addr = spawn_stateful_sync_server(state.clone()).await;
 
@@ -576,6 +658,201 @@ mod tests {
         let inbox = store.find_folder_by_role("acc1", FolderRole::Inbox).unwrap().unwrap();
         assert_eq!(inbox.uid_validity, Some(200));
         assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uid_fetch_error_or_disconnect_preserves_local_messages_and_eml_files() {
+        let make_msg = |uid: u32, subj: &str| MockMsg {
+            uid,
+            seen: false,
+            flagged: false,
+            raw: format!(
+                "From: s@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <keep{uid}@qq.com>\r\nSubject: {subj}\r\nDate: Fri, 20 Dec 2026 0{uid}:00:00 +0000\r\n\r\nBody {uid}\r\n"
+            )
+            .into_bytes(),
+        };
+        let state = Arc::new(Mutex::new(MockInboxState {
+            uid_validity: 10,
+            msgs: vec![make_msg(1, "KeepAlpha"), make_msg(2, "KeepBeta")],
+            ..Default::default()
+        }));
+        let addr = spawn_stateful_sync_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_sync_err_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
+        let sum = sync_session_imap(&store, &eml_store, &acct, &mut s1, &caps1, 50).await.unwrap();
+        let _ = s1.logout().await;
+        assert_eq!(sum.messages_fetched, 2);
+
+        let inbox = store.find_folder_by_role("acc1", FolderRole::Inbox).unwrap().unwrap();
+        let before_msgs = store.list_folder_messages(&inbox.id, 10, 0).unwrap();
+        assert_eq!(before_msgs.len(), 2);
+        for m in &before_msgs {
+            assert!(eml_store.resolve_rel_path(&m.eml_rel_path).unwrap().is_file());
+        }
+
+        // Case A: UID FETCH 1:* returns NO -> must return Err and keep all rows + .eml files
+        state.lock().unwrap().fail_uid_fetch_no = true;
+        let mut c2 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c2.read_response().await.unwrap();
+        let (mut s2, caps2) = login_and_prepare_session(c2, "a@qq.com", "pw", false).await.unwrap();
+        let err_no = sync_session_imap(&store, &eml_store, &acct, &mut s2, &caps2, 50).await;
+        assert!(err_no.is_err());
+        assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 2);
+        for m in &before_msgs {
+            assert!(eml_store.resolve_rel_path(&m.eml_rel_path).unwrap().is_file());
+        }
+
+        // Case B: abrupt TCP disconnect during UID FETCH 1:* -> must return Err and keep all rows + .eml files
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_uid_fetch_no = false;
+            st.drop_on_uid_fetch = true;
+        }
+        let mut c3 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c3.read_response().await.unwrap();
+        let (mut s3, caps3) = login_and_prepare_session(c3, "a@qq.com", "pw", false).await.unwrap();
+        let err_drop = sync_session_imap(&store, &eml_store, &acct, &mut s3, &caps3, 50).await;
+        assert!(err_drop.is_err());
+        assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 2);
+        for m in &before_msgs {
+            assert!(eml_store.resolve_rel_path(&m.eml_rel_path).unwrap().is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pending_queue_avoids_hol_blocking_enforces_retry_cap_and_protects_local_flags() {
+        let make_msg = |uid: u32, seen: bool, subj: &str| MockMsg {
+            uid,
+            seen,
+            flagged: false,
+            raw: format!(
+                "From: s@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <pend{uid}@qq.com>\r\nSubject: {subj}\r\nDate: Fri, 20 Dec 2026 0{uid}:00:00 +0000\r\n\r\nBody {uid}\r\n"
+            )
+            .into_bytes(),
+        };
+        let state = Arc::new(Mutex::new(MockInboxState {
+            uid_validity: 55,
+            msgs: vec![
+                make_msg(1, false, "PendingOne"),
+                make_msg(2, false, "PendingTwo"),
+                make_msg(3, false, "DeletedLocally"),
+            ],
+            fail_select_folders: HashSet::from(["BadFolder".to_string()]),
+            fail_uid_store_uids: HashSet::from([2u32]),
+            ..Default::default()
+        }));
+        let addr = spawn_stateful_sync_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_sync_pend_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Initial sync fetches UID 1 and UID 2 only (max_per_folder = 2 -> UID 3 & 2 fetched; sync again for UID 1)
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
+        let _ = sync_session_imap(&store, &eml_store, &acct, &mut s1, &caps1, 50).await.unwrap();
+        let _ = s1.logout().await;
+
+        // Locally delete UID 3, mark UID 2 read locally, and enqueue:
+        // 1) An already-exhausted op (attempts=5 via repeated failures) -> must be pruned
+        // 2) A failing op on BadFolder -> must NOT block op #3
+        // 3) A valid op on UID 1 -> must flush!
+        // 4) A failing op on UID 2 (UID STORE rejected) -> stays pending (<5 attempts) and protects UID 2 local is_read=true
+        // 5) A failing delete op on UID 3 -> stays pending and prevents Phase 1 from resurrecting UID 3
+        let msg2 = &store.search_messages("PendingTwo", 5).unwrap()[0];
+        store.set_message_flags(&msg2.id, Some(true), None).unwrap();
+        let msg3 = &store.search_messages("DeletedLocally", 5).unwrap()[0];
+        store.delete_message_permanently(&msg3.id).unwrap();
+
+        store.enqueue_imap_op("acc1", "set_flags", "DeadFolder", None, 99, "{}", "old").unwrap();
+        let dead_id = store.list_pending_imap_ops("acc1").unwrap()[0].id;
+        for _ in 0..4 {
+            store.mark_pending_imap_op_failed(dead_id, "still failing").unwrap();
+        }
+        store
+            .enqueue_imap_op("acc1", "set_flags", "BadFolder", None, 88, r#"{"is_read":true}"#, "")
+            .unwrap();
+        store
+            .enqueue_imap_op("acc1", "set_flags", "INBOX", None, 1, r#"{"is_starred":true}"#, "")
+            .unwrap();
+        store
+            .enqueue_imap_op("acc1", "set_flags", "INBOX", None, 2, r#"{"is_read":true}"#, "")
+            .unwrap();
+        store
+            .enqueue_imap_op("acc1", "delete_permanent", "INBOX", None, 3, "{}", "")
+            .unwrap();
+        // Force delete_permanent op to fail during flush by selecting BadFolder? Wait: delete_permanent uses INBOX.
+        // Instead let's make UID 3 fail on UID STORE Deleted by adding 3 to fail_uid_store_uids!
+        state.lock().unwrap().fail_uid_store_uids.insert(3);
+
+        let mut c2 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c2.read_response().await.unwrap();
+        let (mut s2, caps2) = login_and_prepare_session(c2, "a@qq.com", "pw", false).await.unwrap();
+        let sum2 = sync_session_imap(&store, &eml_store, &acct, &mut s2, &caps2, 50).await.unwrap();
+        let _ = s2.logout().await;
+
+        // Dead op (attempts=5) pruned; UID 1 op flushed despite BadFolder failing ahead of it;
+        // BadFolder, UID 2, UID 3 remain with incremented attempts.
+        let remaining = store.list_pending_imap_ops("acc1").unwrap();
+        assert!(remaining.iter().all(|op| op.id != dead_id));
+        assert!(remaining.iter().all(|op| op.uid != 1));
+        assert_eq!(remaining.len(), 3);
+
+        let recorded = state.lock().unwrap().recorded_store_cmds.join("\n");
+        assert!(recorded.contains("UID STORE 1 +FLAGS.SILENT (\\Flagged)"));
+
+        // UID 2 local is_read=true must NOT be overwritten by remote seen=false while pending
+        let msg2_after = &store.search_messages("PendingTwo", 5).unwrap()[0];
+        assert!(msg2_after.is_read);
+
+        // UID 3 must NOT be resurrected while its delete_permanent op is still pending
+        assert_eq!(sum2.messages_fetched, 0);
+        assert!(store.search_messages("DeletedLocally", 5).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

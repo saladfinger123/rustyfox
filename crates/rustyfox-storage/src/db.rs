@@ -1333,10 +1333,11 @@ impl StorageStore {
         payload_json: &str,
         last_error: &str,
     ) -> Result<(), StorageError> {
+        let initial_attempts: i64 = if last_error.trim().is_empty() { 0 } else { 1 };
         self.conn.execute(
             "INSERT INTO imap_pending_ops (
                 account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 account_id,
                 op_kind,
@@ -1344,6 +1345,7 @@ impl StorageStore {
                 target_folder_imap,
                 uid,
                 payload_json,
+                initial_attempts,
                 last_error,
                 Utc::now().timestamp()
             ],

@@ -270,8 +270,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             let msg_id = format!("msg_{}", Uuid::new_v4().simple());
             let now_ts = Utc::now().timestamp();
+            let sent_folder_seg = if !sent_folder.display_name.trim().is_empty() {
+                sent_folder.display_name.as_str()
+            } else {
+                sent_folder.imap_name.as_str()
+            };
             let (eml_rel_path, content_sha256) =
-                eml_store.write_eml(&acct.id, "Sent", now_ts, &msg_id, &raw_mime)?;
+                eml_store.write_eml(&acct.id, sent_folder_seg, now_ts, &msg_id, &raw_mime)?;
             let mut detail = parse_eml_bytes(
                 &raw_mime,
                 ParseEmlParams {

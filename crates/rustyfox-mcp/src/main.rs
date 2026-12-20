@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 use rustyfox_mcp_core::{
     McpContext, generate_health_nonce, handle_jsonrpc_line, policy::default_policy_path,
-    verify_health_hmac,
+    validate_bearer_token, verify_health_hmac,
 };
 use rustyfox_storage::{SecretStore, WindowsCredentialStore};
 use serde_json::{Value, json};
@@ -26,13 +26,24 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".rustyfox-data")
 }
 
-fn load_bearer_token() -> Option<String> {
-    if let Ok(env_tok) = std::env::var("RUSTYFOX_MCP_TOKEN")
-        && !env_tok.trim().is_empty()
+fn resolve_stdio_bearer_token(env_tok: Option<&str>, cred_tok: Option<String>) -> Option<String> {
+    if let Some(raw) = env_tok
+        && !raw.trim().is_empty()
     {
-        return Some(env_tok);
+        match validate_bearer_token(raw) {
+            Ok(()) => return Some(raw.to_string()),
+            Err(err) => {
+                eprintln!("[rustyfox-mcp] ignoring invalid RUSTYFOX_MCP_TOKEN: {err}");
+            }
+        }
     }
-    WindowsCredentialStore.get("mcp:bearer_token").ok()
+    cred_tok.filter(|t| !t.trim().is_empty())
+}
+
+fn load_bearer_token() -> Option<String> {
+    let env_tok = std::env::var("RUSTYFOX_MCP_TOKEN").ok();
+    let cred_tok = WindowsCredentialStore.get("mcp:bearer_token").ok();
+    resolve_stdio_bearer_token(env_tok.as_deref(), cred_tok)
 }
 
 /// Probe `127.0.0.1:<port>/health` with an HMAC-SHA256 nonce challenge to verify
@@ -438,5 +449,19 @@ mod tests {
         assert!(store.list_mcp_audit_log(10).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_short_env_bearer_token_and_falls_back_to_credential_store() {
+        let cred = Some("c".repeat(40));
+        assert_eq!(
+            resolve_stdio_bearer_token(Some("too-short"), cred.clone()),
+            cred
+        );
+        let valid_env = "e".repeat(32);
+        assert_eq!(
+            resolve_stdio_bearer_token(Some(&valid_env), Some("c".repeat(40))),
+            Some(valid_env)
+        );
     }
 }

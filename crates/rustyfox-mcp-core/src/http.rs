@@ -23,6 +23,21 @@ struct HttpState {
     bind_port: u16,
 }
 
+pub const MIN_MCP_BEARER_TOKEN_BYTES: usize = 32;
+
+pub fn validate_bearer_token(token: &str) -> Result<(), String> {
+    if token.len() < MIN_MCP_BEARER_TOKEN_BYTES {
+        return Err(format!(
+            "MCP bearer token must be at least {MIN_MCP_BEARER_TOKEN_BYTES} bytes (got {})",
+            token.len()
+        ));
+    }
+    if token.trim() != token || token.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("MCP bearer token must not contain whitespace or control characters".to_string());
+    }
+    Ok(())
+}
+
 pub fn generate_health_nonce() -> String {
     Uuid::new_v4().simple().to_string()
 }
@@ -467,5 +482,14 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_bearer_token_length_and_characters() {
+        assert!(validate_bearer_token("short-token").is_err());
+        assert!(validate_bearer_token(&"a".repeat(31)).is_err());
+        assert!(validate_bearer_token(&format!("{} ", "a".repeat(31))).is_err());
+        assert!(validate_bearer_token(&format!("{}a\nb", "a".repeat(30))).is_err());
+        assert!(validate_bearer_token(&"a".repeat(32)).is_ok());
     }
 }

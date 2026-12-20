@@ -23,13 +23,13 @@ use rustyfox_core::{
 };
 use rustyfox_mcp_core::{
     McpContext, McpPolicy,
-    http::spawn_embedded_http_server,
+    http::{spawn_embedded_http_server, validate_bearer_token},
     policy::{default_policy_path, load_or_default_policy, save_policy},
 };
 use rustyfox_proto::{
     idle::run_account_idle_loop,
     imap::{imap_append_message, imap_delete_permanently, imap_move_messages, imap_set_flags},
-    remote_img::fetch_remote_image_data_uri,
+    remote_img::fetch_remote_images_data_uris,
     smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
     sync::{SyncSummary, sync_account_imap},
 };
@@ -51,6 +51,7 @@ struct AppState {
     mica_status: String,
     decorum_status: String,
     mcp_bearer_token: String,
+    mcp_token_warning: Option<String>,
     mcp_endpoint: Mutex<String>,
     mcp_running: Mutex<bool>,
     idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
@@ -176,6 +177,7 @@ struct SendEmailOutput {
 struct McpSettingsSnapshot {
     policy: McpPolicy,
     bearer_token: String,
+    token_warning: Option<String>,
     endpoint: String,
     running: bool,
     mode_badge: String,
@@ -242,20 +244,64 @@ fn prepare_demo_dir(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn load_or_create_bearer_token() -> String {
-    if let Ok(tok) = std::env::var("RUSTYFOX_MCP_TOKEN")
-        && !tok.trim().is_empty()
+fn resolve_bearer_token_with<FGet, FSet>(
+    env_token: Option<&str>,
+    get_cred: FGet,
+    set_cred: FSet,
+) -> (String, Option<String>)
+where
+    FGet: FnOnce() -> Result<String, String>,
+    FSet: FnOnce(&str) -> Result<(), String>,
+{
+    let mut warnings = Vec::new();
+    if let Some(raw) = env_token
+        && !raw.trim().is_empty()
     {
-        return tok;
+        match validate_bearer_token(raw) {
+            Ok(()) => return (raw.to_string(), None),
+            Err(err) => {
+                eprintln!("[rustyfox-mcp] ignoring invalid RUSTYFOX_MCP_TOKEN: {err}");
+                warnings.push(
+                    "环境变量 RUSTYFOX_MCP_TOKEN 不符合安全要求（需不少于 32 字节且不含空白/控制字符），已忽略并改用自动管理的令牌"
+                        .to_string(),
+                );
+            }
+        }
     }
-    if let Ok(existing) = WindowsCredentialStore.get("mcp:bearer_token")
-        && !existing.trim().is_empty()
+    if let Ok(existing) = get_cred()
+        && validate_bearer_token(&existing).is_ok()
     {
-        return existing;
+        let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+        return (existing, warning);
     }
     let generated = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-    let _ = WindowsCredentialStore.set("mcp:bearer_token", &generated);
-    generated
+    if let Err(err) = set_cred(&generated) {
+        eprintln!(
+            "[rustyfox-mcp] failed to persist mcp:bearer_token to Windows Credential Manager: {err}"
+        );
+        warnings.push(format!(
+            "无法将 MCP Bearer Token 写入 Windows 凭据管理器（{err}），当前会话将使用临时令牌，stdio 代理无法自动读取"
+        ));
+    }
+    let warning = (!warnings.is_empty()).then(|| warnings.join("；"));
+    (generated, warning)
+}
+
+fn load_or_create_bearer_token() -> (String, Option<String>) {
+    let env_tok = std::env::var("RUSTYFOX_MCP_TOKEN").ok();
+    resolve_bearer_token_with(
+        env_tok.as_deref(),
+        || {
+            WindowsCredentialStore
+                .get("mcp:bearer_token")
+                .map_err(|e| e.to_string())
+        },
+        |tok| {
+            WindowsCredentialStore
+                .set("mcp:bearer_token", tok)
+                .map_err(|e| e.to_string())
+        },
+    )
 }
 
 #[tauri::command]
@@ -1207,17 +1253,7 @@ fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<bool, St
 
 #[tauri::command]
 async fn fetch_remote_images(urls: Vec<String>) -> Result<HashMap<String, String>, String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut out = HashMap::new();
-    for raw in urls.into_iter().take(30) {
-        if !seen.insert(raw.clone()) {
-            continue;
-        }
-        if let Ok(data_uri) = fetch_remote_image_data_uri(&raw).await {
-            out.insert(raw, data_uri);
-        }
-    }
-    Ok(out)
+    Ok(fetch_remote_images_data_uris(urls, 4).await)
 }
 
 #[tauri::command]
@@ -1409,8 +1445,13 @@ async fn send_email_ui(
             let _ = store.upsert_folder(&sent_folder);
         }
 
+        let sent_folder_seg = if !sent_folder.display_name.trim().is_empty() {
+            sent_folder.display_name.as_str()
+        } else {
+            sent_folder.imap_name.as_str()
+        };
         let (rel_path, sha256) = eml_store
-            .write_eml(&acct_id_c, "Sent", now_ts, &msg_id_c, &raw_eml)
+            .write_eml(&acct_id_c, sent_folder_seg, now_ts, &msg_id_c, &raw_eml)
             .map_err(|e| e.to_string())?;
 
         let mut detail = parse_eml_bytes(
@@ -1681,6 +1722,7 @@ fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, S
         },
         policy,
         bearer_token: state.mcp_bearer_token.clone(),
+        token_warning: state.mcp_token_warning.clone(),
         endpoint,
         running,
         policy_path: state.policy_path.to_string_lossy().to_string(),
@@ -2204,7 +2246,7 @@ pub fn run() {
         let _ = StorageStore::open_file(&data_dir.join("rustyfox.db"));
     }
 
-    let bearer_token = load_or_create_bearer_token();
+    let (bearer_token, token_warning) = load_or_create_bearer_token();
     let policy = load_or_default_policy(&policy_path).unwrap_or_default();
     let initial_bind = policy.server.http_bind.clone();
 
@@ -2244,6 +2286,7 @@ pub fn run() {
                 mica_status,
                 decorum_status,
                 mcp_bearer_token: bearer_token.clone(),
+                mcp_token_warning: token_warning,
                 mcp_endpoint: Mutex::new(initial_bind.clone()),
                 mcp_running: Mutex::new(false),
                 idle_handles: Mutex::new(HashMap::new()),
@@ -2437,5 +2480,37 @@ mod tests {
         p.limits.max_sends_per_hour = 20;
         p.limits.allowed_recipient_domains = vec!["bad@domain.com".into()];
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn validates_mcp_bearer_token_length_and_reports_credman_write_failure() {
+        let valid_cred = "k".repeat(40);
+        // Short RUSTYFOX_MCP_TOKEN is rejected with warning and falls back to valid credential store token
+        let (tok1, warn1) = resolve_bearer_token_with(
+            Some("short-token"),
+            || Ok(valid_cred.clone()),
+            |_| panic!("should not overwrite existing valid cred"),
+        );
+        assert_eq!(tok1, valid_cred);
+        assert!(warn1.as_deref().unwrap_or("").contains("RUSTYFOX_MCP_TOKEN"));
+
+        // Valid >=32-byte RUSTYFOX_MCP_TOKEN succeeds with zero warnings
+        let valid_env = "e".repeat(32);
+        let (tok2, warn2) = resolve_bearer_token_with(
+            Some(&valid_env),
+            || Err("missing".into()),
+            |_| panic!("should not write when valid env token provided"),
+        );
+        assert_eq!(tok2, valid_env);
+        assert!(warn2.is_none());
+
+        // Missing cred + write failure generates 64-char token and surfaces warning
+        let (tok3, warn3) = resolve_bearer_token_with(
+            None,
+            || Err("not found".into()),
+            |_| Err("Access denied".into()),
+        );
+        assert_eq!(tok3.len(), 64);
+        assert!(warn3.as_deref().unwrap_or("").contains("Windows 凭据管理器"));
     }
 }

@@ -1,6 +1,11 @@
-use std::{net::IpAddr, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    net::IpAddr,
+    time::Duration,
+};
 
 use base64::Engine;
+use futures_util::stream::{self, StreamExt};
 use rustls::pki_types::ServerName;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -51,8 +56,15 @@ struct ParsedHttpUrl {
     host_header: String,
 }
 
+fn has_ctl_or_space(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
 fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     let trimmed = raw.trim();
+    if trimmed.is_empty() || has_ctl_or_space(trimmed) {
+        return Err("Remote image URL is empty or contains control/whitespace characters".to_string());
+    }
     let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
@@ -66,12 +78,23 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     };
 
     let rest = rest.split('#').next().unwrap_or(rest);
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+    let slash_idx = rest.find('/');
+    let query_idx = rest.find('?');
+    let (authority, path_and_query) = match (slash_idx, query_idx) {
+        (Some(si), Some(qi)) if qi < si => (&rest[..qi], format!("/{}", &rest[qi..])),
+        (Some(si), _) => (&rest[..si], rest[si..].to_string()),
+        (None, Some(qi)) => (&rest[..qi], format!("/{}", &rest[qi..])),
+        (None, None) => (rest, "/".to_string()),
     };
-    if authority.is_empty() || authority.contains('@') || authority.chars().any(char::is_whitespace) {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || has_ctl_or_space(authority)
+    {
         return Err("Invalid remote image URL authority".to_string());
+    }
+    if !path_and_query.starts_with('/') || has_ctl_or_space(&path_and_query) {
+        return Err("Invalid remote image URL path".to_string());
     }
 
     let (host, port) = if authority.starts_with('[') {
@@ -102,9 +125,94 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
         is_https,
         host,
         port,
-        path_and_query: path_and_query.to_string(),
+        path_and_query,
         host_header: authority.to_string(),
     })
+}
+
+fn has_explicit_scheme(loc: &str) -> bool {
+    let before_delim = loc.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((scheme, _)) = before_delim.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn normalize_relative_path(base_path: &str, rel_path: &str) -> String {
+    let (rel_only, rel_query) = match rel_path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rel_path, None),
+    };
+    let dir = match base_path.rfind('/') {
+        Some(idx) => &base_path[..=idx],
+        None => "/",
+    };
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in dir.split('/').chain(rel_only.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut out = if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    };
+    if rel_only.ends_with('/') && !out.ends_with('/') {
+        out.push('/');
+    }
+    if let Some(q) = rel_query {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
+fn resolve_redirect_url(base: &ParsedHttpUrl, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.is_empty() || has_ctl_or_space(loc) {
+        return Err("Redirect Location header is empty or contains invalid characters".to_string());
+    }
+    let loc = loc.split('#').next().unwrap_or(loc);
+    if loc.is_empty() {
+        return Err("Redirect Location header is empty".to_string());
+    }
+
+    let scheme = if base.is_https { "https" } else { "http" };
+    if loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://")
+        || loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://")
+    {
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with("//") {
+        return Ok(format!("{scheme}:{loc}"));
+    }
+    if has_explicit_scheme(loc) {
+        // Return verbatim so parse_http_url rejects unsupported schemes consistently.
+        return Ok(loc.to_string());
+    }
+    if loc.starts_with('/') {
+        return Ok(format!("{scheme}://{}{loc}", base.host_header));
+    }
+    let base_path = base
+        .path_and_query
+        .split('?')
+        .next()
+        .unwrap_or("/");
+    if loc.starts_with('?') {
+        return Ok(format!("{scheme}://{}{base_path}{loc}", base.host_header));
+    }
+    let normalized = normalize_relative_path(base_path, loc);
+    Ok(format!("{scheme}://{}{normalized}", base.host_header))
 }
 
 fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
@@ -138,9 +246,10 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Fetch an external `http(s)` image over pure-Rust `rustls` with SSRF private-IP blocking
-/// and strict `image/*` validation (blocking `image/svg+xml`), returning a `data:` URI.
-pub async fn fetch_remote_image_data_uri(raw_url: &str) -> Result<String, String> {
+async fn fetch_remote_image_with_ip_guard<F>(raw_url: &str, ip_allowed: F) -> Result<String, String>
+where
+    F: Fn(IpAddr) -> bool,
+{
     let mut current_url = raw_url.trim().to_string();
 
     for _ in 0..=MAX_REDIRECTS {
@@ -156,7 +265,7 @@ pub async fn fetch_remote_image_data_uri(raw_url: &str) -> Result<String, String
 
         let target_addr = addrs
             .into_iter()
-            .find(|sa| is_public_ip(sa.ip()))
+            .find(|sa| ip_allowed(sa.ip()))
             .ok_or_else(|| format!("Blocked non-public remote host: {}", parsed.host))?;
 
         let tcp = timeout(REMOTE_TIMEOUT, TcpStream::connect(target_addr))
@@ -219,7 +328,7 @@ pub async fn fetch_remote_image_data_uri(raw_url: &str) -> Result<String, String
                     }
                 })
                 .ok_or_else(|| "Redirect missing Location header".to_string())?;
-            current_url = loc;
+            current_url = resolve_redirect_url(&parsed, &loc)?;
             continue;
         }
         if status != 200 {
@@ -261,10 +370,58 @@ pub async fn fetch_remote_image_data_uri(raw_url: &str) -> Result<String, String
     Err("Too many HTTP redirects".to_string())
 }
 
+/// Fetch an external `http(s)` image over pure-Rust `rustls` with SSRF private-IP blocking
+/// and strict `image/*` validation (blocking `image/svg+xml`), returning a `data:` URI.
+pub async fn fetch_remote_image_data_uri(raw_url: &str) -> Result<String, String> {
+    fetch_remote_image_with_ip_guard(raw_url, is_public_ip).await
+}
+
+async fn fetch_remote_images_with_ip_guard<F>(
+    urls: Vec<String>,
+    max_concurrency: usize,
+    ip_allowed: F,
+) -> HashMap<String, String>
+where
+    F: Fn(IpAddr) -> bool + Copy,
+{
+    let mut seen = HashSet::new();
+    let unique_urls: Vec<String> = urls
+        .into_iter()
+        .filter(|u| seen.insert(u.clone()))
+        .take(30)
+        .collect();
+    let concurrency = max_concurrency.clamp(1, 8);
+    stream::iter(unique_urls)
+        .map(|raw| async move {
+            fetch_remote_image_with_ip_guard(&raw, ip_allowed)
+                .await
+                .ok()
+                .map(|uri| (raw, uri))
+        })
+        .buffer_unordered(concurrency)
+        .filter_map(|item| async move { item })
+        .collect()
+        .await
+}
+
+/// Fetch up to 30 unique external `http(s)` images concurrently with bounded parallelism.
+pub async fn fetch_remote_images_data_uris(
+    urls: Vec<String>,
+    max_concurrency: usize,
+) -> HashMap<String, String> {
+    fetch_remote_images_with_ip_guard(urls, max_concurrency, is_public_ip).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
 
     #[test]
     fn ssrf_guard_blocks_loopback_private_link_local_and_allows_public() {
@@ -281,5 +438,126 @@ mod tests {
 
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))));
         assert!(is_public_ip(IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap())));
+    }
+
+    #[test]
+    fn rejects_crlf_whitespace_and_invalid_urls() {
+        assert!(parse_http_url("https://example.com/a.png\r\nX-Injected: 1").is_err());
+        assert!(parse_http_url("https://example.com/a.png\nGET /evil").is_err());
+        assert!(parse_http_url("https://example.com/a b.png").is_err());
+        assert!(parse_http_url("https://example.com/a\tb.png").is_err());
+        assert!(parse_http_url("https://example.com/a\0b.png").is_err());
+        assert!(parse_http_url("https://example.com/a\x7fb.png").is_err());
+        assert!(parse_http_url("https://example.com\\evil/a.png").is_err());
+        assert!(parse_http_url("file:///C:/Windows/win.ini").is_err());
+
+        let parsed = parse_http_url("https://example.com?img=1#frag").unwrap();
+        assert_eq!(parsed.host, "example.com");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.path_and_query, "/?img=1");
+    }
+
+    #[test]
+    fn resolves_relative_and_protocol_relative_redirects_safely() {
+        let base = parse_http_url("https://cdn.example.com:8443/mail/assets/hero.png?v=1").unwrap();
+        assert_eq!(
+            resolve_redirect_url(&base, "/cdn/a.png").unwrap(),
+            "https://cdn.example.com:8443/cdn/a.png"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "//img.example.org/pic.webp").unwrap(),
+            "https://img.example.org/pic.webp"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "../other.png?size=2").unwrap(),
+            "https://cdn.example.com:8443/mail/other.png?size=2"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "?v=2").unwrap(),
+            "https://cdn.example.com:8443/mail/assets/hero.png?v=2"
+        );
+        assert!(resolve_redirect_url(&base, "/evil\r\nSet-Cookie: a=1").is_err());
+        let file_redir = resolve_redirect_url(&base, "file:///etc/passwd").unwrap();
+        assert!(parse_http_url(&file_redir).is_err());
+    }
+
+    #[tokio::test]
+    async fn follows_relative_redirect_enforces_ssrf_and_caps_concurrency() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let active_s = active.clone();
+        let peak_s = peak.clone();
+        tokio::spawn(async move {
+            let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            while let Ok((socket, _)) = listener.accept().await {
+                let active_c = active_s.clone();
+                let peak_c = peak_s.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    if path == "/start" {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: /img/ok.png\r\nConnection: close\r\n\r\n";
+                        let _ = wr.write_all(resp.as_bytes()).await;
+                    } else if path == "/redir-to-loopback" {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:{}/img/ok.png\r\nConnection: close\r\n\r\n",
+                            addr.port()
+                        );
+                        let _ = wr.write_all(resp.as_bytes()).await;
+                    } else if path.starts_with("/slow/") {
+                        let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak_c.fetch_max(cur, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_bytes.len()
+                        );
+                        let _ = wr.write_all(head.as_bytes()).await;
+                        let _ = wr.write_all(png_bytes).await;
+                        active_c.fetch_sub(1, Ordering::SeqCst);
+                    } else {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png_bytes.len()
+                        );
+                        let _ = wr.write_all(head.as_bytes()).await;
+                        let _ = wr.write_all(png_bytes).await;
+                    }
+                });
+            }
+        });
+
+        // Production SSRF guard blocks loopback directly
+        let start_url = format!("http://{addr}/start");
+        let ssrf_err = fetch_remote_image_data_uri(&start_url).await.unwrap_err();
+        assert!(ssrf_err.contains("Blocked non-public"));
+
+        // Relative redirect 302 -> /img/ok.png resolves and succeeds
+        let data_uri = fetch_remote_image_with_ip_guard(&start_url, |_| true)
+            .await
+            .expect("relative redirect should succeed");
+        assert!(data_uri.starts_with("data:image/png;base64,"));
+
+        // Redirect onto a blocked IP must fail SSRF re-check
+        let redir_url = format!("http://localhost:{}/redir-to-loopback", addr.port());
+        let blocked_redir = fetch_remote_image_with_ip_guard(&redir_url, |ip| !ip.is_loopback()).await;
+        assert!(blocked_redir.is_err());
+
+        // Bounded concurrency <= 4 across 10 unique URLs
+        let urls: Vec<String> = (0..10)
+            .map(|i| format!("http://{addr}/slow/{i}"))
+            .collect();
+        let results = fetch_remote_images_with_ip_guard(urls, 4, |_| true).await;
+        assert_eq!(results.len(), 10);
+        assert!(peak.load(Ordering::SeqCst) <= 4);
+        assert!(peak.load(Ordering::SeqCst) >= 2);
     }
 }

@@ -944,6 +944,7 @@ export const api = {
     return {
       policy: previewPolicy,
       bearer_token: "rfx_9b4f21c8e7a04d1f8c3a9e6b2d4f1a0c9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
+      token_warning: null,
       endpoint: previewPolicy.server.http_bind,
       running: previewPolicy.server.http_enabled,
       mode_badge: modeBadge,

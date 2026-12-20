@@ -19,6 +19,19 @@ use crate::tls::{TlsError, build_client_config};
 
 pub type TlsImapStream = TlsStream<TcpStream>;
 
+pub const MAX_PENDING_IMAP_OP_ATTEMPTS: u32 = 5;
+
+pub(crate) fn map_imap_err(ctx: &str, err: async_imap::error::Error) -> ImapError {
+    match err {
+        async_imap::error::Error::Io(io) => ImapError::Io(io),
+        async_imap::error::Error::ConnectionLost => ImapError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            format!("{ctx}: connection lost"),
+        )),
+        other => ImapError::Protocol(format!("{ctx}: {other}")),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ImapError {
     #[error("tls error: {0}")]
@@ -285,7 +298,7 @@ where
     session
         .select(folder_imap_name)
         .await
-        .map_err(|e| ImapError::Protocol(format!("SELECT '{folder_imap_name}' failed: {e}")))?;
+        .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))?;
     let uid_set = format_uid_set(uids);
 
     if let Some(read) = is_read {
@@ -294,14 +307,10 @@ where
         } else {
             "-FLAGS.SILENT (\\Seen)"
         };
-        let stream = session
-            .uid_store(&uid_set, query)
+        session
+            .run_command_and_check_ok(&format!("UID STORE {uid_set} {query}"))
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID STORE Seen failed: {e}")))?;
-        let _: Vec<_> = stream
-            .try_collect()
-            .await
-            .map_err(|e| ImapError::Protocol(format!("UID STORE Seen stream failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID STORE Seen failed", e))?;
     }
     if let Some(starred) = is_starred {
         let query = if starred {
@@ -309,14 +318,10 @@ where
         } else {
             "-FLAGS.SILENT (\\Flagged)"
         };
-        let stream = session
-            .uid_store(&uid_set, query)
+        session
+            .run_command_and_check_ok(&format!("UID STORE {uid_set} {query}"))
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID STORE Flagged failed: {e}")))?;
-        let _: Vec<_> = stream
-            .try_collect()
-            .await
-            .map_err(|e| ImapError::Protocol(format!("UID STORE Flagged stream failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID STORE Flagged failed", e))?;
     }
     Ok(())
 }
@@ -337,48 +342,44 @@ where
     session
         .select(src_folder)
         .await
-        .map_err(|e| ImapError::Protocol(format!("SELECT '{src_folder}' failed: {e}")))?;
+        .map_err(|e| map_imap_err(&format!("SELECT '{src_folder}' failed"), e))?;
     let uid_set = format_uid_set(uids);
 
     if has_cap(caps, "MOVE") {
         session
             .uid_mv(&uid_set, target_folder)
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID MOVE failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID MOVE failed", e))?;
         return Ok(());
     }
 
     session
         .uid_copy(&uid_set, target_folder)
         .await
-        .map_err(|e| ImapError::Protocol(format!("UID COPY failed: {e}")))?;
-    let store_stream = session
-        .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+        .map_err(|e| map_imap_err("UID COPY failed", e))?;
+    session
+        .run_command_and_check_ok(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
         .await
-        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted failed: {e}")))?;
-    let _: Vec<_> = store_stream
-        .try_collect()
-        .await
-        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted stream failed: {e}")))?;
+        .map_err(|e| map_imap_err("UID STORE Deleted failed", e))?;
 
     if has_cap(caps, "UIDPLUS") {
         let exp_stream = session
             .uid_expunge(&uid_set)
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID EXPUNGE failed", e))?;
         let _: Vec<_> = exp_stream
             .try_collect()
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE stream failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID EXPUNGE stream failed", e))?;
     } else {
         let exp_stream = session
             .expunge()
             .await
-            .map_err(|e| ImapError::Protocol(format!("EXPUNGE failed: {e}")))?;
+            .map_err(|e| map_imap_err("EXPUNGE failed", e))?;
         let _: Vec<_> = exp_stream
             .try_collect()
             .await
-            .map_err(|e| ImapError::Protocol(format!("EXPUNGE stream failed: {e}")))?;
+            .map_err(|e| map_imap_err("EXPUNGE stream failed", e))?;
     }
     Ok(())
 }
@@ -398,36 +399,32 @@ where
     session
         .select(folder_imap_name)
         .await
-        .map_err(|e| ImapError::Protocol(format!("SELECT '{folder_imap_name}' failed: {e}")))?;
+        .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))?;
     let uid_set = format_uid_set(uids);
 
-    let store_stream = session
-        .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+    session
+        .run_command_and_check_ok(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
         .await
-        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted failed: {e}")))?;
-    let _: Vec<_> = store_stream
-        .try_collect()
-        .await
-        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted stream failed: {e}")))?;
+        .map_err(|e| map_imap_err("UID STORE Deleted failed", e))?;
 
     if has_cap(caps, "UIDPLUS") {
         let exp_stream = session
             .uid_expunge(&uid_set)
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID EXPUNGE failed", e))?;
         let _: Vec<_> = exp_stream
             .try_collect()
             .await
-            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE stream failed: {e}")))?;
+            .map_err(|e| map_imap_err("UID EXPUNGE stream failed", e))?;
     } else {
         let exp_stream = session
             .expunge()
             .await
-            .map_err(|e| ImapError::Protocol(format!("EXPUNGE failed: {e}")))?;
+            .map_err(|e| map_imap_err("EXPUNGE failed", e))?;
         let _: Vec<_> = exp_stream
             .try_collect()
             .await
-            .map_err(|e| ImapError::Protocol(format!("EXPUNGE stream failed: {e}")))?;
+            .map_err(|e| map_imap_err("EXPUNGE stream failed", e))?;
     }
     Ok(())
 }
@@ -522,6 +519,14 @@ where
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
     let mut flushed = 0usize;
     for op in ops {
+        if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
+            eprintln!(
+                "[imap] dropping pending op {} (kind={}, folder={}, uid={}) after {} attempts",
+                op.id, op.op_kind, op.src_folder_imap, op.uid, op.attempts
+            );
+            let _ = store.delete_pending_imap_op(op.id);
+            continue;
+        }
         let res = match op.op_kind.as_str() {
             "set_flags" => {
                 let payload: serde_json::Value =
@@ -560,8 +565,20 @@ where
                 flushed += 1;
             }
             Err(e) => {
-                let _ = store.mark_pending_imap_op_failed(op.id, &e.to_string());
-                return Err(e);
+                let err_msg = e.to_string();
+                if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
+                    eprintln!(
+                        "[imap] dropping pending op {} (kind={}, folder={}, uid={}) after reaching max attempts ({}): {}",
+                        op.id, op.op_kind, op.src_folder_imap, op.uid, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
+                    );
+                    let _ = store.delete_pending_imap_op(op.id);
+                } else {
+                    let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
+                }
+                if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
+                    return Err(e);
+                }
+                // Protocol errors (NO/BAD) affect only this op; continue flushing remaining ops.
             }
         }
     }

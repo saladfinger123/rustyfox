@@ -248,6 +248,7 @@ export interface McpPolicy {
 export interface McpSettingsSnapshot {
   policy: McpPolicy;
   bearer_token: string;
+  token_warning?: string | null;
   endpoint: string;
   running: boolean;
   mode_badge: string;

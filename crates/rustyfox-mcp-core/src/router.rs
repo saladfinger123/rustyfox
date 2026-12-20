@@ -117,6 +117,7 @@ pub async fn handle_jsonrpc_value(ctx: &McpContext, req: Value) -> Option<Value>
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => dispatch_tool_call(ctx, params).await,
         "resources/list" => Ok(json!({ "resources": resource_definitions() })),
+        "resources/templates/list" => Ok(json!({ "resourceTemplates": resource_template_definitions() })),
         "resources/read" => dispatch_resource_read(ctx, params).await,
         other => Err((-32601, format!("Method not found: {other}"))),
     };
@@ -367,6 +368,52 @@ fn resource_definitions() -> Value {
             "mimeType": "application/json"
         }
     ])
+}
+
+fn resource_template_definitions() -> Value {
+    json!([
+        {
+            "uriTemplate": "rustyfox://message/{id}",
+            "name": "Email Message (Markdown)",
+            "description": "Read a single email message formatted as Markdown with untrusted-content framing.",
+            "mimeType": "text/markdown"
+        }
+    ])
+}
+
+fn enqueue_imap_writeback_if_online(
+    store: &StorageStore,
+    account_id: &str,
+    op_kind: &str,
+    src_folder: Option<&Folder>,
+    target_folder: Option<&Folder>,
+    imap_uid: Option<u32>,
+    payload_json: &str,
+) {
+    let Some(uid) = imap_uid else {
+        return;
+    };
+    let Some(src) = src_folder else {
+        return;
+    };
+    let Ok(Some(acct)) = store.get_account(account_id) else {
+        return;
+    };
+    if acct.kind != AccountKind::Imap {
+        return;
+    }
+    if op_kind == "move" && target_folder.is_none_or(|t| t.imap_name == src.imap_name) {
+        return;
+    }
+    let _ = store.enqueue_imap_op(
+        &acct.id,
+        op_kind,
+        &src.imap_name,
+        target_folder.map(|t| t.imap_name.as_str()),
+        uid,
+        payload_json,
+        "",
+    );
 }
 
 enum AuthzError {
@@ -934,9 +981,24 @@ fn dispatch_sync_tool(
             };
             let is_read = args.get("is_read").and_then(Value::as_bool);
             let is_starred = args.get("is_starred").and_then(Value::as_bool);
+            let src_folder = store
+                .get_folder(&detail.header.folder_id)
+                .map_err(|e| (-32000, e.to_string()))?;
             let ok = store
                 .set_message_flags(mid, is_read, is_starred)
                 .map_err(|e| (-32000, e.to_string()))?;
+            if ok && (is_read.is_some() || is_starred.is_some()) {
+                let payload = json!({ "is_read": is_read, "is_starred": is_starred }).to_string();
+                enqueue_imap_writeback_if_online(
+                    &store,
+                    &detail.header.account_id,
+                    "set_flags",
+                    src_folder.as_ref(),
+                    None,
+                    detail.header.imap_uid,
+                    &payload,
+                );
+            }
             audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", mid)?;
             Ok(tool_ok(json!({ "updated": ok, "message_id": mid })))
         }
@@ -975,9 +1037,23 @@ fn dispatch_sync_tool(
                 audit(&store, ctx, name, Some(&detail.header.account_id), args, false, "denied", "cross-account move denied")?;
                 return Ok(tool_err("Policy denied: target folder belongs to a different account"));
             }
+            let src_folder = store
+                .get_folder(&detail.header.folder_id)
+                .map_err(|e| (-32000, e.to_string()))?;
             let ok = store
                 .move_message_to_folder(mid, target)
                 .map_err(|e| (-32000, e.to_string()))?;
+            if ok {
+                enqueue_imap_writeback_if_online(
+                    &store,
+                    &detail.header.account_id,
+                    "move",
+                    src_folder.as_ref(),
+                    Some(&target_folder),
+                    detail.header.imap_uid,
+                    "{}",
+                );
+            }
             audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", target)?;
             Ok(tool_ok(json!({ "moved": ok, "message_id": mid, "target_folder_id": target })))
         }
@@ -996,12 +1072,32 @@ fn dispatch_sync_tool(
                 }
                 Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
             };
-            let archive_fld = store
-                .get_or_create_folder(&detail.header.account_id, "Archive", FolderRole::Archive)
+            let src_folder = store
+                .get_folder(&detail.header.folder_id)
                 .map_err(|e| (-32000, e.to_string()))?;
-            store
+            let archive_fld = match store
+                .find_folder_by_role(&detail.header.account_id, FolderRole::Archive)
+                .map_err(|e| (-32000, e.to_string()))?
+            {
+                Some(f) => f,
+                None => store
+                    .get_or_create_folder(&detail.header.account_id, "Archive", FolderRole::Archive)
+                    .map_err(|e| (-32000, e.to_string()))?,
+            };
+            let moved = store
                 .move_message_to_folder(mid, &archive_fld.id)
                 .map_err(|e| (-32000, e.to_string()))?;
+            if moved {
+                enqueue_imap_writeback_if_online(
+                    &store,
+                    &detail.header.account_id,
+                    "move",
+                    src_folder.as_ref(),
+                    Some(&archive_fld),
+                    detail.header.imap_uid,
+                    "{}",
+                );
+            }
             audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", mid)?;
             Ok(tool_ok(json!({ "archived": true, "message_id": mid, "folder_id": archive_fld.id })))
         }
@@ -1093,19 +1189,50 @@ fn dispatch_sync_tool(
                 }
                 Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
             };
+            let src_folder = store
+                .get_folder(&detail.header.folder_id)
+                .map_err(|e| (-32000, e.to_string()))?;
             if permanent {
-                store
+                let deleted = store
                     .delete_message_permanently(mid)
                     .map_err(|e| (-32000, e.to_string()))?;
+                if deleted {
+                    enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        "delete_permanent",
+                        src_folder.as_ref(),
+                        None,
+                        detail.header.imap_uid,
+                        "{}",
+                    );
+                }
                 audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "deleted_permanent", mid)?;
                 Ok(tool_ok(json!({ "deleted": true, "permanent": true, "message_id": mid })))
             } else {
-                let trash = store
-                    .get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)
-                    .map_err(|e| (-32000, e.to_string()))?;
-                store
+                let trash = match store
+                    .find_folder_by_role(&detail.header.account_id, FolderRole::Trash)
+                    .map_err(|e| (-32000, e.to_string()))?
+                {
+                    Some(f) => f,
+                    None => store
+                        .get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)
+                        .map_err(|e| (-32000, e.to_string()))?,
+                };
+                let moved = store
                     .move_message_to_folder(mid, &trash.id)
                     .map_err(|e| (-32000, e.to_string()))?;
+                if moved {
+                    enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        "move",
+                        src_folder.as_ref(),
+                        Some(&trash),
+                        detail.header.imap_uid,
+                        "{}",
+                    );
+                }
                 audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "moved_to_trash", mid)?;
                 Ok(tool_ok(json!({ "deleted": true, "permanent": false, "trash_folder_id": trash.id })))
             }
@@ -1460,8 +1587,13 @@ async fn handle_send_family(
         };
         let msg_id = format!("msg_{}", Uuid::new_v4().simple());
         let now_ts = Utc::now().timestamp();
+        let sent_folder_seg = if !sent_folder.display_name.trim().is_empty() {
+            sent_folder.display_name.as_str()
+        } else {
+            sent_folder.imap_name.as_str()
+        };
         let (eml_rel_path, content_sha256) = eml_store
-            .write_eml(&acct.id, "Sent", now_ts, &msg_id, &raw_mime)
+            .write_eml(&acct.id, sent_folder_seg, now_ts, &msg_id, &raw_mime)
             .map_err(|e| (-32000, e.to_string()))?;
         let mut detail = parse_eml_bytes(
             &raw_mime,
@@ -2029,6 +2161,184 @@ mod tests {
         }
         assert_eq!(reserved, 2);
         assert_eq!(limited, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn lists_message_resource_template() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_tpl_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ctx = McpContext {
+            data_dir: dir.clone(),
+            policy_path: dir.join("mcp_policy.toml"),
+            transport_name: "http".into(),
+            test_password_override: None,
+        };
+        let resp = handle_jsonrpc_value(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "resources/templates/list",
+                "params": {}
+            }),
+        )
+        .await
+        .expect("rpc resp");
+        let templates = resp["result"]["resourceTemplates"].as_array().expect("templates array");
+        assert!(templates.iter().any(|t| t["uriTemplate"] == "rustyfox://message/{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn enqueues_imap_pending_ops_on_mcp_mutations() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_wb_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext {
+            data_dir: dir.clone(),
+            policy_path: policy_path.clone(),
+            transport_name: "http".into(),
+            test_password_override: None,
+        };
+        seed_two_accounts(&ctx);
+
+        // Also seed a LocalArchive account message (should NOT enqueue IMAP ops)
+        // and two extra acc2 IMAP messages so move/trash/permanent-delete each test a valid UID.
+        {
+            let (store, eml_store) = ctx.open_stores().unwrap();
+            let raw_acc2 = b"From: boss@company.com\r\nTo: bob@163.com\r\nSubject: Extra Acc2\r\n\r\nBody\r\n";
+            for (mid, uid) in [("m_acc2_trash", 2u32), ("m_acc2_perm", 3u32)] {
+                let (rel, sha) = eml_store
+                    .write_eml("acc2", "INBOX", 1_700_000_000 + uid as i64, mid, raw_acc2)
+                    .unwrap();
+                let mut detail = parse_eml_bytes(
+                    raw_acc2,
+                    ParseEmlParams {
+                        id: mid.into(),
+                        account_id: "acc2",
+                        folder_id: "fld_acc2_inbox",
+                        imap_uid: Some(uid),
+                        eml_rel_path: rel,
+                        content_sha256: sha,
+                        is_read: false,
+                        is_starred: false,
+                    },
+                );
+                detail.header.subject = format!("Acc2 {mid}");
+                store.insert_message(&detail).unwrap();
+            }
+            store
+                .upsert_account(&Account {
+                    id: "local1".into(),
+                    kind: AccountKind::LocalArchive,
+                    email: "archive@local".into(),
+                    display_name: "Archive".into(),
+                    imap_host: String::new(),
+                    imap_port: 0,
+                    imap_tls: TlsMode::ImplicitTls,
+                    smtp_host: String::new(),
+                    smtp_port: 0,
+                    smtp_tls: TlsMode::ImplicitTls,
+                    username: String::new(),
+                    send_imap_id: false,
+                    auto_append_sent: false,
+                })
+                .unwrap();
+            let lf = store
+                .get_or_create_folder("local1", "INBOX", FolderRole::Inbox)
+                .unwrap();
+            let raw = b"From: x@y.com\r\nTo: z@y.com\r\nSubject: Local\r\n\r\nHi\r\n";
+            let (rel, sha) = eml_store.write_eml("local1", "INBOX", 1_700_000_010, "m_local", raw).unwrap();
+            let detail = parse_eml_bytes(
+                raw,
+                ParseEmlParams {
+                    id: "m_local".into(),
+                    account_id: "local1",
+                    folder_id: &lf.id,
+                    imap_uid: None,
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            store.insert_message(&detail).unwrap();
+        }
+
+        let mut policy = McpPolicy::default();
+        policy.permissions.allow_mark_read_flag = true;
+        policy.permissions.allow_move_archive_label = true;
+        policy.permissions.allow_delete = true;
+        policy.permissions.allow_permanent_delete = true;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+
+        // 1. set_message_flags on IMAP message -> enqueues set_flags (attempts = 0)
+        let r1 = call_tool(
+            &ctx,
+            1,
+            "set_message_flags",
+            json!({ "message_id": "m_acc1", "is_read": true, "is_starred": true }),
+        )
+        .await;
+        assert_eq!(r1["result"]["isError"], false);
+
+        // 2. move_message on IMAP message -> enqueues move (INBOX -> Other)
+        let r2 = call_tool(
+            &ctx,
+            2,
+            "move_message",
+            json!({ "message_id": "m_acc1", "target_folder_id": "fld_acc1_other" }),
+        )
+        .await;
+        assert_eq!(r2["result"]["isError"], false);
+
+        // 3. archive_message on m_acc2 (UID 1) -> enqueues move (INBOX -> Archive)
+        let r3 = call_tool(&ctx, 3, "archive_message", json!({ "message_id": "m_acc2" })).await;
+        assert_eq!(r3["result"]["isError"], false);
+
+        // 4. delete_message (permanent=false) on m_acc2_trash (UID 2) -> enqueues move (INBOX -> Trash)
+        let r4 = call_tool(&ctx, 4, "delete_message", json!({ "message_id": "m_acc2_trash", "permanent": false })).await;
+        assert_eq!(r4["result"]["isError"], false);
+
+        // 5. delete_message (permanent=true) on m_acc2_perm (UID 3) -> enqueues delete_permanent
+        let r5 = call_tool(&ctx, 5, "delete_message", json!({ "message_id": "m_acc2_perm", "permanent": true })).await;
+        assert_eq!(r5["result"]["isError"], false);
+
+        // 6. LocalArchive mutation -> enqueues zero ops
+        let r6 = call_tool(
+            &ctx,
+            6,
+            "set_message_flags",
+            json!({ "message_id": "m_local", "is_read": true }),
+        )
+        .await;
+        assert_eq!(r6["result"]["isError"], false);
+
+        let (store, _) = ctx.open_stores().unwrap();
+        let ops1 = store.list_pending_imap_ops("acc1").unwrap();
+        assert_eq!(ops1.len(), 2);
+        assert_eq!(ops1[0].op_kind, "set_flags");
+        assert_eq!(ops1[0].attempts, 0);
+        assert_eq!(ops1[1].op_kind, "move");
+        assert_eq!(ops1[1].src_folder_imap, "INBOX");
+        assert_eq!(ops1[1].target_folder_imap.as_deref(), Some("Other"));
+
+        let ops2 = store.list_pending_imap_ops("acc2").unwrap();
+        assert_eq!(ops2.len(), 3);
+        assert_eq!(ops2[0].op_kind, "move");
+        assert_eq!(ops2[0].uid, 1);
+        assert_eq!(ops2[0].target_folder_imap.as_deref(), Some("Archive"));
+        assert_eq!(ops2[1].op_kind, "move");
+        assert_eq!(ops2[1].uid, 2);
+        assert_eq!(ops2[1].src_folder_imap, "INBOX");
+        assert_eq!(ops2[1].target_folder_imap.as_deref(), Some("Trash"));
+        assert_eq!(ops2[2].op_kind, "delete_permanent");
+        assert_eq!(ops2[2].uid, 3);
+        assert_eq!(ops2[2].src_folder_imap, "INBOX");
+
+        assert!(store.list_pending_imap_ops("local1").unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -111,6 +111,23 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   策略文件：{snapshot.policy_path}
                 </div>
 
+                {snapshot.token_warning && (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: "8px 10px",
+                      border: "1px solid var(--edge)",
+                      borderRadius: 4,
+                      background: "var(--surface-0)",
+                      color: "var(--ink-primary)",
+                      fontSize: 12,
+                      lineHeight: 1.45,
+                    }}
+                  >
+                    {snapshot.token_warning}
+                  </div>
+                )}
+
                 <div className="rf-field">
                   <label>Bearer Token（仅 127.0.0.1 回环，存于 Windows 凭据管理器）</label>
                   <div style={{ display: "flex", gap: 6 }}>
