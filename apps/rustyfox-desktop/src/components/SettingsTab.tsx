@@ -343,7 +343,7 @@ export function SettingsTab({
     JSON.stringify(
       {
         app: status?.app_name ?? "RustyFox",
-        version: "0.1.0",
+        version: "0.0.1",
         arch: status?.arch ?? "aarch64",
         demo_mode: status?.demo_mode ?? false,
         mica_applied: status?.mica_applied ?? false,
@@ -1208,7 +1208,7 @@ export function SettingsTab({
                       <div className="rf-setting-info">
                         <span className="rf-setting-title">关于 RustyFox 与运行环境</span>
                         <span className="rf-setting-desc">
-                          版本 0.1.0 · 架构 <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
+                          版本 0.0.1 · 架构 <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
                           {status?.demo_mode ? "演示数据集模式" : "正常存储模式"}
                         </span>
                         <span className="rf-setting-desc mono" style={{ fontSize: 11.5 }}>
