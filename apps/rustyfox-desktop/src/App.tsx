@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Toaster, toast } from "sonner";
@@ -83,6 +84,19 @@ function getQueryParam(key: string): string | null {
   return new URLSearchParams(window.location.search).get(key);
 }
 
+function getPreviewQueryParam(key: string): string | null {
+  if (isTauriRuntime()) return null;
+  return getQueryParam(key);
+}
+
+function formatPlaintextQuote(headerLine: string, body: string): string {
+  const quotedLines = body
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"));
+  return `\n\n> ${headerLine}\n${quotedLines.join("\n")}`;
+}
+
 function readStored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
     const val = localStorage.getItem(key) as T | null;
@@ -129,7 +143,7 @@ function tabIcon(tab: WorkspaceTab, strokeW: number) {
 
 function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
   const base: WorkspaceTab[] = [{ id: "mail", kind: "mail", title: "邮件", closable: false }];
-  const tabParam = getQueryParam("tab");
+  const tabParam = getPreviewQueryParam("tab");
   if (tabParam === "compose") {
     base.push({
       id: "cmp_preview",
@@ -186,7 +200,7 @@ export function App() {
   const [labels, setLabels] = useState<LabelWithCounts[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
-  const [specialView, setSpecialView] = useState<string | null>(() => getQueryParam("view"));
+  const [specialView, setSpecialView] = useState<string | null>(() => getPreviewQueryParam("view"));
 
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<MessageHeader[]>([]);
@@ -199,7 +213,7 @@ export function App() {
 
   // Persisted Macro-inspired Theme (System / Light / Dark) & UI preferences
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
-    const qp = getQueryParam("theme");
+    const qp = getPreviewQueryParam("theme");
     if (qp === "light" || qp === "dark" || qp === "system") return qp;
     return readStored("rf.themePref", ["system", "light", "dark"] as const, "system");
   });
@@ -210,17 +224,17 @@ export function App() {
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
 
   const [accent, setAccent] = useState<AccentMode>(() => {
-    const qp = getQueryParam("accent");
+    const qp = getPreviewQueryParam("accent");
     if (qp === "blue" || qp === "copper") return qp;
     return readStored("rf.accent", ["blue", "copper"] as const, "blue");
   });
   const [density, setDensity] = useState<DensityMode>(() => {
-    const qp = getQueryParam("density");
+    const qp = getPreviewQueryParam("density");
     if (qp === "compact" || qp === "comfortable") return qp;
     return readStored("rf.density", ["compact", "comfortable"] as const, "comfortable");
   });
   const [layout, setLayout] = useState<PaneLayout>(() => {
-    const qp = getQueryParam("layout");
+    const qp = getPreviewQueryParam("layout");
     if (qp === "right" || qp === "bottom") return qp;
     return readStored("rf.layout", ["right", "bottom"] as const, "right");
   });
@@ -247,11 +261,17 @@ export function App() {
   const [mailContextMenu, setMailContextMenu] = useState<{ msg: MessageHeader; x: number; y: number } | null>(null);
   const [bulkLabelMenuOpen, setBulkLabelMenuOpen] = useState(false);
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
+  const [savingDirtyTab, setSavingDirtyTab] = useState(false);
+  const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(false);
+  const [savingWindowClose, setSavingWindowClose] = useState(false);
 
-  const [cmdkOpen, setCmdkOpen] = useState(() => getQueryParam("cmdk") === "1");
+  const [cmdkOpen, setCmdkOpen] = useState(() => getPreviewQueryParam("cmdk") === "1");
   const [syncing, setSyncing] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
 
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const allowWindowCloseRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const snapTimerRef = useRef<number | null>(null);
@@ -283,22 +303,37 @@ export function App() {
     void api.setWindowTheme(resolvedTheme === "dark");
   }, [resolvedTheme, themePref, accent, density, layout, shortcutScheme, fontSize, status?.mica_applied]);
 
-  // Track Tauri window maximize state for crisp maximize/restore icon
+  // Track Tauri window maximize state + intercept close when unsaved compose tabs exist
   useEffect(() => {
     if (!isTauriRuntime()) return;
     const win = getCurrentWindow();
     void win.isMaximized().then(setIsMaximized).catch(() => {});
-    let unlisten: (() => void) | undefined;
+    let unlistenResize: (() => void) | undefined;
+    let unlistenClose: (() => void) | undefined;
     void win
       .onResized(() => {
         void win.isMaximized().then(setIsMaximized).catch(() => {});
       })
       .then((fn) => {
-        unlisten = fn;
+        unlistenResize = fn;
+      })
+      .catch(() => {});
+    void win
+      .onCloseRequested((event) => {
+        if (allowWindowCloseRef.current) return;
+        const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
+        if (hasDirty) {
+          event.preventDefault();
+          setWindowCloseConfirmOpen(true);
+        }
+      })
+      .then((fn) => {
+        unlistenClose = fn;
       })
       .catch(() => {});
     return () => {
-      if (unlisten) unlisten();
+      if (unlistenResize) unlistenResize();
+      if (unlistenClose) unlistenClose();
     };
   }, []);
 
@@ -421,51 +456,6 @@ export function App() {
   }, [density, listCount, virtualizer]);
 
   // Workspace Tab Openers
-  const openComposeTab = useCallback(
-    (init?: Partial<ComposeData> & { title?: string }) => {
-      const defaultAcct =
-        accounts.find((a) => a.id === activeAccountId && a.kind === "imap")?.id ??
-        accounts.find((a) => a.kind === "imap")?.id ??
-        accounts[0]?.id ??
-        "demo_acc_1";
-      const id = init?.draftId ? `cmp_draft_${init.draftId}` : `cmp_${Date.now()}`;
-      setTabs((prev) => {
-        if (prev.some((t) => t.id === id)) return prev;
-        return [
-          ...prev,
-          {
-            id,
-            kind: "compose",
-            title: init?.title || init?.subject || "新邮件",
-            closable: true,
-            compose: {
-              accountId: init?.accountId ?? defaultAcct,
-              to: init?.to ?? "",
-              cc: init?.cc ?? "",
-              subject: init?.subject ?? "",
-              htmlBody: init?.htmlBody ?? "<p></p>",
-              textBody: init?.textBody ?? "",
-              inReplyTo: init?.inReplyTo ?? null,
-              draftId: init?.draftId ?? null,
-              dirty: false,
-            },
-          },
-        ];
-      });
-      setActiveTabId(id);
-    },
-    [accounts, activeAccountId],
-  );
-
-  const openMessageTab = useCallback((messageId: string, subject: string) => {
-    const id = `msg_tab_${messageId}`;
-    setTabs((prev) => {
-      if (prev.some((t) => t.id === id)) return prev;
-      return [...prev, { id, kind: "message", title: subject || "(无主题)", closable: true, messageId }];
-    });
-    setActiveTabId(id);
-  }, []);
-
   const openSingletonTab = useCallback(
     (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => {
       const id =
@@ -497,6 +487,57 @@ export function App() {
     },
     [],
   );
+
+  const openComposeTab = useCallback(
+    (init?: Partial<ComposeData> & { title?: string }) => {
+      const defaultAcct =
+        accounts.find((a) => a.id === activeAccountId && a.kind === "imap")?.id ??
+        accounts.find((a) => a.kind === "imap")?.id ??
+        accounts[0]?.id ??
+        "";
+      const chosenAcct = init?.accountId ?? defaultAcct;
+      if (!chosenAcct) {
+        toast.error("尚未配置邮箱账户，请先在「账户管理」中添加账户");
+        openSingletonTab("accounts_archive", "accounts");
+        return;
+      }
+      const id = init?.draftId ? `cmp_draft_${init.draftId}` : `cmp_${Date.now()}`;
+      setTabs((prev) => {
+        if (prev.some((t) => t.id === id)) return prev;
+        return [
+          ...prev,
+          {
+            id,
+            kind: "compose",
+            title: init?.title || init?.subject || "新邮件",
+            closable: true,
+            compose: {
+              accountId: chosenAcct,
+              to: init?.to ?? "",
+              cc: init?.cc ?? "",
+              subject: init?.subject ?? "",
+              htmlBody: init?.htmlBody ?? "<p></p>",
+              textBody: init?.textBody ?? "",
+              inReplyTo: init?.inReplyTo ?? null,
+              draftId: init?.draftId ?? null,
+              dirty: false,
+            },
+          },
+        ];
+      });
+      setActiveTabId(id);
+    },
+    [accounts, activeAccountId, openSingletonTab],
+  );
+
+  const openMessageTab = useCallback((messageId: string, subject: string) => {
+    const id = `msg_tab_${messageId}`;
+    setTabs((prev) => {
+      if (prev.some((t) => t.id === id)) return prev;
+      return [...prev, { id, kind: "message", title: subject || "(无主题)", closable: true, messageId }];
+    });
+    setActiveTabId(id);
+  }, []);
 
   const forceCloseTab = useCallback(
     (tabId: string) => {
@@ -548,16 +589,41 @@ export function App() {
       const subject = msg.header.subject.startsWith(prefix) ? msg.header.subject : `${prefix}${msg.header.subject}`;
       const to = mode === "forward" ? "" : msg.header.from_addr;
       const cc = mode === "reply_all" ? msg.header.cc_addrs : "";
-      const quoteHtml = `<p></p><blockquote><p>在 ${new Date(msg.header.date_ts * 1000).toLocaleString()}，${msg.header.from_name || msg.header.from_addr} 写道：</p><p>${msg.text_body}</p></blockquote>`;
-      openComposeTab({
-        accountId: msg.header.account_id,
-        to,
-        cc,
-        subject,
-        htmlBody: quoteHtml,
-        textBody: `\n\n> ${msg.text_body}`,
-        inReplyTo: mode === "forward" ? null : msg.header.rfc_message_id,
-      });
+      const fromDisplay = msg.header.from_name
+        ? `${msg.header.from_name} <${msg.header.from_addr}>`
+        : msg.header.from_addr;
+      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString();
+      const plainHeader = `在 ${dateDisplay}，${fromDisplay} 写道：`;
+
+      void api
+        .buildReplyQuote({
+          chinese_locale: true,
+          from: fromDisplay,
+          date_display: dateDisplay,
+          to: msg.header.to_addrs,
+          subject: msg.header.subject,
+          original_html: msg.sanitized_html,
+          original_text: msg.text_body,
+        })
+        .then((quoteFragment) => {
+          const cleanQuote = DOMPurify.sanitize(quoteFragment, {
+            USE_PROFILES: { html: true },
+            FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+            FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+          });
+          openComposeTab({
+            accountId: msg.header.account_id,
+            to,
+            cc,
+            subject,
+            htmlBody: `<p></p>${cleanQuote}`,
+            textBody: formatPlaintextQuote(plainHeader, msg.text_body),
+            inReplyTo: mode === "forward" ? null : msg.header.rfc_message_id,
+          });
+        })
+        .catch((err) => {
+          toast.error(`生成引用内容失败：${String(err)}`);
+        });
     },
     [openComposeTab],
   );
@@ -1065,28 +1131,41 @@ export function App() {
         </div>
       </header>
 
-      {/* Main Body — Dispatches Active Workspace Tab */}
+      {/* Main Body — Keep each Compose tab mounted with its own key to preserve isolated editor & undo stack */}
       <div className="rf-body">
-        {activeTab.kind === "compose" ? (
-          <ComposeTab
-            tabId={activeTab.id}
-            data={activeTab.compose}
-            accounts={accounts}
-            onChange={(nextCompose, nextTitle) => {
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.id === activeTab.id && t.kind === "compose"
-                    ? { ...t, title: nextTitle ?? t.title, compose: nextCompose }
-                    : t,
-                ),
-              );
-            }}
-            onSent={(tid) => {
-              forceCloseTab(tid);
-              void refreshMessages();
-            }}
-          />
-        ) : activeTab.kind === "message" ? (
+        {tabs
+          .filter((t): t is Extract<WorkspaceTab, { kind: "compose" }> => t.kind === "compose")
+          .map((ctab) => (
+            <div
+              key={ctab.id}
+              style={{
+                display: activeTab.id === ctab.id ? "flex" : "none",
+                flex: 1,
+                minHeight: 0,
+                minWidth: 0,
+              }}
+            >
+              <ComposeTab
+                tabId={ctab.id}
+                data={ctab.compose}
+                accounts={accounts}
+                onChange={(updater, nextTitle) => {
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.id === ctab.id && t.kind === "compose"
+                        ? { ...t, title: nextTitle ?? t.title, compose: updater(t.compose) }
+                        : t,
+                    ),
+                  );
+                }}
+                onSent={(tid) => {
+                  forceCloseTab(tid);
+                  void refreshMessages();
+                }}
+              />
+            </div>
+          ))}
+        {activeTab.kind === "compose" ? null : activeTab.kind === "message" ? (
           <ReadingPane
             detail={tabDetails[activeTab.messageId] ?? null}
             allLabels={labels}
@@ -1776,19 +1855,25 @@ export function App() {
 
       {/* Unsaved Compose Tab Close Confirmation */}
       {dirtyTab && dirtyTab.kind === "compose" && (
-        <div className="rf-modal-backdrop" onClick={() => setDirtyCloseTabId(null)}>
-          <div className="rf-modal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="rf-modal-backdrop" onClick={() => !savingDirtyTab && setDirtyCloseTabId(null)}>
+          <div className="rf-modal-box" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
             <strong style={{ fontSize: 14 }}>草稿尚未保存</strong>
             <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
               标签页「{dirtyTab.title}」存在未保存的编辑内容，关闭前是否存入草稿箱？
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button type="button" className="rf-btn-secondary" onClick={() => setDirtyCloseTabId(null)}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={savingDirtyTab}
+                onClick={() => setDirtyCloseTabId(null)}
+              >
                 取消
               </button>
               <button
                 type="button"
                 className="rf-btn-danger"
+                disabled={savingDirtyTab}
                 onClick={() => {
                   const id = dirtyTab.id;
                   setDirtyCloseTabId(null);
@@ -1800,9 +1885,11 @@ export function App() {
               <button
                 type="button"
                 className="rf-btn-primary"
+                disabled={savingDirtyTab}
                 onClick={() => {
                   const c = dirtyTab.compose;
                   const id = dirtyTab.id;
+                  setSavingDirtyTab(true);
                   void api
                     .saveDraft({
                       id: c.draftId ?? null,
@@ -1819,10 +1906,91 @@ export function App() {
                       setDirtyCloseTabId(null);
                       forceCloseTab(id);
                       void refreshMessages();
+                    })
+                    .catch((err) => {
+                      toast.error(`保存草稿失败，标签页未关闭：${String(err)}`);
+                    })
+                    .finally(() => {
+                      setSavingDirtyTab(false);
                     });
                 }}
               >
-                存草稿并关闭
+                {savingDirtyTab ? "保存中..." : "存草稿并关闭"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Window Close Unsaved Drafts Confirmation */}
+      {windowCloseConfirmOpen && (
+        <div
+          className="rf-modal-backdrop"
+          onClick={() => !savingWindowClose && setWindowCloseConfirmOpen(false)}
+        >
+          <div className="rf-modal-box" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <strong style={{ fontSize: 14 }}>存在未保存的写信标签页</strong>
+            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+              当前有 {tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length} 个写信标签页包含未保存内容，是否在退出前全部存入草稿箱？
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={savingWindowClose}
+                onClick={() => setWindowCloseConfirmOpen(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="rf-btn-danger"
+                disabled={savingWindowClose}
+                onClick={() => {
+                  allowWindowCloseRef.current = true;
+                  setWindowCloseConfirmOpen(false);
+                  if (isTauriRuntime()) void getCurrentWindow().destroy();
+                }}
+              >
+                丢弃全部并退出
+              </button>
+              <button
+                type="button"
+                className="rf-btn-primary"
+                disabled={savingWindowClose}
+                onClick={() => {
+                  const dirtyCompose = tabs.filter(
+                    (t): t is Extract<WorkspaceTab, { kind: "compose" }> =>
+                      t.kind === "compose" && t.compose.dirty,
+                  );
+                  setSavingWindowClose(true);
+                  void (async () => {
+                    try {
+                      for (const t of dirtyCompose) {
+                        const c = t.compose;
+                        await api.saveDraft({
+                          id: c.draftId ?? null,
+                          account_id: c.accountId,
+                          to_addrs: c.to,
+                          cc_addrs: c.cc,
+                          subject: c.subject,
+                          html_body: c.htmlBody,
+                          text_body: c.textBody,
+                          in_reply_to: c.inReplyTo ?? null,
+                        });
+                      }
+                      allowWindowCloseRef.current = true;
+                      setWindowCloseConfirmOpen(false);
+                      if (isTauriRuntime()) await getCurrentWindow().destroy();
+                    } catch (err) {
+                      toast.error(`保存草稿失败，已取消退出：${String(err)}`);
+                    } finally {
+                      setSavingWindowClose(false);
+                    }
+                  })();
+                }}
+              >
+                {savingWindowClose ? "保存中..." : "全部存草稿并退出"}
               </button>
             </div>
           </div>

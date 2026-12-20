@@ -210,6 +210,7 @@ export interface McpPolicy {
   permissions: {
     allow_read: boolean;
     allow_draft: boolean;
+    allow_attachment_write: boolean;
     allow_mark_read_flag: boolean;
     allow_move_archive_label: boolean;
     allow_delete: boolean;
@@ -219,7 +220,9 @@ export interface McpPolicy {
   limits: {
     max_sends_per_hour: number;
     max_attachment_read_mb: number;
+    max_recipients_per_send: number;
     allowed_accounts: string[];
+    allowed_recipient_domains: string[];
   };
 }
 

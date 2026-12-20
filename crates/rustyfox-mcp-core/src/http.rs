@@ -2,12 +2,17 @@ use std::net::SocketAddr;
 
 use axum::{
     Json, Router,
+    body::Body,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, task::JoinHandle};
+use uuid::Uuid;
 
 use crate::router::{McpContext, handle_jsonrpc_value};
 
@@ -15,6 +20,61 @@ use crate::router::{McpContext, handle_jsonrpc_value};
 struct HttpState {
     ctx: McpContext,
     bearer_token: String,
+    bind_port: u16,
+}
+
+pub fn generate_health_nonce() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+
+pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut k_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let outer_hash = outer.finalize();
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&outer_hash);
+    out
+}
+
+pub fn compute_health_hmac(token: &str, nonce: &str) -> String {
+    let mac = hmac_sha256(token.as_bytes(), nonce.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in mac {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub fn verify_health_hmac(token: &str, nonce: &str, provided_hex: &str) -> bool {
+    if token.is_empty() || nonce.is_empty() {
+        return false;
+    }
+    let expected = compute_health_hmac(token, nonce);
+    constant_time_token_eq(&provided_hex.trim().to_ascii_lowercase(), &expected)
 }
 
 pub struct HttpServerHandle {
@@ -47,10 +107,18 @@ pub async fn spawn_embedded_http_server(
 
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
-    let state = HttpState { ctx, bearer_token };
+    let state = HttpState {
+        ctx,
+        bearer_token,
+        bind_port: actual_addr.port(),
+    };
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/mcp", post(mcp_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_loopback_headers,
+        ))
         .with_state(state);
 
     let task = tokio::spawn(async move {
@@ -63,13 +131,58 @@ pub async fn spawn_embedded_http_server(
     })
 }
 
-async fn health_handler(State(state): State<HttpState>) -> Json<Value> {
-    let policy = state.ctx.load_policy();
-    Json(json!({
+async fn enforce_loopback_headers(
+    State(state): State<HttpState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    if req.headers().contains_key(axum::http::header::ORIGIN) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-origin requests are forbidden" })),
+        )
+            .into_response();
+    }
+    let host_ok = req
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| {
+            let norm = h.trim().to_ascii_lowercase();
+            norm == format!("127.0.0.1:{}", state.bind_port)
+                || norm == format!("localhost:{}", state.bind_port)
+                || norm == format!("[::1]:{}", state.bind_port)
+        })
+        .unwrap_or(false);
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Forbidden Host header" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> Json<Value> {
+    let ctx = state.ctx.clone();
+    let policy = tokio::task::spawn_blocking(move || ctx.load_policy())
+        .await
+        .unwrap_or_default();
+    let mut payload = json!({
         "status": "ok",
         "server": "rustyfox-mcp",
         "mode": policy.mode_badge()
-    }))
+    });
+    if let Some(nonce) = headers
+        .get("x-rustyfox-nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.len() <= 128 && n.is_ascii())
+    {
+        payload["nonce_hmac"] = json!(compute_health_hmac(&state.bearer_token, nonce));
+    }
+    Json(payload)
 }
 
 async fn mcp_handler(
@@ -77,7 +190,10 @@ async fn mcp_handler(
     headers: HeaderMap,
     Json(payload): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
-    let policy = state.ctx.load_policy();
+    let ctx = state.ctx.clone();
+    let policy = tokio::task::spawn_blocking(move || ctx.load_policy())
+        .await
+        .unwrap_or_default();
     if !policy.server.http_enabled {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -90,7 +206,7 @@ async fn mcp_handler(
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.strip_prefix("Bearer "))
             .unwrap_or("");
-        if !constant_time_eq(provided.as_bytes(), state.bearer_token.as_bytes()) {
+        if !constant_time_token_eq(provided, &state.bearer_token) {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({ "error": "Invalid or missing Bearer token" })),
@@ -104,10 +220,12 @@ async fn mcp_handler(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
+fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
+    if expected.is_empty() {
         return false;
     }
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
@@ -249,6 +367,103 @@ mod tests {
         .await;
         assert!(ok.starts_with("HTTP/1.1 200"));
         assert!(ok.contains("报销单据审核"));
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rfc4231_hmac_sha256_vectors_and_constant_time_verify() {
+        // Test Case 1: key = 20 bytes of 0x0b, data = "Hi There"
+        let key1 = [0x0bu8; 20];
+        let mac1 = hmac_sha256(&key1, b"Hi There");
+        let hex1: String = mac1.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex1,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac2 = compute_health_hmac("Jefe", "what do ya want for nothing?");
+        assert_eq!(
+            mac2,
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(verify_health_hmac(
+            "Jefe",
+            "what do ya want for nothing?",
+            &mac2
+        ));
+        assert!(!verify_health_hmac(
+            "Jefe",
+            "what do ya want for nothing?",
+            "0000"
+        ));
+    }
+
+    #[tokio::test]
+    async fn blocks_dns_rebinding_host_origin_and_returns_health_hmac() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_http_sec_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = McpContext {
+            data_dir: dir.clone(),
+            policy_path: dir.join("mcp_policy.toml"),
+            transport_name: "http".into(),
+            test_password_override: None,
+        };
+        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "secret-token-xyz".into())
+            .await
+            .unwrap();
+        let addr = handle.bind_addr;
+
+        // 1. Non-loopback Host rejected with 403 (DNS Rebinding protection)
+        let bad_host = http_raw(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: evil.attacker.com:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(bad_host.starts_with("HTTP/1.1 403"));
+
+        // 2. Any Origin header rejected with 403
+        let with_origin = http_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer secret-token-xyz\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(with_origin.starts_with("HTTP/1.1 403"));
+
+        // 3. Same-length invalid token rejected with 401
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
+        let same_len_bad = http_raw(
+            addr,
+            &format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer secret-token-abc\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert!(same_len_bad.starts_with("HTTP/1.1 401"));
+
+        // 4. Health nonce challenge returns verifiable HMAC
+        let nonce = "challenge-nonce-9988";
+        let health = http_raw(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: localhost:{}\r\nX-RustyFox-Nonce: {nonce}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(health.starts_with("HTTP/1.1 200"));
+        let sep = health.find("\r\n\r\n").unwrap();
+        let json_body: Value = serde_json::from_str(&health[sep + 4..]).unwrap();
+        let hmac = json_body["nonce_hmac"].as_str().expect("nonce_hmac");
+        assert!(verify_health_hmac("secret-token-xyz", nonce, hmac));
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

@@ -83,7 +83,8 @@ let previewPolicy: McpPolicy = {
   },
   permissions: {
     allow_read: true,
-    allow_draft: true,
+    allow_draft: false,
+    allow_attachment_write: false,
     allow_mark_read_flag: false,
     allow_move_archive_label: false,
     allow_delete: false,
@@ -93,7 +94,9 @@ let previewPolicy: McpPolicy = {
   limits: {
     max_sends_per_hour: 20,
     max_attachment_read_mb: 10,
+    max_recipients_per_send: 20,
     allowed_accounts: [],
+    allowed_recipient_domains: [],
   },
 };
 
@@ -847,8 +850,11 @@ export const api = {
     if (isTauriRuntime()) return invoke<McpSettingsSnapshot>("get_mcp_settings");
     const modeBadge = !previewPolicy.server.http_enabled
       ? "OFF"
-      : previewPolicy.permissions.allow_send ||
+      : previewPolicy.permissions.allow_draft ||
+          previewPolicy.permissions.allow_attachment_write ||
+          previewPolicy.permissions.allow_send ||
           previewPolicy.permissions.allow_delete ||
+          previewPolicy.permissions.allow_permanent_delete ||
           previewPolicy.permissions.allow_move_archive_label ||
           previewPolicy.permissions.allow_mark_read_flag
         ? "RW"
@@ -885,6 +891,37 @@ export const api = {
     } else {
       window.open(url, "_blank", "noopener,noreferrer");
     }
+  },
+
+  async buildReplyQuote(input: {
+    chinese_locale: boolean;
+    from: string;
+    date_display: string;
+    to: string;
+    subject: string;
+    original_html?: string | null;
+    original_text: string;
+  }): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>("build_reply_quote_ui", {
+        chineseLocale: input.chinese_locale,
+        from: input.from,
+        dateDisplay: input.date_display,
+        to: input.to,
+        subject: input.subject,
+        originalHtml: input.original_html ?? null,
+        originalText: input.original_text,
+      });
+    }
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const divider = input.chinese_locale
+      ? "------------------ 原始邮件 ------------------"
+      : "------------------ Original ------------------";
+    const body = input.original_html?.trim()
+      ? input.original_html
+      : `<p>${esc(input.original_text).replace(/\r\n/g, "\n").replace(/\n/g, "<br/>")}</p>`;
+    return `<br/><div class="rf-quote-divider">${divider}</div><blockquote class="rf-quote" style="margin:8px 0 0 0;padding-left:10px;border-left:2px solid #d6d3cd;"><div class="rf-quote-meta" style="font-size:12px;color:#57534e;margin-bottom:8px;"><div><b>发件人:</b> ${esc(input.from)}</div><div><b>发送时间:</b> ${esc(input.date_display)}</div><div><b>收件人:</b> ${esc(input.to)}</div><div><b>主题:</b> ${esc(input.subject)}</div></div>${body}</blockquote>`;
   },
 };
 

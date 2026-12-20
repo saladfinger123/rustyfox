@@ -25,7 +25,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src data: blob: about:srcdoc;"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src about:srcdoc; object-src 'none'; base-uri 'none'; form-action 'none';"
     }
   },
   "bundle": {

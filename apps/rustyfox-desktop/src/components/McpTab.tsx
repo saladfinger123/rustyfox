@@ -191,6 +191,14 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
+                  <span>允许导出附件至 McpExports（allow_attachment_write）</span>
+                  <input
+                    type="checkbox"
+                    checked={policy.permissions.allow_attachment_write}
+                    onChange={(e) => updatePerm("allow_attachment_write", e.target.checked)}
+                  />
+                </label>
+                <label className="rf-toggle-row">
                   <span>允许标为已读/未读与星标（allow_mark_read_flag）</span>
                   <input
                     type="checkbox"
@@ -234,7 +242,50 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) =>
                       setPolicy({
                         ...policy,
-                        limits: { ...policy.limits, max_sends_per_hour: Math.max(1, Number(e.target.value) || 1) },
+                        limits: {
+                          ...policy.limits,
+                          max_sends_per_hour: Math.max(1, Math.min(500, Number(e.target.value) || 1)),
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className="rf-toggle-row">
+                  <span>单封最大收件人数（max_recipients_per_send）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    className="rf-input tabular mono"
+                    style={{ width: 88, height: 26 }}
+                    value={policy.limits.max_recipients_per_send}
+                    onChange={(e) =>
+                      setPolicy({
+                        ...policy,
+                        limits: {
+                          ...policy.limits,
+                          max_recipients_per_send: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                        },
+                      })
+                    }
+                  />
+                </div>
+                <div className="rf-field" style={{ marginTop: 8 }}>
+                  <label>允许的外发收件人域名白名单（留空不限，逗号分隔）</label>
+                  <input
+                    className="rf-input mono"
+                    placeholder="例如：company.com, partner.cn"
+                    value={policy.limits.allowed_recipient_domains.join(", ")}
+                    onChange={(e) =>
+                      setPolicy({
+                        ...policy,
+                        limits: {
+                          ...policy.limits,
+                          allowed_recipient_domains: e.target.value
+                            .split(/[,，]+/)
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
                       })
                     }
                   />

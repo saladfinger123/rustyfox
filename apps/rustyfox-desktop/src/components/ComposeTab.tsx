@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import {
@@ -21,27 +21,46 @@ interface ComposeTabProps {
   tabId: string;
   data: ComposeData;
   accounts: Account[];
-  onChange: (next: ComposeData, nextTitle?: string) => void;
+  onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeTabProps) {
   const [sending, setSending] = useState(false);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const initialContent =
+    data.htmlBody || `<p>${escapeHtml(data.textBody).replace(/\r\n/g, "\n").replace(/\n/g, "<br/>")}</p>`;
 
   const editor = useEditor({
     extensions: [StarterKit],
-    content: data.htmlBody || `<p>${data.textBody}</p>`,
+    content: initialContent,
     onUpdate: ({ editor: ed }) => {
-      onChange({
-        ...data,
-        htmlBody: ed.getHTML(),
-        textBody: ed.getText(),
+      const htmlBody = ed.getHTML();
+      const textBody = ed.getText();
+      onChangeRef.current((prev) => ({
+        ...prev,
+        htmlBody,
+        textBody,
         dirty: true,
-      });
+      }));
     },
   });
 
   const handleSaveDraft = async () => {
+    if (!data.accountId) {
+      toast.error("请先添加或选择有效的发件账户");
+      return;
+    }
     try {
       const saved = await api.saveDraft({
         id: data.draftId ?? null,
@@ -53,7 +72,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
         text_body: data.textBody,
         in_reply_to: data.inReplyTo ?? null,
       });
-      onChange({ ...data, draftId: saved.id, dirty: false });
+      onChange((prev) => ({ ...prev, draftId: saved.id, dirty: false }));
       toast.success("草稿已保存至草稿箱");
     } catch (err) {
       toast.error(`保存草稿失败：${String(err)}`);
@@ -61,6 +80,10 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
   };
 
   const handleSend = async () => {
+    if (!data.accountId) {
+      toast.error("请先添加或选择有效的发件账户");
+      return;
+    }
     const toList = data.to
       .split(/[,;]+/)
       .map((s) => s.trim())
@@ -135,7 +158,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
           <select
             className="rf-compose-select"
             value={data.accountId}
-            onChange={(e) => onChange({ ...data, accountId: e.target.value, dirty: true })}
+            onChange={(e) => onChange((prev) => ({ ...prev, accountId: e.target.value, dirty: true }))}
           >
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>
@@ -149,7 +172,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
           <input
             className="rf-compose-input"
             value={data.to}
-            onChange={(e) => onChange({ ...data, to: e.target.value, dirty: true })}
+            onChange={(e) => onChange((prev) => ({ ...prev, to: e.target.value, dirty: true }))}
             placeholder="多个收件人用逗号分隔，例如 alice@qq.com, bob@163.com"
           />
         </div>
@@ -158,7 +181,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
           <input
             className="rf-compose-input"
             value={data.cc}
-            onChange={(e) => onChange({ ...data, cc: e.target.value, dirty: true })}
+            onChange={(e) => onChange((prev) => ({ ...prev, cc: e.target.value, dirty: true }))}
             placeholder="可选"
           />
         </div>
@@ -168,7 +191,10 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
             className="rf-compose-input"
             value={data.subject}
             onChange={(e) =>
-              onChange({ ...data, subject: e.target.value, dirty: true }, e.target.value || "新邮件")
+              onChange(
+                (prev) => ({ ...prev, subject: e.target.value, dirty: true }),
+                e.target.value || "新邮件",
+              )
             }
             placeholder="邮件主题"
           />

@@ -83,7 +83,6 @@ function buildSandboxedSrcDoc(
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" />
-<base target="_blank" />
 <style>
   ${darkTableFix}
   html, body { margin: 0; padding: 0; background: ${bg}; color: ${fg}; }
@@ -126,6 +125,8 @@ export function ReadingPane({
   const [sendingQuick, setSendingQuick] = useState(false);
   const draftTimerRef = useRef<number | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const onMailtoRef = useRef(onMailto);
+  onMailtoRef.current = onMailto;
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
 
   useEffect(() => {
@@ -174,27 +175,50 @@ export function ReadingPane({
     return buildSandboxedSrcDoc(`<p>${escaped}</p>`, fontSize, effectiveDarkPaper, false);
   }, [detail, fontSize, effectiveDarkPaper, collapseQuotes]);
 
-  // Intercept link clicks inside the srcdoc iframe: mailto: opens in-app Compose tab, http(s) opens default browser.
+  // Intercept link clicks (including middle-click auxclick) inside the srcdoc iframe.
   const handleIframeLoad = () => {
     try {
       const doc = iframeRef.current?.contentDocument;
       if (!doc) return;
-      doc.addEventListener("click", (evt) => {
+      const handleAnchorEvent = (evt: MouseEvent) => {
+        if (evt.type === "auxclick" && evt.button === 2) return;
         const target = evt.target as HTMLElement | null;
         const anchor = target?.closest("a") as HTMLAnchorElement | null;
-        if (!anchor || !anchor.href) return;
+        if (!anchor) return;
+        const href = (anchor.getAttribute("href") ?? anchor.href ?? "").trim();
+        if (!href) return;
         evt.preventDefault();
-        if (anchor.href.toLowerCase().startsWith("mailto:")) {
-          const parsed = new URL(anchor.href);
-          onMailto(decodeURIComponent(parsed.pathname), parsed.searchParams.get("subject") ?? undefined);
+        evt.stopPropagation();
+
+        if (href.toLowerCase().startsWith("mailto:")) {
+          try {
+            const parsed = new URL(href);
+            onMailtoRef.current(
+              decodeURIComponent(parsed.pathname),
+              parsed.searchParams.get("subject") ?? undefined,
+            );
+          } catch {
+            toast.error("无法解析 mailto 链接");
+          }
           return;
         }
-        void api.openExternalUrl(anchor.href).catch((err) => {
-          toast.error(`链接已拦截：${String(err)}`);
-        });
-      });
+        try {
+          const parsed = new URL(href);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            toast.error(`已拦截非安全协议链接：${parsed.protocol}`);
+            return;
+          }
+          void api.openExternalUrl(parsed.toString()).catch((err) => {
+            toast.error(`链接已拦截：${String(err)}`);
+          });
+        } catch {
+          toast.error("已拦截无效外链");
+        }
+      };
+      doc.addEventListener("click", handleAnchorEvent, true);
+      doc.addEventListener("auxclick", handleAnchorEvent, true);
     } catch {
-      // Fallback: allow-popups still opens safe links externally.
+      // Sandboxed iframe without allow-popups blocks navigation by default.
     }
   };
 
@@ -486,7 +510,7 @@ export function ReadingPane({
           ref={iframeRef}
           className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
           title="邮件正文"
-          sandbox="allow-same-origin allow-popups"
+          sandbox="allow-same-origin"
           srcDoc={srcDoc}
           onLoad={handleIframeLoad}
         />

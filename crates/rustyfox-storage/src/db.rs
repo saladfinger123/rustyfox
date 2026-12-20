@@ -44,6 +44,12 @@ pub struct McpAuditRecord<'a> {
     pub detail: &'a str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendSlotReservation {
+    Reserved { audit_id: i64 },
+    RateLimited { recent_sends: u32 },
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AuditLogEntry {
     pub id: i64,
@@ -90,13 +96,34 @@ impl StorageStore {
 
     fn init(conn: Connection) -> Result<Self, StorageError> {
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA busy_timeout = 5000;
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
-        conn.execute_batch(MIGRATION_0001)?;
-        conn.execute_batch(MIGRATION_0002)?;
+        let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+        if version < 2 {
+            conn.execute_batch("BEGIN IMMEDIATE;")?;
+            let migrate = (|| -> Result<(), rusqlite::Error> {
+                let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
+                if cur < 1 {
+                    conn.execute_batch(MIGRATION_0001)?;
+                    conn.execute_batch("PRAGMA user_version = 1;")?;
+                }
+                if cur < 2 {
+                    conn.execute_batch(MIGRATION_0002)?;
+                    conn.execute_batch("PRAGMA user_version = 2;")?;
+                }
+                Ok(())
+            })();
+            match migrate {
+                Ok(()) => conn.execute_batch("COMMIT;")?,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e.into());
+                }
+            }
+        }
         Ok(Self { conn })
     }
 
@@ -217,6 +244,27 @@ impl StorageStore {
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_folder(&self, folder_id: &str) -> Result<Option<Folder>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
+             FROM folders WHERE id = ?1",
+        )?;
+        stmt.query_row(params![folder_id], |r| {
+            Ok(Folder {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                imap_name: r.get(2)?,
+                display_name: r.get(3)?,
+                role: str_to_role(&r.get::<_, String>(4)?),
+                uid_validity: r.get(5)?,
+                last_uid: r.get(6)?,
+                unread_count: r.get(7)?,
+            })
+        })
+        .optional()
+        .map_err(Into::into)
     }
 
     pub fn get_or_create_folder(
@@ -675,6 +723,78 @@ impl StorageStore {
                 rec.outcome,
                 rec.detail
             ],
+        )?;
+        Ok(())
+    }
+
+    pub fn reserve_mcp_send_slot(
+        &self,
+        since_ts: i64,
+        max_sends_per_hour: u32,
+        rec: &McpAuditRecord<'_>,
+    ) -> Result<SendSlotReservation, StorageError> {
+        self.begin_tx()?;
+        let res = (|| -> Result<SendSlotReservation, StorageError> {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM mcp_audit_log
+                 WHERE tool_name IN ('send_email', 'reply_email', 'forward_email')
+                   AND allowed = 1
+                   AND ts >= ?1",
+                params![since_ts],
+                |r| r.get(0),
+            )?;
+            let recent_sends = count.max(0) as u32;
+            if recent_sends >= max_sends_per_hour {
+                self.conn.execute(
+                    "INSERT INTO mcp_audit_log (ts, transport, tool_name, account_id, args_digest, allowed, outcome, detail)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 'rate_limited', 'max_sends_per_hour')",
+                    params![
+                        rec.ts,
+                        rec.transport,
+                        rec.tool_name,
+                        rec.account_id,
+                        rec.args_digest
+                    ],
+                )?;
+                return Ok(SendSlotReservation::RateLimited { recent_sends });
+            }
+            self.conn.execute(
+                "INSERT INTO mcp_audit_log (ts, transport, tool_name, account_id, args_digest, allowed, outcome, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, 'pending', ?6)",
+                params![
+                    rec.ts,
+                    rec.transport,
+                    rec.tool_name,
+                    rec.account_id,
+                    rec.args_digest,
+                    rec.detail
+                ],
+            )?;
+            let audit_id = self.conn.last_insert_rowid();
+            Ok(SendSlotReservation::Reserved { audit_id })
+        })();
+        match res {
+            Ok(slot) => {
+                self.commit_tx()?;
+                Ok(slot)
+            }
+            Err(e) => {
+                self.rollback_tx()?;
+                Err(e)
+            }
+        }
+    }
+
+    pub fn update_mcp_audit_outcome(
+        &self,
+        audit_id: i64,
+        allowed: bool,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE mcp_audit_log SET allowed = ?1, outcome = ?2, detail = ?3 WHERE id = ?4",
+            params![i32::from(allowed), outcome, detail, audit_id],
         )?;
         Ok(())
     }
@@ -1622,5 +1742,40 @@ mod tests {
         // Delete label cleans up message_labels via cascade
         assert!(store.delete_label(&lbl.id).expect("del label"));
         assert!(store.list_labels_with_counts().expect("empty labels").is_empty());
+    }
+
+    #[test]
+    fn reserves_send_slot_atomically_and_updates_outcome() {
+        let store = seed_store();
+        let rec = McpAuditRecord {
+            ts: 2000,
+            transport: "stdio",
+            tool_name: "send_email",
+            account_id: Some("acc1"),
+            args_digest: "d1",
+            allowed: true,
+            outcome: "pending",
+            detail: "sending",
+        };
+        let r1 = store
+            .reserve_mcp_send_slot(1000, 1, &rec)
+            .expect("reserve 1");
+        let audit_id = match r1 {
+            SendSlotReservation::Reserved { audit_id } => audit_id,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+
+        let r2 = store
+            .reserve_mcp_send_slot(1000, 1, &rec)
+            .expect("reserve 2");
+        assert_eq!(r2, SendSlotReservation::RateLimited { recent_sends: 1 });
+
+        store
+            .update_mcp_audit_outcome(audit_id, false, "smtp_error", "timeout")
+            .expect("mark smtp_error");
+        let r3 = store
+            .reserve_mcp_send_slot(1000, 1, &rec)
+            .expect("reserve 3 after error");
+        assert!(matches!(r3, SendSlotReservation::Reserved { .. }));
     }
 }

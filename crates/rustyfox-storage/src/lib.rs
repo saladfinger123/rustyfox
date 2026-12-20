@@ -6,7 +6,8 @@ pub mod mbox;
 pub mod secrets;
 
 pub use db::{
-    AuditLogEntry, FilterMatchPreview, FilterRunReport, McpAuditRecord, StorageError, StorageStore,
+    AuditLogEntry, FilterMatchPreview, FilterRunReport, McpAuditRecord, SendSlotReservation,
+    StorageError, StorageStore,
 };
 pub use eml_store::EmlStore;
 pub use mbox::{ImportOptions, ImportStats, export_mbox_folder, import_eml_dir, import_mbox_path, rebuild_index};

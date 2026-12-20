@@ -2,6 +2,8 @@
 
 use std::{
     collections::HashMap,
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -10,7 +12,8 @@ use chrono::Utc;
 use rustyfox_core::{
     eml::extract_attachment_bytes,
     filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
-    html::sanitize_email_html,
+    html::{build_reply_quote, sanitize_email_html},
+    mime::sanitize_windows_filename,
     model::{
         Account, AccountKind, AttachmentMeta, Draft, Folder, FolderRole, Label, LabelWithCounts,
         MessageDetail, MessageHeader, TlsMode,
@@ -160,19 +163,50 @@ struct FilterRuleInput {
     stop_processing: bool,
 }
 
-fn default_data_dir(demo_mode: bool) -> PathBuf {
-    if let Ok(custom) = std::env::var("RUSTYFOX_DATA_DIR")
+const DEMO_MARKER_FILE: &str = ".rustyfox-demo";
+
+fn resolve_data_dir(
+    demo_mode: bool,
+    custom_data_dir: Option<&str>,
+    local_appdata: Option<&str>,
+) -> PathBuf {
+    // Demo mode MUST ignore RUSTYFOX_DATA_DIR so a stray env var never points seed_demo_data at real mail.
+    if demo_mode {
+        return std::env::temp_dir().join("rustyfox-demo-data");
+    }
+    if let Some(custom) = custom_data_dir
         && !custom.trim().is_empty()
     {
         return PathBuf::from(custom);
     }
-    if demo_mode {
-        return std::env::temp_dir().join("rustyfox-demo-data");
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+    if let Some(local) = local_appdata
+        && !local.trim().is_empty()
+    {
         return PathBuf::from(local).join("RustyFox");
     }
     PathBuf::from(".rustyfox-data")
+}
+
+fn default_data_dir(demo_mode: bool) -> PathBuf {
+    let custom = std::env::var("RUSTYFOX_DATA_DIR").ok();
+    let local = std::env::var("LOCALAPPDATA").ok();
+    resolve_data_dir(demo_mode, custom.as_deref(), local.as_deref())
+}
+
+fn prepare_demo_dir(data_dir: &Path) -> Result<(), String> {
+    if data_dir.exists() {
+        let marker = data_dir.join(DEMO_MARKER_FILE);
+        if !marker.is_file() {
+            return Err(format!(
+                "Refusing to delete non-demo directory missing {DEMO_MARKER_FILE}: {}",
+                data_dir.display()
+            ));
+        }
+        std::fs::remove_dir_all(data_dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    std::fs::write(data_dir.join(DEMO_MARKER_FILE), b"rustyfox-demo\n").map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn load_or_create_bearer_token() -> String {
@@ -902,6 +936,39 @@ async fn rebuild_index_ui(state: State<'_, AppState>) -> Result<ImportStats, Str
     .map_err(|e| e.to_string())?
 }
 
+fn write_attachment_safely(dir: &Path, raw_filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let safe_name = sanitize_windows_filename(raw_filename);
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name.as_str(), ""),
+    };
+
+    for idx in 0..10_000usize {
+        let candidate = if idx == 0 {
+            safe_name.clone()
+        } else {
+            format!("{stem} ({idx}){ext}")
+        };
+        let dest = dir.join(candidate);
+        match OpenOptions::new().write(true).create_new(true).open(&dest) {
+            Ok(mut file) => {
+                file.write_all(bytes).map_err(|e| e.to_string())?;
+                #[cfg(target_os = "windows")]
+                {
+                    let mut ads = dest.as_os_str().to_os_string();
+                    ads.push(":Zone.Identifier");
+                    let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+                }
+                return Ok(dest);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Too many colliding attachment filenames in Downloads".to_string())
+}
+
 #[tauri::command]
 fn extract_attachment_to_downloads(
     state: State<'_, AppState>,
@@ -918,19 +985,18 @@ fn extract_attachment_to_downloads(
         .eml_store()?
         .read_eml(&detail.header.eml_rel_path)
         .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
-    let (_part_name, bytes) = extract_attachment_bytes(&raw, part_index)
+    let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
         .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
 
     let downloads = std::env::var("USERPROFILE")
         .map(|u| PathBuf::from(u).join("Downloads"))
         .unwrap_or_else(|_| state.data_dir.join("Downloads"));
-    std::fs::create_dir_all(&downloads).map_err(|e| e.to_string())?;
-    let safe_name = Path::new(&filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("attachment.bin");
-    let dest = downloads.join(safe_name);
-    std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+    let requested = if filename.trim().is_empty() {
+        part_name.as_str()
+    } else {
+        filename.as_str()
+    };
+    let dest = write_attachment_safely(&downloads, requested, &bytes)?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -969,6 +1035,7 @@ fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, S
 
 #[tauri::command]
 fn save_mcp_policy_ui(state: State<'_, AppState>, policy: McpPolicy) -> Result<McpPolicy, String> {
+    policy.validate()?;
     save_policy(&state.policy_path, &policy).map_err(|e| e.to_string())?;
     Ok(policy)
 }
@@ -984,18 +1051,55 @@ fn list_mcp_audit_log(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("mailto:"))
-    {
+fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let parsed = tauri::Url::parse(trimmed)
+        .map_err(|e| format!("Blocked malformed external URL '{trimmed}': {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(format!("Blocked unsupported external URL scheme: {trimmed}"));
     }
+    Ok(parsed.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let safe_url = validate_external_http_url(&url)?;
     app.opener()
-        .open_url(trimmed, None::<&str>)
+        .open_url(&safe_url, None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+fn escape_plain_text_as_html(text: &str) -> String {
+    let escaped = text
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!("<p>{}</p>", escaped.replace("\r\n", "\n").replace('\n', "<br/>"))
+}
+
+#[tauri::command]
+fn build_reply_quote_ui(
+    chinese_locale: bool,
+    from: String,
+    date_display: String,
+    to: String,
+    subject: String,
+    original_html: Option<String>,
+    original_text: String,
+) -> String {
+    let safe_body = match original_html {
+        Some(ref html) if !html.trim().is_empty() => sanitize_email_html(html),
+        _ => escape_plain_text_as_html(&original_text),
+    };
+    build_reply_quote(
+        chinese_locale,
+        &from,
+        &date_display,
+        &to,
+        &subject,
+        &safe_body,
+    )
 }
 
 fn build_demo_multipart_invoice_eml(text_body: &str) -> Vec<u8> {
@@ -1033,10 +1137,7 @@ fn build_demo_multipart_invoice_eml(text_body: &str) -> Vec<u8> {
 }
 
 fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
-    if data_dir.exists() {
-        let _ = std::fs::remove_dir_all(data_dir);
-    }
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    prepare_demo_dir(data_dir)?;
     let store =
         StorageStore::open_file(&data_dir.join("rustyfox.db")).map_err(|e| e.to_string())?;
     let eml_store = EmlStore::new(data_dir).map_err(|e| e.to_string())?;
@@ -1557,8 +1658,100 @@ pub fn run() {
             get_mcp_settings,
             save_mcp_policy_ui,
             list_mcp_audit_log,
-            open_external_url
+            open_external_url,
+            build_reply_quote_ui
         ])
         .run(tauri::generate_context!())
         .expect("error while running RustyFox");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_mode_ignores_custom_data_dir_and_requires_marker_before_wipe() {
+        let resolved = resolve_data_dir(true, Some("D:\\RealMailbox"), Some("C:\\Users\\x\\AppData\\Local"));
+        assert!(resolved.starts_with(std::env::temp_dir()));
+        assert_ne!(resolved, PathBuf::from("D:\\RealMailbox"));
+
+        let prod = resolve_data_dir(false, Some("D:\\RealMailbox"), Some("C:\\Users\\x\\AppData\\Local"));
+        assert_eq!(prod, PathBuf::from("D:\\RealMailbox"));
+
+        let real_dir = std::env::temp_dir().join(format!("rustyfox_real_guard_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sentinel = real_dir.join("precious.db");
+        std::fs::write(&sentinel, b"do-not-delete").unwrap();
+
+        let err = prepare_demo_dir(&real_dir).expect_err("must refuse deleting dir without marker");
+        assert!(err.contains(DEMO_MARKER_FILE));
+        assert!(sentinel.is_file());
+        let _ = std::fs::remove_dir_all(&real_dir);
+
+        let demo_dir = std::env::temp_dir().join(format!("rustyfox_demo_guard_{}", Uuid::new_v4().simple()));
+        prepare_demo_dir(&demo_dir).expect("initial create");
+        assert!(demo_dir.join(DEMO_MARKER_FILE).is_file());
+        std::fs::write(demo_dir.join("stale.txt"), b"old").unwrap();
+        prepare_demo_dir(&demo_dir).expect("marked dir resets cleanly");
+        assert!(!demo_dir.join("stale.txt").exists());
+        assert!(demo_dir.join(DEMO_MARKER_FILE).is_file());
+        let _ = std::fs::remove_dir_all(&demo_dir);
+    }
+
+    #[test]
+    fn attachment_write_sanitizes_deduplicates_and_writes_motw() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_dl_test_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = write_attachment_safely(&dir, "report.pdf", b"first").unwrap();
+        let p2 = write_attachment_safely(&dir, "report.pdf", b"second").unwrap();
+        assert_eq!(p1.file_name().unwrap().to_str().unwrap(), "report.pdf");
+        assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "report (1).pdf");
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second");
+
+        let ads = write_attachment_safely(&dir, "foo.pdf:evil.exe", b"x").unwrap();
+        assert!(!ads.file_name().unwrap().to_str().unwrap().contains(':'));
+
+        let reserved = write_attachment_safely(&dir, "CON.txt", b"x").unwrap();
+        assert_eq!(reserved.file_name().unwrap().to_str().unwrap(), "_CON.txt");
+
+        #[cfg(target_os = "windows")]
+        {
+            let mut z = p1.as_os_str().to_os_string();
+            z.push(":Zone.Identifier");
+            let motw = std::fs::read_to_string(PathBuf::from(z)).unwrap();
+            assert!(motw.contains("ZoneId=3"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validates_external_urls_and_mcp_policy() {
+        assert!(validate_external_http_url("https://example.com/a?x=1").is_ok());
+        assert!(validate_external_http_url("HTTP://localhost:8080").is_ok());
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+            "mailto:alice@qq.com",
+            "ms-msdt:/id",
+            "https://",
+        ] {
+            assert!(validate_external_http_url(bad).is_err(), "expected reject for {bad}");
+        }
+
+        let mut p = McpPolicy::default();
+        assert!(p.validate().is_ok());
+        p.server.http_bind = "0.0.0.0:47291".into();
+        assert!(p.validate().is_err());
+
+        p.server.http_bind = "127.0.0.1:47291".into();
+        p.limits.max_sends_per_hour = 0;
+        assert!(p.validate().is_err());
+
+        p.limits.max_sends_per_hour = 20;
+        p.limits.allowed_recipient_domains = vec!["bad@domain.com".into()];
+        assert!(p.validate().is_err());
+    }
 }
