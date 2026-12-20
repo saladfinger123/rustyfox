@@ -97,13 +97,71 @@ mod tests {
             true,
             "张三 <zhang@qq.com>",
             "2026-12-20 08:00",
-            "李四 <li@163.com>",
+            "李四 & \"团队\" <li@163.com>",
             "发票 <重要>",
             "<p>正文内容</p>",
         );
         assert!(q.contains("------------------ 原始邮件 ------------------"));
         assert!(q.contains("&lt;zhang@qq.com&gt;"));
+        assert!(q.contains("&amp; &quot;团队&quot;"));
         assert!(q.contains("&lt;重要&gt;"));
         assert!(q.contains("<blockquote class=\"rf-quote\""));
+
+        let q_en = build_reply_quote(
+            false,
+            "Alice <a@example.com>",
+            "2026-12-20",
+            "Bob <b@example.com>",
+            "Report",
+            "<p>Body</p>",
+        );
+        assert!(q_en.contains("------------------ Original ------------------"));
+        assert!(q_en.contains("<b>From:</b>"));
+        assert!(q_en.contains("<b>Subject:</b>"));
+    }
+
+    #[test]
+    fn resolves_cid_images_with_and_without_angle_brackets() {
+        let mut map = HashMap::new();
+        map.insert("<logo@rf>".to_string(), "data:image/png;base64,AAA".to_string());
+        map.insert("sig@rf".to_string(), "data:image/jpeg;base64,BBB".to_string());
+        let html = r#"<img src="cid:logo@rf" /><p>hi</p><img src="cid:sig@rf" />"#;
+        let resolved = resolve_cid_images(html, &map);
+        assert!(resolved.contains("data:image/png;base64,AAA"));
+        assert!(resolved.contains("data:image/jpeg;base64,BBB"));
+        assert!(!resolved.contains("cid:logo@rf"));
+        assert!(!resolved.contains("cid:sig@rf"));
+        assert!(resolved.contains("<p>hi</p>"));
+    }
+
+    #[test]
+    fn preserves_layout_table_attrs_and_adds_link_rel() {
+        let html = r##"<table bgcolor="#fff" cellpadding="4"><tr><th colspan="2">H</th></tr><tr><td bgcolor="#eee" rowspan="1"><font color="red" size="3">X</font></td></tr></table><a href="https://example.com">go</a><iframe src="https://evil.com"></iframe><form action="/steal"></form>"##;
+        let clean = sanitize_email_html(html);
+        assert!(clean.contains("bgcolor=\"#fff\""));
+        assert!(clean.contains("colspan=\"2\""));
+        assert!(clean.contains("rel=\"noopener noreferrer\""));
+        assert!(!clean.contains("<iframe"));
+        assert!(!clean.contains("<form"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_sanitize_email_html_blocks_active_content(
+            prefix in "[\\x00-\\x7f\\u{4e00}-\\u{4e40}]{0,40}",
+            payload in "[a-zA-Z0-9_ ()'\"<>/:;=-]{0,40}",
+        ) {
+            let hostile = format!(
+                "{prefix}<script>{payload}</script><img src=x onerror=\"alert(1)\"><a href=\"javascript:alert(1)\">{payload}</a><iframe src=\"https://evil.test\"></iframe><object data=\"x\"></object><embed src=\"x\">"
+            );
+            let clean = sanitize_email_html(&hostile);
+            let lower = clean.to_ascii_lowercase();
+            proptest::prop_assert!(!lower.contains("<script"));
+            proptest::prop_assert!(!lower.contains("<iframe"));
+            proptest::prop_assert!(!lower.contains("<object"));
+            proptest::prop_assert!(!lower.contains("<embed"));
+            proptest::prop_assert!(!lower.contains("javascript:"));
+            proptest::prop_assert!(!lower.contains("onerror="));
+        }
     }
 }

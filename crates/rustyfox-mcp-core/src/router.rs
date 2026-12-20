@@ -18,8 +18,8 @@ use rustyfox_proto::{
     sync::sync_account_imap,
 };
 use rustyfox_storage::{
-    EmlStore, McpAuditRecord, SecretStore, SendSlotReservation, StorageStore,
-    WindowsCredentialStore, eml_store::hex_sha256,
+    EmlStore, McpAuditRecord, PooledStorage, SecretStore, SendSlotReservation, StoragePool,
+    StorageStore, WindowsCredentialStore, eml_store::hex_sha256,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -40,13 +40,38 @@ pub struct McpContext {
     pub transport_name: String,
     /// Optional password override used only in headless tests / app-replay gates.
     pub test_password_override: Option<String>,
+    pub db_pool: StoragePool,
 }
 
 impl McpContext {
-    pub fn open_stores(&self) -> Result<(StorageStore, EmlStore), String> {
+    pub fn new(
+        data_dir: PathBuf,
+        policy_path: PathBuf,
+        transport_name: impl Into<String>,
+    ) -> Self {
+        let db_pool = StoragePool::for_data_dir(&data_dir);
+        Self {
+            data_dir,
+            policy_path,
+            transport_name: transport_name.into(),
+            test_password_override: None,
+            db_pool,
+        }
+    }
+
+    pub fn with_pool(mut self, db_pool: StoragePool) -> Self {
+        self.db_pool = db_pool;
+        self
+    }
+
+    pub fn with_test_password(mut self, password: Option<String>) -> Self {
+        self.test_password_override = password;
+        self
+    }
+
+    pub fn open_stores(&self) -> Result<(PooledStorage, EmlStore), String> {
         let eml = EmlStore::new(&self.data_dir).map_err(|e| e.to_string())?;
-        let db = StorageStore::open_file(&self.data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let db = self.db_pool.get().map_err(|e| e.to_string())?;
         Ok((db, eml))
     }
 
@@ -1284,13 +1309,11 @@ async fn handle_sync_now(ctx: &McpContext, args: &Value) -> Result<Value, (i32, 
         Err(err_val) => return Ok(err_val),
     };
 
-    let data_dir = ctx.data_dir.clone();
+    let ctx_sync = ctx.clone();
     let acct_clone = acct.clone();
     let res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
-        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        let store =
-            StorageStore::open_file(&data_dir.join("rustyfox.db")).map_err(|e| e.to_string())?;
+        let (store, eml_store) = ctx_sync.open_stores()?;
         rt.block_on(sync_account_imap(
             &store,
             &eml_store,
@@ -1778,12 +1801,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_mcp_test_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let policy_path = dir.join("mcp_policy.toml");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: policy_path.clone(),
-            transport_name: "stdio".into(),
-            test_password_override: Some("pw".into()),
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio")
+            .with_test_password(Some("pw".into()));
         seed_two_accounts(&ctx);
 
         // 1. Default policy denies send_email and records audit row
@@ -1870,12 +1889,8 @@ mod tests {
             })
             .expect("seed audit");
 
-        let fresh_ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: policy_path.clone(),
-            transport_name: "stdio".into(),
-            test_password_override: Some("pw".into()),
-        };
+        let fresh_ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio")
+            .with_test_password(Some("pw".into()));
         let limited = call_tool(
             &fresh_ctx,
             5,
@@ -1902,12 +1917,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_mcp_exp_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let policy_path = dir.join("mcp_policy.toml");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: policy_path.clone(),
-            transport_name: "stdio".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
         seed_two_accounts(&ctx);
 
         // 1. Default allow_attachment_write=false blocks output_path
@@ -1978,12 +1988,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_mcp_authz_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let policy_path = dir.join("mcp_policy.toml");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: policy_path.clone(),
-            transport_name: "stdio".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
         seed_two_accounts(&ctx);
 
         let mut policy = McpPolicy::default();
@@ -2072,12 +2077,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_mcp_send_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let policy_path = dir.join("mcp_policy.toml");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: policy_path.clone(),
-            transport_name: "http".into(),
-            test_password_override: Some("pw".into()),
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http")
+            .with_test_password(Some("pw".into()));
         seed_two_accounts(&ctx);
 
         let mut policy = McpPolicy::default();
@@ -2169,12 +2170,7 @@ mod tests {
     async fn lists_message_resource_template() {
         let dir = std::env::temp_dir().join(format!("rustyfox_mcp_tpl_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: dir.join("mcp_policy.toml"),
-            transport_name: "http".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
         let resp = handle_jsonrpc_value(
             &ctx,
             json!({
@@ -2196,12 +2192,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_mcp_wb_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("mkdir");
         let policy_path = dir.join("mcp_policy.toml");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: policy_path.clone(),
-            transport_name: "http".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
         seed_two_accounts(&ctx);
 
         // Also seed a LocalArchive account message (should NOT enqueue IMAP ops)
@@ -2340,6 +2331,36 @@ mod tests {
 
         assert!(store.list_pending_imap_ops("local1").unwrap().is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reuses_pooled_sqlite_connections_across_mcp_tool_calls() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_pool_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path, "http");
+        assert_eq!(ctx.db_pool.idle_count(), 0);
+        seed_two_accounts(&ctx);
+        assert_eq!(
+            ctx.db_pool.idle_count(),
+            1,
+            "seeding via open_stores should return one warm SQLite connection to the pool"
+        );
+
+        let r1 = call_tool(&ctx, 1, "list_accounts", json!({})).await;
+        assert_eq!(r1["result"]["isError"], false);
+        assert_eq!(ctx.db_pool.idle_count(), 1);
+
+        let r2 = call_tool(&ctx, 2, "list_folders", json!({ "account_id": "acc1" })).await;
+        assert_eq!(r2["result"]["isError"], false);
+        assert_eq!(
+            ctx.db_pool.idle_count(),
+            1,
+            "sequential MCP calls should reuse the single warm connection without leaking extra handles"
+        );
+
+        drop(ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

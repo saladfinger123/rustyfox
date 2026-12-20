@@ -403,6 +403,14 @@ export interface DragMessagesPayload {
   ids: string[];
 }
 
+export interface MailtoPayload {
+  to: string;
+  cc: string;
+  bcc: string;
+  subject: string;
+  body: string;
+}
+
 export interface ComposeAttachment {
   id: string;
   filename: string;

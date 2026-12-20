@@ -331,12 +331,7 @@ mod tests {
         drop(store);
 
         let policy_path = dir.join("mcp_policy.toml");
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path,
-            transport_name: "http".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path, "http");
 
         // Must reject non-loopback bind
         let err = spawn_embedded_http_server(ctx.clone(), "0.0.0.0:0", "secret".into())
@@ -420,12 +415,7 @@ mod tests {
     async fn blocks_dns_rebinding_host_origin_and_returns_health_hmac() {
         let dir = std::env::temp_dir().join(format!("rustyfox_http_sec_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: dir.join("mcp_policy.toml"),
-            transport_name: "http".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
         let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "secret-token-xyz".into())
             .await
             .unwrap();
@@ -480,8 +470,84 @@ mod tests {
         let hmac = json_body["nonce_hmac"].as_str().expect("nonce_hmac");
         assert!(verify_health_hmac("secret-token-xyz", nonce, hmac));
 
+        // 5. Health nonce boundary guards: 128-byte ASCII accepted; 129-byte or empty omitted
+        let exact_128 = "n".repeat(128);
+        let h_128 = http_raw(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: localhost:{}\r\nX-RustyFox-Nonce: {exact_128}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        let sep_128 = h_128.find("\r\n\r\n").unwrap();
+        let body_128: Value = serde_json::from_str(&h_128[sep_128 + 4..]).unwrap();
+        assert!(body_128.get("nonce_hmac").and_then(Value::as_str).is_some());
+
+        let too_long = "n".repeat(129);
+        let h_long = http_raw(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: localhost:{}\r\nX-RustyFox-Nonce: {too_long}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        let sep_long = h_long.find("\r\n\r\n").unwrap();
+        let body_long: Value = serde_json::from_str(&h_long[sep_long + 4..]).unwrap();
+        assert!(body_long.get("nonce_hmac").is_none());
+
+        let h_empty = http_raw(
+            addr,
+            &format!(
+                "GET /health HTTP/1.1\r\nHost: localhost:{}\r\nX-RustyFox-Nonce:    \r\nConnection: close\r\n\r\n",
+                addr.port()
+            ),
+        )
+        .await;
+        let sep_empty = h_empty.find("\r\n\r\n").unwrap();
+        let body_empty: Value = serde_json::from_str(&h_empty[sep_empty + 4..]).unwrap();
+        assert!(body_empty.get("nonce_hmac").is_none());
+
         handle.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(TcpStream::connect(addr).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hmac_handles_block_size_and_oversized_keys_and_nonce_guards() {
+        // RFC 4231 Test Case 6: 131-byte key (> 64-byte SHA-256 block size)
+        let key_131 = [0xaa_u8; 131];
+        let msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        let mac_131 = hmac_sha256(&key_131, msg);
+        let hex_131: String = mac_131.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex_131,
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+
+        // Exact 64-byte key boundary (must NOT hash key first)
+        let key_64 = [0x55_u8; 64];
+        let mac_64 = hmac_sha256(&key_64, b"exact-64-byte-block-boundary");
+        let hex_64: String = mac_64.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex_64,
+            "29a38132d1d7c4bebdb77c61b6dfc4326e81920df80ecbfa6b2207fc931074c9"
+        );
+
+        // verify_health_hmac rejects when either token or nonce alone is empty
+        let empty_tok_mac = compute_health_hmac("", "nonce-1");
+        assert!(!verify_health_hmac("", "nonce-1", &empty_tok_mac));
+        let empty_nonce_mac = compute_health_hmac("token-1", "");
+        assert!(!verify_health_hmac("token-1", "", &empty_nonce_mac));
+
+        // generate_health_nonce produces unique 32-char lowercase hex strings
+        let n1 = generate_health_nonce();
+        let n2 = generate_health_nonce();
+        assert_eq!(n1.len(), 32);
+        assert!(n1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(n1, n2);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::imap::{
 
 const SYNC_BATCH_SIZE: usize = 32;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
 pub struct SyncSummary {
     pub account_id: String,
     pub folders_synced: usize,

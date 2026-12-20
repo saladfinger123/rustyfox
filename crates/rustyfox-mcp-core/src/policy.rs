@@ -13,7 +13,7 @@ pub enum PolicyError {
     Serialize(#[from] toml::ser::Error),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(default)]
 pub struct McpServerConfig {
     pub http_enabled: bool,
@@ -33,7 +33,7 @@ impl Default for McpServerConfig {
 
 /// Write capabilities default to `false` until explicitly enabled by the user
 /// in the desktop UI or `mcp_policy.toml`. MCP itself exposes ZERO tools to modify this file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(default)]
 pub struct McpPermissions {
     pub allow_read: bool,
@@ -61,7 +61,7 @@ impl Default for McpPermissions {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(default)]
 pub struct McpLimits {
     pub max_sends_per_hour: u32,
@@ -85,7 +85,7 @@ impl Default for McpLimits {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(default)]
 pub struct McpPolicy {
     pub server: McpServerConfig,
@@ -213,4 +213,116 @@ pub fn save_policy(path: &Path, policy: &McpPolicy) -> Result<(), PolicyError> {
     let text = toml::to_string_pretty(policy)?;
     std::fs::write(path, text)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_is_read_only_loopback_with_auth() {
+        let p = McpPolicy::default();
+        assert!(p.server.http_enabled);
+        assert_eq!(p.server.http_bind, "127.0.0.1:47291");
+        assert!(p.server.require_bearer_token);
+        assert!(p.permissions.allow_read);
+        assert!(!p.permissions.allow_draft);
+        assert!(!p.permissions.allow_attachment_write);
+        assert!(!p.permissions.allow_mark_read_flag);
+        assert!(!p.permissions.allow_move_archive_label);
+        assert!(!p.permissions.allow_delete);
+        assert!(!p.permissions.allow_permanent_delete);
+        assert!(!p.permissions.allow_send);
+        assert_eq!(p.mode_badge(), "RO");
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn mode_badge_flips_to_rw_for_each_individual_write_switch() {
+        let switches: [fn(&mut McpPermissions); 7] = [
+            |perm| perm.allow_draft = true,
+            |perm| perm.allow_attachment_write = true,
+            |perm| perm.allow_mark_read_flag = true,
+            |perm| perm.allow_move_archive_label = true,
+            |perm| perm.allow_delete = true,
+            |perm| perm.allow_permanent_delete = true,
+            |perm| perm.allow_send = true,
+        ];
+        for enable in switches {
+            let mut p = McpPolicy::default();
+            enable(&mut p.permissions);
+            assert_eq!(p.mode_badge(), "RW");
+        }
+    }
+
+    #[test]
+    fn validate_enforces_loopback_limits_and_domain_format() {
+        let mut p = McpPolicy::default();
+        p.server.http_bind = "[::1]:47291".to_string();
+        assert!(p.validate().is_ok());
+
+        for bad_bind in ["0.0.0.0:47291", "192.168.1.10:47291", "not-a-socket"] {
+            let mut bad = McpPolicy::default();
+            bad.server.http_bind = bad_bind.to_string();
+            assert!(bad.validate().is_err(), "expected error for bind {bad_bind}");
+        }
+
+        // Exact boundary checks for limits
+        for (sends, ok) in [(0, false), (1, true), (500, true), (501, false)] {
+            let mut pol = McpPolicy::default();
+            pol.limits.max_sends_per_hour = sends;
+            assert_eq!(pol.validate().is_ok(), ok);
+        }
+        for (mb, ok) in [(0, false), (1, true), (100, true), (101, false)] {
+            let mut pol = McpPolicy::default();
+            pol.limits.max_attachment_read_mb = mb;
+            assert_eq!(pol.validate().is_ok(), ok);
+        }
+        for (rcpt, ok) in [(0, false), (1, true), (100, true), (101, false)] {
+            let mut pol = McpPolicy::default();
+            pol.limits.max_recipients_per_send = rcpt;
+            assert_eq!(pol.validate().is_ok(), ok);
+        }
+
+        for bad_dom in ["", "   ", "user@example.com", "ex ample.com", ".example.com", "example.com.", "bad/dom"] {
+            let mut pol = McpPolicy::default();
+            pol.limits.allowed_recipient_domains = vec![bad_dom.to_string()];
+            assert!(pol.validate().is_err(), "expected invalid domain {bad_dom:?}");
+        }
+        let mut good_dom = McpPolicy::default();
+        good_dom.limits.allowed_recipient_domains = vec!["sub-1.example.com".to_string()];
+        assert!(good_dom.validate().is_ok());
+    }
+
+    #[test]
+    fn checks_account_and_recipient_domain_allowlists_and_persists_policy() {
+        let mut p = McpPolicy::default();
+        assert!(p.is_account_allowed("any_acc"));
+        p.limits.allowed_accounts = vec!["Acc_One".to_string()];
+        assert!(p.is_account_allowed("acc_one"));
+        assert!(!p.is_account_allowed("acc_two"));
+
+        assert_eq!(p.is_recipient_domain_allowed("Alice <alice@example.com>"), Ok(true));
+        assert!(p.is_recipient_domain_allowed("").is_err());
+        assert!(p.is_recipient_domain_allowed("a@b.com\r\nBcc: evil@x.com").is_err());
+        assert!(p.is_recipient_domain_allowed("missing-at-sign").is_err());
+        assert!(p.is_recipient_domain_allowed("@example.com").is_err());
+        assert!(p.is_recipient_domain_allowed("alice@").is_err());
+        assert!(p.is_recipient_domain_allowed("a@b@c.com").is_err());
+        assert!(p.is_recipient_domain_allowed("alice@.example.com").is_err());
+        assert!(p.is_recipient_domain_allowed("alice@example.com.").is_err());
+        assert!(p.is_recipient_domain_allowed("alice@ex ample.com").is_err());
+
+        p.limits.allowed_recipient_domains = vec!["Example.COM".to_string()];
+        assert_eq!(p.is_recipient_domain_allowed("Alice <alice@example.com>"), Ok(true));
+        assert_eq!(p.is_recipient_domain_allowed("bob@other.org"), Ok(false));
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_pol_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("nested").join("mcp_policy.toml");
+        assert_eq!(load_or_default_policy(&path).unwrap(), McpPolicy::default());
+        p.permissions.allow_draft = true;
+        save_policy(&path, &p).unwrap();
+        assert_eq!(load_or_default_policy(&path).unwrap(), p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

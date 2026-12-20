@@ -43,8 +43,9 @@ use rustyfox_proto::{
 };
 use rustyfox_storage::{
     AuditLogEntry, EmlStore, FilterRunReport, ImportOptions, ImportStats, McpAuditRecord,
-    SecretStore, StorageStore, WindowsCredentialStore, export_mbox_folder,
-    import_eml_dir_with_progress, import_mbox_path_with_progress, rebuild_index,
+    PooledStorage, SecretStore, StoragePool, StorageStore, WindowsCredentialStore,
+    export_mbox_folder, import_eml_dir_with_progress, import_mbox_path_with_progress,
+    rebuild_index,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{
@@ -52,15 +53,27 @@ use tauri::{
     menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_window_state::StateFlags;
 use uuid::Uuid;
 
 const TRAY_ID: &str = "rustyfox-tray";
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
+struct MailtoPayload {
+    to: String,
+    cc: String,
+    bcc: String,
+    subject: String,
+    body: String,
+}
+
 struct AppState {
     data_dir: PathBuf,
     policy_path: PathBuf,
+    db_pool: StoragePool,
     demo_mode: bool,
     mica_applied: bool,
     mica_status: String,
@@ -73,16 +86,17 @@ struct AppState {
     close_to_tray: AtomicBool,
     desktop_notifications: AtomicBool,
     last_notified_message: Mutex<Option<NewMailTarget>>,
+    pending_mailto: Mutex<Option<MailtoPayload>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 struct NewMailTarget {
     account_id: String,
     folder_id: String,
     message_id: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 struct NewMailArrivedEvent {
     count: usize,
     account_id: String,
@@ -93,8 +107,8 @@ struct NewMailArrivedEvent {
 }
 
 impl AppState {
-    fn open_store(&self) -> Result<StorageStore, String> {
-        StorageStore::open_file(&self.data_dir.join("rustyfox.db")).map_err(|e| e.to_string())
+    fn open_store(&self) -> Result<PooledStorage, String> {
+        self.db_pool.get().map_err(|e| e.to_string())
     }
 
     fn eml_store(&self) -> Result<EmlStore, String> {
@@ -102,7 +116,7 @@ impl AppState {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct ShellStatus {
     app_name: &'static str,
     arch: &'static str,
@@ -117,7 +131,7 @@ struct ShellStatus {
     policy_path: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct ThreadItem {
     header: MessageHeader,
     text_body: String,
@@ -125,7 +139,7 @@ struct ThreadItem {
     attachments: Vec<AttachmentMeta>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct RenderedMessage {
     header: MessageHeader,
     text_body: String,
@@ -136,7 +150,7 @@ struct RenderedMessage {
     reply_to: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct MessageListPage {
     items: Vec<MessageHeader>,
     threads: Vec<ThreadSummary>,
@@ -145,7 +159,7 @@ struct MessageListPage {
     has_more: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct AttachmentPreviewPayload {
     filename: String,
     content_type: String,
@@ -157,13 +171,13 @@ struct AttachmentPreviewPayload {
     message: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct RestoreFolderItem {
     message_id: String,
     folder_id: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct AddImapAccountInput {
     email: String,
     display_name: String,
@@ -178,7 +192,7 @@ struct AddImapAccountInput {
     auto_append_sent: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct TestImapConnectionInput {
     account_id: Option<String>,
     email: String,
@@ -189,7 +203,7 @@ struct TestImapConnectionInput {
     send_imap_id: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct ImapConnectionTestResult {
     ok: bool,
     idle_supported: bool,
@@ -199,7 +213,7 @@ struct ImapConnectionTestResult {
     sample_folders: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct UpdateImapAccountInput {
     id: String,
     display_name: String,
@@ -214,7 +228,7 @@ struct UpdateImapAccountInput {
     auto_append_sent: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct DraftAttachmentInput {
     id: Option<String>,
     filename: String,
@@ -227,7 +241,7 @@ struct DraftAttachmentInput {
     is_inline: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct DraftAttachmentView {
     id: String,
     draft_id: String,
@@ -239,7 +253,7 @@ struct DraftAttachmentView {
     data_uri: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct DraftInput {
     id: Option<String>,
     account_id: String,
@@ -253,7 +267,7 @@ struct DraftInput {
     attachments: Option<Vec<DraftAttachmentInput>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct SendAttachmentInput {
     filename: String,
     content_type: Option<String>,
@@ -265,7 +279,7 @@ struct SendAttachmentInput {
     is_inline: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct SignatureInput {
     id: Option<String>,
     name: String,
@@ -276,7 +290,7 @@ struct SignatureInput {
     is_default_reply: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct ContactInput {
     id: Option<String>,
     display_name: String,
@@ -285,13 +299,13 @@ struct ContactInput {
     notes: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct VcardImportResult {
     imported: usize,
     updated: usize,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct SendEmailInput {
     account_id: String,
     to: Vec<String>,
@@ -306,7 +320,7 @@ struct SendEmailInput {
     draft_id: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct SendEmailOutput {
     message_id: String,
     eml_rel_path: String,
@@ -314,7 +328,7 @@ struct SendEmailOutput {
     warning: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 struct McpSettingsSnapshot {
     policy: McpPolicy,
     bearer_token: String,
@@ -326,7 +340,7 @@ struct McpSettingsSnapshot {
     stdio_config_json: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 struct FilterRuleInput {
     id: Option<String>,
     name: String,
@@ -518,8 +532,8 @@ fn update_tray_tooltip(app: &tauri::AppHandle, unread_total: u32) {
     }
 }
 
-fn compute_total_unread(data_dir: &Path) -> u32 {
-    let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) else {
+fn compute_total_unread(pool: &StoragePool) -> u32 {
+    let Ok(store) = pool.get() else {
         return 0;
     };
     let Ok(accounts) = store.list_accounts() else {
@@ -593,13 +607,13 @@ fn format_new_mail_notification(items: &[MessageHeader]) -> Option<(String, Stri
     Some((title, preview.join("\n")))
 }
 
-fn notify_new_inbox_messages(app: &tauri::AppHandle, data_dir: &Path, new_ids: &[String]) {
+fn notify_new_inbox_messages(app: &tauri::AppHandle, _data_dir: &Path, new_ids: &[String]) {
     if new_ids.is_empty() {
         return;
     }
     let st = app.state::<AppState>();
     let enabled = st.desktop_notifications.load(Ordering::Relaxed);
-    let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) else {
+    let Ok(store) = st.db_pool.get() else {
         return;
     };
     let mut unread_headers = Vec::new();
@@ -704,8 +718,9 @@ fn spawn_idle_for_account(
             let dir2 = dir_for_cb.clone();
             tauri::async_runtime::spawn(async move {
                 let dir_bg = dir2.clone();
+                let pool_bg = app2.state::<AppState>().db_pool.clone();
                 let sync_res = tokio::task::spawn_blocking(move || {
-                    let store = StorageStore::open_file(&dir_bg.join("rustyfox.db")).ok()?;
+                    let store = pool_bg.get().ok()?;
                     let eml_store = EmlStore::new(&dir_bg).ok()?;
                     let acct = store.get_account(&aid).ok()??;
                     let pw = WindowsCredentialStore.get(&format!("account:{}", acct.id)).ok()?;
@@ -717,7 +732,7 @@ fn spawn_idle_for_account(
                 .flatten();
                 if let Some(summary) = sync_res {
                     let _ = app2.emit("mailbox-updated", ());
-                    let unread = compute_total_unread(&dir2);
+                    let unread = compute_total_unread(&app2.state::<AppState>().db_pool);
                     update_tray_tooltip(&app2, unread);
                     if !summary.newly_fetched_inbox_ids.is_empty() {
                         notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
@@ -1046,15 +1061,14 @@ async fn create_folder(
     parent_folder_id: Option<String>,
 ) -> Result<Folder, String> {
     let leaf = validate_folder_leaf_name(&name)?;
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let aid = account_id.clone();
     let parent_id = parent_folder_id.clone();
 
     let (acct, display_name, imap_name) =
         tokio::task::spawn_blocking(move || -> Result<(Account, String, String), String> {
-            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-                .map_err(|e| e.to_string())?;
+            let store = pool.get().map_err(|e| e.to_string())?;
             let acct = store
                 .get_account(&aid)
                 .map_err(|e| e.to_string())?
@@ -1100,10 +1114,9 @@ async fn create_folder(
         }
     }
 
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || -> Result<Folder, String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let mut fld = store
             .get_or_create_folder(&acct.id, &imap_name, FolderRole::Custom)
             .map_err(|e| e.to_string())?;
@@ -1123,14 +1136,13 @@ async fn rename_folder(
     new_name: String,
 ) -> Result<Folder, String> {
     let leaf = validate_folder_leaf_name(&new_name)?;
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
 
     let (acct, old_folder, new_imap, new_display) =
         tokio::task::spawn_blocking(move || -> Result<(Account, Folder, String, String), String> {
-            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-                .map_err(|e| e.to_string())?;
+            let store = pool.get().map_err(|e| e.to_string())?;
             let folder = store
                 .get_folder(&fid)
                 .map_err(|e| e.to_string())?
@@ -1185,10 +1197,9 @@ async fn rename_folder(
         }
     }
 
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         store
             .rename_folder(&folder_id, &new_imap, &new_display)
             .map_err(|e| e.to_string())
@@ -1199,13 +1210,12 @@ async fn rename_folder(
 
 #[tauri::command]
 async fn delete_folder(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
 
     let (acct, folder) = tokio::task::spawn_blocking(move || -> Result<(Account, Folder), String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let folder = store
             .get_folder(&fid)
             .map_err(|e| e.to_string())?
@@ -1233,10 +1243,9 @@ async fn delete_folder(state: State<'_, AppState>, folder_id: String) -> Result<
         }
     }
 
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         store.delete_folder(&folder_id).map_err(|e| e.to_string())
     })
     .await
@@ -1248,14 +1257,13 @@ async fn mark_folder_all_read(
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
 
     let (updated, acct, folder_imap, uids) = tokio::task::spawn_blocking(
         move || -> Result<(usize, Account, String, Vec<u32>), String> {
-            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-                .map_err(|e| e.to_string())?;
+            let store = pool.get().map_err(|e| e.to_string())?;
             let folder = store
                 .get_folder(&fid)
                 .map_err(|e| e.to_string())?
@@ -1281,11 +1289,11 @@ async fn mark_folder_all_read(
             && let Err(err) =
                 imap_set_flags(&acct, &pw, &folder_imap, &uids, Some(true), None).await
         {
-            let data_dir = state.data_dir.clone();
+            let pool = state.db_pool.clone();
             let err_str = err.to_string();
             let payload = serde_json::json!({ "is_read": true, "is_starred": null }).to_string();
             let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                if let Ok(store) = pool.get() {
                     for uid in uids {
                         let _ = store.enqueue_imap_op(
                             &acct.id,
@@ -1308,14 +1316,13 @@ async fn mark_folder_all_read(
 
 #[tauri::command]
 async fn empty_trash_folder(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
 
     let (deleted, acct, folder_imap, uids) = tokio::task::spawn_blocking(
         move || -> Result<(usize, Account, String, Vec<u32>), String> {
-            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-                .map_err(|e| e.to_string())?;
+            let store = pool.get().map_err(|e| e.to_string())?;
             let folder = store
                 .get_folder(&fid)
                 .map_err(|e| e.to_string())?
@@ -1340,10 +1347,10 @@ async fn empty_trash_folder(state: State<'_, AppState>, folder_id: String) -> Re
         if !pw.is_empty()
             && let Err(err) = imap_delete_permanently(&acct, &pw, &folder_imap, &uids).await
         {
-            let data_dir = state.data_dir.clone();
+            let pool = state.db_pool.clone();
             let err_str = err.to_string();
             let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                if let Ok(store) = pool.get() {
                     for uid in uids {
                         let _ = store.enqueue_imap_op(
                             &acct.id,
@@ -1370,14 +1377,13 @@ async fn move_messages_to_folder(
     message_ids: Vec<String>,
     target_folder_id: String,
 ) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
-    type ImapMoveGroup = (Account, String, String, Vec<u32>);
 
-    let (moved, groups) =
-        tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
-            let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-                .map_err(|e| e.to_string())?;
+    type ImapMoveGroup = (Account, String, String, Vec<u32>);
+    let (moved, groups) = tokio::task::spawn_blocking(
+        move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
+            let store = pool.get().map_err(|e| e.to_string())?;
             let target = store
                 .get_folder(&target_folder_id)
                 .map_err(|e| e.to_string())?
@@ -1435,10 +1441,10 @@ async fn move_messages_to_folder(
                 continue;
             }
             if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
-                let data_dir = state.data_dir.clone();
+                let pool = state.db_pool.clone();
                 let err_str = err.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    if let Ok(store) = pool.get() {
                         for uid in uids {
                             let _ = store.enqueue_imap_op(
                                 &acct.id,
@@ -1703,12 +1709,12 @@ fn get_message_detail(
 async fn get_message_raw_source(
     state: State<'_, AppState>,
     message_id: String,
-) -> Result<String, String> {
+) -> Result<tauri::ipc::Response, String> {
     const MAX_RAW_SOURCE_BYTES: usize = 2 * 1024 * 1024;
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+    let pool = state.db_pool.clone();
+    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
@@ -1724,13 +1730,14 @@ async fn get_message_raw_source(
             }
             let mut out = String::from_utf8_lossy(&raw[..end]).into_owned();
             out.push_str("\n\n--- [已截断：原始邮件超过 2 MB，仅显示前 2 MB 内容] ---");
-            Ok(out)
+            Ok(out.into_bytes())
         } else {
-            Ok(String::from_utf8_lossy(&raw).into_owned())
+            Ok(String::from_utf8_lossy(&raw).into_owned().into_bytes())
         }
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -1740,14 +1747,13 @@ async fn set_message_flags(
     is_read: Option<bool>,
     is_starred: Option<bool>,
 ) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
     // Phase A: capture IMAP UIDs & folder names, then update SQLite synchronously.
     type ImapFlagGroup = (Account, String, Vec<u32>);
     let (updated, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapFlagGroup>), String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let mut updated = 0usize;
         let mut grouped: HashMap<(String, String), (Account, String, Vec<u32>)> = HashMap::new();
 
@@ -1788,11 +1794,11 @@ async fn set_message_flags(
                 continue;
             }
             if let Err(err) = imap_set_flags(&acct, &pw, &folder_imap, &uids, is_read, is_starred).await {
-                let data_dir = state.data_dir.clone();
+                let pool = state.db_pool.clone();
                 let err_str = err.to_string();
                 let payload = serde_json::json!({ "is_read": is_read, "is_starred": is_starred }).to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    if let Ok(store) = pool.get() {
                         for uid in uids {
                             let _ = store.enqueue_imap_op(
                                 &acct.id,
@@ -1827,13 +1833,12 @@ async fn move_messages_to_role(
         "inbox" => ("INBOX", "收件箱", FolderRole::Inbox),
         other => return Err(format!("不支持的目标角色: {other}")),
     };
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
     type ImapMoveGroup = (Account, String, String, Vec<u32>);
     let (moved, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let mut moved = 0usize;
         let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
@@ -1889,10 +1894,10 @@ async fn move_messages_to_role(
                 continue;
             }
             if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
-                let data_dir = state.data_dir.clone();
+                let pool = state.db_pool.clone();
                 let err_str = err.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    if let Ok(store) = pool.get() {
                         for uid in uids {
                             let _ = store.enqueue_imap_op(
                                 &acct.id,
@@ -1919,13 +1924,12 @@ async fn restore_messages_to_folders(
     state: State<'_, AppState>,
     items: Vec<RestoreFolderItem>,
 ) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     type ImapMoveGroup = (Account, String, String, Vec<u32>);
 
     let (restored, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let mut restored = 0usize;
         let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
@@ -1977,10 +1981,10 @@ async fn restore_messages_to_folders(
                 continue;
             }
             if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
-                let data_dir = state.data_dir.clone();
+                let pool = state.db_pool.clone();
                 let err_str = err.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    if let Ok(store) = pool.get() {
                         for uid in uids {
                             let _ = store.enqueue_imap_op(
                                 &acct.id,
@@ -2007,13 +2011,11 @@ async fn delete_messages_permanently(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
 ) -> Result<usize, String> {
-    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     type ImapDelGroup = (Account, String, Vec<u32>);
-
     let (deleted, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapDelGroup>), String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let mut deleted = 0usize;
         let mut grouped: HashMap<(String, String), ImapDelGroup> = HashMap::new();
 
@@ -2053,10 +2055,10 @@ async fn delete_messages_permanently(
                 continue;
             }
             if let Err(err) = imap_delete_permanently(&acct, &pw, &folder_imap, &uids).await {
-                let data_dir = state.data_dir.clone();
+                let pool = state.db_pool.clone();
                 let err_str = err.to_string();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) {
+                    if let Ok(store) = pool.get() {
                         for uid in uids {
                             let _ = store.enqueue_imap_op(
                                 &acct.id,
@@ -2552,12 +2554,12 @@ async fn send_email_ui(
     }
 
     let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let account_id = input.account_id.clone();
 
     let (account, attachments) = tokio::task::spawn_blocking(move || -> Result<(Account, Vec<OutgoingAttachment>), String> {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         let account = store
             .get_account(&account_id)
@@ -2671,9 +2673,9 @@ async fn send_email_ui(
     let cc_for_contacts = input.cc.clone().unwrap_or_default();
     let bcc_for_contacts = input.bcc.clone().unwrap_or_default();
 
+    let pool_c = state.db_pool.clone();
     let (rel_path, sent_imap_name) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
-        let store = StorageStore::open_file(&data_dir_c.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool_c.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir_c).map_err(|e| e.to_string())?;
 
         let mut sent_folder = match store
@@ -2776,10 +2778,10 @@ async fn sync_account_ui(
         .map_err(|e| format!("未找到 IMAP 授权码: {e}"))?;
     let data_dir = state.data_dir.clone();
     let dir_after = data_dir.clone();
+    let pool = state.db_pool.clone();
     let summary = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         rt.block_on(sync_account_imap(&store, &eml_store, &account, &password, 100))
             .map_err(|e| e.to_string())
@@ -2787,7 +2789,7 @@ async fn sync_account_ui(
     .await
     .map_err(|e| e.to_string())??;
 
-    let unread = compute_total_unread(&dir_after);
+    let unread = compute_total_unread(&state.db_pool);
     update_tray_tooltip(&app, unread);
     if !summary.newly_fetched_inbox_ids.is_empty() {
         notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
@@ -2804,6 +2806,7 @@ async fn import_mbox_ui(
     merge_account_id: Option<String>,
 ) -> Result<ImportStats, String> {
     let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let src = PathBuf::from(source_path.trim());
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
@@ -2816,8 +2819,7 @@ async fn import_mbox_ui(
         ..ImportOptions::default()
     };
     tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         import_mbox_path_with_progress(&store, &eml_store, &src, &opts, |progress| {
             let _ = app.emit("import-progress", progress);
@@ -2837,6 +2839,7 @@ async fn import_eml_ui(
     merge_account_id: Option<String>,
 ) -> Result<ImportStats, String> {
     let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let src = PathBuf::from(source_dir.trim());
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
@@ -2849,8 +2852,7 @@ async fn import_eml_ui(
         ..ImportOptions::default()
     };
     tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         import_eml_dir_with_progress(&store, &eml_store, &src, &opts, |progress| {
             let _ = app.emit("import-progress", progress);
@@ -2868,10 +2870,10 @@ async fn export_mbox_ui(
     dest_path: String,
 ) -> Result<usize, String> {
     let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     let dst = PathBuf::from(dest_path.trim());
     tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         export_mbox_folder(&store, &eml_store, &folder_id, &dst).map_err(|e| e.to_string())
     })
@@ -2882,9 +2884,9 @@ async fn export_mbox_ui(
 #[tauri::command]
 async fn rebuild_index_ui(state: State<'_, AppState>) -> Result<ImportStats, String> {
     let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {
-        let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
-            .map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         rebuild_index(&store, &eml_store, 500).map_err(|e| e.to_string())
     })
@@ -2941,10 +2943,20 @@ fn write_bytes_with_motw(dest: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     Ok(dest.to_path_buf())
 }
 
+#[cfg(test)]
 fn build_attachment_preview(
     filename: String,
     content_type: String,
     bytes: &[u8],
+) -> AttachmentPreviewPayload {
+    build_attachment_preview_with_mode(filename, content_type, bytes, false)
+}
+
+fn build_attachment_preview_with_mode(
+    filename: String,
+    content_type: String,
+    bytes: &[u8],
+    binary_transfer: bool,
 ) -> AttachmentPreviewPayload {
     const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
     let size_bytes = bytes.len() as u64;
@@ -2996,26 +3008,36 @@ fn build_attachment_preview(
         _ => None,
     };
     if let Some(img_ct) = safe_img_ct {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data_uri = if binary_transfer {
+            None
+        } else {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Some(format!("data:{img_ct};base64,{b64}"))
+        };
         return AttachmentPreviewPayload {
             filename,
             content_type: img_ct.to_string(),
             size_bytes,
             kind: "image",
-            data_uri: Some(format!("data:{img_ct};base64,{b64}")),
+            data_uri,
             text_content: None,
             message: None,
         };
     }
 
     if ct_lower.contains("pdf") || ext == "pdf" {
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let data_uri = if binary_transfer {
+            None
+        } else {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            Some(format!("data:application/pdf;base64,{b64}"))
+        };
         return AttachmentPreviewPayload {
             filename,
             content_type: "application/pdf".to_string(),
             size_bytes,
             kind: "pdf",
-            data_uri: Some(format!("data:application/pdf;base64,{b64}")),
+            data_uri,
             text_content: None,
             message: None,
         };
@@ -3189,6 +3211,7 @@ fn read_attachment_preview(
     state: State<'_, AppState>,
     message_id: String,
     part_index: usize,
+    binary_transfer: Option<bool>,
 ) -> Result<AttachmentPreviewPayload, String> {
     let store = state.open_store()?;
     let detail = store
@@ -3212,7 +3235,66 @@ fn read_attachment_preview(
     let content_type = meta
         .map(|m| m.content_type.clone())
         .unwrap_or_else(|| "application/octet-stream".to_string());
-    Ok(build_attachment_preview(filename, content_type, &bytes))
+    let payload = build_attachment_preview_with_mode(
+        filename,
+        content_type,
+        &bytes,
+        binary_transfer.unwrap_or(false),
+    );
+    Ok(payload)
+}
+
+fn validate_binary_attachment_preview(
+    filename: &str,
+    content_type: &str,
+    byte_len: usize,
+) -> Result<(), String> {
+    const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
+    let ct_lower = content_type.to_lowercase();
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_lowercase())
+        .unwrap_or_default();
+    if ct_lower.contains("svg") || ext == "svg" {
+        return Err("SVG 附件禁止二进制内联渲染，仅支持纯文本源码预览".to_string());
+    }
+    if byte_len > MAX_PREVIEW_BYTES {
+        return Err("附件超过 5 MB 预览上限，请使用「另存为…」保存后查看".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn read_attachment_binary(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+) -> Result<tauri::ipc::Response, String> {
+    let store = state.open_store()?;
+    let detail = store
+        .get_message_detail(&message_id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "找不到该邮件".to_string())?;
+    let meta = detail
+        .attachments
+        .iter()
+        .find(|a| a.part_index == part_index);
+    let raw = state
+        .eml_store()?
+        .read_eml(&detail.header.eml_rel_path)
+        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+    let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
+        .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+    let filename = meta
+        .map(|m| m.filename.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(part_name);
+    let content_type = meta
+        .map(|m| m.content_type.clone())
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    validate_binary_attachment_preview(&filename, &content_type, bytes.len())?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]
@@ -3782,8 +3864,221 @@ fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_header_controls(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0') && (c as u32) >= 0x20)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn parse_mailto_uri(raw: &str) -> Option<MailtoPayload> {
+    let trimmed = raw.trim();
+    if !trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
+    {
+        return None;
+    }
+    let rest = &trimmed[7..];
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+
+    let mut to_parts: Vec<String> = Vec::new();
+    let base_to = strip_header_controls(&percent_decode_utf8(path_part));
+    if !base_to.is_empty() {
+        to_parts.push(base_to);
+    }
+
+    let mut cc_parts: Vec<String> = Vec::new();
+    let mut bcc_parts: Vec<String> = Vec::new();
+    let mut subject = String::new();
+    let mut body = String::new();
+
+    if let Some(query) = query_part {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let key = percent_decode_utf8(k_raw).trim().to_ascii_lowercase();
+            let decoded_val = percent_decode_utf8(v_raw);
+            match key.as_str() {
+                "to" => {
+                    let clean = strip_header_controls(&decoded_val);
+                    if !clean.is_empty() {
+                        to_parts.push(clean);
+                    }
+                }
+                "cc" => {
+                    let clean = strip_header_controls(&decoded_val);
+                    if !clean.is_empty() {
+                        cc_parts.push(clean);
+                    }
+                }
+                "bcc" => {
+                    let clean = strip_header_controls(&decoded_val);
+                    if !clean.is_empty() {
+                        bcc_parts.push(clean);
+                    }
+                }
+                "subject" if subject.is_empty() => {
+                    subject = strip_header_controls(&decoded_val);
+                }
+                "body" if body.is_empty() => {
+                    body = decoded_val
+                        .chars()
+                        .filter(|&c| c != '\0')
+                        .take(65_536)
+                        .collect();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Some(MailtoPayload {
+        to: to_parts.join(", "),
+        cc: cc_parts.join(", "),
+        bcc: bcc_parts.join(", "),
+        subject,
+        body,
+    })
+}
+
+fn extract_mailto_from_args(args: &[String]) -> Option<MailtoPayload> {
+    args.iter().find_map(|arg| parse_mailto_uri(arg))
+}
+
+#[tauri::command]
+fn take_pending_mailto(state: State<'_, AppState>) -> Option<MailtoPayload> {
+    state.pending_mailto.lock().ok().and_then(|mut guard| guard.take())
+}
+
+fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
+    tauri_specta::Builder::<tauri::Wry>::new()
+        .commands(tauri_specta::collect_commands![
+            get_shell_status,
+            set_window_theme,
+            set_app_behavior_prefs,
+            update_tray_unread_count,
+            send_test_notification,
+            quit_app,
+            take_pending_mailto,
+            list_presets,
+            lookup_preset,
+            list_accounts,
+            test_imap_connection,
+            add_imap_account,
+            update_imap_account,
+            delete_account,
+            list_folders,
+            create_folder,
+            rename_folder,
+            delete_folder,
+            mark_folder_all_read,
+            empty_trash_folder,
+            search_messages,
+            list_thread_headers,
+            list_attachments_center,
+            get_message_detail,
+            get_message_raw_source,
+            export_message_eml,
+            set_message_flags,
+            move_messages_to_role,
+            move_messages_to_folder,
+            restore_messages_to_folders,
+            delete_messages_permanently,
+            list_labels,
+            upsert_label,
+            delete_label,
+            get_labels_for_messages,
+            set_messages_label,
+            list_filters,
+            upsert_filter,
+            delete_filter,
+            reorder_filters,
+            run_filters_on_folder,
+            save_draft,
+            get_draft,
+            list_drafts,
+            delete_draft,
+            list_draft_attachments,
+            send_email_ui,
+            sync_account_ui,
+            import_mbox_ui,
+            import_eml_ui,
+            export_mbox_ui,
+            rebuild_index_ui,
+            extract_attachment_to_downloads,
+            extract_attachment_to_path,
+            extract_all_attachments_to_dir,
+            read_attachment_preview,
+            read_attachment_binary,
+            fetch_remote_images,
+            list_trusted_remote_senders,
+            trust_remote_sender,
+            untrust_remote_sender,
+            list_account_signatures,
+            set_account_signature,
+            list_signatures,
+            upsert_signature,
+            delete_signature,
+            set_default_signature,
+            list_contacts,
+            upsert_contact,
+            delete_contact,
+            suggest_contacts,
+            import_contacts_vcf,
+            export_contacts_vcf,
+            get_mcp_settings,
+            save_mcp_policy_ui,
+            list_mcp_audit_log,
+            open_external_url,
+            open_data_dir,
+            build_reply_quote_ui,
+        ])
+        .dangerously_cast_bigints_to_number()
+        .error_handling(tauri_specta::ErrorHandlingMode::Throw)
+        .mocks()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let specta_ipc = specta_builder();
+    #[cfg(debug_assertions)]
+    {
+        let bindings_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
+        let _ = specta_ipc.export(specta_typescript::Typescript::default(), &bindings_path);
+    }
     let demo_mode = std::env::var("RUSTYFOX_DEMO_DATA")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
@@ -3805,12 +4100,41 @@ pub fn run() {
     let (bearer_token, token_warning) = load_or_create_bearer_token();
     let policy = load_or_default_policy(&policy_path).unwrap_or_default();
     let initial_bind = policy.server.http_bind.clone();
+    let launch_args: Vec<String> = std::env::args().collect();
+    let initial_mailto = extract_mailto_from_args(&launch_args);
 
-    tauri::Builder::default()
+    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    let mut builder = tauri::Builder::default()
+        // Register single-instance FIRST so duplicate launches exit before binding MCP HTTP/SQLite
+        // and forward any Windows `mailto:` argument to the already-running instance.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            reveal_main_window(app);
+            if let Some(payload) = extract_mailto_from_args(&argv) {
+                let _ = app.emit("open-mailto", payload);
+            }
+        }))
+        .plugin(tauri_plugin_deep_link::init())
+        // Persist multi-monitor size/position/maximized only; omit VISIBLE (tray-safe) and DECORATIONS (frameless-safe).
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
+                .build(),
+        )
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_decorum::init())
+        .plugin(tauri_plugin_decorum::init());
+
+    #[cfg(debug_assertions)]
+    {
+        builder = builder.plugin(
+            tauri_plugin_mcp_bridge::Builder::new()
+                .bind_address("127.0.0.1")
+                .build(),
+        );
+    }
+
+    builder
         .setup(move |app| {
             let mut mica_applied = false;
             let mut mica_status = String::from("not-windows");
@@ -3835,9 +4159,19 @@ pub fn run() {
                 }
             }
 
+            let cold_mailto = initial_mailto.or_else(|| {
+                app.deep_link()
+                    .get_current()
+                    .ok()
+                    .flatten()
+                    .and_then(|urls| urls.iter().find_map(|u| parse_mailto_uri(u.as_str())))
+            });
+
+            let db_pool = StoragePool::for_data_dir(&data_dir);
             app.manage(AppState {
                 data_dir: data_dir.clone(),
                 policy_path: policy_path.clone(),
+                db_pool: db_pool.clone(),
                 demo_mode,
                 mica_applied,
                 mica_status,
@@ -3850,6 +4184,19 @@ pub fn run() {
                 close_to_tray: AtomicBool::new(true),
                 desktop_notifications: AtomicBool::new(true),
                 last_notified_message: Mutex::new(None),
+                pending_mailto: Mutex::new(cold_mailto),
+            });
+
+            let deep_link_handle = app.handle().clone();
+            app.deep_link().on_open_url(move |event| {
+                if let Some(payload) = event
+                    .urls()
+                    .iter()
+                    .find_map(|u| parse_mailto_uri(u.as_str()))
+                {
+                    reveal_main_window(&deep_link_handle);
+                    let _ = deep_link_handle.emit("open-mailto", payload);
+                }
             });
 
             // Build Windows system tray icon & context menu
@@ -3862,7 +4209,7 @@ pub fn run() {
                     .items(&[&item_show, &item_sync, &item_compose, &sep, &item_quit])
                     .build()
             {
-                let initial_unread = compute_total_unread(&data_dir);
+                let initial_unread = compute_total_unread(&db_pool);
                 let mut builder = TrayIconBuilder::with_id(TRAY_ID)
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
@@ -3919,7 +4266,7 @@ pub fn run() {
             }
 
             if !demo_mode
-                && let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db"))
+                && let Ok(store) = db_pool.get()
                 && let Ok(accounts) = store.list_accounts()
             {
                 let st = app.state::<AppState>();
@@ -3935,14 +4282,9 @@ pub fn run() {
                 }
             }
 
-            // Spawn embedded localhost Streamable HTTP MCP server
+            // Spawn embedded localhost Streamable HTTP MCP server sharing the desktop SQLite pool
             let app_handle = app.handle().clone();
-            let ctx = McpContext {
-                data_dir,
-                policy_path,
-                transport_name: "http".to_string(),
-                test_password_override: None,
-            };
+            let ctx = McpContext::new(data_dir, policy_path, "http").with_pool(db_pool);
             tauri::async_runtime::spawn(async move {
                 match spawn_embedded_http_server(ctx, &initial_bind, bearer_token).await {
                     Ok(handle) => {
@@ -3966,85 +4308,7 @@ pub fn run() {
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            get_shell_status,
-            set_window_theme,
-            set_app_behavior_prefs,
-            update_tray_unread_count,
-            send_test_notification,
-            quit_app,
-            list_presets,
-            lookup_preset,
-            list_accounts,
-            test_imap_connection,
-            add_imap_account,
-            update_imap_account,
-            delete_account,
-            list_folders,
-            create_folder,
-            rename_folder,
-            delete_folder,
-            mark_folder_all_read,
-            empty_trash_folder,
-            search_messages,
-            list_thread_headers,
-            list_attachments_center,
-            get_message_detail,
-            get_message_raw_source,
-            export_message_eml,
-            set_message_flags,
-            move_messages_to_role,
-            move_messages_to_folder,
-            restore_messages_to_folders,
-            delete_messages_permanently,
-            list_labels,
-            upsert_label,
-            delete_label,
-            get_labels_for_messages,
-            set_messages_label,
-            list_filters,
-            upsert_filter,
-            delete_filter,
-            reorder_filters,
-            run_filters_on_folder,
-            save_draft,
-            get_draft,
-            list_drafts,
-            delete_draft,
-            list_draft_attachments,
-            send_email_ui,
-            sync_account_ui,
-            import_mbox_ui,
-            import_eml_ui,
-            export_mbox_ui,
-            rebuild_index_ui,
-            extract_attachment_to_downloads,
-            extract_attachment_to_path,
-            extract_all_attachments_to_dir,
-            read_attachment_preview,
-            fetch_remote_images,
-            list_trusted_remote_senders,
-            trust_remote_sender,
-            untrust_remote_sender,
-            list_account_signatures,
-            set_account_signature,
-            list_signatures,
-            upsert_signature,
-            delete_signature,
-            set_default_signature,
-            list_contacts,
-            upsert_contact,
-            delete_contact,
-            suggest_contacts,
-            import_contacts_vcf,
-            export_contacts_vcf,
-            get_mcp_settings,
-            save_mcp_policy_ui,
-            list_mcp_audit_log,
-            open_external_url,
-            open_data_dir,
-            build_reply_quote_ui
-        ])
+        .invoke_handler(specta_ipc.invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running RustyFox");
 }
@@ -4237,5 +4501,82 @@ mod tests {
         for bad in ["", "   ", ".", "..", "a..b", "a/b", "a\\b", "a*b", "a%b", "bad\nname"] {
             assert!(validate_folder_leaf_name(bad).is_err(), "expected reject for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parses_mailto_uris_safely_with_rfc6068_and_crlf_scrubbing() {
+        let parsed = parse_mailto_uri(
+            "MAILTO:alice+work@example.com?cc=bob%40example.com&bcc=sec@example.com&subject=2026%E5%8F%91%E7%A5%A8%0D%0ABcc:evil&body=Line1%0ALine2",
+        )
+        .expect("valid mailto");
+        assert_eq!(parsed.to, "alice+work@example.com");
+        assert_eq!(parsed.cc, "bob@example.com");
+        assert_eq!(parsed.bcc, "sec@example.com");
+        assert_eq!(parsed.subject, "2026发票Bcc:evil");
+        assert_eq!(parsed.body, "Line1\nLine2");
+
+        // Non-mailto and multi-byte UTF-8 args must safely return None without panicking
+        assert!(parse_mailto_uri("https://example.com").is_none());
+        assert!(parse_mailto_uri("中文路径参数").is_none());
+        assert!(parse_mailto_uri("𐀀0ࠀ").is_none());
+
+        let args = vec![
+            "rustyfox.exe".to_string(),
+            "--flag".to_string(),
+            "mailto:finance@partner.cn?subject=Hello%20World".to_string(),
+        ];
+        let found = extract_mailto_from_args(&args).expect("should extract from argv");
+        assert_eq!(found.to, "finance@partner.cn");
+        assert_eq!(found.subject, "Hello World");
+    }
+
+    #[test]
+    fn binary_attachment_preview_skips_base64_and_enforces_svg_and_size_guards() {
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let bin_img = build_attachment_preview_with_mode(
+            "photo.png".into(),
+            "image/png".into(),
+            png_bytes,
+            true,
+        );
+        assert_eq!(bin_img.kind, "image");
+        assert!(bin_img.data_uri.is_none(), "binary mode must skip base64 encoding");
+
+        let bin_pdf = build_attachment_preview_with_mode(
+            "invoice.pdf".into(),
+            "application/pdf".into(),
+            b"%PDF-1.4",
+            true,
+        );
+        assert_eq!(bin_pdf.kind, "pdf");
+        assert!(bin_pdf.data_uri.is_none(), "binary PDF must defer bytes to read_attachment_binary");
+
+        // SVG stays forced to plain-text source preview even when binary_transfer=true
+        let svg_preview = build_attachment_preview_with_mode(
+            "diagram.svg".into(),
+            "image/svg+xml".into(),
+            b"<svg><script>alert(1)</script></svg>",
+            true,
+        );
+        assert_eq!(svg_preview.kind, "text");
+        assert!(svg_preview.data_uri.is_none());
+
+        assert!(validate_binary_attachment_preview("diagram.svg", "image/svg+xml", 64).is_err());
+        assert!(validate_binary_attachment_preview("x.png", "image/svg+xml", 64).is_err());
+        assert!(validate_binary_attachment_preview("big.pdf", "application/pdf", 5 * 1024 * 1024 + 1).is_err());
+        assert!(validate_binary_attachment_preview("ok.pdf", "application/pdf", 5 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn exports_typescript_bindings_for_all_ipc_commands() {
+        let bindings_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
+        specta_builder()
+            .export(specta_typescript::Typescript::default(), &bindings_path)
+            .expect("tauri-specta should export valid TypeScript bindings");
+        let generated = std::fs::read_to_string(&bindings_path).expect("bindings.ts readable");
+        assert!(generated.contains("getShellStatus"));
+        assert!(generated.contains("readAttachmentBinary"));
+        assert!(generated.contains("getMessageRawSource"));
+        assert!(generated.contains("takePendingMailto"));
     }
 }

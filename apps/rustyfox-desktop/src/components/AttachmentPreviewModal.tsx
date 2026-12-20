@@ -38,10 +38,18 @@ export function AttachmentPreviewModal({
     setPayload(null);
     setZoom(100);
 
+    let objectUrlToRevoke: string | null = null;
     void api
       .readAttachmentPreview(messageId, partIndex)
       .then((res) => {
-        if (!cancelled) setPayload(res);
+        if (res.data_uri?.startsWith("blob:")) {
+          objectUrlToRevoke = res.data_uri;
+        }
+        if (cancelled) {
+          if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
+          return;
+        }
+        setPayload(res);
       })
       .catch((err) => {
         if (!cancelled) setError(String(err));
@@ -52,6 +60,7 @@ export function AttachmentPreviewModal({
 
     return () => {
       cancelled = true;
+      if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
     };
   }, [open, messageId, partIndex]);
 

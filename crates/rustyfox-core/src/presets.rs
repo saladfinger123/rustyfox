@@ -1,7 +1,7 @@
 use crate::model::TlsMode;
 use serde::Serialize;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 pub struct ProviderPreset {
     pub label: &'static str,
     pub domains: &'static [&'static str],

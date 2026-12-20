@@ -776,6 +776,27 @@ export function App() {
   };
   const jumpToMessageTargetRef = useRef(jumpToMessageTarget);
   jumpToMessageTargetRef.current = jumpToMessageTarget;
+  const openMailtoPayloadRef = useRef<(payload: {
+    to: string;
+    cc: string;
+    bcc: string;
+    subject: string;
+    body: string;
+  }) => void>(() => {});
+  openMailtoPayloadRef.current = (payload) => {
+    const htmlBody = payload.body.trim()
+      ? `<p>${escapeHtmlInline(payload.body).replace(/\r?\n/g, "<br/>")}</p>`
+      : "<p></p>";
+    openComposeTabRef.current({
+      to: payload.to,
+      cc: payload.cc,
+      bcc: payload.bcc,
+      subject: payload.subject,
+      htmlBody,
+      textBody: payload.body,
+    });
+  };
+  const coldMailtoDrainedRef = useRef(false);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -806,6 +827,14 @@ export function App() {
           jumpToMessageTargetRef.current(evt.payload);
         }
       }),
+      listen<{ to: string; cc: string; bcc: string; subject: string; body: string }>(
+        "open-mailto",
+        (evt) => {
+          if (evt.payload) {
+            openMailtoPayloadRef.current(evt.payload);
+          }
+        },
+      ),
       listen<{
         count: number;
         account_id: string;
@@ -836,6 +865,20 @@ export function App() {
       unlisteners.forEach((fn) => fn());
     };
   }, []);
+
+  // Drain any cold-start `mailto:` deep-link once shell & accounts have initialized
+  useEffect(() => {
+    if (!isTauriRuntime() || !mailbox.status || coldMailtoDrainedRef.current) return;
+    coldMailtoDrainedRef.current = true;
+    void api
+      .takePendingMailto()
+      .then((payload) => {
+        if (payload) {
+          openMailtoPayloadRef.current(payload);
+        }
+      })
+      .catch(() => {});
+  }, [mailbox.status]);
 
   useShortcuts({
     activeTab,

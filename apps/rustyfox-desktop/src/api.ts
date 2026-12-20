@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+import { commands } from "./bindings";
 import type {
   Account,
   AttachmentCenterPage,
@@ -22,6 +23,7 @@ import type {
   Label,
   LabelWithCounts,
   MailSortBy,
+  MailtoPayload,
   McpPolicy,
   McpSettingsSnapshot,
   MessageHeader,
@@ -447,7 +449,7 @@ function previewLabelsFor(mid: string): Label[] {
 
 export const api = {
   async getShellStatus(): Promise<ShellStatus> {
-    if (isTauriRuntime()) return invoke<ShellStatus>("get_shell_status");
+    if (isTauriRuntime()) return commands.getShellStatus();
     const mode = !previewPolicy.server.http_enabled
       ? "OFF"
       : previewPolicy.permissions.allow_send || previewPolicy.permissions.allow_delete
@@ -470,7 +472,7 @@ export const api = {
 
   async setWindowTheme(isDark: boolean): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("set_window_theme", { isDark });
+      await commands.setWindowTheme(isDark);
     }
   },
 
@@ -481,18 +483,18 @@ export const api = {
   },
 
   async listPresets(): Promise<ProviderPreset[]> {
-    if (isTauriRuntime()) return invoke<ProviderPreset[]>("list_presets");
+    if (isTauriRuntime()) return commands.listPresets();
     return PREVIEW_PRESETS;
   },
 
   async lookupPreset(email: string): Promise<ProviderPreset | null> {
-    if (isTauriRuntime()) return invoke<ProviderPreset | null>("lookup_preset", { email });
+    if (isTauriRuntime()) return commands.lookupPreset(email);
     const domain = email.split("@")[1]?.toLowerCase() ?? "";
     return PREVIEW_PRESETS.find((p) => p.domains.includes(domain)) ?? null;
   },
 
   async listAccounts(): Promise<Account[]> {
-    if (isTauriRuntime()) return invoke<Account[]>("list_accounts");
+    if (isTauriRuntime()) return commands.listAccounts();
     return [...previewAccounts];
   },
 
@@ -506,7 +508,7 @@ export const api = {
     send_imap_id?: boolean;
   }): Promise<ImapConnectionTestResult> {
     if (isTauriRuntime()) {
-      return invoke<ImapConnectionTestResult>("test_imap_connection", { input });
+      return commands.testImapConnection(input);
     }
     return {
       ok: true,
@@ -531,7 +533,7 @@ export const api = {
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
   }): Promise<Account> {
-    if (isTauriRuntime()) return invoke<Account>("add_imap_account", { input });
+    if (isTauriRuntime()) return commands.addImapAccount(input);
     const acct: Account = {
       id: `acc_${Date.now()}`,
       kind: "imap",
@@ -564,7 +566,7 @@ export const api = {
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
   }): Promise<Account> {
-    if (isTauriRuntime()) return invoke<Account>("update_imap_account", { input });
+    if (isTauriRuntime()) return commands.updateImapAccount(input);
     const idx = previewAccounts.findIndex((a) => a.id === input.id);
     if (idx < 0) throw new Error(`账户不存在: ${input.id}`);
     const cur = previewAccounts[idx];
@@ -586,7 +588,7 @@ export const api = {
 
   async deleteAccount(accountId: string, deleteLocalEmls = false): Promise<boolean> {
     if (isTauriRuntime()) {
-      return invoke<boolean>("delete_account", { accountId, deleteLocalEmls });
+      return commands.deleteAccount(accountId, deleteLocalEmls);
     }
     previewAccounts = previewAccounts.filter((a) => a.id !== accountId);
     previewFolders = previewFolders.filter((f) => f.account_id !== accountId);
@@ -599,17 +601,13 @@ export const api = {
   },
 
   async listFolders(accountId: string): Promise<Folder[]> {
-    if (isTauriRuntime()) return invoke<Folder[]>("list_folders", { accountId });
+    if (isTauriRuntime()) return commands.listFolders(accountId);
     return previewFolders.filter((f) => f.account_id === accountId);
   },
 
   async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {
     if (isTauriRuntime()) {
-      return invoke<Folder>("create_folder", {
-        accountId,
-        name,
-        parentFolderId: parentFolderId ?? null,
-      });
+      return commands.createFolder(accountId, name, parentFolderId ?? null);
     }
     const parent = parentFolderId ? previewFolders.find((f) => f.id === parentFolderId) : undefined;
     const display = parent ? `${parent.display_name}/${name.trim()}` : name.trim();
@@ -629,7 +627,7 @@ export const api = {
 
   async renameFolder(folderId: string, newName: string): Promise<Folder> {
     if (isTauriRuntime()) {
-      return invoke<Folder>("rename_folder", { folderId, newName });
+      return commands.renameFolder(folderId, newName);
     }
     const idx = previewFolders.findIndex((f) => f.id === folderId);
     if (idx < 0) throw new Error("文件夹不存在");
@@ -643,7 +641,7 @@ export const api = {
   },
 
   async deleteFolder(folderId: string): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("delete_folder", { folderId });
+    if (isTauriRuntime()) return commands.deleteFolder(folderId);
     previewFolders = previewFolders.filter((f) => f.id !== folderId);
     let removed = 0;
     for (const id of Object.keys(previewDetails)) {
@@ -656,7 +654,7 @@ export const api = {
   },
 
   async markFolderAllRead(folderId: string): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("mark_folder_all_read", { folderId });
+    if (isTauriRuntime()) return commands.markFolderAllRead(folderId);
     let count = 0;
     for (const d of Object.values(previewDetails)) {
       if (d.header.folder_id === folderId && !d.header.is_read) {
@@ -670,7 +668,7 @@ export const api = {
   },
 
   async emptyTrashFolder(folderId: string): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("empty_trash_folder", { folderId });
+    if (isTauriRuntime()) return commands.emptyTrashFolder(folderId);
     let count = 0;
     for (const id of Object.keys(previewDetails)) {
       if (previewDetails[id].header.folder_id === folderId) {
@@ -698,16 +696,16 @@ export const api = {
     const sortBy = params.sortBy ?? "date_desc";
     const groupByThread = Boolean(params.groupByThread);
     if (isTauriRuntime()) {
-      return invoke<MessageListPage>("search_messages", {
-        query: params.query,
-        accountId: params.accountId ?? null,
-        folderId: params.folderId ?? null,
-        specialView: params.specialView ?? null,
+      return commands.searchMessages(
+        params.query,
+        params.accountId ?? null,
+        params.folderId ?? null,
+        params.specialView ?? null,
         sortBy,
         groupByThread,
         limit,
         offset,
-      });
+      );
     }
     let rows = Object.values(previewDetails).map((d) => d.header);
     if (params.specialView?.startsWith("label:")) {
@@ -802,7 +800,7 @@ export const api = {
   },
 
   async listThreadHeaders(threadId: string): Promise<MessageHeader[]> {
-    if (isTauriRuntime()) return invoke<MessageHeader[]>("list_thread_headers", { threadId });
+    if (isTauriRuntime()) return commands.listThreadHeaders(threadId);
     return Object.values(previewDetails)
       .map((d) => d.header)
       .filter((h) => h.thread_id === threadId)
@@ -820,14 +818,14 @@ export const api = {
     const limit = params.limit ?? 100;
     const offset = params.offset ?? 0;
     if (isTauriRuntime()) {
-      return invoke<AttachmentCenterPage>("list_attachments_center", {
-        query: params.query ?? "",
-        kind: params.kind ?? "all",
-        accountId: params.accountId ?? null,
-        sortBy: params.sortBy ?? "date_desc",
+      return commands.listAttachmentsCenter(
+        params.query ?? "",
+        params.kind ?? "all",
+        params.accountId ?? null,
+        params.sortBy ?? "date_desc",
         limit,
         offset,
-      });
+      );
     }
     const items = Object.values(previewDetails)
       .flatMap((d) =>
@@ -864,7 +862,7 @@ export const api = {
   },
 
   async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
-    if (isTauriRuntime()) return invoke<RenderedMessage | null>("get_message_detail", { messageId });
+    if (isTauriRuntime()) return commands.getMessageDetail(messageId);
     const item = previewDetails[messageId];
     if (!item) return null;
     const thread = Object.values(previewDetails)
@@ -881,11 +879,7 @@ export const api = {
 
   async setMessageFlags(messageIds: string[], isRead?: boolean, isStarred?: boolean): Promise<number> {
     if (isTauriRuntime()) {
-      return invoke<number>("set_message_flags", {
-        messageIds,
-        isRead: isRead ?? null,
-        isStarred: isStarred ?? null,
-      });
+      return commands.setMessageFlags(messageIds, isRead ?? null, isStarred ?? null);
     }
     for (const id of messageIds) {
       const d = previewDetails[id];
@@ -900,7 +894,7 @@ export const api = {
     messageIds: string[],
     targetRole: "archive" | "trash" | "inbox" | "junk",
   ): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("move_messages_to_role", { messageIds, targetRole });
+    if (isTauriRuntime()) return commands.moveMessagesToRole(messageIds, targetRole);
     const targetFolder =
       targetRole === "archive"
         ? "demo_archive"
@@ -917,7 +911,7 @@ export const api = {
 
   async moveMessagesToFolder(messageIds: string[], targetFolderId: string): Promise<number> {
     if (isTauriRuntime()) {
-      return invoke<number>("move_messages_to_folder", { messageIds, targetFolderId });
+      return commands.moveMessagesToFolder(messageIds, targetFolderId);
     }
     let moved = 0;
     for (const id of messageIds) {
@@ -930,7 +924,7 @@ export const api = {
   },
 
   async restoreMessagesToFolders(items: { message_id: string; folder_id: string }[]): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("restore_messages_to_folders", { items });
+    if (isTauriRuntime()) return commands.restoreMessagesToFolders(items);
     for (const it of items) {
       if (previewDetails[it.message_id]) previewDetails[it.message_id].header.folder_id = it.folder_id;
     }
@@ -938,7 +932,7 @@ export const api = {
   },
 
   async deleteMessagesPermanently(messageIds: string[]): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("delete_messages_permanently", { messageIds });
+    if (isTauriRuntime()) return commands.deleteMessagesPermanently(messageIds);
     for (const id of messageIds) {
       delete previewDetails[id];
     }
@@ -946,7 +940,7 @@ export const api = {
   },
 
   async listLabels(): Promise<LabelWithCounts[]> {
-    if (isTauriRuntime()) return invoke<LabelWithCounts[]>("list_labels");
+    if (isTauriRuntime()) return commands.listLabels();
     return previewLabels.map((l) => {
       const matched = Object.values(previewDetails).filter((d) =>
         (previewMessageLabels[d.header.id] ?? []).includes(l.id),
@@ -960,7 +954,7 @@ export const api = {
   },
 
   async upsertLabel(id: string | null, name: string, color: string): Promise<Label> {
-    if (isTauriRuntime()) return invoke<Label>("upsert_label", { id, name, color });
+    if (isTauriRuntime()) return commands.upsertLabel(id, name, color);
     const clean = name.trim();
     const existing = previewLabels.find((l) => (id ? l.id === id : l.name.toLowerCase() === clean.toLowerCase()));
     if (existing) {
@@ -974,7 +968,7 @@ export const api = {
   },
 
   async deleteLabel(labelId: string): Promise<boolean> {
-    if (isTauriRuntime()) return invoke<boolean>("delete_label", { labelId });
+    if (isTauriRuntime()) return commands.deleteLabel(labelId);
     previewLabels = previewLabels.filter((l) => l.id !== labelId);
     for (const mid of Object.keys(previewMessageLabels)) {
       previewMessageLabels[mid] = previewMessageLabels[mid].filter((id) => id !== labelId);
@@ -983,7 +977,7 @@ export const api = {
   },
 
   async getLabelsForMessages(messageIds: string[]): Promise<Record<string, Label[]>> {
-    if (isTauriRuntime()) return invoke<Record<string, Label[]>>("get_labels_for_messages", { messageIds });
+    if (isTauriRuntime()) return commands.getLabelsForMessages(messageIds);
     const out: Record<string, Label[]> = {};
     for (const mid of messageIds) {
       const list = previewLabelsFor(mid);
@@ -994,7 +988,7 @@ export const api = {
 
   async setMessagesLabel(messageIds: string[], labelName: string, attach: boolean): Promise<number> {
     if (isTauriRuntime()) {
-      return invoke<number>("set_messages_label", { messageIds, labelName, attach });
+      return commands.setMessagesLabel(messageIds, labelName, attach);
     }
     let lbl = previewLabels.find((l) => l.name.toLowerCase() === labelName.trim().toLowerCase());
     if (!lbl && attach) {
@@ -1014,7 +1008,7 @@ export const api = {
   },
 
   async listFilters(): Promise<FilterRule[]> {
-    if (isTauriRuntime()) return invoke<FilterRule[]>("list_filters");
+    if (isTauriRuntime()) return commands.listFilters();
     return [...previewFilters].sort((a, b) => a.priority - b.priority);
   },
 
@@ -1029,7 +1023,7 @@ export const api = {
     actions: FilterAction[];
     stop_processing: boolean;
   }): Promise<FilterRule> {
-    if (isTauriRuntime()) return invoke<FilterRule>("upsert_filter", { input });
+    if (isTauriRuntime()) return commands.upsertFilter(input);
     const now = Math.floor(Date.now() / 1000);
     const id = input.id || `flt_${Date.now()}`;
     const existingIdx = previewFilters.findIndex((f) => f.id === id);
@@ -1052,13 +1046,16 @@ export const api = {
   },
 
   async deleteFilter(filterId: string): Promise<boolean> {
-    if (isTauriRuntime()) return invoke<boolean>("delete_filter", { filterId });
+    if (isTauriRuntime()) return commands.deleteFilter(filterId);
     previewFilters = previewFilters.filter((f) => f.id !== filterId);
     return true;
   },
 
   async reorderFilters(orderedIds: string[]): Promise<void> {
-    if (isTauriRuntime()) return invoke<void>("reorder_filters", { orderedIds });
+    if (isTauriRuntime()) {
+      await commands.reorderFilters(orderedIds);
+      return;
+    }
     orderedIds.forEach((id, idx) => {
       const f = previewFilters.find((x) => x.id === id);
       if (f) f.priority = (idx + 1) * 10;
@@ -1071,7 +1068,7 @@ export const api = {
     dryRun: boolean,
   ): Promise<FilterRunReport> {
     if (isTauriRuntime()) {
-      return invoke<FilterRunReport>("run_filters_on_folder", { folderId, filterIds, dryRun });
+      return commands.runFiltersOnFolder(folderId, filterIds, dryRun);
     }
     const msgs = Object.values(previewDetails).filter((d) => d.header.folder_id === folderId);
     const rules = previewFilters
@@ -1125,24 +1122,24 @@ export const api = {
   },
 
   async listDrafts(accountId?: string | null): Promise<Draft[]> {
-    if (isTauriRuntime()) return invoke<Draft[]>("list_drafts", { accountId: accountId ?? null });
+    if (isTauriRuntime()) return commands.listDrafts(accountId ?? null);
     return accountId ? previewDrafts.filter((d) => d.account_id === accountId) : [...previewDrafts];
   },
 
   async getDraft(draftId: string): Promise<Draft | null> {
-    if (isTauriRuntime()) return invoke<Draft | null>("get_draft", { draftId });
+    if (isTauriRuntime()) return commands.getDraft(draftId);
     return previewDrafts.find((d) => d.id === draftId) ?? null;
   },
 
   async deleteDraft(draftId: string): Promise<boolean> {
-    if (isTauriRuntime()) return invoke<boolean>("delete_draft", { draftId });
+    if (isTauriRuntime()) return commands.deleteDraft(draftId);
     previewDrafts = previewDrafts.filter((d) => d.id !== draftId);
     return true;
   },
 
   async listDraftAttachments(draftId: string): Promise<DraftAttachmentView[]> {
     if (isTauriRuntime()) {
-      return invoke<DraftAttachmentView[]>("list_draft_attachments", { draftId });
+      return commands.listDraftAttachments(draftId);
     }
     return [...(previewDraftAttachments[draftId] ?? [])];
   },
@@ -1169,7 +1166,7 @@ export const api = {
       is_inline?: boolean;
     }[];
   }): Promise<Draft> {
-    if (isTauriRuntime()) return invoke<Draft>("save_draft", { input });
+    if (isTauriRuntime()) return commands.saveDraft(input);
     const draft: Draft = {
       id: input.id || `drf_${Date.now()}`,
       account_id: input.account_id,
@@ -1222,7 +1219,7 @@ export const api = {
     }[];
     draft_id?: string | null;
   }): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
-    if (isTauriRuntime()) return invoke("send_email_ui", { input });
+    if (isTauriRuntime()) return commands.sendEmailUi(input);
     if (input.draft_id) {
       previewDrafts = previewDrafts.filter((d) => d.id !== input.draft_id);
       delete previewDraftAttachments[input.draft_id];
@@ -1236,66 +1233,72 @@ export const api = {
   },
 
   async syncAccount(accountId: string): Promise<SyncSummary> {
-    if (isTauriRuntime()) return invoke<SyncSummary>("sync_account_ui", { accountId });
+    if (isTauriRuntime()) return commands.syncAccountUi(accountId);
     return { account_id: accountId, folders_synced: 1, messages_fetched: 0, filters_matched: 0 };
   },
 
   async importMbox(sourcePath: string, archiveName: string, mergeAccountId?: string): Promise<ImportStats> {
     if (isTauriRuntime()) {
-      return invoke<ImportStats>("import_mbox_ui", {
-        sourcePath,
-        archiveName,
-        mergeAccountId: mergeAccountId || null,
-      });
+      return commands.importMboxUi(sourcePath, archiveName, mergeAccountId || null);
     }
     return { account_id: "demo_archive_tb", folders_touched: 3, imported: 128, skipped_expunged: 14, skipped_duplicates: 2, errors: 0 };
   },
 
   async importEml(sourceDir: string, archiveName: string, mergeAccountId?: string): Promise<ImportStats> {
     if (isTauriRuntime()) {
-      return invoke<ImportStats>("import_eml_ui", {
-        sourceDir,
-        archiveName,
-        mergeAccountId: mergeAccountId || null,
-      });
+      return commands.importEmlUi(sourceDir, archiveName, mergeAccountId || null);
     }
     return { account_id: "demo_archive_tb", folders_touched: 1, imported: 42, skipped_expunged: 0, skipped_duplicates: 0, errors: 0 };
   },
 
   async exportMbox(folderId: string, destPath: string): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("export_mbox_ui", { folderId, destPath });
+    if (isTauriRuntime()) return commands.exportMboxUi(folderId, destPath);
     return 12;
   },
 
   async rebuildIndex(): Promise<ImportStats> {
-    if (isTauriRuntime()) return invoke<ImportStats>("rebuild_index_ui");
+    if (isTauriRuntime()) return commands.rebuildIndexUi();
     return { account_id: "*", folders_touched: 6, imported: 5, skipped_expunged: 0, skipped_duplicates: 0, errors: 0 };
   },
 
   async extractAttachment(messageId: string, partIndex: number, filename: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("extract_attachment_to_downloads", { messageId, partIndex, filename });
+      return commands.extractAttachmentToDownloads(messageId, partIndex, filename);
     }
     return `%USERPROFILE%\\Downloads\\${filename}`;
   },
 
   async extractAttachmentToPath(messageId: string, partIndex: number, destPath: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("extract_attachment_to_path", { messageId, partIndex, destPath });
+      return commands.extractAttachmentToPath(messageId, partIndex, destPath);
     }
     return destPath;
   },
 
   async extractAllAttachmentsToDir(messageId: string, destDir: string): Promise<string[]> {
     if (isTauriRuntime()) {
-      return invoke<string[]>("extract_all_attachments_to_dir", { messageId, destDir });
+      return commands.extractAllAttachmentsToDir(messageId, destDir);
     }
     return [`${destDir}\\demo_attachment.pdf`];
   },
 
   async readAttachmentPreview(messageId: string, partIndex: number): Promise<AttachmentPreviewPayload> {
     if (isTauriRuntime()) {
-      return invoke<AttachmentPreviewPayload>("read_attachment_preview", { messageId, partIndex });
+      const payload = (await commands.readAttachmentPreview(
+        messageId,
+        partIndex,
+        true,
+      )) as AttachmentPreviewPayload;
+      if ((payload.kind === "image" || payload.kind === "pdf") && !payload.data_uri) {
+        const rawBytes = (await commands.readAttachmentBinary(messageId, partIndex)) as ArrayBuffer;
+        const mime =
+          payload.kind === "pdf"
+            ? "application/pdf"
+            : payload.content_type || "application/octet-stream";
+        const blobUrl = URL.createObjectURL(new Blob([rawBytes], { type: mime }));
+        return { ...payload, data_uri: blobUrl };
+      }
+      return payload;
     }
     return {
       filename: "preview_demo.txt",
@@ -1310,7 +1313,7 @@ export const api = {
 
   async exportMessageEml(messageId: string, destPath: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("export_message_eml", { messageId, destPath });
+      return commands.exportMessageEml(messageId, destPath);
     }
     return destPath;
   },
@@ -1341,41 +1344,44 @@ export const api = {
   },
 
   async fetchRemoteImages(urls: string[]): Promise<Record<string, string>> {
-    if (isTauriRuntime()) return invoke<Record<string, string>>("fetch_remote_images", { urls });
+    if (isTauriRuntime()) return commands.fetchRemoteImages(urls);
     return {};
   },
 
   async listTrustedRemoteSenders(): Promise<string[]> {
-    if (isTauriRuntime()) return invoke<string[]>("list_trusted_remote_senders");
+    if (isTauriRuntime()) return commands.listTrustedRemoteSenders();
     return [...previewTrustedSenders];
   },
 
   async trustRemoteSender(senderAddr: string): Promise<string[]> {
-    if (isTauriRuntime()) return invoke<string[]>("trust_remote_sender", { senderAddr });
+    if (isTauriRuntime()) return commands.trustRemoteSender(senderAddr);
     const norm = senderAddr.trim().toLowerCase();
     if (norm && !previewTrustedSenders.includes(norm)) previewTrustedSenders.push(norm);
     return [...previewTrustedSenders];
   },
 
   async untrustRemoteSender(senderAddr: string): Promise<string[]> {
-    if (isTauriRuntime()) return invoke<string[]>("untrust_remote_sender", { senderAddr });
+    if (isTauriRuntime()) return commands.untrustRemoteSender(senderAddr);
     const norm = senderAddr.trim().toLowerCase();
     previewTrustedSenders = previewTrustedSenders.filter((s) => s !== norm);
     return [...previewTrustedSenders];
   },
 
   async listAccountSignatures(): Promise<Record<string, string>> {
-    if (isTauriRuntime()) return invoke<Record<string, string>>("list_account_signatures");
+    if (isTauriRuntime()) return commands.listAccountSignatures();
     return { ...previewSignatures };
   },
 
   async setAccountSignature(accountId: string, signatureText: string): Promise<void> {
-    if (isTauriRuntime()) return invoke("set_account_signature", { accountId, signatureText });
+    if (isTauriRuntime()) {
+      await commands.setAccountSignature(accountId, signatureText);
+      return;
+    }
     previewSignatures[accountId] = signatureText;
   },
 
   async getMcpSettings(): Promise<McpSettingsSnapshot> {
-    if (isTauriRuntime()) return invoke<McpSettingsSnapshot>("get_mcp_settings");
+    if (isTauriRuntime()) return commands.getMcpSettings();
     const modeBadge = !previewPolicy.server.http_enabled
       ? "OFF"
       : previewPolicy.permissions.allow_draft ||
@@ -1404,19 +1410,19 @@ export const api = {
   },
 
   async saveMcpPolicy(policy: McpPolicy): Promise<McpPolicy> {
-    if (isTauriRuntime()) return invoke<McpPolicy>("save_mcp_policy_ui", { policy });
+    if (isTauriRuntime()) return commands.saveMcpPolicyUi(policy);
     previewPolicy = policy;
     return policy;
   },
 
   async listMcpAuditLog(limit = 50): Promise<AuditLogEntry[]> {
-    if (isTauriRuntime()) return invoke<AuditLogEntry[]>("list_mcp_audit_log", { limit });
+    if (isTauriRuntime()) return commands.listMcpAuditLog(limit);
     return previewAudits;
   },
 
   async openExternalUrl(url: string): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("open_external_url", { url });
+      await commands.openExternalUrl(url);
     } else {
       window.open(url, "_blank", "noopener,noreferrer");
     }
@@ -1424,13 +1430,14 @@ export const api = {
 
   async openDataDir(): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("open_data_dir");
+      await commands.openDataDir();
     }
   },
 
   async getMessageRawSource(messageId: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("get_message_raw_source", { messageId });
+      const rawBytes = (await commands.getMessageRawSource(messageId)) as ArrayBuffer;
+      return new TextDecoder("utf-8").decode(rawBytes);
     }
     const found = previewDetails[messageId];
     if (!found) {
@@ -1451,7 +1458,7 @@ export const api = {
   },
 
   async listSignatures(): Promise<Signature[]> {
-    if (isTauriRuntime()) return invoke<Signature[]>("list_signatures");
+    if (isTauriRuntime()) return commands.listSignatures();
     return [...previewNamedSignatures];
   },
 
@@ -1464,7 +1471,7 @@ export const api = {
     is_default_new?: boolean;
     is_default_reply?: boolean;
   }): Promise<Signature> {
-    if (isTauriRuntime()) return invoke<Signature>("upsert_signature", { input });
+    if (isTauriRuntime()) return commands.upsertSignature(input);
     const sig: Signature = {
       id: input.id || `sig_${Date.now()}`,
       name: input.name.trim() || "未命名签名",
@@ -1492,7 +1499,7 @@ export const api = {
   },
 
   async deleteSignature(signatureId: string): Promise<boolean> {
-    if (isTauriRuntime()) return invoke<boolean>("delete_signature", { signatureId });
+    if (isTauriRuntime()) return commands.deleteSignature(signatureId);
     previewNamedSignatures = previewNamedSignatures.filter((s) => s.id !== signatureId);
     return true;
   },
@@ -1503,11 +1510,7 @@ export const api = {
     signatureId: string | null,
   ): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("set_default_signature", {
-        accountId,
-        kind,
-        signatureId,
-      });
+      await commands.setDefaultSignature(accountId, kind, signatureId);
       return;
     }
     previewNamedSignatures.forEach((s) => {
@@ -1520,10 +1523,7 @@ export const api = {
 
   async listContacts(query?: string, groupName?: string): Promise<Contact[]> {
     if (isTauriRuntime()) {
-      return invoke<Contact[]>("list_contacts", {
-        query: query || null,
-        groupName: groupName || null,
-      });
+      return commands.listContacts(query || null, groupName || null);
     }
     const q = (query ?? "").trim().toLowerCase();
     return previewContacts.filter((c) => {
@@ -1544,7 +1544,7 @@ export const api = {
     group_name?: string;
     notes?: string;
   }): Promise<Contact> {
-    if (isTauriRuntime()) return invoke<Contact>("upsert_contact", { input });
+    if (isTauriRuntime()) return commands.upsertContact(input);
     const email = input.email.trim().toLowerCase();
     const existing = previewContacts.find((c) => (input.id ? c.id === input.id : c.email === email));
     if (existing) {
@@ -1569,13 +1569,13 @@ export const api = {
   },
 
   async deleteContact(contactId: string): Promise<boolean> {
-    if (isTauriRuntime()) return invoke<boolean>("delete_contact", { contactId });
+    if (isTauriRuntime()) return commands.deleteContact(contactId);
     previewContacts = previewContacts.filter((c) => c.id !== contactId);
     return true;
   },
 
   async suggestContacts(query: string, limit = 8): Promise<ContactSuggestion[]> {
-    if (isTauriRuntime()) return invoke<ContactSuggestion[]>("suggest_contacts", { query, limit });
+    if (isTauriRuntime()) return commands.suggestContacts(query, limit);
     const q = query.trim().toLowerCase();
     const list: ContactSuggestion[] = previewContacts.map((c) => ({
       display_name: c.display_name,
@@ -1592,13 +1592,13 @@ export const api = {
 
   async importContactsVcf(sourcePath: string): Promise<{ imported: number; updated: number }> {
     if (isTauriRuntime()) {
-      return invoke<{ imported: number; updated: number }>("import_contacts_vcf", { sourcePath });
+      return commands.importContactsVcf(sourcePath);
     }
     return { imported: 2, updated: 0 };
   },
 
   async exportContactsVcf(destPath: string): Promise<number> {
-    if (isTauriRuntime()) return invoke<number>("export_contacts_vcf", { destPath });
+    if (isTauriRuntime()) return commands.exportContactsVcf(destPath);
     return previewContacts.length;
   },
 
@@ -1647,15 +1647,15 @@ export const api = {
     original_text: string;
   }): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>("build_reply_quote_ui", {
-        chineseLocale: input.chinese_locale,
-        from: input.from,
-        dateDisplay: input.date_display,
-        to: input.to,
-        subject: input.subject,
-        originalHtml: input.original_html ?? null,
-        originalText: input.original_text,
-      });
+      return commands.buildReplyQuoteUi(
+        input.chinese_locale,
+        input.from,
+        input.date_display,
+        input.to,
+        input.subject,
+        input.original_html ?? null,
+        input.original_text,
+      );
     }
     const esc = (s: string) =>
       s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -1670,26 +1670,33 @@ export const api = {
 
   async setAppBehaviorPrefs(closeToTray: boolean, desktopNotifications: boolean): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("set_app_behavior_prefs", { closeToTray, desktopNotifications });
+      await commands.setAppBehaviorPrefs(closeToTray, desktopNotifications);
     }
   },
 
   async updateTrayUnreadCount(unreadTotal: number): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("update_tray_unread_count", { unreadTotal });
+      await commands.updateTrayUnreadCount(unreadTotal);
     }
   },
 
   async sendTestNotification(): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("send_test_notification");
+      await commands.sendTestNotification();
     }
   },
 
   async quitApp(): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke("quit_app");
+      await commands.quitApp();
     }
+  },
+
+  async takePendingMailto(): Promise<MailtoPayload | null> {
+    if (isTauriRuntime()) {
+      return commands.takePendingMailto();
+    }
+    return null;
   },
 };
 

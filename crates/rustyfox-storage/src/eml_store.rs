@@ -358,4 +358,32 @@ mod tests {
         assert!(rel.ends_with(".eml"));
         assert!(!rel.contains(':'));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_build_eml_rel_path_is_always_ntfs_safe_and_contained(
+            account_id in ".{0,40}",
+            folder_path in ".{0,60}",
+            date_ts in proptest::arbitrary::any::<i64>(),
+            msg_id in ".{0,40}",
+        ) {
+            let rel = build_eml_rel_path(&account_id, &folder_path, date_ts, &msg_id);
+            proptest::prop_assert!(rel.starts_with("Mail/"));
+            proptest::prop_assert!(rel.ends_with(".eml"));
+            let has_forbidden = rel.chars().any(|c| {
+                matches!(c, '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20
+            });
+            proptest::prop_assert!(!has_forbidden, "forbidden char in {rel:?}");
+            for seg in rel.split('/') {
+                proptest::prop_assert!(!seg.is_empty());
+                proptest::prop_assert_ne!(seg, ".");
+                proptest::prop_assert_ne!(seg, "..");
+            }
+            let store = EmlStore {
+                data_root: PathBuf::from("rustyfox_virtual_root"),
+            };
+            let resolved = store.resolve_rel_path(&rel).expect("built rel path must resolve safely");
+            proptest::prop_assert!(resolved.starts_with(&store.data_root));
+        }
+    }
 }

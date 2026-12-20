@@ -1,13 +1,13 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum TlsMode {
     ImplicitTls,
     StartTls,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountKind {
     Imap,
@@ -15,7 +15,7 @@ pub enum AccountKind {
 }
 
 /// IMAP + SMTP or offline LocalArchive account configuration (no POP3 or Tencent Exmail fields).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Account {
     pub id: String,
     pub kind: AccountKind,
@@ -56,7 +56,7 @@ impl Account {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderRole {
     Inbox,
@@ -68,7 +68,7 @@ pub enum FolderRole {
     Custom,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Folder {
     pub id: String,
     pub account_id: String,
@@ -82,13 +82,13 @@ pub struct Folder {
     pub unread_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct EmailAddress {
     pub name: Option<String>,
     pub address: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct AttachmentMeta {
     pub id: String,
     pub message_id: String,
@@ -100,7 +100,7 @@ pub struct AttachmentMeta {
     pub part_index: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct MessageHeader {
     pub id: String,
     pub account_id: String,
@@ -128,7 +128,7 @@ pub struct MessageHeader {
     pub content_sha256: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct MessageDetail {
     pub header: MessageHeader,
     pub text_body: String,
@@ -136,7 +136,7 @@ pub struct MessageDetail {
     pub attachments: Vec<AttachmentMeta>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Draft {
     pub id: String,
     pub account_id: String,
@@ -150,14 +150,14 @@ pub struct Draft {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Label {
     pub id: String,
     pub name: String,
     pub color: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct LabelWithCounts {
     pub id: String,
     pub name: String,
@@ -166,7 +166,7 @@ pub struct LabelWithCounts {
     pub unread_count: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Signature {
     pub id: String,
     pub name: String,
@@ -178,7 +178,7 @@ pub struct Signature {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Contact {
     pub id: String,
     pub display_name: String,
@@ -190,7 +190,7 @@ pub struct Contact {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct ContactSuggestion {
     pub display_name: String,
     pub email: String,
@@ -200,7 +200,7 @@ pub struct ContactSuggestion {
     pub is_saved_contact: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct DraftAttachmentMeta {
     pub id: String,
     pub draft_id: String,
@@ -212,7 +212,7 @@ pub struct DraftAttachmentMeta {
     pub is_inline: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum MessageSortBy {
     #[default]
@@ -235,7 +235,7 @@ impl MessageSortBy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct ThreadSummary {
     pub thread_id: String,
     pub latest_message: MessageHeader,
@@ -247,7 +247,7 @@ pub struct ThreadSummary {
     pub message_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct AttachmentCenterItem {
     pub id: String,
     pub message_id: String,
@@ -264,7 +264,7 @@ pub struct AttachmentCenterItem {
     pub date_ts: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct AttachmentCenterPage {
     pub items: Vec<AttachmentCenterItem>,
     pub total: usize,

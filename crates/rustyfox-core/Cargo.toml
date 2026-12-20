@@ -10,3 +10,7 @@ ammonia.workspace = true
 encoding_rs.workspace = true
 mail-parser.workspace = true
 serde.workspace = true
+specta.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

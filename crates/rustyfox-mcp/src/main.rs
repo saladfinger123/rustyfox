@@ -284,12 +284,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let ctx = McpContext {
-        data_dir,
-        policy_path,
-        transport_name: "stdio".to_string(),
-        test_password_override: std::env::var("RUSTYFOX_TEST_PASSWORD").ok(),
-    };
+    let ctx = McpContext::new(data_dir, policy_path, "stdio")
+        .with_test_password(std::env::var("RUSTYFOX_TEST_PASSWORD").ok());
 
     let policy = ctx.load_policy();
     let desktop_addr = policy.server.http_bind.clone();
@@ -346,12 +342,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_proxy_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path: dir.join("mcp_policy.toml"),
-            transport_name: "http".into(),
-            test_password_override: None,
-        };
+        let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
         let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "proxy-tok-123".into())
             .await
             .unwrap();
@@ -404,12 +395,8 @@ mod tests {
         policy.permissions.allow_send = true;
         save_policy(&policy_path, &policy).unwrap();
 
-        let ctx = McpContext {
-            data_dir: dir.clone(),
-            policy_path,
-            transport_name: "stdio".into(),
-            test_password_override: Some("pw".into()),
-        };
+        let ctx = McpContext::new(dir.clone(), policy_path, "stdio")
+            .with_test_password(Some("pw".into()));
 
         // 1. Live server returns 401 when token is wrong -> returns JSON-RPC error with matching id
         let handle = spawn_embedded_http_server(ctx.clone(), "127.0.0.1:0", "real-tok".into())

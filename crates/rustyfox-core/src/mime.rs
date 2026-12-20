@@ -638,4 +638,64 @@ mod tests {
             assert_eq!(decode_mutf7_folder(&encoded), sample);
         }
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_mutf7_roundtrips_arbitrary_unicode_and_is_printable_ascii(
+            name in "[^\\x00-\\x1f\\x7f]{0,64}",
+        ) {
+            let encoded = encode_mutf7_folder(&name);
+            prop_assert!(
+                encoded.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+                "non-printable byte in MUTF-7 output: {encoded:?}"
+            );
+            prop_assert_eq!(decode_mutf7_folder(&encoded), name);
+        }
+
+        #[test]
+        fn prop_mime_decoders_never_panic(
+            raw in ".{0,160}",
+            bytes in prop::collection::vec(any::<u8>(), 0..160),
+            charset in prop_oneof![
+                Just("utf-8"),
+                Just("gb18030"),
+                Just("gbk"),
+                Just("big5"),
+                Just("shift_jis"),
+                Just("latin1"),
+                Just("unknown-cs"),
+            ],
+        ) {
+            let _ = decode_rfc2047_header(&raw);
+            let _ = decode_rfc2231_filename(&raw);
+            let _ = decode_mutf7_folder(&raw);
+            let _ = decode_bytes_with_charset(&bytes, charset);
+        }
+
+        #[test]
+        fn prop_sanitize_windows_filename_enforces_ntfs_safety(
+            raw in prop_oneof![
+                ".{0,120}",
+                "(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.[a-z]{1,4})?",
+                "[.:/\\\\<>|?*\" ]{1,30}",
+            ],
+        ) {
+            let cleaned = sanitize_windows_filename(&raw);
+            let has_forbidden = cleaned.chars().any(|c| {
+                matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (c as u32) < 0x20
+            });
+            prop_assert!(!has_forbidden, "forbidden char in {cleaned:?}");
+            prop_assert!(!cleaned.ends_with('.'));
+            prop_assert!(!cleaned.ends_with(' '));
+            prop_assert_ne!(cleaned.as_str(), ".");
+            prop_assert_ne!(cleaned.as_str(), "..");
+            let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+            prop_assert!(
+                !RESERVED_WIN_NAMES.contains(&stem.as_str()),
+                "reserved Windows device name leaked: {cleaned:?} from {raw:?}"
+            );
+        }
+    }
 }

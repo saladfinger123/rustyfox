@@ -206,3 +206,26 @@ pub fn compile_fts5_trigram_match(terms: &[String]) -> String {
     }
     parts.join(" AND ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn prop_search_query_and_fts5_compile_invariants(input in ".{0,160}") {
+            let parsed = parse_search_query(&input);
+            for term in &parsed.fts_terms {
+                prop_assert!(term.chars().count() >= 3);
+            }
+            for term in &parsed.short_terms {
+                let len = term.chars().count();
+                prop_assert!((1..=2).contains(&len));
+            }
+            let fts_expr = compile_fts5_trigram_match(&parsed.fts_terms);
+            prop_assert_eq!(fts_expr.matches('"').count() % 2, 0);
+            prop_assert!(!fts_expr.chars().any(|c| (c as u32) <= 0x1f));
+        }
+    }
+}

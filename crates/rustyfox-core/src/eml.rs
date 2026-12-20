@@ -404,4 +404,30 @@ mod tests {
             Some("Support Team <support@qq.com>")
         );
     }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_eml_parsers_never_panic_on_arbitrary_bytes(
+            raw in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..512),
+            part_index in 0usize..4,
+        ) {
+            let _ = parse_x_mozilla_status(&raw);
+            let _ = extract_reply_to(&raw);
+            let _ = extract_attachment_bytes(&raw, part_index);
+            let detail = parse_eml_bytes(
+                &raw,
+                ParseEmlParams {
+                    id: "fuzz_id".into(),
+                    account_id: "acc",
+                    folder_id: "fld",
+                    imap_uid: None,
+                    eml_rel_path: "Mail/acc/INBOX/1970-01/0_fuzz.eml".into(),
+                    content_sha256: "sha".into(),
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            proptest::prop_assert_eq!(detail.header.id, "fuzz_id");
+        }
+    }
 }

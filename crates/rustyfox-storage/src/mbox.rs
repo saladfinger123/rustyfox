@@ -44,7 +44,7 @@ impl Default for ImportOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct ImportStats {
     pub account_id: String,
     pub folders_touched: usize,
@@ -54,7 +54,7 @@ pub struct ImportStats {
     pub errors: usize,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct ImportProgress {
     pub phase: String,
     pub current_folder: String,
@@ -1111,5 +1111,47 @@ mod tests {
         assert_eq!(eml_events.last().unwrap().phase, "eml");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        #[test]
+        fn prop_streaming_mbox_import_never_panics_on_malformed_streams(
+            chunks in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::prelude::Just(b"From sender@example.com Fri Dec 20 08:00:00 2026\n".to_vec()),
+                    proptest::prelude::Just(b"From: sender@example.com\r\nSubject: Test\r\n\r\nBody line\r\n".to_vec()),
+                    proptest::prelude::Just(b"X-Mozilla-Status: 0008\r\n".to_vec()),
+                    proptest::prelude::Just(b"From not a real separator line\n".to_vec()),
+                    proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..64),
+                ],
+                1..12,
+            ),
+        ) {
+            let root = make_temp_dir("mbox_fuzz");
+            let mbox_file = root.join("FuzzInbox");
+            let mut raw = Vec::new();
+            for c in chunks {
+                raw.extend_from_slice(&c);
+            }
+            std::fs::write(&mbox_file, &raw).unwrap();
+
+            let data_root = root.join("data");
+            let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+            let eml_store = EmlStore::new(&data_root).unwrap();
+            let res = import_mbox_path(
+                &store,
+                &eml_store,
+                &mbox_file,
+                &ImportOptions {
+                    archive_name: "Fuzz".into(),
+                    batch_size: 4,
+                    max_message_bytes: 64 * 1024,
+                    ..ImportOptions::default()
+                },
+            );
+            proptest::prop_assert!(res.is_ok());
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

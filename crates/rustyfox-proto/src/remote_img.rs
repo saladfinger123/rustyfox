@@ -69,9 +69,17 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
         (true, r)
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         (false, r)
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
         (true, &trimmed[8..])
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
         (false, &trimmed[7..])
     } else {
         return Err("Only http:// and https:// remote images are supported".to_string());
@@ -188,8 +196,14 @@ fn resolve_redirect_url(base: &ParsedHttpUrl, location: &str) -> Result<String, 
     }
 
     let scheme = if base.is_https { "https" } else { "http" };
-    if loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://")
-        || loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://")
+    if loc
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+        || loc
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
     {
         return Ok(loc.to_string());
     }
@@ -559,5 +573,138 @@ mod tests {
         assert_eq!(results.len(), 10);
         assert!(peak.load(Ordering::SeqCst) <= 4);
         assert!(peak.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_all_special_ipv4_and_ipv6_ranges() {
+        // IPv4 special ranges & CGNAT exact boundaries
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))));
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 63, 255, 255))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 255))));
+        assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 0))));
+
+        // IPv6 special ranges, ULA/link-local boundaries, and IPv4-mapped
+        assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+        assert!(!is_public_ip(IpAddr::V6("ff02::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("fdff::1".parse().unwrap())));
+        assert!(is_public_ip(IpAddr::V6("fbff::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("febf::1".parse().unwrap())));
+        assert!(is_public_ip(IpAddr::V6("fec0::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("::ffff:10.0.0.1".parse().unwrap())));
+        assert!(is_public_ip(IpAddr::V6("::ffff:93.184.216.34".parse().unwrap())));
+    }
+
+    #[test]
+    fn url_and_chunked_parsers_enforce_security_boundaries() {
+        // Userinfo (@), malformed IPv6, missing host, uppercase schemes
+        assert!(parse_http_url("https://good.com@127.0.0.1/a.png").is_err());
+        assert!(parse_http_url("http://[::1/a.png").is_err());
+        assert!(parse_http_url("http://[::1]junk/a.png").is_err());
+        assert!(parse_http_url("https:///a.png").is_err());
+        assert!(parse_http_url("http://:80/a.png").is_err());
+        // Regression: multi-byte UTF-8 crossing byte indices 7/8 must return Err, never panic
+        assert!(parse_http_url("𐀀0ࠀ").is_err());
+        assert!(parse_http_url("中文图片链接测试").is_err());
+        let base = parse_http_url("https://example.com/a/b.png").unwrap();
+        assert!(resolve_redirect_url(&base, "𐀀0ࠀ").is_ok());
+        let upper = parse_http_url("HTTPS://EXAMPLE.COM/pic.png").unwrap();
+        assert!(upper.is_https);
+        assert_eq!(upper.port, 443);
+        let ipv6 = parse_http_url("http://[2606:2800:220:1:248:1893:25c8:1946]:8080/a.png").unwrap();
+        assert_eq!(ipv6.port, 8080);
+        assert_eq!(ipv6.host, "2606:2800:220:1:248:1893:25c8:1946");
+
+        // Chunked transfer decoding
+        let decoded = decode_chunked_body(b"4;ext=1\r\nrust\r\n3\r\nfox\r\n0\r\n\r\n").unwrap();
+        assert_eq!(decoded, b"rustfox");
+        assert!(decode_chunked_body(b"not-hex\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"10\r\ntruncated").is_err());
+        assert!(decode_chunked_body(b"no-crlf").is_err());
+    }
+
+    #[tokio::test]
+    async fn blocks_svg_non_image_empty_404_and_redirect_loops_and_decodes_chunked() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                    let resp: Vec<u8> = match path {
+                        "/svg" => b"HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: 11\r\nConnection: close\r\n\r\n<svg></svg>".to_vec(),
+                        "/html" => b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 9\r\nConnection: close\r\n\r\n<h1>x</h1>".to_vec(),
+                        "/empty" => b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                        "/missing" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                        "/loop" => b"HTTP/1.1 302 Found\r\nLocation: /loop\r\nConnection: close\r\n\r\n".to_vec(),
+                        "/chunked" => b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\n\x89PNG\r\n4\r\n\r\n\x1a\n\r\n0\r\n\r\n".to_vec(),
+                        _ => b"HTTP/1.1 404 Not Found\r\n\r\n".to_vec(),
+                    };
+                    let _ = wr.write_all(&resp).await;
+                });
+            }
+        });
+
+        let svg_err = fetch_remote_image_with_ip_guard(&format!("http://{addr}/svg"), |_| true)
+            .await
+            .unwrap_err();
+        assert!(svg_err.contains("non-raster"));
+
+        let html_err = fetch_remote_image_with_ip_guard(&format!("http://{addr}/html"), |_| true)
+            .await
+            .unwrap_err();
+        assert!(html_err.contains("non-raster"));
+
+        assert!(
+            fetch_remote_image_with_ip_guard(&format!("http://{addr}/empty"), |_| true)
+                .await
+                .is_err()
+        );
+        assert!(
+            fetch_remote_image_with_ip_guard(&format!("http://{addr}/missing"), |_| true)
+                .await
+                .is_err()
+        );
+        let loop_err = fetch_remote_image_with_ip_guard(&format!("http://{addr}/loop"), |_| true)
+            .await
+            .unwrap_err();
+        assert!(loop_err.contains("Too many HTTP redirects"));
+
+        let chunked = fetch_remote_image_with_ip_guard(&format!("http://{addr}/chunked"), |_| true)
+            .await
+            .expect("chunked png should decode");
+        assert!(chunked.starts_with("data:image/png;base64,"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_url_and_chunked_parsers_never_panic(
+            raw_url in ".{0,128}",
+            raw_location in ".{0,128}",
+            raw_chunked in proptest::collection::vec(proptest::arbitrary::any::<u8>(), 0..256),
+        ) {
+            if let Ok(parsed) = parse_http_url(&raw_url) {
+                proptest::prop_assert!(!parsed.host.is_empty());
+                proptest::prop_assert!(!parsed.host_header.contains('@'));
+                proptest::prop_assert!(parsed.path_and_query.starts_with('/'));
+                proptest::prop_assert!(!has_ctl_or_space(&parsed.host_header));
+                proptest::prop_assert!(!has_ctl_or_space(&parsed.path_and_query));
+            }
+            let base = parse_http_url("https://example.com/mail/img.png").unwrap();
+            let _ = resolve_redirect_url(&base, &raw_location);
+            let _ = decode_chunked_body(&raw_chunked);
+        }
     }
 }

@@ -41,7 +41,7 @@ pub struct StorageStore {
     data_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct PendingImapOp {
     pub id: i64,
     pub account_id: String,
@@ -72,7 +72,7 @@ pub enum SendSlotReservation {
     RateLimited { recent_sends: u32 },
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct AuditLogEntry {
     pub id: i64,
     pub ts: i64,
@@ -85,7 +85,7 @@ pub struct AuditLogEntry {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct FilterMatchPreview {
     pub message_id: String,
     pub subject: String,
@@ -94,7 +94,7 @@ pub struct FilterMatchPreview {
     pub actions_summary: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct FilterRunReport {
     pub scanned: usize,
     pub matched: usize,
