@@ -12,6 +12,7 @@ import {
   Paperclip,
   Reply,
   ReplyAll,
+  ShieldAlert,
   Star,
   Sun,
   Tag,
@@ -27,6 +28,7 @@ import type { LabelWithCounts, RenderedMessage, ResolvedTheme } from "../types";
 interface ReadingPaneProps {
   detail: RenderedMessage | null;
   allLabels: LabelWithCounts[];
+  trustedSenders: string[];
   resolvedTheme: ResolvedTheme;
   fontSize: number;
   isStandaloneTab?: boolean;
@@ -36,6 +38,7 @@ interface ReadingPaneProps {
   onReply: (mode: "reply" | "reply_all" | "forward", detail: RenderedMessage) => void;
   onMailto: (to: string, subject?: string) => void;
   onQuickSend: (detail: RenderedMessage, text: string) => Promise<void>;
+  onTrustSender: (senderAddr: string) => Promise<void>;
   onToggleStar: (id: string, starred: boolean) => void;
   onToggleRead: (id: string, read: boolean) => void;
   onToggleLabel: (messageId: string, labelName: string, attach: boolean) => Promise<void>;
@@ -101,6 +104,7 @@ function buildSandboxedSrcDoc(
 export function ReadingPane({
   detail,
   allLabels,
+  trustedSenders,
   resolvedTheme,
   fontSize,
   isStandaloneTab = false,
@@ -110,6 +114,7 @@ export function ReadingPane({
   onReply,
   onMailto,
   onQuickSend,
+  onTrustSender,
   onToggleStar,
   onToggleRead,
   onToggleLabel,
@@ -123,7 +128,12 @@ export function ReadingPane({
   const [quickLabelInput, setQuickLabelInput] = useState("");
   const [quickReply, setQuickReply] = useState("");
   const [sendingQuick, setSendingQuick] = useState(false);
+  const [allowRemoteForMsg, setAllowRemoteForMsg] = useState(false);
+  const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
+  const [loadingRemote, setLoadingRemote] = useState(false);
   const draftTimerRef = useRef<number | null>(null);
+  const hadQuickDraftRef = useRef(false);
+  const quickEditedRef = useRef(false);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const onMailtoRef = useRef(onMailto);
   onMailtoRef.current = onMailto;
@@ -132,17 +142,52 @@ export function ReadingPane({
   useEffect(() => {
     setQuickReply("");
     setLabelMenuOpen(false);
+    setAllowRemoteForMsg(false);
+    setResolvedImages({});
+    setLoadingRemote(false);
+    hadQuickDraftRef.current = false;
+    quickEditedRef.current = false;
+
+    const msgId = detail?.header.id;
+    if (!msgId) return;
+    let cancelled = false;
+    void api
+      .getDraft(`qr_${msgId}`)
+      .then((draft) => {
+        if (!cancelled && draft && draft.text_body.trim().length > 0 && !quickEditedRef.current) {
+          hadQuickDraftRef.current = true;
+          setQuickReply(draft.text_body);
+        }
+      })
+      .catch(() => {
+        // ignore draft restore errors
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [detail?.header.id]);
 
-  // 200ms debounced Quick Reply draft autosave
+  // 200ms debounced Quick Reply draft autosave / cleanup
   useEffect(() => {
-    if (!detail || quickReply.trim().length === 0) return;
+    if (!detail) return;
     if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+    const trimmed = quickReply.trim();
+    if (trimmed.length === 0) {
+      if (!hadQuickDraftRef.current) return;
+      draftTimerRef.current = window.setTimeout(() => {
+        hadQuickDraftRef.current = false;
+        void api.deleteDraft(`qr_${detail.header.id}`).catch(() => {});
+      }, 200);
+      return () => {
+        if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
+      };
+    }
     draftTimerRef.current = window.setTimeout(() => {
+      hadQuickDraftRef.current = true;
       void api.saveDraft({
         id: `qr_${detail.header.id}`,
         account_id: detail.header.account_id,
-        to_addrs: detail.header.from_addr,
+        to_addrs: detail.reply_to?.trim() || detail.header.from_addr,
         subject: detail.header.subject.startsWith("回复")
           ? detail.header.subject
           : `回复：${detail.header.subject}`,
@@ -162,10 +207,74 @@ export function ReadingPane({
     return Boolean(detail.sanitized_html?.includes("<blockquote"));
   }, [detail]);
 
+  const remoteImageUrls = useMemo(() => {
+    if (!detail?.sanitized_html) return [] as string[];
+    try {
+      const doc = new DOMParser().parseFromString(detail.sanitized_html, "text/html");
+      const seen = new Set<string>();
+      doc.querySelectorAll("img[src]").forEach((img) => {
+        const src = (img.getAttribute("src") ?? "").trim();
+        if (/^https?:\/\//i.test(src)) {
+          seen.add(src);
+        }
+      });
+      return Array.from(seen);
+    } catch {
+      return [] as string[];
+    }
+  }, [detail?.sanitized_html]);
+
+  const senderTrusted = Boolean(
+    detail && trustedSenders.some((s) => s.toLowerCase() === detail.header.from_addr.trim().toLowerCase()),
+  );
+  const shouldLoadRemote = remoteImageUrls.length > 0 && (senderTrusted || allowRemoteForMsg);
+
+  useEffect(() => {
+    if (!shouldLoadRemote) return;
+    let cancelled = false;
+    setLoadingRemote(true);
+    void api
+      .fetchRemoteImages(remoteImageUrls)
+      .then((map) => {
+        if (!cancelled) setResolvedImages(map);
+      })
+      .catch((err) => {
+        if (!cancelled) toast.error(`加载远程图片失败：${String(err)}`);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRemote(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLoadRemote, remoteImageUrls]);
+
   const srcDoc = useMemo(() => {
     if (!detail) return "";
     if (detail.sanitized_html) {
-      return buildSandboxedSrcDoc(detail.sanitized_html, fontSize, effectiveDarkPaper, collapseQuotes);
+      let htmlInput = detail.sanitized_html;
+      if (remoteImageUrls.length > 0) {
+        try {
+          const doc = new DOMParser().parseFromString(detail.sanitized_html, "text/html");
+          doc.querySelectorAll("img[src]").forEach((img) => {
+            const origSrc = (img.getAttribute("src") ?? "").trim();
+            if (!/^https?:\/\//i.test(origSrc)) return;
+            const resolved = shouldLoadRemote ? resolvedImages[origSrc] : undefined;
+            if (resolved) {
+              img.setAttribute("src", resolved);
+            } else {
+              img.removeAttribute("src");
+              if (!img.getAttribute("alt")) {
+                img.setAttribute("alt", "[已拦截远程图片]");
+              }
+            }
+          });
+          htmlInput = doc.body.innerHTML;
+        } catch {
+          // fallback to original sanitized_html
+        }
+      }
+      return buildSandboxedSrcDoc(htmlInput, fontSize, effectiveDarkPaper, collapseQuotes);
     }
     const escaped = detail.text_body
       .replace(/&/g, "&amp;")
@@ -173,7 +282,7 @@ export function ReadingPane({
       .replace(/>/g, "&gt;")
       .replace(/\n/g, "<br/>");
     return buildSandboxedSrcDoc(`<p>${escaped}</p>`, fontSize, effectiveDarkPaper, false);
-  }, [detail, fontSize, effectiveDarkPaper, collapseQuotes]);
+  }, [detail, fontSize, effectiveDarkPaper, collapseQuotes, remoteImageUrls.length, shouldLoadRemote, resolvedImages]);
 
   // Intercept link clicks (including middle-click auxclick) inside the srcdoc iframe.
   const handleIframeLoad = () => {
@@ -227,6 +336,8 @@ export function ReadingPane({
     setSendingQuick(true);
     try {
       await onQuickSend(detail, quickReply.trim());
+      hadQuickDraftRef.current = false;
+      quickEditedRef.current = false;
       setQuickReply("");
     } finally {
       setSendingQuick(false);
@@ -505,6 +616,58 @@ export function ReadingPane({
         </div>
       )}
 
+      {remoteImageUrls.length > 0 && !senderTrusted && !allowRemoteForMsg && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 16px",
+            background: "var(--surface-1)",
+            borderBottom: "1px solid var(--border)",
+            fontSize: 12,
+            color: "var(--ink-secondary)",
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <ShieldAlert size={13} strokeWidth={strokeW} />
+            <span>已拦截 {remoteImageUrls.length} 张远程图片以保护隐私</span>
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              onClick={() => setAllowRemoteForMsg(true)}
+            >
+              本次显示
+            </button>
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              onClick={() => void onTrustSender(detail.header.from_addr)}
+            >
+              总是信任此发件人
+            </button>
+          </div>
+        </div>
+      )}
+      {loadingRemote && (
+        <div
+          className="mono"
+          style={{
+            padding: "4px 16px",
+            background: "var(--surface-1)",
+            borderBottom: "1px solid var(--border)",
+            fontSize: 11,
+            color: "var(--ink-tertiary)",
+          }}
+        >
+          正在安全加载远程图片...
+        </div>
+      )}
+
       <div className="rf-reading-body">
         <iframe
           ref={iframeRef}
@@ -519,7 +682,10 @@ export function ReadingPane({
       <div className="rf-quick-reply">
         <input
           value={quickReply}
-          onChange={(e) => setQuickReply(e.target.value)}
+          onChange={(e) => {
+            quickEditedRef.current = true;
+            setQuickReply(e.target.value);
+          }}
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
               e.preventDefault();

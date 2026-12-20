@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -13,11 +13,15 @@ use rustyfox_core::{
         MessageDetail, MessageHeader, TlsMode,
     },
     search::{compile_fts5_trigram_match, parse_search_query},
+    threading::normalize_subject,
 };
 use thiserror::Error;
 
+use crate::eml_store::EmlStore;
+
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_filters_and_labels.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_phase2_sync_and_prefs.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -31,6 +35,21 @@ pub enum StorageError {
 
 pub struct StorageStore {
     conn: Connection,
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PendingImapOp {
+    pub id: i64,
+    pub account_id: String,
+    pub op_kind: String,
+    pub src_folder_imap: String,
+    pub target_folder_imap: Option<String>,
+    pub uid: u32,
+    pub payload_json: String,
+    pub attempts: u32,
+    pub last_error: String,
+    pub created_at: i64,
 }
 
 pub struct McpAuditRecord<'a> {
@@ -82,19 +101,25 @@ pub struct FilterRunReport {
 
 impl StorageStore {
     pub fn open_file(path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
+        let data_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        Self::init(conn, data_dir)
     }
 
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    fn init(conn: Connection) -> Result<Self, StorageError> {
+    fn init(conn: Connection, data_dir: Option<PathBuf>) -> Result<Self, StorageError> {
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
@@ -102,7 +127,7 @@ impl StorageStore {
              PRAGMA foreign_keys = ON;",
         )?;
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 2 {
+        if version < 3 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -114,6 +139,10 @@ impl StorageStore {
                     conn.execute_batch(MIGRATION_0002)?;
                     conn.execute_batch("PRAGMA user_version = 2;")?;
                 }
+                if cur < 3 {
+                    conn.execute_batch(MIGRATION_0003)?;
+                    conn.execute_batch("PRAGMA user_version = 3;")?;
+                }
                 Ok(())
             })();
             match migrate {
@@ -124,7 +153,13 @@ impl StorageStore {
                 }
             }
         }
-        Ok(Self { conn })
+        Ok(Self { conn, data_dir })
+    }
+
+    fn eml_store(&self) -> Option<EmlStore> {
+        self.data_dir
+            .as_ref()
+            .and_then(|dir| EmlStore::new(dir).ok())
     }
 
     pub fn begin_tx(&self) -> Result<(), StorageError> {
@@ -267,6 +302,101 @@ impl StorageStore {
         .map_err(Into::into)
     }
 
+    pub fn find_folder_by_role(
+        &self,
+        account_id: &str,
+        role: FolderRole,
+    ) -> Result<Option<Folder>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
+             FROM folders
+             WHERE account_id = ?1 AND role = ?2
+             ORDER BY (uid_validity IS NOT NULL) DESC, last_uid DESC, id ASC
+             LIMIT 1",
+        )?;
+        stmt.query_row(params![account_id, role_to_str(role)], |r| {
+            Ok(Folder {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                imap_name: r.get(2)?,
+                display_name: r.get(3)?,
+                role: str_to_role(&r.get::<_, String>(4)?),
+                uid_validity: r.get(5)?,
+                last_uid: r.get(6)?,
+                unread_count: r.get(7)?,
+            })
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_folder_uid_states(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<(String, u32, bool, bool)>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, imap_uid, is_read, is_starred
+             FROM messages
+             WHERE folder_id = ?1 AND imap_uid IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![folder_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u32>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3)? != 0,
+            ))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn clear_folder_imap_uids(
+        &self,
+        folder_id: &str,
+        new_uid_validity: Option<u32>,
+    ) -> Result<usize, StorageError> {
+        let cleared = self.conn.execute(
+            "UPDATE messages SET imap_uid = NULL WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        self.conn.execute(
+            "UPDATE folders SET uid_validity = ?1, last_uid = 0 WHERE id = ?2",
+            params![new_uid_validity, folder_id],
+        )?;
+        Ok(cleared)
+    }
+
+    pub fn rebind_imap_uid_if_duplicate(
+        &self,
+        folder_id: &str,
+        rfc_message_id: Option<&str>,
+        new_uid: u32,
+        is_read: bool,
+        is_starred: bool,
+    ) -> Result<bool, StorageError> {
+        let Some(mid) = rfc_message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(false);
+        };
+        let existing_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages
+                 WHERE folder_id = ?1 AND rfc_message_id = ?2 AND imap_uid IS NULL
+                 LIMIT 1",
+                params![folder_id, mid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = existing_id else {
+            return Ok(false);
+        };
+        self.conn.execute(
+            "UPDATE messages SET imap_uid = ?1, is_read = ?2, is_starred = ?3 WHERE id = ?4",
+            params![new_uid, i32::from(is_read), i32::from(is_starred), id],
+        )?;
+        Ok(true)
+    }
+
     pub fn get_or_create_folder(
         &self,
         account_id: &str,
@@ -368,8 +498,96 @@ impl StorageStore {
         Ok(())
     }
 
+    pub fn resolve_thread_id(
+        &self,
+        account_id: &str,
+        rfc_message_id: Option<&str>,
+        in_reply_to: Option<&str>,
+        references: &[String],
+        subject: &str,
+        fallback_thread_id: &str,
+    ) -> Result<String, StorageError> {
+        if let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(tid) = self
+                .conn
+                .query_row(
+                    "SELECT thread_id FROM messages
+                     WHERE account_id = ?1 AND rfc_message_id = ?2
+                     ORDER BY date_ts ASC LIMIT 1",
+                    params![account_id, irt],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            return Ok(tid);
+        }
+
+        for r in references.iter().rev() {
+            let trimmed = r.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(tid) = self
+                .conn
+                .query_row(
+                    "SELECT thread_id FROM messages
+                     WHERE account_id = ?1 AND rfc_message_id = ?2
+                     ORDER BY date_ts ASC LIMIT 1",
+                    params![account_id, trimmed],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(tid);
+            }
+        }
+
+        if let Some(mid) = rfc_message_id.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(tid) = self
+                .conn
+                .query_row(
+                    "SELECT thread_id FROM messages
+                     WHERE account_id = ?1 AND in_reply_to = ?2
+                     ORDER BY date_ts ASC LIMIT 1",
+                    params![account_id, mid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            return Ok(tid);
+        }
+
+        let norm = normalize_subject(subject).to_lowercase();
+        if !norm.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT thread_id, subject FROM messages
+                 WHERE account_id = ?1 AND LOWER(subject) LIKE ?2 ESCAPE '\\'
+                 ORDER BY date_ts ASC LIMIT 50",
+            )?;
+            let pattern = like_contains(&norm);
+            let mut rows = stmt.query(params![account_id, pattern])?;
+            while let Some(row) = rows.next()? {
+                let tid: String = row.get(0)?;
+                let subj: String = row.get(1)?;
+                if normalize_subject(&subj).to_lowercase() == norm {
+                    return Ok(tid);
+                }
+            }
+        }
+
+        Ok(fallback_thread_id.to_string())
+    }
+
     pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
         let h = &detail.header;
+        let resolved_thread_id = self.resolve_thread_id(
+            &h.account_id,
+            h.rfc_message_id.as_deref(),
+            h.in_reply_to.as_deref(),
+            &h.references,
+            &h.subject,
+            &h.thread_id,
+        )?;
         let refs_json = serde_json::to_string(&h.references)?;
         let att_names: String = detail
             .attachments
@@ -407,7 +625,7 @@ impl StorageStore {
                 h.rfc_message_id,
                 h.in_reply_to,
                 refs_json,
-                h.thread_id,
+                resolved_thread_id,
                 h.subject,
                 h.from_name,
                 h.from_addr,
@@ -424,6 +642,13 @@ impl StorageStore {
                 search_norm,
             ],
         )?;
+        if let Some(mid) = h.rfc_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn.execute(
+                "UPDATE messages SET thread_id = ?1
+                 WHERE account_id = ?2 AND in_reply_to = ?3 AND thread_id != ?1",
+                params![resolved_thread_id, h.account_id, mid],
+            )?;
+        }
 
         self.conn.execute(
             "INSERT OR REPLACE INTO message_bodies (message_id, text_body, html_body)
@@ -526,7 +751,16 @@ impl StorageStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    pub fn set_message_flags(
+    pub fn count_folder_messages(&self, folder_id: &str) -> Result<usize, StorageError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+            params![folder_id],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn set_message_flags_quiet(
         &self,
         message_id: &str,
         is_read: Option<bool>,
@@ -547,10 +781,20 @@ impl StorageStore {
             )?,
             (None, None) => 0,
         };
-        if updated > 0 {
+        Ok(updated > 0)
+    }
+
+    pub fn set_message_flags(
+        &self,
+        message_id: &str,
+        is_read: Option<bool>,
+        is_starred: Option<bool>,
+    ) -> Result<bool, StorageError> {
+        let updated = self.set_message_flags_quiet(message_id, is_read, is_starred)?;
+        if updated {
             self.refresh_folder_unread_counts()?;
         }
-        Ok(updated > 0)
+        Ok(updated)
     }
 
     pub fn move_message_to_folder(
@@ -558,36 +802,109 @@ impl StorageStore {
         message_id: &str,
         target_folder_id: &str,
     ) -> Result<bool, StorageError> {
-        let updated = self.conn.execute(
-            "UPDATE messages SET folder_id = ?1 WHERE id = ?2",
-            params![target_folder_id, message_id],
-        )?;
+        let current: Option<(String, String, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT account_id, folder_id, date_ts, eml_rel_path FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((account_id, old_folder_id, date_ts, old_eml_rel_path)) = current else {
+            return Ok(false);
+        };
+        if old_folder_id == target_folder_id {
+            return Ok(true);
+        }
+        let Some(target_folder) = self.get_folder(target_folder_id)? else {
+            return Ok(false);
+        };
+
+        let target_folder_seg = if !target_folder.display_name.trim().is_empty() {
+            target_folder.display_name.as_str()
+        } else {
+            target_folder.imap_name.as_str()
+        };
+
+        let moved_disk_rel = if let Some(eml_store) = self.eml_store()
+            && !old_eml_rel_path.is_empty()
+            && eml_store
+                .resolve_rel_path(&old_eml_rel_path)
+                .is_ok_and(|p| p.is_file())
+        {
+            Some((
+                eml_store.clone(),
+                eml_store.move_eml(
+                    &old_eml_rel_path,
+                    &account_id,
+                    target_folder_seg,
+                    date_ts,
+                    message_id,
+                )?,
+            ))
+        } else {
+            None
+        };
+
+        let new_rel = moved_disk_rel
+            .as_ref()
+            .map(|(_, rel)| rel.as_str())
+            .unwrap_or(old_eml_rel_path.as_str());
+
+        let db_res = self.conn.execute(
+            "UPDATE messages SET folder_id = ?1, eml_rel_path = ?2, imap_uid = NULL WHERE id = ?3",
+            params![target_folder_id, new_rel, message_id],
+        );
+        let updated = match db_res {
+            Ok(n) => n,
+            Err(e) => {
+                if let Some((ref store, ref rel)) = moved_disk_rel {
+                    store.rollback_move_eml(rel, &old_eml_rel_path);
+                }
+                return Err(e.into());
+            }
+        };
         if updated > 0 {
             self.refresh_folder_unread_counts()?;
         }
         Ok(updated > 0)
     }
 
-    /// Dual-path search:
-    /// - `>= 3` char terms (`fts_terms`) execute against SQLite FTS5 `trigram` index.
-    /// - `1-2` char terms (`short_terms`, e.g., 1-char & 2-char Chinese) execute via
-    ///   normalized `search_norm LIKE` fallback so short CJK queries never miss.
     pub fn search_messages(
         &self,
         raw_query: &str,
         limit: usize,
     ) -> Result<Vec<MessageHeader>, StorageError> {
+        self.search_messages_page(raw_query, None, None, limit, 0)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn search_messages_page(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
         let q = parse_search_query(raw_query);
-        let mut sql = String::from(
-            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+        let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
                     m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
-             FROM messages m",
-        );
+             FROM messages m";
         let mut joins = String::new();
         let mut wheres: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
+
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(Value::Text(aid.to_string()));
+            wheres.push(format!("m.account_id = ?{}", args.len()));
+        }
+        if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            args.push(Value::Text(fid.to_string()));
+            wheres.push(format!("m.folder_id = ?{}", args.len()));
+        }
 
         let fts_expr = compile_fts5_trigram_match(&q.fts_terms);
         if !fts_expr.is_empty() {
@@ -684,17 +1001,31 @@ impl StorageStore {
             wheres.push(format!("m.date_ts <= ?{}", args.len()));
         }
 
-        sql.push_str(&joins);
-        if !wheres.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&wheres.join(" AND "));
-        }
-        args.push(Value::Integer(limit.max(1) as i64));
-        sql.push_str(&format!(" ORDER BY m.date_ts DESC LIMIT ?{}", args.len()));
+        let where_clause = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", wheres.join(" AND "))
+        };
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_message_header)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
+        let total_i64: i64 = self
+            .conn
+            .query_row(&count_sql, rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+
+        args.push(Value::Integer(limit.max(1) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
+        let page_sql = format!(
+            "{select_cols}{joins}{where_clause} ORDER BY m.date_ts DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        );
+
+        let mut stmt = self.conn.prepare(&page_sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows, total))
     }
 
     pub fn count_recent_mcp_sends(&self, since_ts: i64) -> Result<u32, StorageError> {
@@ -945,15 +1276,186 @@ impl StorageStore {
     }
 
     pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {
-        self.conn
-            .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![message_id])?;
-        let n = self
+        let eml_rel_path: Option<String> = self
             .conn
-            .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
-        if n > 0 {
-            self.refresh_folder_unread_counts()?;
+            .query_row(
+                "SELECT eml_rel_path FROM messages WHERE id = ?1",
+                params![message_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
         }
-        Ok(n > 0)
+        let op = (|| -> Result<bool, StorageError> {
+            self.conn
+                .execute("DELETE FROM messages_fts WHERE message_id = ?1", params![message_id])?;
+            let n = self
+                .conn
+                .execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+            if n > 0
+                && let Some(ref rel) = eml_rel_path
+                && !rel.is_empty()
+                && let Some(eml_store) = self.eml_store()
+            {
+                eml_store.delete_eml(rel)?;
+            }
+            Ok(n > 0)
+        })();
+        match op {
+            Ok(deleted) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                if deleted && own_tx {
+                    self.refresh_folder_unread_counts()?;
+                }
+                Ok(deleted)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_imap_op(
+        &self,
+        account_id: &str,
+        op_kind: &str,
+        src_folder_imap: &str,
+        target_folder_imap: Option<&str>,
+        uid: u32,
+        payload_json: &str,
+        last_error: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO imap_pending_ops (
+                account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+            params![
+                account_id,
+                op_kind,
+                src_folder_imap,
+                target_folder_imap,
+                uid,
+                payload_json,
+                last_error,
+                Utc::now().timestamp()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_pending_imap_ops(&self, account_id: &str) -> Result<Vec<PendingImapOp>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at
+             FROM imap_pending_ops
+             WHERE account_id = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok(PendingImapOp {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                op_kind: r.get(2)?,
+                src_folder_imap: r.get(3)?,
+                target_folder_imap: r.get(4)?,
+                uid: r.get(5)?,
+                payload_json: r.get(6)?,
+                attempts: r.get::<_, i64>(7)?.max(0) as u32,
+                last_error: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn delete_pending_imap_op(&self, id: i64) -> Result<(), StorageError> {
+        self.conn
+            .execute("DELETE FROM imap_pending_ops WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn mark_pending_imap_op_failed(&self, id: i64, err: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE imap_pending_ops SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
+            params![err, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_trusted_remote_senders(&self) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT sender_addr FROM trusted_remote_senders ORDER BY sender_addr ASC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn trust_remote_sender(&self, sender_addr: &str) -> Result<(), StorageError> {
+        let clean = sender_addr.trim().to_lowercase();
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT OR IGNORE INTO trusted_remote_senders (sender_addr, created_at) VALUES (?1, ?2)",
+            params![clean, Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn untrust_remote_sender(&self, sender_addr: &str) -> Result<(), StorageError> {
+        let clean = sender_addr.trim().to_lowercase();
+        self.conn.execute(
+            "DELETE FROM trusted_remote_senders WHERE sender_addr = ?1",
+            params![clean],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_account_signature(&self, account_id: &str) -> Result<String, StorageError> {
+        let sig: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT signature_text FROM account_signatures WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(sig.unwrap_or_default())
+    }
+
+    pub fn set_account_signature(
+        &self,
+        account_id: &str,
+        signature_text: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO account_signatures (account_id, signature_text, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id) DO UPDATE SET
+                signature_text = excluded.signature_text,
+                updated_at = excluded.updated_at",
+            params![account_id, signature_text, Utc::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_account_signatures(&self) -> Result<HashMap<String, String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account_id, signature_text FROM account_signatures")?;
+        let mut map = HashMap::new();
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            map.insert(r.get::<_, String>(0)?, r.get::<_, String>(1)?);
+        }
+        Ok(map)
     }
 
     pub fn add_label_to_message(&self, message_id: &str, label_name: &str) -> Result<(), StorageError> {
@@ -1777,5 +2279,159 @@ mod tests {
             .reserve_mcp_send_slot(1000, 1, &rec)
             .expect("reserve 3 after error");
         assert!(matches!(r3, SendSlotReservation::Reserved { .. }));
+    }
+
+    #[test]
+    fn moves_and_deletes_eml_ssot_consistently_with_rebuild_index() {
+        use crate::mbox::rebuild_index;
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_ssot_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        store
+            .upsert_account(&Account {
+                id: "acc1".into(),
+                kind: AccountKind::Imap,
+                email: "a@qq.com".into(),
+                display_name: "A".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.qq.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "a@qq.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .unwrap();
+        let inbox = store.get_or_create_folder("acc1", "INBOX", FolderRole::Inbox).unwrap();
+        let mut archive = store.get_or_create_folder("acc1", "Archive", FolderRole::Archive).unwrap();
+        archive.display_name = "Archive".into();
+        store.upsert_folder(&archive).unwrap();
+
+        let raw1 = b"From: x@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <ssot1@qq.com>\r\nSubject: KeepMoved\r\nDate: Fri, 20 Dec 2026 08:00:00 +0000\r\n\r\nBody1\r\n";
+        let (rel1, sha1) = eml_store.write_eml("acc1", "INBOX", 1_797_753_600, "m1", raw1).unwrap();
+        let d1 = parse_eml_bytes(
+            raw1,
+            ParseEmlParams {
+                id: "m1".into(),
+                account_id: "acc1",
+                folder_id: &inbox.id,
+                imap_uid: Some(10),
+                eml_rel_path: rel1.clone(),
+                content_sha256: sha1,
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d1).unwrap();
+
+        let raw2 = b"From: y@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <ssot2@qq.com>\r\nSubject: DeleteForever\r\nDate: Fri, 20 Dec 2026 09:00:00 +0000\r\n\r\nBody2\r\n";
+        let (rel2, sha2) = eml_store.write_eml("acc1", "INBOX", 1_797_757_200, "m2", raw2).unwrap();
+        let d2 = parse_eml_bytes(
+            raw2,
+            ParseEmlParams {
+                id: "m2".into(),
+                account_id: "acc1",
+                folder_id: &inbox.id,
+                imap_uid: Some(11),
+                eml_rel_path: rel2.clone(),
+                content_sha256: sha2,
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d2).unwrap();
+
+        // Move m1 -> Archive: old .eml gone, new .eml exists in Archive tree, imap_uid cleared
+        assert!(store.move_message_to_folder("m1", &archive.id).unwrap());
+        let moved_d1 = store.get_message_detail("m1").unwrap().unwrap();
+        assert_eq!(moved_d1.header.folder_id, archive.id);
+        assert!(moved_d1.header.imap_uid.is_none());
+        assert_ne!(moved_d1.header.eml_rel_path, rel1);
+        assert!(!eml_store.resolve_rel_path(&rel1).unwrap().exists());
+        assert!(eml_store.resolve_rel_path(&moved_d1.header.eml_rel_path).unwrap().is_file());
+
+        // Permanently delete m2: .eml removed from disk
+        assert!(store.delete_message_permanently("m2").unwrap());
+        assert!(!eml_store.resolve_rel_path(&rel2).unwrap().exists());
+
+        // Rebuild index from disk SSOT: only m1 survives and lands in Archive
+        drop(store);
+        std::fs::remove_file(&db_path).unwrap();
+        let fresh = StorageStore::open_file(&db_path).unwrap();
+        fresh
+            .upsert_account(&Account {
+                id: "acc1".into(),
+                kind: AccountKind::Imap,
+                email: "a@qq.com".into(),
+                display_name: "A".into(),
+                imap_host: "imap.qq.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.qq.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "a@qq.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .unwrap();
+        let rebuilt = rebuild_index(&fresh, &eml_store, 100).unwrap();
+        assert_eq!(rebuilt.imported, 1);
+        let hits = fresh.search_messages("KeepMoved", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        let rebuilt_folder = fresh.get_folder(&hits[0].folder_id).unwrap().unwrap();
+        assert_eq!(rebuilt_folder.role, FolderRole::Archive);
+        assert!(fresh.search_messages("DeleteForever", 10).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aggregates_reply_threads_and_paginates_search() {
+        use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
+
+        let store = seed_store();
+        let root_raw = b"From: alice@qq.com\r\nTo: bob@163.com\r\nMessage-ID: <root@qq.com>\r\nSubject: Q4 Budget\r\nDate: Fri, 20 Dec 2026 08:00:00 +0000\r\n\r\nInitial\r\n";
+        let reply_raw = b"From: bob@163.com\r\nTo: alice@qq.com\r\nMessage-ID: <rep1@163.com>\r\nIn-Reply-To: <root@qq.com>\r\nReferences: <root@qq.com>\r\nSubject: Re: Q4 Budget\r\nDate: Fri, 20 Dec 2026 09:00:00 +0000\r\n\r\nReply 1\r\n";
+        let subj_raw = b"From: carol@qq.com\r\nTo: alice@qq.com\r\nMessage-ID: <rep2@qq.com>\r\nSubject: =?UTF-8?B?5Zue5aSN77yaUTQgQnVkZ2V0?=\r\nDate: Fri, 20 Dec 2026 10:00:00 +0000\r\n\r\nReply 2\r\n";
+
+        for (id, raw, ts) in [("tr_1", root_raw.as_slice(), 100), ("tr_2", reply_raw.as_slice(), 200), ("tr_3", subj_raw.as_slice(), 300)] {
+            let mut d = parse_eml_bytes(
+                raw,
+                ParseEmlParams {
+                    id: id.into(),
+                    account_id: "acc1",
+                    folder_id: "fld_inbox",
+                    imap_uid: None,
+                    eml_rel_path: format!("Mail/acc1/INBOX/2026-12/{ts}_{id}.eml"),
+                    content_sha256: id.into(),
+                    is_read: true,
+                    is_starred: false,
+                },
+            );
+            d.header.date_ts = ts;
+            store.insert_message(&d).unwrap();
+        }
+
+        let m1 = store.get_message_detail("tr_1").unwrap().unwrap();
+        let m2 = store.get_message_detail("tr_2").unwrap().unwrap();
+        let m3 = store.get_message_detail("tr_3").unwrap().unwrap();
+        assert_eq!(m1.header.thread_id, m2.header.thread_id);
+        assert_eq!(m1.header.thread_id, m3.header.thread_id);
+        assert_eq!(store.get_thread_messages(&m1.header.thread_id).unwrap().len(), 3);
+
+        let (p1, total) = store.search_messages_page("Budget", Some("acc1"), Some("fld_inbox"), 2, 0).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(p1.len(), 2);
+        let (p2, total2) = store.search_messages_page("Budget", Some("acc1"), Some("fld_inbox"), 2, 2).unwrap();
+        assert_eq!(total2, 3);
+        assert_eq!(p2.len(), 1);
     }
 }

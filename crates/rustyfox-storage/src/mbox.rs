@@ -18,6 +18,8 @@ use crate::{
     eml_store::{EmlStore, hex_sha256, sanitize_path_segment},
 };
 
+pub const DEFAULT_MAX_MBOX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     /// Optional target existing IMAP account ID to merge into (deduplicating by Message-ID).
@@ -27,6 +29,8 @@ pub struct ImportOptions {
     pub archive_name: String,
     /// Number of messages committed per SQLite transaction (recommended 500-1000).
     pub batch_size: usize,
+    /// Maximum single message byte length before rejecting as malformed/oversized to prevent OOM.
+    pub max_message_bytes: usize,
 }
 
 impl Default for ImportOptions {
@@ -35,6 +39,7 @@ impl Default for ImportOptions {
             merge_account_id: None,
             archive_name: "本地归档".to_string(),
             batch_size: 500,
+            max_message_bytes: DEFAULT_MAX_MBOX_MESSAGE_BYTES,
         }
     }
 }
@@ -109,6 +114,11 @@ pub fn import_mbox_path(
     }
 
     let batch_size = opts.batch_size.clamp(1, 5_000);
+    let max_msg_bytes = if opts.max_message_bytes == 0 {
+        DEFAULT_MAX_MBOX_MESSAGE_BYTES
+    } else {
+        opts.max_message_bytes.max(1024)
+    };
     for (mbox_file, folder_path) in targets {
         stats.folders_touched += 1;
         import_single_mbox_streaming(
@@ -118,6 +128,7 @@ pub fn import_mbox_path(
             &folder_path,
             &mbox_file,
             batch_size,
+            max_msg_bytes,
             &mut stats,
         )?;
     }
@@ -193,10 +204,51 @@ fn unescape_mboxrd_from_line(line: &[u8]) -> &[u8] {
 }
 
 fn is_mbox_separator(line: &[u8]) -> bool {
-    // Standard mbox envelope line: "From <sender> <ctime-date>"
-    line.starts_with(b"From ") && line.len() >= 10
+    // Standard mbox envelope line: "From <sender> <dow> <mon> <day> <HH:MM:SS> [tz] <YYYY>"
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+    let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+    let Some(rest) = trimmed.strip_prefix(b"From ") else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(rest) else {
+        return false;
+    };
+    let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
+    if tokens.len() < 6 || tokens[0].is_empty() {
+        return false;
+    }
+    let dow_ok = matches!(
+        tokens[1].to_ascii_lowercase().as_str(),
+        "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
+    );
+    let mon_ok = matches!(
+        tokens[2].to_ascii_lowercase().as_str(),
+        "jan" | "feb" | "mar" | "apr" | "may" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec"
+    );
+    let day_ok = tokens[3].len() <= 2
+        && tokens[3].bytes().all(|b| b.is_ascii_digit())
+        && tokens[3]
+            .parse::<u8>()
+            .is_ok_and(|d| (1..=31).contains(&d));
+    let hms = tokens[4].as_bytes();
+    let hms_ok = hms.len() == 8
+        && hms[2] == b':'
+        && hms[5] == b':'
+        && tokens[4][0..2].parse::<u8>().is_ok_and(|h| h <= 23)
+        && tokens[4][3..5].parse::<u8>().is_ok_and(|m| m <= 59)
+        && tokens[4][6..8].parse::<u8>().is_ok_and(|s| s <= 60);
+    if !(dow_ok && mon_ok && day_ok && hms_ok) {
+        return false;
+    }
+    let is_year = |tok: &str| {
+        tok.len() == 4
+            && tok.bytes().all(|b| b.is_ascii_digit())
+            && tok.parse::<u16>().is_ok_and(|y| (1970..=2100).contains(&y))
+    };
+    is_year(tokens[5]) || tokens.get(6).is_some_and(|t| is_year(t))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_single_mbox_streaming(
     store: &StorageStore,
     eml_store: &EmlStore,
@@ -204,6 +256,7 @@ fn import_single_mbox_streaming(
     folder_path: &str,
     mbox_path: &Path,
     batch_size: usize,
+    max_message_bytes: usize,
     stats: &mut ImportStats,
 ) -> Result<(), StorageError> {
     let role = infer_folder_role(folder_path, &[]);
@@ -215,6 +268,7 @@ fn import_single_mbox_streaming(
     let mut msg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     let mut in_message = false;
     let mut prev_blank = true;
+    let mut skipping_oversized = false;
     let mut in_tx = false;
     let mut pending_in_batch = 0usize;
 
@@ -297,7 +351,10 @@ fn import_single_mbox_streaming(
             break;
         }
         if prev_blank && is_mbox_separator(&line_buf) {
-            if in_message {
+            if skipping_oversized {
+                skipping_oversized = false;
+                msg_buf.clear();
+            } else if in_message {
                 // Trim trailing blank line that mbox places before next "From " separator
                 trim_trailing_mbox_separator_newline(&mut msg_buf);
                 if let Err(e) = flush_msg(&msg_buf, &mut in_tx, &mut pending_in_batch, stats) {
@@ -314,12 +371,21 @@ fn import_single_mbox_streaming(
         }
         if in_message {
             prev_blank = line_buf == b"\n" || line_buf == b"\r\n";
-            let unescaped = unescape_mboxrd_from_line(&line_buf);
-            msg_buf.extend_from_slice(unescaped);
+            if !skipping_oversized {
+                let unescaped = unescape_mboxrd_from_line(&line_buf);
+                if msg_buf.len().saturating_add(unescaped.len()) > max_message_bytes {
+                    skipping_oversized = true;
+                    msg_buf.clear();
+                    msg_buf.shrink_to(32 * 1024);
+                    stats.errors += 1;
+                } else {
+                    msg_buf.extend_from_slice(unescaped);
+                }
+            }
         }
     }
 
-    if in_message && !msg_buf.is_empty() {
+    if in_message && !skipping_oversized && !msg_buf.is_empty() {
         trim_trailing_mbox_separator_newline(&mut msg_buf);
         if let Err(e) = flush_msg(&msg_buf, &mut in_tx, &mut pending_in_batch, stats) {
             if in_tx {
@@ -770,6 +836,7 @@ mod tests {
             merge_account_id: None,
             archive_name: "TB历史归档".into(),
             batch_size: 2, // force multi-batch commit
+            ..ImportOptions::default()
         };
         let stats = import_mbox_path(&store, &eml_store, &tb_profile, &opts).expect("import mbox");
         assert_eq!(stats.folders_touched, 2);
@@ -837,6 +904,7 @@ mod tests {
             merge_account_id: Some("imap_163".into()),
             archive_name: String::new(),
             batch_size: 500,
+            ..ImportOptions::default()
         };
         let m1 = import_mbox_path(&store, &eml_store, &exported_mbox, &merge_opts).expect("merge 1");
         assert_eq!(m1.imported, 2);
@@ -858,6 +926,60 @@ mod tests {
                 .len(),
             1
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_body_from_lines_and_guards_oversized_messages() {
+        let root = make_temp_dir("mbox_sep_guard");
+        let mbox_file = root.join("Inbox");
+        let long_line = "A".repeat(1500);
+        let content = format!(
+            "From a@qq.com Fri Dec 20 08:00:00 2026\n\
+             From: a@qq.com\n\
+             To: b@qq.com\n\
+             Message-ID: <ok1@qq.com>\n\
+             Subject: Msg with From in body\n\n\
+             First paragraph.\n\n\
+             From our engineering review yesterday, everything looks solid.\n\n\
+             From big@qq.com Fri Dec 20 09:00:00 2026\n\
+             From: big@qq.com\n\
+             To: b@qq.com\n\
+             Message-ID: <big@qq.com>\n\
+             Subject: Oversized\n\n\
+             {long_line}\n\n\
+             From c@qq.com Fri Dec 20 10:00:00 2026\n\
+             From: c@qq.com\n\
+             To: b@qq.com\n\
+             Message-ID: <ok2@qq.com>\n\
+             Subject: Trailing valid message\n\n\
+             Small valid body.\n"
+        );
+        std::fs::write(&mbox_file, content).unwrap();
+
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+        let stats = import_mbox_path(
+            &store,
+            &eml_store,
+            &mbox_file,
+            &ImportOptions {
+                archive_name: "Guard".into(),
+                max_message_bytes: 1024,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(stats.imported, 2);
+        assert_eq!(stats.errors, 1);
+        let hits = store.search_messages("engineering review", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        let detail = store.get_message_detail(&hits[0].id).unwrap().unwrap();
+        assert!(detail.text_body.contains("From our engineering review yesterday"));
+        assert_eq!(store.search_messages("Trailing valid", 10).unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }

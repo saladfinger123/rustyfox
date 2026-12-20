@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
@@ -66,6 +67,8 @@ import type {
   WorkspaceTab,
 } from "./types";
 
+const PAGE_SIZE = 100;
+
 function formatShortDate(ts: number): string {
   const d = new Date(ts * 1000);
   const now = new Date();
@@ -95,6 +98,26 @@ function formatPlaintextQuote(headerLine: string, body: string): string {
     .split("\n")
     .map((line) => (line.length > 0 ? `> ${line}` : ">"));
   return `\n\n> ${headerLine}\n${quotedLines.join("\n")}`;
+}
+
+function parseEmailList(raw: string): string[] {
+  return raw
+    .split(/[,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function extractBareEmail(entry: string): string {
+  const match = entry.match(/<([^>]+)>/);
+  return (match ? match[1] : entry).trim().toLowerCase();
+}
+
+function escapeHtmlInline(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function readStored<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
@@ -154,9 +177,12 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
         accountId: "demo_acc_1",
         to: "finance@partner.cn",
         cc: "ops@partner.cn",
+        bcc: "",
         subject: "回复：2026年Q3增值税专用发票确认",
         htmlBody: "<p>周明你好，</p><p>附件中的发票明细与预算表已核对无误，可安排本月开票。</p>",
         textBody: "周明你好，附件中的发票明细与预算表已核对无误，可安排本月开票。",
+        references: [],
+        attachments: [],
         dirty: true,
       },
     });
@@ -204,8 +230,13 @@ export function App() {
 
   const [query, setQuery] = useState("");
   const [messages, setMessages] = useState<MessageHeader[]>([]);
+  const [totalMessages, setTotalMessages] = useState(0);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [labelsByMsg, setLabelsByMsg] = useState<Record<string, Label[]>>({});
+  const [trustedSenders, setTrustedSenders] = useState<string[]>([]);
+  const [signaturesByAccount, setSignaturesByAccount] = useState<Record<string, string>>({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [detail, setDetail] = useState<RenderedMessage | null>(null);
@@ -272,6 +303,7 @@ export function App() {
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const allowWindowCloseRef = useRef(false);
+  const loadingMoreRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const snapTimerRef = useRef<number | null>(null);
@@ -350,14 +382,18 @@ export function App() {
   }, []);
 
   const refreshShellAndAccounts = useCallback(async () => {
-    const [st, accts, lbls] = await Promise.all([
+    const [st, accts, lbls, trusted, sigs] = await Promise.all([
       api.getShellStatus(),
       api.listAccounts(),
       api.listLabels(),
+      api.listTrustedRemoteSenders(),
+      api.listAccountSignatures(),
     ]);
     setStatus(st);
     setAccounts(accts);
     setLabels(lbls);
+    setTrustedSenders(trusted);
+    setSignaturesByAccount(sigs);
 
     const map: Record<string, Folder[]> = {};
     for (const a of accts) {
@@ -389,16 +425,23 @@ export function App() {
       const drfs = await api.listDrafts(activeAccountId);
       setDrafts(drfs);
       setMessages([]);
+      setTotalMessages(drfs.length);
+      setHasMoreMessages(false);
       setLabelsByMsg({});
       return;
     }
-    const rows = await api.searchMessages({
+    const page = await api.searchMessages({
       query,
       accountId: activeAccountId,
       folderId: activeFolderId,
       specialView,
+      limit: PAGE_SIZE,
+      offset: 0,
     });
+    const rows = page.items;
     setMessages(rows);
+    setTotalMessages(page.total);
+    setHasMoreMessages(page.has_more);
     setDrafts([]);
     if (rows.length > 0) {
       const lmap = await api.getLabelsForMessages(rows.map((r) => r.id));
@@ -409,9 +452,72 @@ export function App() {
     setSelectedId((prev) => (prev && rows.some((r) => r.id === prev) ? prev : rows[0]?.id ?? null));
   }, [isDraftsView, query, activeAccountId, activeFolderId, specialView]);
 
+  const loadMoreMessages = useCallback(async () => {
+    if (isDraftsView || !hasMoreMessages || loadingMoreRef.current) return;
+    loadingMoreRef.current = true;
+    setLoadingMore(true);
+    try {
+      const page = await api.searchMessages({
+        query,
+        accountId: activeAccountId,
+        folderId: activeFolderId,
+        specialView,
+        limit: PAGE_SIZE,
+        offset: messages.length,
+      });
+      if (page.items.length > 0) {
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const extra = page.items.filter((m) => !seen.has(m.id));
+          return [...prev, ...extra];
+        });
+        const lmap = await api.getLabelsForMessages(page.items.map((r) => r.id));
+        setLabelsByMsg((prev) => ({ ...prev, ...lmap }));
+      }
+      setTotalMessages(page.total);
+      setHasMoreMessages(page.has_more);
+    } finally {
+      loadingMoreRef.current = false;
+      setLoadingMore(false);
+    }
+  }, [isDraftsView, hasMoreMessages, query, activeAccountId, activeFolderId, specialView, messages.length]);
+
   useEffect(() => {
     void refreshMessages();
   }, [refreshMessages]);
+
+  const refreshShellRef = useRef(refreshShellAndAccounts);
+  refreshShellRef.current = refreshShellAndAccounts;
+  const refreshMessagesRef = useRef(refreshMessages);
+  refreshMessagesRef.current = refreshMessages;
+
+  // Listen for background IMAP IDLE push updates
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let debounceTimer: number | null = null;
+    let unlisten: (() => void) | undefined;
+    void listen("mailbox-updated", () => {
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void refreshShellRef.current();
+        void refreshMessagesRef.current();
+      }, 400);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (debounceTimer) window.clearTimeout(debounceTimer);
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedId || isDraftsView) {
@@ -455,6 +561,21 @@ export function App() {
     virtualizer.measure();
   }, [density, listCount, virtualizer]);
 
+  const virtualItems = virtualizer.getVirtualItems();
+  const lastVirtualIndex = virtualItems[virtualItems.length - 1]?.index ?? -1;
+
+  useEffect(() => {
+    if (
+      !isDraftsView &&
+      hasMoreMessages &&
+      !loadingMore &&
+      lastVirtualIndex >= 0 &&
+      lastVirtualIndex >= messages.length - 15
+    ) {
+      void loadMoreMessages();
+    }
+  }, [isDraftsView, hasMoreMessages, loadingMore, lastVirtualIndex, messages.length, loadMoreMessages]);
+
   // Workspace Tab Openers
   const openSingletonTab = useCallback(
     (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => {
@@ -490,17 +611,33 @@ export function App() {
 
   const openComposeTab = useCallback(
     (init?: Partial<ComposeData> & { title?: string }) => {
-      const defaultAcct =
-        accounts.find((a) => a.id === activeAccountId && a.kind === "imap")?.id ??
-        accounts.find((a) => a.kind === "imap")?.id ??
-        accounts[0]?.id ??
+      const imapAccounts = accounts.filter((a) => a.kind === "imap");
+      const chosenAcct =
+        imapAccounts.find((a) => a.id === init?.accountId)?.id ??
+        imapAccounts.find((a) => a.id === activeAccountId)?.id ??
+        imapAccounts[0]?.id ??
         "";
-      const chosenAcct = init?.accountId ?? defaultAcct;
       if (!chosenAcct) {
-        toast.error("尚未配置邮箱账户，请先在「账户管理」中添加账户");
+        toast.error("尚未配置可发信的 IMAP/SMTP 账户，请先在「账户管理」中添加账户");
         openSingletonTab("accounts_archive", "accounts");
         return;
       }
+
+      const sig = (!init?.draftId ? signaturesByAccount[chosenAcct] : undefined)?.trim() ?? "";
+      let htmlBody = init?.htmlBody ?? "<p></p>";
+      let textBody = init?.textBody ?? "";
+      if (sig) {
+        const sigHtml = `<p><br/></p><p>-- <br/>${escapeHtmlInline(sig).replace(/\r?\n/g, "<br/>")}</p>`;
+        const sigText = `\n\n-- \n${sig}`;
+        if (!init?.htmlBody && !init?.textBody) {
+          htmlBody = sigHtml;
+          textBody = sigText;
+        } else if (htmlBody.startsWith("<p></p>")) {
+          htmlBody = `<p></p>${sigHtml}${htmlBody.slice("<p></p>".length)}`;
+          textBody = `${sigText}${textBody}`;
+        }
+      }
+
       const id = init?.draftId ? `cmp_draft_${init.draftId}` : `cmp_${Date.now()}`;
       setTabs((prev) => {
         if (prev.some((t) => t.id === id)) return prev;
@@ -515,10 +652,13 @@ export function App() {
               accountId: chosenAcct,
               to: init?.to ?? "",
               cc: init?.cc ?? "",
+              bcc: init?.bcc ?? "",
               subject: init?.subject ?? "",
-              htmlBody: init?.htmlBody ?? "<p></p>",
-              textBody: init?.textBody ?? "",
+              htmlBody,
+              textBody,
               inReplyTo: init?.inReplyTo ?? null,
+              references: init?.references ?? [],
+              attachments: init?.attachments ?? [],
               draftId: init?.draftId ?? null,
               dirty: false,
             },
@@ -527,7 +667,7 @@ export function App() {
       });
       setActiveTabId(id);
     },
-    [accounts, activeAccountId, openSingletonTab],
+    [accounts, activeAccountId, openSingletonTab, signaturesByAccount],
   );
 
   const openMessageTab = useCallback((messageId: string, subject: string) => {
@@ -587,8 +727,55 @@ export function App() {
     (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage) => {
       const prefix = mode === "forward" ? "转发：" : "回复：";
       const subject = msg.header.subject.startsWith(prefix) ? msg.header.subject : `${prefix}${msg.header.subject}`;
-      const to = mode === "forward" ? "" : msg.header.from_addr;
-      const cc = mode === "reply_all" ? msg.header.cc_addrs : "";
+      const replyTarget = msg.reply_to?.trim() || msg.header.from_addr;
+      const chosenImap =
+        accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
+        accounts.find((a) => a.kind === "imap");
+      const selfAddr = chosenImap?.email.trim().toLowerCase() ?? "";
+      const replyTargetBare = extractBareEmail(replyTarget);
+
+      let to = "";
+      let cc = "";
+      if (mode === "reply") {
+        to = replyTarget;
+      } else if (mode === "reply_all") {
+        to = replyTarget;
+        const seen = new Set<string>();
+        const mergedCc: string[] = [];
+        for (const entry of [
+          ...parseEmailList(msg.header.to_addrs),
+          ...parseEmailList(msg.header.cc_addrs),
+        ]) {
+          const bare = extractBareEmail(entry);
+          if (!bare || bare === selfAddr || bare === replyTargetBare || seen.has(bare)) continue;
+          seen.add(bare);
+          mergedCc.push(entry);
+        }
+        cc = mergedCc.join(", ");
+      }
+
+      const references =
+        mode === "forward"
+          ? []
+          : Array.from(
+              new Set([
+                ...(msg.header.references ?? []),
+                ...(msg.header.rfc_message_id ? [msg.header.rfc_message_id] : []),
+              ]),
+            );
+
+      const attachments =
+        mode === "forward"
+          ? msg.attachments.map((att) => ({
+              id: `fwd_${msg.header.id}_${att.part_index}`,
+              filename: att.filename,
+              content_type: att.content_type,
+              size_bytes: att.size_bytes,
+              source_message_id: msg.header.id,
+              source_part_index: att.part_index,
+            }))
+          : [];
+
       const fromDisplay = msg.header.from_name
         ? `${msg.header.from_name} <${msg.header.from_addr}>`
         : msg.header.from_addr;
@@ -612,20 +799,23 @@ export function App() {
             FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
           });
           openComposeTab({
-            accountId: msg.header.account_id,
+            accountId: chosenImap?.id ?? msg.header.account_id,
             to,
             cc,
+            bcc: "",
             subject,
             htmlBody: `<p></p>${cleanQuote}`,
             textBody: formatPlaintextQuote(plainHeader, msg.text_body),
             inReplyTo: mode === "forward" ? null : msg.header.rfc_message_id,
+            references,
+            attachments,
           });
         })
         .catch((err) => {
           toast.error(`生成引用内容失败：${String(err)}`);
         });
     },
-    [openComposeTab],
+    [accounts, openComposeTab],
   );
 
   const refreshDetailIfVisible = useCallback(
@@ -667,6 +857,19 @@ export function App() {
 
   const handleMoveRole = async (ids: string[], role: "archive" | "trash") => {
     if (ids.length === 0) return;
+    const folderMap = new Map<string, string>();
+    for (const m of messages) folderMap.set(m.id, m.folder_id);
+    if (detail) folderMap.set(detail.header.id, detail.header.folder_id);
+    for (const td of Object.values(tabDetails)) {
+      folderMap.set(td.header.id, td.header.folder_id);
+    }
+    const originals = ids
+      .map((id) => {
+        const folder_id = folderMap.get(id);
+        return folder_id ? { message_id: id, folder_id } : null;
+      })
+      .filter((x): x is { message_id: string; folder_id: string } => x !== null);
+
     await api.moveMessagesToRole(ids, role);
     setCheckedIds(new Set());
     await refreshMessages();
@@ -676,7 +879,11 @@ export function App() {
       action: {
         label: "撤销",
         onClick: () => {
-          void api.moveMessagesToRole(ids, "inbox").then(() => {
+          const restoreOp =
+            originals.length > 0
+              ? api.restoreMessagesToFolders(originals)
+              : api.moveMessagesToRole(ids, "inbox");
+          void restoreOp.then(() => {
             void refreshMessages();
             void refreshShellAndAccounts();
           });
@@ -684,6 +891,47 @@ export function App() {
       },
     });
   };
+
+  const handleTrustSender = useCallback(async (addr: string) => {
+    const next = await api.trustRemoteSender(addr);
+    setTrustedSenders(next);
+    toast.success(`已信任发件人 ${addr}`);
+  }, []);
+
+  const handleQuickSend = useCallback(
+    async (msg: RenderedMessage, text: string) => {
+      const imapAcct =
+        accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
+        accounts.find((a) => a.kind === "imap");
+      if (!imapAcct) {
+        toast.error("请先添加有效的 IMAP/SMTP 发件账户");
+        throw new Error("no imap account");
+      }
+      const references = Array.from(
+        new Set([
+          ...(msg.header.references ?? []),
+          ...(msg.header.rfc_message_id ? [msg.header.rfc_message_id] : []),
+        ]),
+      );
+      const res = await api.sendEmail({
+        account_id: imapAcct.id,
+        to: [msg.reply_to?.trim() || msg.header.from_addr],
+        subject: msg.header.subject.startsWith("回复")
+          ? msg.header.subject
+          : `回复：${msg.header.subject}`,
+        text_body: text,
+        in_reply_to: msg.header.rfc_message_id,
+        references,
+        draft_id: `qr_${msg.header.id}`,
+      });
+      toast.success(`快速回复已发送（${res.mode}）`);
+      if (res.warning) {
+        toast.warning(res.warning);
+      }
+      await refreshMessages();
+    },
+    [accounts, refreshMessages],
+  );
 
   const handleSyncActive = useCallback(async () => {
     const targetId = activeAccountId ?? accounts.find((a) => a.kind === "imap")?.id ?? null;
@@ -1169,6 +1417,7 @@ export function App() {
           <ReadingPane
             detail={tabDetails[activeTab.messageId] ?? null}
             allLabels={labels}
+            trustedSenders={trustedSenders}
             resolvedTheme={resolvedTheme}
             fontSize={fontSize}
             isStandaloneTab
@@ -1180,17 +1429,8 @@ export function App() {
             }}
             onReply={handleReplyAction}
             onMailto={(to, subject) => openComposeTab({ to, subject: subject ?? "" })}
-            onQuickSend={async (msg, text) => {
-              const res = await api.sendEmail({
-                account_id: msg.header.account_id,
-                to: [msg.header.from_addr],
-                subject: msg.header.subject.startsWith("回复") ? msg.header.subject : `回复：${msg.header.subject}`,
-                text_body: text,
-                in_reply_to: msg.header.rfc_message_id,
-              });
-              toast.success(`快速回复已发送（${res.mode}）`);
-              await refreshMessages();
-            }}
+            onQuickSend={handleQuickSend}
+            onTrustSender={handleTrustSender}
             onToggleStar={(id, starred) => void handleToggleStar(id, starred)}
             onToggleRead={(id, read) => void handleToggleRead(id, read)}
             onToggleLabel={(mid, lbl, attach) => handleToggleLabel([mid], lbl, attach)}
@@ -1216,6 +1456,7 @@ export function App() {
             section={activeTab.section}
             accounts={accounts}
             folders={allFolders}
+            signatures={signaturesByAccount}
             onChangeSection={(sec) =>
               setTabs((prev) =>
                 prev.map((t) => (t.id === activeTab.id && t.kind === "accounts_archive" ? { ...t, section: sec } : t)),
@@ -1225,6 +1466,7 @@ export function App() {
               void refreshShellAndAccounts();
               void refreshMessages();
             }}
+            onSignatureSaved={() => void refreshShellAndAccounts()}
           />
         ) : activeTab.kind === "mcp" ? (
           <McpTab onPolicySaved={() => void refreshShellAndAccounts()} />
@@ -1419,7 +1661,11 @@ export function App() {
                   <div className="rf-list-toolbar">
                     <strong style={{ fontSize: 13 }}>{activeFolderLabel}</strong>
                     <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                      {isDraftsView ? `${drafts.length} 份草稿` : `${messages.length} 封`}
+                      {isDraftsView
+                        ? `${drafts.length} 份草稿`
+                        : messages.length < totalMessages
+                          ? `${messages.length} / ${totalMessages} 封`
+                          : `${totalMessages} 封`}
                     </span>
                   </div>
 
@@ -1540,7 +1786,7 @@ export function App() {
                   ) : (
                     <div ref={listScrollRef} className="rf-list-scroll">
                       <div style={{ height: `${virtualizer.getTotalSize()}px`, position: "relative", width: "100%" }}>
-                        {virtualizer.getVirtualItems().map((vRow) => {
+                        {virtualItems.map((vRow) => {
                           if (isDraftsView) {
                             const d = drafts[vRow.index];
                             return (
@@ -1554,6 +1800,7 @@ export function App() {
                                     accountId: d.account_id,
                                     to: d.to_addrs,
                                     cc: d.cc_addrs,
+                                    bcc: d.bcc_addrs,
                                     subject: d.subject,
                                     htmlBody: d.html_body || `<p>${d.text_body}</p>`,
                                     textBody: d.text_body,
@@ -1687,6 +1934,18 @@ export function App() {
                           );
                         })}
                       </div>
+                      {!isDraftsView && (hasMoreMessages || loadingMore) && (
+                        <div style={{ display: "flex", justifyContent: "center", padding: "10px 0" }}>
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            disabled={loadingMore}
+                            onClick={() => void loadMoreMessages()}
+                          >
+                            {loadingMore ? "加载中..." : `加载更多（已显示 ${messages.length} / ${totalMessages}）`}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>
@@ -1698,6 +1957,7 @@ export function App() {
                 <ReadingPane
                   detail={detail}
                   allLabels={labels}
+                  trustedSenders={trustedSenders}
                   resolvedTheme={resolvedTheme}
                   fontSize={fontSize}
                   onZoom={(delta) => setFontSize((s) => Math.max(12, Math.min(20, s + delta)))}
@@ -1705,19 +1965,8 @@ export function App() {
                   onOpenInTab={openMessageTab}
                   onReply={handleReplyAction}
                   onMailto={(to, subject) => openComposeTab({ to, subject: subject ?? "" })}
-                  onQuickSend={async (msg, text) => {
-                    const res = await api.sendEmail({
-                      account_id: msg.header.account_id,
-                      to: [msg.header.from_addr],
-                      subject: msg.header.subject.startsWith("回复")
-                        ? msg.header.subject
-                        : `回复：${msg.header.subject}`,
-                      text_body: text,
-                      in_reply_to: msg.header.rfc_message_id,
-                    });
-                    toast.success(`快速回复已发送（${res.mode}）`);
-                    await refreshMessages();
-                  }}
+                  onQuickSend={handleQuickSend}
+                  onTrustSender={handleTrustSender}
                   onToggleStar={(id, starred) => void handleToggleStar(id, starred)}
                   onToggleRead={(id, read) => void handleToggleRead(id, read)}
                   onToggleLabel={(mid, lbl, attach) => handleToggleLabel([mid], lbl, attach)}
@@ -1850,6 +2099,28 @@ export function App() {
           >
             <span>移至已删除</span>
           </button>
+          {activeFolder?.role === "trash" && (
+            <button
+              type="button"
+              className="rf-popover-item"
+              onClick={() => {
+                const targetId = mailContextMenu.msg.id;
+                setMailContextMenu(null);
+                void api
+                  .deleteMessagesPermanently([targetId])
+                  .then(() => {
+                    toast.success("已永久删除");
+                    void refreshMessages();
+                    void refreshShellAndAccounts();
+                  })
+                  .catch((err) => {
+                    toast.error(`彻底删除失败：${String(err)}`);
+                  });
+              }}
+            >
+              <span>彻底删除</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -1896,6 +2167,7 @@ export function App() {
                       account_id: c.accountId,
                       to_addrs: c.to,
                       cc_addrs: c.cc,
+                      bcc_addrs: c.bcc,
                       subject: c.subject,
                       html_body: c.htmlBody,
                       text_body: c.textBody,
@@ -1973,6 +2245,7 @@ export function App() {
                           account_id: c.accountId,
                           to_addrs: c.to,
                           cc_addrs: c.cc,
+                          bcc_addrs: c.bcc,
                           subject: c.subject,
                           html_body: c.htmlBody,
                           text_body: c.textBody,

@@ -1,4 +1,8 @@
-use std::path::{Component, Path, PathBuf};
+use std::{
+    fs::OpenOptions,
+    io::{ErrorKind, Write},
+    path::{Component, Path, PathBuf},
+};
 
 use chrono::{DateTime, Utc};
 use rustyfox_core::{eml::extract_attachment_bytes, mime::sanitize_windows_filename};
@@ -56,6 +60,84 @@ impl EmlStore {
     pub fn read_eml(&self, eml_rel_path: &str) -> Result<Vec<u8>, StorageError> {
         let full_path = self.resolve_rel_path(eml_rel_path)?;
         Ok(std::fs::read(full_path)?)
+    }
+
+    /// Move an `.eml` file atomically to a target folder bucket under `Mail/`,
+    /// avoiding overwrites with `_1`, `_2` suffixes when a collision occurs.
+    pub fn move_eml(
+        &self,
+        old_rel_path: &str,
+        account_id: &str,
+        target_folder_path: &str,
+        date_ts: i64,
+        msg_id: &str,
+    ) -> Result<String, StorageError> {
+        let old_full = self.resolve_rel_path(old_rel_path)?;
+        if !old_full.is_file() {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("source .eml missing on disk: {old_rel_path}"),
+            )));
+        }
+        let mut candidate_rel = build_eml_rel_path(account_id, target_folder_path, date_ts, msg_id);
+        if candidate_rel == old_rel_path {
+            return Ok(candidate_rel);
+        }
+        let mut new_full = self.resolve_rel_path(&candidate_rel)?;
+        let mut suffix = 1usize;
+        while new_full.exists() {
+            candidate_rel = build_eml_rel_path(
+                account_id,
+                target_folder_path,
+                date_ts,
+                &format!("{msg_id}_{suffix}"),
+            );
+            new_full = self.resolve_rel_path(&candidate_rel)?;
+            suffix += 1;
+        }
+        if let Some(parent) = new_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::rename(&old_full, &new_full) {
+            Ok(()) => {}
+            Err(_) => {
+                let bytes = std::fs::read(&old_full)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&new_full)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+                std::fs::remove_file(&old_full)?;
+            }
+        }
+        Ok(candidate_rel)
+    }
+
+    pub fn rollback_move_eml(&self, current_rel_path: &str, original_rel_path: &str) {
+        if current_rel_path == original_rel_path {
+            return;
+        }
+        if let (Ok(cur), Ok(orig)) = (
+            self.resolve_rel_path(current_rel_path),
+            self.resolve_rel_path(original_rel_path),
+        ) && cur.is_file()
+            && !orig.exists()
+        {
+            if let Some(parent) = orig.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::rename(cur, orig);
+        }
+    }
+
+    pub fn delete_eml(&self, eml_rel_path: &str) -> Result<bool, StorageError> {
+        let full = self.resolve_rel_path(eml_rel_path)?;
+        match std::fs::remove_file(&full) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub fn extract_attachment(

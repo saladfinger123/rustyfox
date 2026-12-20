@@ -8,16 +8,20 @@ interface AccountsAndArchiveTabProps {
   section: "accounts" | "archive";
   accounts: Account[];
   folders: Folder[];
+  signatures: Record<string, string>;
   onChangeSection: (section: "accounts" | "archive") => void;
   onDataChanged: () => void;
+  onSignatureSaved: () => void;
 }
 
 export function AccountsAndArchiveTab({
   section,
   accounts,
   folders,
+  signatures,
   onChangeSection,
   onDataChanged,
+  onSignatureSaved,
 }: AccountsAndArchiveTabProps) {
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
@@ -37,6 +41,20 @@ export function AccountsAndArchiveTab({
   const [exportFolderId, setExportFolderId] = useState("");
   const [exportDestPath, setExportDestPath] = useState("");
   const [lastStats, setLastStats] = useState<ImportStats | null>(null);
+  const [sigDrafts, setSigDrafts] = useState<Record<string, string>>({});
+  const [savingSigId, setSavingSigId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSigDrafts((prev) => {
+      const next = { ...prev };
+      for (const a of accounts) {
+        if (a.kind === "imap" && next[a.id] === undefined) {
+          next[a.id] = signatures[a.id] ?? "";
+        }
+      }
+      return next;
+    });
+  }, [accounts, signatures]);
 
   useEffect(() => {
     if (!exportFolderId && folders.length > 0) {
@@ -283,9 +301,52 @@ export function AccountsAndArchiveTab({
                     {a.email}
                   </div>
                   {a.kind === "imap" && (
-                    <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                      IMAP {a.imap_host}:{a.imap_port} · SMTP {a.smtp_host}:{a.smtp_port}
-                    </div>
+                    <>
+                      <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        IMAP {a.imap_host}:{a.imap_port} · SMTP {a.smtp_host}:{a.smtp_port}
+                      </div>
+                      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                        <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>发件签名</label>
+                        <textarea
+                          className="rf-input"
+                          rows={2}
+                          style={{ height: "auto", padding: "6px 8px", resize: "vertical" }}
+                          value={sigDrafts[a.id] ?? signatures[a.id] ?? ""}
+                          onChange={(e) =>
+                            setSigDrafts((prev) => ({
+                              ...prev,
+                              [a.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="可选：新建或回复邮件时自动附加的纯文本签名"
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            disabled={savingSigId === a.id}
+                            onClick={() => {
+                              const text = sigDrafts[a.id] ?? signatures[a.id] ?? "";
+                              setSavingSigId(a.id);
+                              void api
+                                .setAccountSignature(a.id, text)
+                                .then(() => {
+                                  toast.success("签名已保存");
+                                  onSignatureSaved();
+                                })
+                                .catch((err) => {
+                                  toast.error(`保存签名失败：${String(err)}`);
+                                })
+                                .finally(() => {
+                                  setSavingSigId(null);
+                                });
+                            }}
+                          >
+                            {savingSigId === a.id ? "保存中..." : "保存签名"}
+                          </button>
+                        </div>
+                      </div>
+                    </>
                   )}
                 </div>
               ))}

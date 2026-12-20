@@ -3418,6 +3418,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rustyfox"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "rustyfox-core",
  "rustyfox-mcp-core",
@@ -3472,6 +3473,7 @@ name = "rustyfox-proto"
 version = "0.1.0"
 dependencies = [
  "async-imap",
+ "base64 0.22.1",
  "futures-util",
  "lettre",
  "rustls",
@@ -3479,6 +3481,7 @@ dependencies = [
  "rustyfox-core",
  "rustyfox-storage",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

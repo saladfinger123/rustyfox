@@ -15,6 +15,7 @@ import type {
   McpPolicy,
   McpSettingsSnapshot,
   MessageHeader,
+  MessageListPage,
   ProviderPreset,
   RenderedMessage,
   ShellStatus,
@@ -371,6 +372,9 @@ const previewDetails: Record<string, RenderedMessage> = {
   },
 };
 
+let previewTrustedSenders: string[] = [];
+const previewSignatures: Record<string, string> = {};
+
 const previewAudits: AuditLogEntry[] = [
   { id: 2, ts: 1797758900, transport: "stdio", tool_name: "send_email", account_id: "demo_acc_1", args_digest: "to=finance@partner.cn", allowed: false, outcome: "denied", detail: "policy denied: permissions.allow_send = false" },
   { id: 1, ts: 1797758500, transport: "http", tool_name: "search_messages", account_id: "demo_acc_1", args_digest: "query=发票", allowed: true, outcome: "ok", detail: "returned 1 message(s)" },
@@ -474,14 +478,18 @@ export const api = {
     folderId?: string | null;
     specialView?: string | null;
     limit?: number;
-  }): Promise<MessageHeader[]> {
+    offset?: number;
+  }): Promise<MessageListPage> {
+    const limit = params.limit ?? 100;
+    const offset = params.offset ?? 0;
     if (isTauriRuntime()) {
-      return invoke<MessageHeader[]>("search_messages", {
+      return invoke<MessageListPage>("search_messages", {
         query: params.query,
         accountId: params.accountId ?? null,
         folderId: params.folderId ?? null,
         specialView: params.specialView ?? null,
-        limit: params.limit ?? 500,
+        limit,
+        offset,
       });
     }
     let rows = Object.values(previewDetails).map((d) => d.header);
@@ -517,7 +525,14 @@ export const api = {
         return `${m.subject} ${m.from_name ?? ""} ${m.from_addr} ${m.snippet}`.toLowerCase().includes(textTerms);
       });
     }
-    return rows.sort((a, b) => b.date_ts - a.date_ts);
+    const sorted = rows.sort((a, b) => b.date_ts - a.date_ts);
+    const items = sorted.slice(offset, offset + limit);
+    return {
+      items,
+      total: sorted.length,
+      offset,
+      has_more: offset + items.length < sorted.length,
+    };
   },
 
   async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
@@ -558,6 +573,22 @@ export const api = {
     const targetFolder = targetRole === "archive" ? "demo_archive" : targetRole === "trash" ? "demo_trash" : "demo_inbox";
     for (const id of messageIds) {
       if (previewDetails[id]) previewDetails[id].header.folder_id = targetFolder;
+    }
+    return messageIds.length;
+  },
+
+  async restoreMessagesToFolders(items: { message_id: string; folder_id: string }[]): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("restore_messages_to_folders", { items });
+    for (const it of items) {
+      if (previewDetails[it.message_id]) previewDetails[it.message_id].header.folder_id = it.folder_id;
+    }
+    return items.length;
+  },
+
+  async deleteMessagesPermanently(messageIds: string[]): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("delete_messages_permanently", { messageIds });
+    for (const id of messageIds) {
+      delete previewDetails[id];
     }
     return messageIds.length;
   },
@@ -746,6 +777,11 @@ export const api = {
     return accountId ? previewDrafts.filter((d) => d.account_id === accountId) : [...previewDrafts];
   },
 
+  async getDraft(draftId: string): Promise<Draft | null> {
+    if (isTauriRuntime()) return invoke<Draft | null>("get_draft", { draftId });
+    return previewDrafts.find((d) => d.id === draftId) ?? null;
+  },
+
   async deleteDraft(draftId: string): Promise<boolean> {
     if (isTauriRuntime()) return invoke<boolean>("delete_draft", { draftId });
     previewDrafts = previewDrafts.filter((d) => d.id !== draftId);
@@ -757,6 +793,7 @@ export const api = {
     account_id: string;
     to_addrs: string;
     cc_addrs?: string;
+    bcc_addrs?: string;
     subject: string;
     html_body?: string;
     text_body: string;
@@ -768,7 +805,7 @@ export const api = {
       account_id: input.account_id,
       to_addrs: input.to_addrs,
       cc_addrs: input.cc_addrs ?? "",
-      bcc_addrs: "",
+      bcc_addrs: input.bcc_addrs ?? "",
       subject: input.subject,
       html_body: input.html_body ?? "",
       text_body: input.text_body,
@@ -785,12 +822,21 @@ export const api = {
     account_id: string;
     to: string[];
     cc?: string[];
+    bcc?: string[];
     subject: string;
     text_body: string;
     html_body?: string;
     in_reply_to?: string | null;
+    references?: string[];
+    attachments?: {
+      filename: string;
+      content_type?: string;
+      base64?: string;
+      source_message_id?: string;
+      source_part_index?: number;
+    }[];
     draft_id?: string | null;
-  }): Promise<{ message_id: string; eml_rel_path: string; mode: string }> {
+  }): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
     if (isTauriRuntime()) return invoke("send_email_ui", { input });
     if (input.draft_id) {
       previewDrafts = previewDrafts.filter((d) => d.id !== input.draft_id);
@@ -799,6 +845,7 @@ export const api = {
       message_id: `msg_${Date.now()}`,
       eml_rel_path: `Mail/${input.account_id}/Sent/2026-12/demo.eml`,
       mode: "demo-local",
+      warning: null,
     };
   },
 
@@ -844,6 +891,40 @@ export const api = {
       return invoke<string>("extract_attachment_to_downloads", { messageId, partIndex, filename });
     }
     return `%USERPROFILE%\\Downloads\\${filename}`;
+  },
+
+  async fetchRemoteImages(urls: string[]): Promise<Record<string, string>> {
+    if (isTauriRuntime()) return invoke<Record<string, string>>("fetch_remote_images", { urls });
+    return {};
+  },
+
+  async listTrustedRemoteSenders(): Promise<string[]> {
+    if (isTauriRuntime()) return invoke<string[]>("list_trusted_remote_senders");
+    return [...previewTrustedSenders];
+  },
+
+  async trustRemoteSender(senderAddr: string): Promise<string[]> {
+    if (isTauriRuntime()) return invoke<string[]>("trust_remote_sender", { senderAddr });
+    const norm = senderAddr.trim().toLowerCase();
+    if (norm && !previewTrustedSenders.includes(norm)) previewTrustedSenders.push(norm);
+    return [...previewTrustedSenders];
+  },
+
+  async untrustRemoteSender(senderAddr: string): Promise<string[]> {
+    if (isTauriRuntime()) return invoke<string[]>("untrust_remote_sender", { senderAddr });
+    const norm = senderAddr.trim().toLowerCase();
+    previewTrustedSenders = previewTrustedSenders.filter((s) => s !== norm);
+    return [...previewTrustedSenders];
+  },
+
+  async listAccountSignatures(): Promise<Record<string, string>> {
+    if (isTauriRuntime()) return invoke<Record<string, string>>("list_account_signatures");
+    return { ...previewSignatures };
+  },
+
+  async setAccountSignature(accountId: string, signatureText: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_account_signature", { accountId, signatureText });
+    previewSignatures[accountId] = signatureText;
   },
 
   async getMcpSettings(): Promise<McpSettingsSnapshot> {

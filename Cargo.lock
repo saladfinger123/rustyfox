@@ -1532,6 +1532,7 @@ name = "rustyfox-proto"
 version = "0.1.0"
 dependencies = [
  "async-imap",
+ "base64 0.22.1",
  "futures-util",
  "lettre",
  "rustls",
@@ -1539,6 +1540,7 @@ dependencies = [
  "rustyfox-core",
  "rustyfox-storage",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

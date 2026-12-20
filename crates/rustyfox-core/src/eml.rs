@@ -87,18 +87,25 @@ fn extract_first_sender(addr: Option<&Address<'_>>) -> (Option<String>, String) 
     (name, email)
 }
 
+fn normalize_msg_id_token(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_matches(['<', '>']).trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(format!("<{clean}>"))
+    }
+}
+
 fn extract_references(val: &HeaderValue<'_>) -> Vec<String> {
     match val {
         HeaderValue::Text(s) => s
             .split_whitespace()
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
+            .filter_map(normalize_msg_id_token)
             .collect(),
         HeaderValue::TextList(list) => list
             .iter()
             .flat_map(|s| s.split_whitespace())
-            .map(|x| x.trim().to_string())
-            .filter(|x| !x.is_empty())
+            .filter_map(normalize_msg_id_token)
             .collect(),
         _ => Vec::new(),
     }
@@ -180,9 +187,11 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
         }
 
         let norm_subj = normalize_subject(&subject);
-        let thread_id = rfc_message_id
-            .as_deref()
+        let thread_id = references
+            .first()
+            .map(String::as_str)
             .or(in_reply_to.as_deref())
+            .or(rfc_message_id.as_deref())
             .map(|m| format!("thr_{m}"))
             .unwrap_or_else(|| {
                 if norm_subj.is_empty() {
@@ -268,6 +277,17 @@ pub fn extract_attachment_bytes(raw_eml: &[u8], part_index: usize) -> Option<(St
     Some((sanitize_windows_filename(&name), att.contents().to_vec()))
 }
 
+/// Extract the formatted `Reply-To` address list from raw `.eml` headers, if present.
+pub fn extract_reply_to(raw_eml: &[u8]) -> Option<String> {
+    let msg = MessageParser::default().parse(raw_eml)?;
+    let formatted = format_address_list(msg.reply_to());
+    if formatted.trim().is_empty() {
+        None
+    } else {
+        Some(formatted)
+    }
+}
+
 fn strip_html_tags_for_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -346,5 +366,42 @@ mod tests {
         let (fname, bytes) = extract_attachment_bytes(raw, 0).expect("att bytes");
         assert_eq!(fname, "invoice.pdf");
         assert_eq!(bytes, b"%PDF-1.4\n");
+    }
+
+    #[test]
+    fn resolves_reply_thread_from_references_and_extracts_reply_to() {
+        let raw = concat!(
+            "From: sender@qq.com\r\n",
+            "Reply-To: Support Team <support@qq.com>\r\n",
+            "To: user@163.com\r\n",
+            "Message-ID: <reply-2@qq.com>\r\n",
+            "In-Reply-To: <reply-1@qq.com>\r\n",
+            "References: <root@qq.com> <reply-1@qq.com>\r\n",
+            "Subject: Re: Invoice\r\n\r\n",
+            "Body\r\n"
+        )
+        .as_bytes();
+        let detail = parse_eml_bytes(
+            raw,
+            ParseEmlParams {
+                id: "m2".into(),
+                account_id: "acc1",
+                folder_id: "fld1",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc1/INBOX/2026-12/1_m2.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        assert_eq!(detail.header.thread_id, "thr_<root@qq.com>");
+        assert_eq!(
+            detail.header.references,
+            vec!["<root@qq.com>".to_string(), "<reply-1@qq.com>".to_string()]
+        );
+        assert_eq!(
+            extract_reply_to(raw).as_deref(),
+            Some("Support Team <support@qq.com>")
+        );
     }
 }

@@ -10,9 +10,10 @@ use chrono::Utc;
 use rustyfox_core::{
     eml::{ParseEmlParams, parse_eml_bytes},
     html::sanitize_email_html,
-    model::{Draft, Folder, FolderRole, MessageDetail},
+    model::{AccountKind, Draft, Folder, FolderRole, MessageDetail},
 };
 use rustyfox_proto::{
+    imap::imap_append_message,
     smtp::{OutgoingEmail, build_mime_message, send_email},
     sync::sync_account_imap,
 };
@@ -1197,7 +1198,6 @@ async fn handle_sync_now(ctx: &McpContext, args: &Value) -> Result<Value, (i32, 
 struct PreparedSend {
     acct: rustyfox_core::model::Account,
     outgoing: OutgoingEmail,
-    raw_mime: Vec<u8>,
     audit_id: i64,
     secret: String,
 }
@@ -1221,7 +1221,7 @@ async fn handle_send_family(
             )));
         }
 
-        let (account_id, to, cc, subject, text_body, html_body) = match tool_a.as_str() {
+        let (account_id, to, cc, subject, text_body, html_body, in_reply_to, references) = match tool_a.as_str() {
             "send_email" => {
                 let aid = args_a
                     .get("account_id")
@@ -1245,7 +1245,7 @@ async fn handle_send_family(
                 let subject = args_a.get("subject").and_then(Value::as_str).unwrap_or("").to_string();
                 let text_body = args_a.get("text_body").and_then(Value::as_str).unwrap_or("").to_string();
                 let html_body = args_a.get("html_body").and_then(Value::as_str).map(String::from);
-                (aid, to, cc, subject, text_body, html_body)
+                (aid, to, cc, subject, text_body, html_body, None, Vec::new())
             }
             "reply_email" => {
                 let mid = args_a.get("message_id").and_then(Value::as_str).unwrap_or("");
@@ -1268,6 +1268,12 @@ async fn handle_send_family(
                 } else {
                     format!("Re: {}", orig.header.subject)
                 };
+                let mut refs = orig.header.references.clone();
+                if let Some(ref rfc_id) = orig.header.rfc_message_id
+                    && !refs.contains(rfc_id)
+                {
+                    refs.push(rfc_id.clone());
+                }
                 (
                     orig.header.account_id,
                     vec![orig.header.from_addr],
@@ -1275,6 +1281,8 @@ async fn handle_send_family(
                     subj,
                     args_a.get("text_body").and_then(Value::as_str).unwrap_or("").to_string(),
                     args_a.get("html_body").and_then(Value::as_str).map(String::from),
+                    orig.header.rfc_message_id,
+                    refs,
                 )
             }
             _ => {
@@ -1307,6 +1315,8 @@ async fn handle_send_family(
                     format!("Fwd: {}", orig.header.subject),
                     body,
                     None,
+                    None,
+                    Vec::new(),
                 )
             }
         };
@@ -1360,14 +1370,14 @@ async fn handle_send_family(
             subject,
             text_body,
             html_body,
+            in_reply_to,
+            references,
+            ..OutgoingEmail::default()
         };
-        let raw_mime = match build_mime_message(&outgoing) {
-            Ok(m) => m.formatted(),
-            Err(e) => {
-                audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "mime_error", &e.to_string())?;
-                return Ok(Err(tool_err(format!("Invalid email payload: {e}"))));
-            }
-        };
+        if let Err(e) = build_mime_message(&outgoing) {
+            audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "mime_error", &e.to_string())?;
+            return Ok(Err(tool_err(format!("Invalid email payload: {e}"))));
+        }
 
         let args_digest = hex_sha256(args_a.to_string().as_bytes());
         let now_ts = Utc::now().timestamp();
@@ -1402,7 +1412,6 @@ async fn handle_send_family(
         Ok(Ok(PreparedSend {
             acct,
             outgoing,
-            raw_mime,
             audit_id,
             secret,
         }))
@@ -1413,7 +1422,6 @@ async fn handle_send_family(
     let PreparedSend {
         acct,
         outgoing,
-        raw_mime,
         audit_id,
         secret,
     } = match prep {
@@ -1425,20 +1433,31 @@ async fn handle_send_family(
     let send_res = send_email(&acct, &secret, &outgoing).await;
 
     // Phase C (re-open store inside spawn_blocking to persist SSOT .eml + Sent index + audit outcome)
+    type PhaseCSuccess = (Value, String, Vec<u8>);
     let ctx_c = ctx.clone();
-    tokio::task::spawn_blocking(move || {
+    let acct_for_append = acct.clone();
+    let phase_c = tokio::task::spawn_blocking(move || -> Result<Result<PhaseCSuccess, Value>, (i32, String)> {
         let (store, eml_store) = ctx_c.open_stores().map_err(|e| (-32000, e))?;
-        if let Err(e) = send_res {
-            let err_text = e.to_string();
-            store
-                .update_mcp_audit_outcome(audit_id, false, "smtp_error", &err_text)
-                .map_err(|db_err| (-32000, format!("Audit outcome update failed: {db_err}")))?;
-            return Ok(tool_err(format!("SMTP send failed: {err_text}")));
-        }
+        let raw_mime = match send_res {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let err_text = e.to_string();
+                store
+                    .update_mcp_audit_outcome(audit_id, false, "smtp_error", &err_text)
+                    .map_err(|db_err| (-32000, format!("Audit outcome update failed: {db_err}")))?;
+                return Ok(Err(tool_err(format!("SMTP send failed: {err_text}"))));
+            }
+        };
 
-        let sent_folder = store
-            .get_or_create_folder(&acct.id, "Sent", FolderRole::Sent)
-            .map_err(|e| (-32000, e.to_string()))?;
+        let sent_folder = match store
+            .find_folder_by_role(&acct.id, FolderRole::Sent)
+            .map_err(|e| (-32000, e.to_string()))?
+        {
+            Some(f) => f,
+            None => store
+                .get_or_create_folder(&acct.id, "Sent", FolderRole::Sent)
+                .map_err(|e| (-32000, e.to_string()))?,
+        };
         let msg_id = format!("msg_{}", Uuid::new_v4().simple());
         let now_ts = Utc::now().timestamp();
         let (eml_rel_path, content_sha256) = eml_store
@@ -1467,14 +1486,32 @@ async fn handle_send_family(
         store
             .update_mcp_audit_outcome(audit_id, true, "sent", &detail.header.id)
             .map_err(|e| (-32000, format!("Audit outcome update failed: {e}")))?;
-        Ok(tool_ok(json!({
-            "status": "sent",
-            "message_id": detail.header.id,
-            "eml_rel_path": detail.header.eml_rel_path
-        })))
+        Ok(Ok((
+            tool_ok(json!({
+                "status": "sent",
+                "message_id": detail.header.id,
+                "eml_rel_path": detail.header.eml_rel_path
+            })),
+            sent_folder.imap_name,
+            raw_mime,
+        )))
     })
     .await
-    .map_err(|e| (-32000, e.to_string()))?
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    let (ok_val, sent_imap_name, raw_mime) = match phase_c {
+        Ok(v) => v,
+        Err(err_val) => return Ok(err_val),
+    };
+
+    if acct_for_append.kind == AccountKind::Imap
+        && acct_for_append.auto_append_sent
+        && std::env::var("SMTP_HOST").is_err()
+    {
+        let _ = imap_append_message(&acct_for_append, &secret, &sent_imap_name, &raw_mime, true).await;
+    }
+
+    Ok(ok_val)
 }
 
 #[cfg(test)]

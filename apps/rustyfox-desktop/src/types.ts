@@ -170,6 +170,14 @@ export interface RenderedMessage {
   attachments: AttachmentMeta[];
   labels: Label[];
   thread: ThreadItem[];
+  reply_to?: string | null;
+}
+
+export interface MessageListPage {
+  items: MessageHeader[];
+  total: number;
+  offset: number;
+  has_more: boolean;
 }
 
 export interface Draft {
@@ -255,14 +263,27 @@ export type DensityMode = "compact" | "comfortable";
 export type PaneLayout = "right" | "bottom";
 export type ShortcutScheme = "default" | "outlook" | "gmail";
 
+export interface ComposeAttachment {
+  id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  base64?: string;
+  source_message_id?: string;
+  source_part_index?: number;
+}
+
 export interface ComposeData {
   accountId: string;
   to: string;
   cc: string;
+  bcc: string;
   subject: string;
   htmlBody: string;
   textBody: string;
   inReplyTo?: string | null;
+  references: string[];
+  attachments: ComposeAttachment[];
   draftId?: string | null;
   dirty: boolean;
 }

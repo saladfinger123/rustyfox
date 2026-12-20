@@ -1,17 +1,23 @@
 use std::time::Duration;
 
-use async_imap::Client;
+use async_imap::{Client, Session};
 use futures_util::TryStreamExt;
 use rustls::pki_types::ServerName;
 use rustyfox_core::{
     mime::{decode_mutf7_folder, infer_folder_role},
-    model::{Account, FolderRole},
+    model::{Account, FolderRole, TlsMode},
 };
+use rustyfox_storage::StorageStore;
 use thiserror::Error;
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    net::TcpStream,
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::tls::{TlsError, build_client_config};
+
+pub type TlsImapStream = TlsStream<TcpStream>;
 
 #[derive(Debug, Error)]
 pub enum ImapError {
@@ -40,35 +46,91 @@ pub struct ImapProbeReport {
     pub idle_supported: bool,
 }
 
-/// Probe a live implicit-TLS IMAP server (e.g., imap.qq.com:993, imap.163.com:993, imap.gmail.com:993)
-/// verifying pure-Rust TLS, RFC 2971 ID handshake, Modified UTF-7 folder listing, and IDLE capability.
-pub async fn probe_imap_tls(account: &Account, password: &str) -> Result<ImapProbeReport, ImapError> {
+/// Execute plaintext IMAP greeting + `STARTTLS` negotiation before upgrading to TLS.
+/// Rejects pipelined buffered data after `A000 OK` to prevent STARTTLS response injection.
+pub async fn perform_starttls_on_stream<S>(stream: S) -> Result<S, ImapError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await?;
+    if n == 0 {
+        return Err(ImapError::Protocol("EOF waiting for IMAP greeting".into()));
+    }
+    let upper_greet = line.trim_start().to_ascii_uppercase();
+    if !upper_greet.starts_with("* OK") && !upper_greet.starts_with("* PREAUTH") {
+        return Err(ImapError::Protocol(format!(
+            "unexpected IMAP greeting before STARTTLS: {}",
+            line.trim()
+        )));
+    }
+
+    reader.get_mut().write_all(b"A000 STARTTLS\r\n").await?;
+    reader.get_mut().flush().await?;
+
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            return Err(ImapError::Protocol("EOF waiting for STARTTLS response".into()));
+        }
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        if let Some(rest) = upper.strip_prefix("A000 ") {
+            if rest.starts_with("OK") {
+                break;
+            }
+            return Err(ImapError::Protocol(format!("STARTTLS rejected: {trimmed}")));
+        }
+    }
+
+    if !reader.buffer().is_empty() {
+        return Err(ImapError::Protocol(
+            "unexpected trailing plaintext bytes buffered after STARTTLS OK".into(),
+        ));
+    }
+
+    Ok(reader.into_inner())
+}
+
+/// Connect to an IMAP server supporting both `TlsMode::ImplicitTls` and `TlsMode::StartTls`,
+/// consuming the initial greeting so the returned `Client` is ready for `.login(...)`.
+pub async fn connect_imap_tls(account: &Account) -> Result<Client<TlsImapStream>, ImapError> {
     let tls_cfg = build_client_config()?;
     let tcp = TcpStream::connect((account.imap_host.as_str(), account.imap_port)).await?;
     let server_name = ServerName::try_from(account.imap_host.clone())
         .map_err(|_| ImapError::InvalidServerName(account.imap_host.clone()))?;
-    let tls_stream = TlsConnector::from(tls_cfg)
-        .connect(server_name, tcp)
-        .await?;
-    let client = Client::new(tls_stream);
-    run_probe_on_client(client, &account.username, password, account.send_imap_id).await
+
+    match account.imap_tls {
+        TlsMode::StartTls => {
+            let upgraded_tcp = perform_starttls_on_stream(tcp).await?;
+            let tls_stream = TlsConnector::from(tls_cfg)
+                .connect(server_name, upgraded_tcp)
+                .await?;
+            Ok(Client::new(tls_stream))
+        }
+        TlsMode::ImplicitTls => {
+            let tls_stream = TlsConnector::from(tls_cfg).connect(server_name, tcp).await?;
+            let mut client = Client::new(tls_stream);
+            let _greeting = client
+                .read_response()
+                .await
+                .map_err(|e| ImapError::Protocol(format!("greeting failed: {e}")))?;
+            Ok(client)
+        }
+    }
 }
 
-/// Probe over any async stream (used both by live TLS connections and loopback integration tests).
-pub async fn run_probe_on_client<T>(
-    mut client: Client<T>,
+pub async fn login_and_prepare_session<T>(
+    client: Client<T>,
     username: &str,
     password: &str,
     send_imap_id: bool,
-) -> Result<ImapProbeReport, ImapError>
+) -> Result<(Session<T>, Vec<String>), ImapError>
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let _greeting = client
-        .read_response()
-        .await
-        .map_err(|e| ImapError::Protocol(format!("greeting failed: {e}")))?;
-
     let mut session = client
         .login(username, password)
         .await
@@ -79,9 +141,7 @@ where
         .await
         .map_err(|e| ImapError::Protocol(format!("capability failed: {e}")))?;
     let capabilities: Vec<String> = caps.iter().map(|c| format!("{c:?}")).collect();
-    let idle_supported = caps.has_str("IDLE");
 
-    let mut id_handshake_sent = false;
     if send_imap_id || caps.has_str("ID") {
         let _ = session
             .id([
@@ -91,8 +151,88 @@ where
             ])
             .await
             .map_err(|e| ImapError::Protocol(format!("RFC 2971 ID failed: {e}")))?;
-        id_handshake_sent = true;
     }
+
+    Ok((session, capabilities))
+}
+
+fn has_cap(caps: &[String], needle: &str) -> bool {
+    let target = needle.to_ascii_uppercase();
+    caps.iter().any(|c| {
+        let upper = c.to_ascii_uppercase();
+        upper == target || upper.contains(&format!("\"{target}\"")) || upper.contains(&target)
+    })
+}
+
+pub fn format_uid_set(uids: &[u32]) -> String {
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut ranges = Vec::new();
+    let mut start = sorted[0];
+    let mut prev = sorted[0];
+    for &u in &sorted[1..] {
+        if u == prev.saturating_add(1) {
+            prev = u;
+        } else {
+            if start == prev {
+                ranges.push(start.to_string());
+            } else {
+                ranges.push(format!("{start}:{prev}"));
+            }
+            start = u;
+            prev = u;
+        }
+    }
+    if start == prev {
+        ranges.push(start.to_string());
+    } else {
+        ranges.push(format!("{start}:{prev}"));
+    }
+    ranges.join(",")
+}
+
+/// Probe a live IMAP server (Implicit TLS or STARTTLS) verifying pure-Rust TLS,
+/// RFC 2971 ID handshake, Modified UTF-7 folder listing, and IDLE capability.
+pub async fn probe_imap_tls(account: &Account, password: &str) -> Result<ImapProbeReport, ImapError> {
+    let client = connect_imap_tls(account).await?;
+    run_probe_on_prepared_client(client, &account.username, password, account.send_imap_id).await
+}
+
+/// Probe over any async stream (greeting NOT yet consumed; used by loopback integration tests).
+pub async fn run_probe_on_client<T>(
+    mut client: Client<T>,
+    username: &str,
+    password: &str,
+    send_imap_id: bool,
+) -> Result<ImapProbeReport, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let _greeting = client
+        .read_response()
+        .await
+        .map_err(|e| ImapError::Protocol(format!("greeting failed: {e}")))?;
+    run_probe_on_prepared_client(client, username, password, send_imap_id).await
+}
+
+async fn run_probe_on_prepared_client<T>(
+    client: Client<T>,
+    username: &str,
+    password: &str,
+    send_imap_id: bool,
+) -> Result<ImapProbeReport, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let (mut session, capabilities) =
+        login_and_prepare_session(client, username, password, send_imap_id).await?;
+    let idle_supported = has_cap(&capabilities, "IDLE");
+    let id_handshake_sent = send_imap_id || has_cap(&capabilities, "ID");
 
     let raw_folders: Vec<_> = {
         let stream = session
@@ -129,6 +269,305 @@ where
     })
 }
 
+pub async fn imap_set_flags_on_session<T>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    uids: &[u32],
+    is_read: Option<bool>,
+    is_starred: Option<bool>,
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if uids.is_empty() || (is_read.is_none() && is_starred.is_none()) {
+        return Ok(());
+    }
+    session
+        .select(folder_imap_name)
+        .await
+        .map_err(|e| ImapError::Protocol(format!("SELECT '{folder_imap_name}' failed: {e}")))?;
+    let uid_set = format_uid_set(uids);
+
+    if let Some(read) = is_read {
+        let query = if read {
+            "+FLAGS.SILENT (\\Seen)"
+        } else {
+            "-FLAGS.SILENT (\\Seen)"
+        };
+        let stream = session
+            .uid_store(&uid_set, query)
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID STORE Seen failed: {e}")))?;
+        let _: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID STORE Seen stream failed: {e}")))?;
+    }
+    if let Some(starred) = is_starred {
+        let query = if starred {
+            "+FLAGS.SILENT (\\Flagged)"
+        } else {
+            "-FLAGS.SILENT (\\Flagged)"
+        };
+        let stream = session
+            .uid_store(&uid_set, query)
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID STORE Flagged failed: {e}")))?;
+        let _: Vec<_> = stream
+            .try_collect()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID STORE Flagged stream failed: {e}")))?;
+    }
+    Ok(())
+}
+
+pub async fn imap_move_messages_on_session<T>(
+    session: &mut Session<T>,
+    caps: &[String],
+    src_folder: &str,
+    target_folder: &str,
+    uids: &[u32],
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if uids.is_empty() || src_folder == target_folder {
+        return Ok(());
+    }
+    session
+        .select(src_folder)
+        .await
+        .map_err(|e| ImapError::Protocol(format!("SELECT '{src_folder}' failed: {e}")))?;
+    let uid_set = format_uid_set(uids);
+
+    if has_cap(caps, "MOVE") {
+        session
+            .uid_mv(&uid_set, target_folder)
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID MOVE failed: {e}")))?;
+        return Ok(());
+    }
+
+    session
+        .uid_copy(&uid_set, target_folder)
+        .await
+        .map_err(|e| ImapError::Protocol(format!("UID COPY failed: {e}")))?;
+    let store_stream = session
+        .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted failed: {e}")))?;
+    let _: Vec<_> = store_stream
+        .try_collect()
+        .await
+        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted stream failed: {e}")))?;
+
+    if has_cap(caps, "UIDPLUS") {
+        let exp_stream = session
+            .uid_expunge(&uid_set)
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE failed: {e}")))?;
+        let _: Vec<_> = exp_stream
+            .try_collect()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE stream failed: {e}")))?;
+    } else {
+        let exp_stream = session
+            .expunge()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("EXPUNGE failed: {e}")))?;
+        let _: Vec<_> = exp_stream
+            .try_collect()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("EXPUNGE stream failed: {e}")))?;
+    }
+    Ok(())
+}
+
+pub async fn imap_delete_permanently_on_session<T>(
+    session: &mut Session<T>,
+    caps: &[String],
+    folder_imap_name: &str,
+    uids: &[u32],
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if uids.is_empty() {
+        return Ok(());
+    }
+    session
+        .select(folder_imap_name)
+        .await
+        .map_err(|e| ImapError::Protocol(format!("SELECT '{folder_imap_name}' failed: {e}")))?;
+    let uid_set = format_uid_set(uids);
+
+    let store_stream = session
+        .uid_store(&uid_set, "+FLAGS.SILENT (\\Deleted)")
+        .await
+        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted failed: {e}")))?;
+    let _: Vec<_> = store_stream
+        .try_collect()
+        .await
+        .map_err(|e| ImapError::Protocol(format!("UID STORE Deleted stream failed: {e}")))?;
+
+    if has_cap(caps, "UIDPLUS") {
+        let exp_stream = session
+            .uid_expunge(&uid_set)
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE failed: {e}")))?;
+        let _: Vec<_> = exp_stream
+            .try_collect()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID EXPUNGE stream failed: {e}")))?;
+    } else {
+        let exp_stream = session
+            .expunge()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("EXPUNGE failed: {e}")))?;
+        let _: Vec<_> = exp_stream
+            .try_collect()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("EXPUNGE stream failed: {e}")))?;
+    }
+    Ok(())
+}
+
+pub async fn imap_append_message_on_session<T>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    raw_eml: &[u8],
+    seen: bool,
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let flags = if seen { Some("(\\Seen)") } else { None };
+    session
+        .append(folder_imap_name, flags, None, raw_eml)
+        .await
+        .map_err(|e| ImapError::Protocol(format!("APPEND '{folder_imap_name}' failed: {e}")))
+}
+
+pub async fn imap_set_flags(
+    account: &Account,
+    password: &str,
+    folder_imap_name: &str,
+    uids: &[u32],
+    is_read: Option<bool>,
+    is_starred: Option<bool>,
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, _) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_set_flags_on_session(&mut session, folder_imap_name, uids, is_read, is_starred).await;
+    let _ = session.logout().await;
+    res
+}
+
+pub async fn imap_move_messages(
+    account: &Account,
+    password: &str,
+    src_folder: &str,
+    target_folder: &str,
+    uids: &[u32],
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, caps) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
+    let _ = session.logout().await;
+    res
+}
+
+pub async fn imap_delete_permanently(
+    account: &Account,
+    password: &str,
+    folder_imap_name: &str,
+    uids: &[u32],
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, caps) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_delete_permanently_on_session(&mut session, &caps, folder_imap_name, uids).await;
+    let _ = session.logout().await;
+    res
+}
+
+pub async fn imap_append_message(
+    account: &Account,
+    password: &str,
+    folder_imap_name: &str,
+    raw_eml: &[u8],
+    seen: bool,
+) -> Result<(), ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, _) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_append_message_on_session(&mut session, folder_imap_name, raw_eml, seen).await;
+    let _ = session.logout().await;
+    res
+}
+
+pub async fn flush_pending_imap_ops_on_session<T>(
+    store: &StorageStore,
+    session: &mut Session<T>,
+    caps: &[String],
+    account_id: &str,
+) -> Result<usize, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let ops = store
+        .list_pending_imap_ops(account_id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    let mut flushed = 0usize;
+    for op in ops {
+        let res = match op.op_kind.as_str() {
+            "set_flags" => {
+                let payload: serde_json::Value =
+                    serde_json::from_str(&op.payload_json).unwrap_or_default();
+                let is_read = payload.get("is_read").and_then(serde_json::Value::as_bool);
+                let is_starred = payload.get("is_starred").and_then(serde_json::Value::as_bool);
+                imap_set_flags_on_session(
+                    session,
+                    &op.src_folder_imap,
+                    &[op.uid],
+                    is_read,
+                    is_starred,
+                )
+                .await
+            }
+            "move" => {
+                let target = op.target_folder_imap.as_deref().unwrap_or("Archive");
+                imap_move_messages_on_session(
+                    session,
+                    caps,
+                    &op.src_folder_imap,
+                    target,
+                    &[op.uid],
+                )
+                .await
+            }
+            "delete_permanent" => {
+                imap_delete_permanently_on_session(session, caps, &op.src_folder_imap, &[op.uid])
+                    .await
+            }
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                let _ = store.delete_pending_imap_op(op.id);
+                flushed += 1;
+            }
+            Err(e) => {
+                let _ = store.mark_pending_imap_op_failed(op.id, &e.to_string());
+                return Err(e);
+            }
+        }
+    }
+    Ok(flushed)
+}
+
 /// Verify IMAP IDLE round-trip (enter IDLE, wait for server push or timeout, send DONE, recover session).
 pub async fn probe_idle_once<T>(
     mut client: Client<T>,
@@ -138,23 +577,14 @@ pub async fn probe_idle_once<T>(
     wait_timeout: Duration,
 ) -> Result<bool, ImapError>
 where
-    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug,
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let _ = client
         .read_response()
         .await
         .map_err(|e| ImapError::Protocol(format!("greeting failed: {e}")))?;
-    let mut session = client
-        .login(username, password)
-        .await
-        .map_err(|(e, _)| ImapError::Protocol(format!("login failed: {e}")))?;
-
-    if send_imap_id {
-        let _ = session
-            .id([("name", Some("RustyFox")), ("version", Some("0.1.0"))])
-            .await
-            .map_err(|e| ImapError::Protocol(format!("ID failed: {e}")))?;
-    }
+    let (mut session, _) =
+        login_and_prepare_session(client, username, password, send_imap_id).await?;
 
     session
         .select("INBOX")
@@ -183,14 +613,19 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
 
     /// Loopback mock IMAP server enforcing NetEase-style RFC 2971 ID before SELECT/LIST,
-    /// returning Modified UTF-7 Chinese folders, and pushing an IDLE update.
-    async fn spawn_mock_imap_server(push_idle_exists: bool) -> std::net::SocketAddr {
+    /// returning Modified UTF-7 Chinese folders, recording commands, and pushing an IDLE update.
+    async fn spawn_mock_imap_server(
+        push_idle_exists: bool,
+        caps_line: &'static str,
+        recorded_cmds: Arc<Mutex<Vec<String>>>,
+    ) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("local_addr");
         tokio::spawn(async move {
@@ -200,7 +635,7 @@ mod tests {
             let (rd, mut wr) = socket.into_split();
             let mut reader = BufReader::new(rd);
             let _ = wr
-                .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE ID] RustyFox Mock IMAP ready\r\n")
+                .write_all(format!("* OK [CAPABILITY {caps_line}] RustyFox Mock IMAP ready\r\n").as_bytes())
                 .await;
 
             let mut id_received = false;
@@ -214,6 +649,7 @@ mod tests {
                     break;
                 }
                 let trimmed = line.trim();
+                recorded_cmds.lock().unwrap().push(trimmed.to_string());
                 let mut parts = trimmed.splitn(3, ' ');
                 let tag = parts.next().unwrap_or("");
                 let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
@@ -225,7 +661,7 @@ mod tests {
                     "CAPABILITY" => {
                         let _ = wr
                             .write_all(
-                                format!("* CAPABILITY IMAP4rev1 IDLE ID\r\n{tag} OK CAPABILITY completed\r\n")
+                                format!("* CAPABILITY {caps_line}\r\n{tag} OK CAPABILITY completed\r\n")
                                     .as_bytes(),
                             )
                             .await;
@@ -267,13 +703,30 @@ mod tests {
                         );
                         let _ = wr.write_all(resp.as_bytes()).await;
                     }
+                    "UID" => {
+                        let _ = wr.write_all(format!("{tag} OK UID completed\r\n").as_bytes()).await;
+                    }
+                    "EXPUNGE" => {
+                        let _ = wr.write_all(format!("{tag} OK EXPUNGE completed\r\n").as_bytes()).await;
+                    }
+                    "APPEND" => {
+                        // Read `{N}` literal length
+                        if let Some(open) = trimmed.rfind('{')
+                            && let Some(close) = trimmed.rfind('}')
+                            && let Ok(len) = trimmed[open + 1..close].parse::<usize>()
+                        {
+                            let _ = wr.write_all(b"+ Ready for literal data\r\n").await;
+                            let mut buf = vec![0u8; len + 2];
+                            let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut buf).await;
+                        }
+                        let _ = wr.write_all(format!("{tag} OK APPEND completed\r\n").as_bytes()).await;
+                    }
                     "IDLE" => {
                         let _ = wr.write_all(b"+ idling\r\n").await;
                         if push_idle_exists {
                             tokio::time::sleep(Duration::from_millis(30)).await;
                             let _ = wr.write_all(b"* 2 EXISTS\r\n").await;
                         }
-                        // Wait for DONE
                         let mut done_line = String::new();
                         let _ = reader.read_line(&mut done_line).await;
                         let _ = wr
@@ -297,7 +750,8 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_rfc2971_id_and_mutf7_folders() {
-        let addr = spawn_mock_imap_server(false).await;
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_mock_imap_server(false, "IMAP4rev1 IDLE ID", cmds).await;
         let stream = TcpStream::connect(addr).await.expect("connect");
         let client = Client::new(stream);
         let report = run_probe_on_client(client, "user@163.com", "secret", true)
@@ -318,13 +772,100 @@ mod tests {
 
     #[tokio::test]
     async fn verifies_imap_idle_push_and_done_recovery() {
-        let addr = spawn_mock_imap_server(true).await;
+        let cmds = Arc::new(Mutex::new(Vec::new()));
+        let addr = spawn_mock_imap_server(true, "IMAP4rev1 IDLE ID", cmds).await;
         let stream = TcpStream::connect(addr).await.expect("connect");
         let client = Client::new(stream);
         let got_push = probe_idle_once(client, "user@163.com", "secret", true, Duration::from_secs(2))
             .await
             .expect("idle probe");
         assert!(got_push);
+    }
+
+    #[tokio::test]
+    async fn starttls_negotiates_cleanly_and_rejects_injected_pipelining() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"* OK IMAP4rev1 STARTTLS ready\r\n").await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"A000 STARTTLS\r\n");
+            s.write_all(b"A000 OK Begin TLS negotiation\r\n").await.unwrap();
+            // Wait for client's post-STARTTLS marker (simulating ClientHello) before replying
+            let mut ch = [0u8; 12];
+            tokio::io::AsyncReadExt::read_exact(&mut s, &mut ch).await.unwrap();
+            assert_eq!(&ch, b"CLIENT_HELLO");
+            s.write_all(b"TLS_HANDSHAKE_MARKER").await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut raw = perform_starttls_on_stream(stream).await.expect("starttls ok");
+        raw.write_all(b"CLIENT_HELLO").await.unwrap();
+        let mut marker = [0u8; 20];
+        tokio::io::AsyncReadExt::read_exact(&mut raw, &mut marker).await.unwrap();
+        assert_eq!(&marker, b"TLS_HANDSHAKE_MARKER");
+        server.await.unwrap();
+
+        // Now verify injected response after STARTTLS OK is rejected
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = listener2.accept().await.unwrap();
+            s.write_all(b"* OK ready\r\n").await.unwrap();
+            let mut buf = [0u8; 128];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+            s.write_all(b"A000 OK Begin TLS\r\n* PREAUTH injected\r\n").await.unwrap();
+        });
+        let s2 = TcpStream::connect(addr2).await.unwrap();
+        let err = perform_starttls_on_stream(s2).await.unwrap_err();
+        assert!(err.to_string().contains("unexpected trailing plaintext"));
+    }
+
+    #[tokio::test]
+    async fn writeback_helpers_send_store_move_copy_expunge_and_append() {
+        // 1. Server supporting MOVE
+        let cmds1 = Arc::new(Mutex::new(Vec::new()));
+        let addr1 = spawn_mock_imap_server(false, "IMAP4rev1 ID MOVE UIDPLUS", cmds1.clone()).await;
+        let mut client1 = Client::new(TcpStream::connect(addr1).await.unwrap());
+        let _ = client1.read_response().await.unwrap();
+        let (mut sess1, caps1) = login_and_prepare_session(client1, "u", "p", true).await.unwrap();
+        imap_set_flags_on_session(&mut sess1, "INBOX", &[1, 2, 3, 5], Some(true), Some(true))
+            .await
+            .unwrap();
+        imap_move_messages_on_session(&mut sess1, &caps1, "INBOX", "Archive", &[1, 2])
+            .await
+            .unwrap();
+        imap_append_message_on_session(&mut sess1, "Sent", b"Subject: Hi\r\n\r\nBody", true)
+            .await
+            .unwrap();
+        let _ = sess1.logout().await;
+
+        let log1 = cmds1.lock().unwrap().join("\n");
+        assert!(log1.contains("UID STORE 1:3,5 +FLAGS.SILENT (\\Seen)"));
+        assert!(log1.contains("UID STORE 1:3,5 +FLAGS.SILENT (\\Flagged)"));
+        assert!(log1.contains("UID MOVE 1:2 \"Archive\"") || log1.contains("UID MOVE 1:2 Archive"));
+        assert!(log1.contains("APPEND \"Sent\" (\\Seen)") || log1.contains("APPEND Sent (\\Seen)"));
+
+        // 2. Server WITHOUT MOVE -> falls back to UID COPY + Deleted + EXPUNGE
+        let cmds2 = Arc::new(Mutex::new(Vec::new()));
+        let addr2 = spawn_mock_imap_server(false, "IMAP4rev1 ID", cmds2.clone()).await;
+        let mut client2 = Client::new(TcpStream::connect(addr2).await.unwrap());
+        let _ = client2.read_response().await.unwrap();
+        let (mut sess2, caps2) = login_and_prepare_session(client2, "u", "p", true).await.unwrap();
+        imap_move_messages_on_session(&mut sess2, &caps2, "INBOX", "Trash", &[7])
+            .await
+            .unwrap();
+        imap_delete_permanently_on_session(&mut sess2, &caps2, "Trash", &[7])
+            .await
+            .unwrap();
+        let _ = sess2.logout().await;
+
+        let log2 = cmds2.lock().unwrap().join("\n");
+        assert!(log2.contains("UID COPY 7 \"Trash\"") || log2.contains("UID COPY 7 Trash"));
+        assert!(log2.contains("UID STORE 7 +FLAGS.SILENT (\\Deleted)"));
+        assert!(log2.contains("EXPUNGE"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use rustyfox_core::{
     presets::lookup_preset_by_email,
 };
 use rustyfox_proto::{
-    smtp::{OutgoingEmail, build_mime_message, send_email},
+    smtp::{OutgoingEmail, send_email},
     sync::sync_account_imap,
 };
 use rustyfox_storage::{
@@ -197,6 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     merge_account_id: merge_account,
                     archive_name,
                     batch_size,
+                    ..ImportOptions::default()
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
@@ -215,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     merge_account_id: merge_account,
                     archive_name,
                     batch_size,
+                    ..ImportOptions::default()
                 },
             )?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
@@ -257,12 +259,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 subject,
                 text_body: body,
                 html_body: html,
+                ..OutgoingEmail::default()
             };
-            let raw_mime = build_mime_message(&outgoing)?.formatted();
-            send_email(&acct, &secret, &outgoing).await?;
+            let raw_mime = send_email(&acct, &secret, &outgoing).await?;
 
             // Persist sent copy to local SSOT .eml tree + Sent folder
-            let sent_folder = store.get_or_create_folder(&acct.id, "Sent", FolderRole::Sent)?;
+            let sent_folder = match store.find_folder_by_role(&acct.id, FolderRole::Sent)? {
+                Some(f) => f,
+                None => store.get_or_create_folder(&acct.id, "Sent", FolderRole::Sent)?,
+            };
             let msg_id = format!("msg_{}", Uuid::new_v4().simple());
             let now_ts = Utc::now().timestamp();
             let (eml_rel_path, content_sha256) =
