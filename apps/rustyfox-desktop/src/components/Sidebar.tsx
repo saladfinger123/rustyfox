@@ -11,16 +11,18 @@ import {
   MailOpen,
   Plus,
   Send,
+  Settings,
   Star,
   Trash2,
 } from "lucide-react";
-import type { Account, Folder, LabelWithCounts, ShortcutScheme } from "../types";
+import type { Account, Folder, LabelWithCounts, SettingsSection, ShortcutScheme } from "../types";
 import { SCHEME_LABELS } from "../utils/mail";
 
 interface SidebarProps {
   railCollapsed: boolean;
   specialView: string | null;
   activeFolderId: string | null;
+  settingsActive?: boolean;
   accounts: Account[];
   foldersByAccount: Record<string, Folder[]>;
   labels: LabelWithCounts[];
@@ -31,6 +33,7 @@ interface SidebarProps {
   onSelectFolder: (accountId: string, folderId: string) => void;
   onJumpToLabel: (labelName: string) => void;
   onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
+  onOpenSettings: (section?: SettingsSection) => void;
 }
 
 function roleIcon(role: Folder["role"], strokeW: number) {
@@ -54,6 +57,7 @@ export function Sidebar({
   railCollapsed,
   specialView,
   activeFolderId,
+  settingsActive = false,
   accounts,
   foldersByAccount,
   labels,
@@ -64,6 +68,7 @@ export function Sidebar({
   onSelectFolder,
   onJumpToLabel,
   onOpenSingletonTab,
+  onOpenSettings,
 }: SidebarProps) {
   return (
     <aside className={`rf-rail${railCollapsed ? " collapsed" : ""}`} aria-label="账户与文件夹导航">
@@ -229,6 +234,17 @@ export function Sidebar({
           <span className="rf-nav-left">
             <FolderInput size={15} strokeWidth={strokeW} />
             {!railCollapsed && <span className="rf-nav-label">导入与本地归档</span>}
+          </span>
+        </button>
+        <button
+          type="button"
+          className={`rf-nav-item${settingsActive ? " active" : ""}`}
+          onClick={() => onOpenSettings()}
+          title="软件设置 (Ctrl+,)"
+        >
+          <span className="rf-nav-left">
+            <Settings size={15} strokeWidth={strokeW} />
+            {!railCollapsed && <span className="rf-nav-label">软件设置</span>}
           </span>
         </button>
         {!railCollapsed && (

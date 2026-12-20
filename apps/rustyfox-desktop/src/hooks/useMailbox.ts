@@ -503,6 +503,16 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     }
   }, []);
 
+  const handleUntrustSender = useCallback(async (addr: string) => {
+    try {
+      const next = await api.untrustRemoteSender(addr);
+      setTrustedSenders(next);
+      toast.success(`已移除信任发件人 ${addr}`);
+    } catch (err) {
+      toast.error(`移除信任发件人失败：${String(err)}`);
+    }
+  }, []);
+
   const handleQuickSend = useCallback(
     async (msg: RenderedMessage, text: string) => {
       const imapAcct =
@@ -634,6 +644,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     handleMoveRole,
     handleDeletePermanently,
     handleTrustSender,
+    handleUntrustSender,
     handleQuickSend,
     handleSyncActive,
     handleDeleteDraft,

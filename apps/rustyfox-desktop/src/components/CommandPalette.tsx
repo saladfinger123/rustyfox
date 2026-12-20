@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Command } from "cmdk";
-import type { AccentMode, DensityMode, PaneLayout, ShortcutScheme, ThemePreference } from "../types";
+import type { AccentMode, DensityMode, PaneLayout, SettingsSection, ShortcutScheme, ThemePreference } from "../types";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -23,6 +23,7 @@ interface CommandPaletteProps {
   onOpenAccountsTab: () => void;
   onOpenArchiveTab: () => void;
   onOpenFiltersTab: () => void;
+  onOpenSettings: (section?: SettingsSection) => void;
   onRebuildIndex: () => void;
 }
 
@@ -59,6 +60,7 @@ export function CommandPalette({
   onOpenAccountsTab,
   onOpenArchiveTab,
   onOpenFiltersTab,
+  onOpenSettings,
   onRebuildIndex,
 }: CommandPaletteProps) {
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -109,6 +111,29 @@ export function CommandPalette({
               )}
               <Command.Item onSelect={() => run(onOpenFiltersTab)}>
                 <span>打开过滤器（邮件规则）与标签管理</span>
+              </Command.Item>
+              <Command.Item onSelect={() => run(() => onOpenSettings())}>
+                <span>打开软件设置</span>
+                <span className="rf-search-kbd">Ctrl+,</span>
+              </Command.Item>
+            </Command.Group>
+
+            <Command.Group heading="设置分区直达">
+              <Command.Item onSelect={() => run(() => onOpenSettings("general"))}>
+                <span>设置：通用与外观</span>
+              </Command.Item>
+              <Command.Item onSelect={() => run(() => onOpenSettings("reading_compose"))}>
+                <span>设置：阅读与写信</span>
+              </Command.Item>
+              <Command.Item onSelect={() => run(() => onOpenSettings("privacy"))}>
+                <span>设置：隐私与安全</span>
+              </Command.Item>
+              <Command.Item onSelect={() => run(() => onOpenSettings("shortcuts"))}>
+                <span>设置：快捷键速查与方案</span>
+                <span className="rf-search-kbd">?</span>
+              </Command.Item>
+              <Command.Item onSelect={() => run(() => onOpenSettings("storage_about"))}>
+                <span>设置：存储与关于</span>
               </Command.Item>
             </Command.Group>
 

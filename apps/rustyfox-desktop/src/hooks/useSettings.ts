@@ -1,0 +1,235 @@
+import { useCallback, useEffect, useState } from "react";
+import { api, isTauriRuntime } from "../api";
+import type {
+  AccentMode,
+  ComposeAutoSaveSecs,
+  DensityMode,
+  MarkReadOnSelectMode,
+  PaneLayout,
+  ResolvedTheme,
+  ShortcutScheme,
+  ThemePreference,
+} from "../types";
+import { getPreviewQueryParam, readStored } from "../utils/mail";
+
+function readBooleanStored(key: string, fallback: boolean): boolean {
+  try {
+    const val = localStorage.getItem(key);
+    if (val === "true") return true;
+    if (val === "false") return false;
+  } catch {
+    // Ignore storage errors
+  }
+  return fallback;
+}
+
+function readAutoSaveSecs(): ComposeAutoSaveSecs {
+  try {
+    const raw = localStorage.getItem("rf.composeAutoSaveSecs");
+    if (raw !== null) {
+      const n = Number(raw);
+      if (n === 0 || n === 15 || n === 30 || n === 60) return n;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 30;
+}
+
+function readFontSize(): number {
+  try {
+    const n = Number(localStorage.getItem("rf.fontSize"));
+    if (n >= 12 && n <= 20) return n;
+  } catch {
+    // Ignore storage errors
+  }
+  return 14;
+}
+
+function readDefaultSendAccountId(): string | null {
+  try {
+    const val = localStorage.getItem("rf.defaultSendAccountId");
+    if (val && val.trim().length > 0) return val;
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+interface UseSettingsOptions {
+  micaApplied: boolean;
+}
+
+export function useSettings({ micaApplied }: UseSettingsOptions) {
+  const [themePref, setThemePref] = useState<ThemePreference>(() => {
+    const qp = getPreviewQueryParam("theme");
+    if (qp === "light" || qp === "dark" || qp === "system") return qp;
+    return readStored("rf.themePref", ["system", "light", "dark"] as const, "system");
+  });
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : false,
+  );
+  const resolvedTheme: ResolvedTheme = themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
+  const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  const [accent, setAccent] = useState<AccentMode>(() => {
+    const qp = getPreviewQueryParam("accent");
+    if (qp === "blue" || qp === "copper") return qp;
+    return readStored("rf.accent", ["blue", "copper"] as const, "blue");
+  });
+  const [density, setDensity] = useState<DensityMode>(() => {
+    const qp = getPreviewQueryParam("density");
+    if (qp === "compact" || qp === "comfortable") return qp;
+    return readStored("rf.density", ["compact", "comfortable"] as const, "comfortable");
+  });
+  const [layout, setLayout] = useState<PaneLayout>(() => {
+    const qp = getPreviewQueryParam("layout");
+    if (qp === "right" || qp === "bottom") return qp;
+    return readStored("rf.layout", ["right", "bottom"] as const, "right");
+  });
+  const [shortcutScheme, setShortcutScheme] = useState<ShortcutScheme>(() =>
+    readStored("rf.shortcutScheme", ["default", "outlook", "gmail"] as const, "default"),
+  );
+  const [fontSize, setFontSizeState] = useState<number>(readFontSize);
+
+  const [collapseQuotesDefault, setCollapseQuotesDefault] = useState<boolean>(() =>
+    readBooleanStored("rf.collapseQuotesDefault", true),
+  );
+  const [markReadOnSelect, setMarkReadOnSelect] = useState<MarkReadOnSelectMode>(() =>
+    readStored("rf.markReadOnSelect", ["immediate", "delay_1s", "manual"] as const, "immediate"),
+  );
+  const [confirmShortcutSend, setConfirmShortcutSend] = useState<boolean>(() =>
+    readBooleanStored("rf.confirmShortcutSend", false),
+  );
+  const [composeAutoSaveSecs, setComposeAutoSaveSecs] = useState<ComposeAutoSaveSecs>(readAutoSaveSecs);
+  const [defaultSendAccountId, setDefaultSendAccountId] = useState<string | null>(readDefaultSendAccountId);
+
+  // Listen to OS dark/light theme changes
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, []);
+
+  // Apply root attributes + persist all rf.* localStorage keys + sync native window theme
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", resolvedTheme);
+    document.documentElement.setAttribute("data-accent", accent);
+    document.documentElement.setAttribute("data-density", density);
+    document.documentElement.setAttribute(
+      "data-mica",
+      micaApplied && isTauriRuntime() ? "true" : "false",
+    );
+    try {
+      localStorage.setItem("rf.themePref", themePref);
+      localStorage.setItem("rf.accent", accent);
+      localStorage.setItem("rf.density", density);
+      localStorage.setItem("rf.layout", layout);
+      localStorage.setItem("rf.shortcutScheme", shortcutScheme);
+      localStorage.setItem("rf.fontSize", String(fontSize));
+      localStorage.setItem("rf.collapseQuotesDefault", String(collapseQuotesDefault));
+      localStorage.setItem("rf.markReadOnSelect", markReadOnSelect);
+      localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
+      localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
+      if (defaultSendAccountId) {
+        localStorage.setItem("rf.defaultSendAccountId", defaultSendAccountId);
+      } else {
+        localStorage.removeItem("rf.defaultSendAccountId");
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+    void api.setWindowTheme(resolvedTheme === "dark").catch(() => {});
+  }, [
+    resolvedTheme,
+    themePref,
+    accent,
+    density,
+    layout,
+    shortcutScheme,
+    fontSize,
+    collapseQuotesDefault,
+    markReadOnSelect,
+    confirmShortcutSend,
+    composeAutoSaveSecs,
+    defaultSendAccountId,
+    micaApplied,
+  ]);
+
+  const setFontSize = useCallback((size: number) => {
+    setFontSizeState(Math.max(12, Math.min(20, Math.round(size))));
+  }, []);
+
+  const zoomFont = useCallback((delta: number) => {
+    setFontSizeState((s) => Math.max(12, Math.min(20, s + delta)));
+  }, []);
+
+  const cycleTheme = useCallback(() => {
+    setThemePref((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
+  }, []);
+
+  const toggleDensity = useCallback(() => {
+    setDensity((d) => (d === "compact" ? "comfortable" : "compact"));
+  }, []);
+
+  const toggleAccent = useCallback(() => {
+    setAccent((a) => (a === "blue" ? "copper" : "blue"));
+  }, []);
+
+  const toggleLayout = useCallback(() => {
+    setLayout((l) => (l === "right" ? "bottom" : "right"));
+  }, []);
+
+  const cycleShortcutScheme = useCallback(() => {
+    setShortcutScheme((s) => (s === "default" ? "outlook" : s === "outlook" ? "gmail" : "default"));
+  }, []);
+
+  const resetPreferences = useCallback(() => {
+    setThemePref("system");
+    setAccent("blue");
+    setDensity("comfortable");
+    setLayout("right");
+    setShortcutScheme("default");
+    setFontSizeState(14);
+    setCollapseQuotesDefault(true);
+    setMarkReadOnSelect("immediate");
+    setConfirmShortcutSend(false);
+    setComposeAutoSaveSecs(30);
+    setDefaultSendAccountId(null);
+  }, []);
+
+  return {
+    themePref,
+    resolvedTheme,
+    strokeW,
+    accent,
+    density,
+    layout,
+    shortcutScheme,
+    fontSize,
+    collapseQuotesDefault,
+    markReadOnSelect,
+    confirmShortcutSend,
+    composeAutoSaveSecs,
+    defaultSendAccountId,
+    setThemePref,
+    setAccent,
+    setDensity,
+    setLayout,
+    setShortcutScheme,
+    setFontSize,
+    setCollapseQuotesDefault,
+    setMarkReadOnSelect,
+    setConfirmShortcutSend,
+    setComposeAutoSaveSecs,
+    setDefaultSendAccountId,
+    zoomFont,
+    cycleTheme,
+    toggleDensity,
+    toggleAccent,
+    toggleLayout,
+    cycleShortcutScheme,
+    resetPreferences,
+  };
+}

@@ -273,6 +273,9 @@ export type AccentMode = "blue" | "copper";
 export type DensityMode = "compact" | "comfortable";
 export type PaneLayout = "right" | "bottom";
 export type ShortcutScheme = "default" | "outlook" | "gmail";
+export type SettingsSection = "general" | "reading_compose" | "privacy" | "shortcuts" | "storage_about";
+export type MarkReadOnSelectMode = "immediate" | "delay_1s" | "manual";
+export type ComposeAutoSaveSecs = 0 | 15 | 30 | 60;
 
 export interface ComposeAttachment {
   id: string;
@@ -311,4 +314,11 @@ export type WorkspaceTab =
       closable: true;
       section: "accounts" | "archive";
     }
-  | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true };
+  | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true }
+  | {
+      id: string;
+      kind: "settings";
+      title: string;
+      closable: true;
+      section?: SettingsSection;
+    };

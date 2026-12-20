@@ -17,12 +17,15 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
-import type { Account, ComposeAttachment, ComposeData } from "../types";
+import type { Account, ComposeAttachment, ComposeAutoSaveSecs, ComposeData } from "../types";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 interface ComposeTabProps {
   tabId: string;
   data: ComposeData;
   accounts: Account[];
+  confirmShortcutSend?: boolean;
+  autoSaveSecs?: ComposeAutoSaveSecs;
   onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
 }
@@ -57,8 +60,17 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
-export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeTabProps) {
+export function ComposeTab({
+  tabId,
+  data,
+  accounts,
+  confirmShortcutSend = false,
+  autoSaveSecs = 30,
+  onChange,
+  onSent,
+}: ComposeTabProps) {
   const [sending, setSending] = useState(false);
+  const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -132,7 +144,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
       Boolean(data.bcc.trim()) ||
       Boolean(data.subject.trim()) ||
       Boolean(data.textBody.trim());
-    if (!data.dirty || !data.accountId || !canSendAccount || sending || !hasContent) {
+    if (!data.dirty || !data.accountId || !canSendAccount || sending || !hasContent || autoSaveSecs === 0) {
       return;
     }
     const capturedSeq = editSeqRef.current;
@@ -162,7 +174,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
         .catch(() => {
           // Keep dirty=true so manual save / close guard still protects content.
         });
-    }, 3000);
+    }, autoSaveSecs * 1000);
     return () => window.clearTimeout(timer);
   }, [
     data.dirty,
@@ -177,6 +189,7 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
     data.inReplyTo,
     canSendAccount,
     sending,
+    autoSaveSecs,
   ]);
 
   const handleSaveDraft = async () => {
@@ -287,7 +300,11 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
-          void handleSend();
+          if (confirmShortcutSend && !sending && canSendAccount && data.to.trim().length > 0) {
+            setConfirmSendOpen(true);
+          } else {
+            void handleSend();
+          }
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
           void handleSaveDraft();
@@ -504,6 +521,19 @@ export function ComposeTab({ tabId, data, accounts, onChange, onSent }: ComposeT
       <div className="rf-tiptap-editor">
         <EditorContent editor={editor} />
       </div>
+
+      <ConfirmDialog
+        open={confirmSendOpen}
+        title="确认发送此邮件？"
+        description={`将发送至 ${data.to.trim() || "(未填收件人)"} · 主题「${data.subject.trim() || "(无主题)"}」`}
+        cancelLabel="继续编辑"
+        confirmLabel="立即发送"
+        onCancel={() => setConfirmSendOpen(false)}
+        onConfirm={() => {
+          setConfirmSendOpen(false);
+          void handleSend();
+        }}
+      />
     </div>
   );
 }

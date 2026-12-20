@@ -13,20 +13,17 @@ import { MailList } from "./components/MailList";
 import { McpTab } from "./components/McpTab";
 import { RawSourceModal } from "./components/RawSourceModal";
 import { ReadingPane } from "./components/ReadingPane";
+import { SettingsTab } from "./components/SettingsTab";
 import { Sidebar } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { useMailbox } from "./hooks/useMailbox";
+import { useSettings } from "./hooks/useSettings";
 import { useShortcuts } from "./hooks/useShortcuts";
 import type {
-  AccentMode,
   ComposeData,
-  DensityMode,
   MessageHeader,
-  PaneLayout,
   RenderedMessage,
-  ResolvedTheme,
-  ShortcutScheme,
-  ThemePreference,
+  SettingsSection,
   WorkspaceTab,
 } from "./types";
 import {
@@ -36,7 +33,6 @@ import {
   formatPlaintextQuote,
   getPreviewQueryParam,
   parseEmailList,
-  readStored,
 } from "./utils/mail";
 
 function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
@@ -91,50 +87,30 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
     });
     return { tabs: base, activeId: "msg_tab_demo_m1" };
   }
+  if (tabParam === "settings") {
+    const secParam = getPreviewQueryParam("section");
+    const validSec: SettingsSection =
+      secParam === "general" ||
+      secParam === "reading_compose" ||
+      secParam === "privacy" ||
+      secParam === "shortcuts" ||
+      secParam === "storage_about"
+        ? secParam
+        : "general";
+    base.push({
+      id: "tab_settings",
+      kind: "settings",
+      title: "软件设置",
+      closable: true,
+      section: validSec,
+    });
+    return { tabs: base, activeId: "tab_settings" };
+  }
   return { tabs: base, activeId: "mail" };
 }
 
 export function App() {
-  // Persisted UI preferences
-  const [themePref, setThemePref] = useState<ThemePreference>(() => {
-    const qp = getPreviewQueryParam("theme");
-    if (qp === "light" || qp === "dark" || qp === "system") return qp;
-    return readStored("rf.themePref", ["system", "light", "dark"] as const, "system");
-  });
-  const [systemDark, setSystemDark] = useState<boolean>(() =>
-    typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : false,
-  );
-  const resolvedTheme: ResolvedTheme = themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
-  const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
-
-  const [accent, setAccent] = useState<AccentMode>(() => {
-    const qp = getPreviewQueryParam("accent");
-    if (qp === "blue" || qp === "copper") return qp;
-    return readStored("rf.accent", ["blue", "copper"] as const, "blue");
-  });
-  const [density, setDensity] = useState<DensityMode>(() => {
-    const qp = getPreviewQueryParam("density");
-    if (qp === "compact" || qp === "comfortable") return qp;
-    return readStored("rf.density", ["compact", "comfortable"] as const, "comfortable");
-  });
-  const [layout, setLayout] = useState<PaneLayout>(() => {
-    const qp = getPreviewQueryParam("layout");
-    if (qp === "right" || qp === "bottom") return qp;
-    return readStored("rf.layout", ["right", "bottom"] as const, "right");
-  });
-  const [shortcutScheme, setShortcutScheme] = useState<ShortcutScheme>(() =>
-    readStored("rf.shortcutScheme", ["default", "outlook", "gmail"] as const, "default"),
-  );
   const [railCollapsed, setRailCollapsed] = useState(false);
-  const [fontSize, setFontSize] = useState<number>(() => {
-    try {
-      const n = Number(localStorage.getItem("rf.fontSize"));
-      if (n >= 12 && n <= 20) return n;
-    } catch {
-      // ignore
-    }
-    return 14;
-  });
 
   // Thunderbird-style Workspace Tabs
   const initialTabs = useMemo(() => buildInitialTabs(), []);
@@ -163,40 +139,60 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
   const snapTimerRef = useRef<number | null>(null);
+  const markReadTimerRef = useRef<number | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
 
   const mailbox = useMailbox({
     activeMessageTabId: activeTab?.kind === "message" ? activeTab.messageId : null,
   });
+  selectedIdRef.current = mailbox.selectedId;
 
-  // Listen to OS dark/light theme changes
-  useEffect(() => {
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const listener = (e: MediaQueryListEvent) => setSystemDark(e.matches);
-    mq.addEventListener("change", listener);
-    return () => mq.removeEventListener("change", listener);
-  }, []);
+  const settings = useSettings({
+    micaApplied: Boolean(mailbox.status?.mica_applied),
+  });
 
-  // Persist & apply theme/preferences + sync Tauri native window theme
+  // Cancel any pending delayed mark-read timer on folder/view/mode change or unmount
   useEffect(() => {
-    document.documentElement.setAttribute("data-theme", resolvedTheme);
-    document.documentElement.setAttribute("data-accent", accent);
-    document.documentElement.setAttribute("data-density", density);
-    document.documentElement.setAttribute(
-      "data-mica",
-      mailbox.status?.mica_applied && isTauriRuntime() ? "true" : "false",
-    );
-    try {
-      localStorage.setItem("rf.themePref", themePref);
-      localStorage.setItem("rf.accent", accent);
-      localStorage.setItem("rf.density", density);
-      localStorage.setItem("rf.layout", layout);
-      localStorage.setItem("rf.shortcutScheme", shortcutScheme);
-      localStorage.setItem("rf.fontSize", String(fontSize));
-    } catch {
-      // ignore
-    }
-    void api.setWindowTheme(resolvedTheme === "dark").catch(() => {});
-  }, [resolvedTheme, themePref, accent, density, layout, shortcutScheme, fontSize, mailbox.status?.mica_applied]);
+    return () => {
+      if (markReadTimerRef.current) {
+        window.clearTimeout(markReadTimerRef.current);
+        markReadTimerRef.current = null;
+      }
+    };
+  }, [
+    mailbox.activeFolderId,
+    mailbox.specialView,
+    mailbox.isDraftsView,
+    activeTabId,
+    settings.markReadOnSelect,
+  ]);
+
+  const selectMessageByUser = useCallback(
+    (msgId: string, isReadHint?: boolean) => {
+      if (markReadTimerRef.current) {
+        window.clearTimeout(markReadTimerRef.current);
+        markReadTimerRef.current = null;
+      }
+      mailbox.setSelectedId(msgId);
+      selectedIdRef.current = msgId;
+
+      const msg = mailbox.messages.find((m) => m.id === msgId);
+      const alreadyRead = isReadHint ?? msg?.is_read ?? true;
+      if (alreadyRead || settings.markReadOnSelect === "manual") return;
+
+      if (settings.markReadOnSelect === "immediate") {
+        void mailbox.handleToggleRead(msgId, true);
+        return;
+      }
+      markReadTimerRef.current = window.setTimeout(() => {
+        markReadTimerRef.current = null;
+        if (selectedIdRef.current === msgId) {
+          void mailbox.handleToggleRead(msgId, true);
+        }
+      }, 1000);
+    },
+    [mailbox, settings.markReadOnSelect],
+  );
 
   // Track Tauri window maximize state + intercept close when unsaved compose tabs exist
   useEffect(() => {
@@ -286,11 +282,31 @@ export function App() {
     [],
   );
 
+  const openSettingsTab = useCallback((section?: SettingsSection) => {
+    setTabs((prev) => {
+      const exists = prev.find((t) => t.id === "tab_settings");
+      if (exists) {
+        if (section) {
+          return prev.map((t) =>
+            t.id === "tab_settings" && t.kind === "settings" ? { ...t, section } : t,
+          );
+        }
+        return prev;
+      }
+      return [
+        ...prev,
+        { id: "tab_settings", kind: "settings", title: "软件设置", closable: true, section: section ?? "general" },
+      ];
+    });
+    setActiveTabId("tab_settings");
+  }, []);
+
   const openComposeTab = useCallback(
     (init?: Partial<ComposeData> & { title?: string }) => {
       const imapAccounts = mailbox.accounts.filter((a) => a.kind === "imap");
       const chosenAcct =
         imapAccounts.find((a) => a.id === init?.accountId)?.id ??
+        imapAccounts.find((a) => a.id === settings.defaultSendAccountId)?.id ??
         imapAccounts.find((a) => a.id === mailbox.activeAccountId)?.id ??
         imapAccounts[0]?.id ??
         "";
@@ -344,7 +360,7 @@ export function App() {
       });
       setActiveTabId(id);
     },
-    [mailbox.accounts, mailbox.activeAccountId, mailbox.signaturesByAccount, openSingletonTab],
+    [mailbox.accounts, mailbox.activeAccountId, mailbox.signaturesByAccount, openSingletonTab, settings.defaultSendAccountId],
   );
 
   const openMessageTab = useCallback((messageId: string, subject: string) => {
@@ -513,7 +529,7 @@ export function App() {
     activeTab,
     activeTabId,
     tabs,
-    shortcutScheme,
+    shortcutScheme: settings.shortcutScheme,
     messages: mailbox.messages,
     selectedId: mailbox.selectedId,
     checkedIds: mailbox.checkedIds,
@@ -526,6 +542,7 @@ export function App() {
     onOpenCompose: () => openComposeTab(),
     onOpenMessageTab: openMessageTab,
     onOpenSingletonTab: openSingletonTab,
+    onOpenSettings: openSettingsTab,
     onToggleCmdk: () => setCmdkOpen((v) => !v),
     onDismissOverlays: () => {
       setCmdkOpen(false);
@@ -536,14 +553,14 @@ export function App() {
       setPermDeleteTarget(null);
       setRawSourceTarget(null);
     },
-    onToggleLayout: () => setLayout((l) => (l === "right" ? "bottom" : "right")),
-    onZoomFont: (delta) => setFontSize((s) => Math.max(12, Math.min(20, s + delta))),
+    onToggleLayout: settings.toggleLayout,
+    onZoomFont: settings.zoomFont,
     onSyncActive: mailbox.handleSyncActive,
     onFocusSearch: () => {
       setActiveTabId("mail");
       window.setTimeout(() => searchInputRef.current?.focus(), 0);
     },
-    onSelectMessage: mailbox.setSelectedId,
+    onSelectMessage: (id) => selectMessageByUser(id),
     onScrollToIndex: (idx) => scrollToIndexRef.current?.(idx),
     onReplyAction: handleReplyAction,
     onMoveRole: mailbox.handleMoveRole,
@@ -555,10 +572,6 @@ export function App() {
     onOpenSingleLabelMenu: () => setSingleLabelMenuTrigger((n) => n + 1),
     onOpenRawSource: (msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject }),
   });
-
-  const cycleTheme = () => {
-    setThemePref((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
-  };
 
   // Window control handlers
   const handleMinimize = () => {
@@ -591,7 +604,7 @@ export function App() {
 
   return (
     <div className="rf-app">
-      <Toaster position="bottom-right" theme={resolvedTheme} richColors={false} />
+      <Toaster position="bottom-right" theme={settings.resolvedTheme} richColors={false} />
 
       <TitleBar
         tabs={tabs}
@@ -601,12 +614,12 @@ export function App() {
         searchInputRef={searchInputRef}
         status={mailbox.status}
         syncing={mailbox.syncing}
-        density={density}
-        layout={layout}
-        accent={accent}
-        themePref={themePref}
+        density={settings.density}
+        layout={settings.layout}
+        accent={settings.accent}
+        themePref={settings.themePref}
         isMaximized={isMaximized}
-        strokeW={strokeW}
+        strokeW={settings.strokeW}
         onOpenCompose={() => openComposeTab()}
         onSelectTab={setActiveTabId}
         onRequestCloseTab={requestCloseTab}
@@ -617,10 +630,10 @@ export function App() {
         onOpenCmdk={() => setCmdkOpen(true)}
         onOpenMcpTab={() => openSingletonTab("mcp")}
         onSyncActive={() => void mailbox.handleSyncActive()}
-        onToggleDensity={() => setDensity((d) => (d === "compact" ? "comfortable" : "compact"))}
-        onToggleLayout={() => setLayout((l) => (l === "right" ? "bottom" : "right"))}
-        onToggleAccent={() => setAccent((a) => (a === "blue" ? "copper" : "blue"))}
-        onCycleTheme={cycleTheme}
+        onToggleDensity={settings.toggleDensity}
+        onToggleLayout={settings.toggleLayout}
+        onToggleAccent={settings.toggleAccent}
+        onCycleTheme={settings.cycleTheme}
         onMinimize={handleMinimize}
         onToggleMax={handleToggleMax}
         onMaximizeMouseEnter={handleMaximizeMouseEnter}
@@ -646,6 +659,8 @@ export function App() {
                 tabId={ctab.id}
                 data={ctab.compose}
                 accounts={mailbox.accounts}
+                confirmShortcutSend={settings.confirmShortcutSend}
+                autoSaveSecs={settings.composeAutoSaveSecs}
                 onChange={(updater, nextTitle) => {
                   setTabs((prev) =>
                     prev.map((t) =>
@@ -668,11 +683,13 @@ export function App() {
             detail={mailbox.tabDetails[activeTab.messageId] ?? null}
             allLabels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
-            resolvedTheme={resolvedTheme}
-            fontSize={fontSize}
+            resolvedTheme={settings.resolvedTheme}
+            fontSize={settings.fontSize}
+            collapseQuotesDefault={settings.collapseQuotesDefault}
+            confirmShortcutSend={settings.confirmShortcutSend}
             isStandaloneTab
             labelMenuTrigger={singleLabelMenuTrigger}
-            onZoom={(delta) => setFontSize((s) => Math.max(12, Math.min(20, s + delta)))}
+            onZoom={settings.zoomFont}
             onSelectMessage={(id) => {
               setTabs((prev) =>
                 prev.map((t) => (t.id === activeTab.id && t.kind === "message" ? { ...t, messageId: id } : t)),
@@ -722,6 +739,47 @@ export function App() {
           />
         ) : activeTab.kind === "mcp" ? (
           <McpTab onPolicySaved={() => void mailbox.refreshShellAndAccounts()} />
+        ) : activeTab.kind === "settings" ? (
+          <SettingsTab
+            section={activeTab.section}
+            status={mailbox.status}
+            accounts={mailbox.accounts}
+            labels={mailbox.labels}
+            trustedSenders={mailbox.trustedSenders}
+            strokeW={settings.strokeW}
+            themePref={settings.themePref}
+            accent={settings.accent}
+            density={settings.density}
+            layout={settings.layout}
+            shortcutScheme={settings.shortcutScheme}
+            fontSize={settings.fontSize}
+            collapseQuotesDefault={settings.collapseQuotesDefault}
+            markReadOnSelect={settings.markReadOnSelect}
+            confirmShortcutSend={settings.confirmShortcutSend}
+            composeAutoSaveSecs={settings.composeAutoSaveSecs}
+            defaultSendAccountId={settings.defaultSendAccountId}
+            onChangeSection={(sec) =>
+              setTabs((prev) =>
+                prev.map((t) => (t.id === activeTab.id && t.kind === "settings" ? { ...t, section: sec } : t)),
+              )
+            }
+            onSetThemePref={settings.setThemePref}
+            onSetAccent={settings.setAccent}
+            onSetDensity={settings.setDensity}
+            onSetLayout={settings.setLayout}
+            onSetShortcutScheme={settings.setShortcutScheme}
+            onSetFontSize={settings.setFontSize}
+            onSetCollapseQuotesDefault={settings.setCollapseQuotesDefault}
+            onSetMarkReadOnSelect={settings.setMarkReadOnSelect}
+            onSetConfirmShortcutSend={settings.setConfirmShortcutSend}
+            onSetComposeAutoSaveSecs={settings.setComposeAutoSaveSecs}
+            onSetDefaultSendAccountId={settings.setDefaultSendAccountId}
+            onResetPreferences={settings.resetPreferences}
+            onTrustSender={mailbox.handleTrustSender}
+            onUntrustSender={mailbox.handleUntrustSender}
+            onRebuildIndex={mailbox.handleRebuildIndex}
+            onJumpToWorkspaceTab={openSingletonTab}
+          />
         ) : (
           /* Pinned Main "邮件" Tab */
           <>
@@ -729,11 +787,12 @@ export function App() {
               railCollapsed={railCollapsed}
               specialView={mailbox.specialView}
               activeFolderId={mailbox.activeFolderId}
+              settingsActive={false}
               accounts={mailbox.accounts}
               foldersByAccount={mailbox.foldersByAccount}
               labels={mailbox.labels}
-              shortcutScheme={shortcutScheme}
-              strokeW={strokeW}
+              shortcutScheme={settings.shortcutScheme}
+              strokeW={settings.strokeW}
               onToggleCollapse={() => setRailCollapsed((v) => !v)}
               onSelectSpecialView={(view) => {
                 mailbox.setSpecialView(view);
@@ -746,18 +805,19 @@ export function App() {
               }}
               onJumpToLabel={jumpToLabelFilter}
               onOpenSingletonTab={openSingletonTab}
+              onOpenSettings={openSettingsTab}
             />
 
             <Group
-              key={layout}
-              orientation={layout === "right" ? "horizontal" : "vertical"}
+              key={settings.layout}
+              orientation={settings.layout === "right" ? "horizontal" : "vertical"}
               className="rf-split-root"
             >
-              <Panel defaultSize={layout === "right" ? "35%" : "42%"} minSize="22%" maxSize="65%">
+              <Panel defaultSize={settings.layout === "right" ? "35%" : "42%"} minSize="22%" maxSize="65%">
                 <MailList
                   activeFolderLabel={activeFolderLabel}
                   isDraftsView={mailbox.isDraftsView}
-                  density={density}
+                  density={settings.density}
                   searchInput={mailbox.searchInput}
                   messages={mailbox.messages}
                   totalMessages={mailbox.totalMessages}
@@ -779,10 +839,7 @@ export function App() {
                   onMoveRole={mailbox.handleMoveRole}
                   onClearChecked={() => mailbox.setCheckedIds(new Set())}
                   onToggleCheck={mailbox.toggleCheck}
-                  onSelectMessage={(m) => {
-                    mailbox.setSelectedId(m.id);
-                    if (!m.is_read) void mailbox.handleToggleRead(m.id, true);
-                  }}
+                  onSelectMessage={(m) => selectMessageByUser(m.id, m.is_read)}
                   onOpenMessageTab={openMessageTab}
                   onOpenMailContextMenu={(msg, x, y) => {
                     mailbox.setSelectedId(msg.id);
@@ -797,7 +854,7 @@ export function App() {
                 />
               </Panel>
 
-              <Separator className={layout === "right" ? "rf-resize-handle-v" : "rf-resize-handle-h"} />
+              <Separator className={settings.layout === "right" ? "rf-resize-handle-v" : "rf-resize-handle-h"} />
 
               <Panel minSize="30%">
                 <ReadingPane
@@ -806,11 +863,13 @@ export function App() {
                   error={mailbox.detailError}
                   allLabels={mailbox.labels}
                   trustedSenders={mailbox.trustedSenders}
-                  resolvedTheme={resolvedTheme}
-                  fontSize={fontSize}
+                  resolvedTheme={settings.resolvedTheme}
+                  fontSize={settings.fontSize}
+                  collapseQuotesDefault={settings.collapseQuotesDefault}
+                  confirmShortcutSend={settings.confirmShortcutSend}
                   labelMenuTrigger={singleLabelMenuTrigger}
-                  onZoom={(delta) => setFontSize((s) => Math.max(12, Math.min(20, s + delta)))}
-                  onSelectMessage={(id) => mailbox.setSelectedId(id)}
+                  onZoom={settings.zoomFont}
+                  onSelectMessage={(id) => selectMessageByUser(id)}
                   onOpenInTab={openMessageTab}
                   onViewSource={(msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject })}
                   onReply={handleReplyAction}
@@ -1135,11 +1194,11 @@ export function App() {
       <CommandPalette
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
-        themePref={themePref}
-        density={density}
-        accent={accent}
-        layout={layout}
-        shortcutScheme={shortcutScheme}
+        themePref={settings.themePref}
+        density={settings.density}
+        accent={settings.accent}
+        layout={settings.layout}
+        shortcutScheme={settings.shortcutScheme}
         canViewRawSource={Boolean(currentCommandDetail)}
         onCompose={() => openComposeTab()}
         onSync={() => void mailbox.handleSyncActive()}
@@ -1151,17 +1210,16 @@ export function App() {
             });
           }
         }}
-        onCycleTheme={cycleTheme}
-        onToggleDensity={() => setDensity((d) => (d === "compact" ? "comfortable" : "compact"))}
-        onToggleAccent={() => setAccent((a) => (a === "blue" ? "copper" : "blue"))}
-        onToggleLayout={() => setLayout((l) => (l === "right" ? "bottom" : "right"))}
-        onCycleShortcuts={() =>
-          setShortcutScheme((s) => (s === "default" ? "outlook" : s === "outlook" ? "gmail" : "default"))
-        }
+        onCycleTheme={settings.cycleTheme}
+        onToggleDensity={settings.toggleDensity}
+        onToggleAccent={settings.toggleAccent}
+        onToggleLayout={settings.toggleLayout}
+        onCycleShortcuts={settings.cycleShortcutScheme}
         onOpenMcpTab={() => openSingletonTab("mcp")}
         onOpenAccountsTab={() => openSingletonTab("accounts_archive", "accounts")}
         onOpenArchiveTab={() => openSingletonTab("accounts_archive", "archive")}
         onOpenFiltersTab={() => openSingletonTab("filters_labels")}
+        onOpenSettings={openSettingsTab}
         onRebuildIndex={() => void mailbox.handleRebuildIndex()}
       />
     </div>

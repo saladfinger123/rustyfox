@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { LabelWithCounts, MessageHeader, RenderedMessage, ShortcutScheme, WorkspaceTab } from "../types";
+import type { LabelWithCounts, MessageHeader, RenderedMessage, SettingsSection, ShortcutScheme, WorkspaceTab } from "../types";
 
 interface UseShortcutsParams {
   activeTab: WorkspaceTab | undefined;
@@ -18,6 +18,7 @@ interface UseShortcutsParams {
   onOpenCompose: () => void;
   onOpenMessageTab: (messageId: string, subject: string) => void;
   onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
+  onOpenSettings: (section?: SettingsSection) => void;
   onToggleCmdk: () => void;
   onDismissOverlays: () => void;
   onToggleLayout: () => void;
@@ -53,6 +54,7 @@ export function useShortcuts({
   onOpenCompose,
   onOpenMessageTab,
   onOpenSingletonTab,
+  onOpenSettings,
   onToggleCmdk,
   onDismissOverlays,
   onToggleLayout,
@@ -87,6 +89,11 @@ export function useShortcuts({
         activeTab?.kind === "message" ? (tabDetails[activeTab.messageId] ?? null) : detail;
 
       // Global shortcuts (work in all tabs)
+      if (ctrl && !e.altKey && !e.shiftKey && e.key === ",") {
+        e.preventDefault();
+        onOpenSettings();
+        return;
+      }
       if (ctrl && !e.altKey && key === "k") {
         e.preventDefault();
         onToggleCmdk();
@@ -200,6 +207,9 @@ export function useShortcuts({
       if (e.key === "/" && !ctrl && !e.altKey) {
         e.preventDefault();
         onFocusSearch();
+      } else if (e.key === "?" && !ctrl && !e.altKey) {
+        e.preventDefault();
+        onOpenSettings("shortcuts");
       } else if (shortcutScheme === "gmail" && key === "c" && !ctrl && !e.altKey) {
         e.preventDefault();
         onOpenCompose();
@@ -292,6 +302,7 @@ export function useShortcuts({
     onOpenCompose,
     onOpenMessageTab,
     onOpenRawSource,
+    onOpenSettings,
     onOpenSingleLabelMenu,
     onOpenSingletonTab,
     onReplyAction,

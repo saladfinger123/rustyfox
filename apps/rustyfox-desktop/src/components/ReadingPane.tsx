@@ -26,6 +26,7 @@ import { toast } from "sonner";
 import { api } from "../api";
 import type { LabelWithCounts, RenderedMessage, ResolvedTheme } from "../types";
 import { buildReplySubject } from "../utils/mail";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 interface ReadingPaneProps {
   detail: RenderedMessage | null;
@@ -35,6 +36,8 @@ interface ReadingPaneProps {
   trustedSenders: string[];
   resolvedTheme: ResolvedTheme;
   fontSize: number;
+  collapseQuotesDefault?: boolean;
+  confirmShortcutSend?: boolean;
   isStandaloneTab?: boolean;
   labelMenuTrigger?: number;
   onZoom: (delta: number) => void;
@@ -115,6 +118,8 @@ export function ReadingPane({
   trustedSenders,
   resolvedTheme,
   fontSize,
+  collapseQuotesDefault = true,
+  confirmShortcutSend = false,
   isStandaloneTab = false,
   labelMenuTrigger = 0,
   onZoom,
@@ -132,12 +137,13 @@ export function ReadingPane({
   onMoveRole,
 }: ReadingPaneProps) {
   const [darkSafePaper, setDarkSafePaper] = useState(false);
-  const [collapseQuotes, setCollapseQuotes] = useState(true);
+  const [collapseQuotes, setCollapseQuotes] = useState(collapseQuotesDefault);
   const [showThreadList, setShowThreadList] = useState(true);
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [quickLabelInput, setQuickLabelInput] = useState("");
   const [quickReply, setQuickReply] = useState("");
   const [sendingQuick, setSendingQuick] = useState(false);
+  const [confirmQuickSendOpen, setConfirmQuickSendOpen] = useState(false);
   const [allowRemoteForMsg, setAllowRemoteForMsg] = useState(false);
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
   const [loadingRemote, setLoadingRemote] = useState(false);
@@ -149,6 +155,10 @@ export function ReadingPane({
   const onMailtoRef = useRef(onMailto);
   onMailtoRef.current = onMailto;
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  useEffect(() => {
+    setCollapseQuotes(collapseQuotesDefault);
+  }, [detail?.header.id, collapseQuotesDefault]);
 
   useEffect(() => {
     if (labelMenuTrigger <= 0 || !detail) return;
@@ -352,11 +362,11 @@ export function ReadingPane({
         const isSingleKey =
           !ctrl &&
           !evt.altKey &&
-          (["j", "k", "r", "a", "f", "s", "e", "l", "c", "o", "/", "#"].includes(lower) ||
+          (["j", "k", "r", "a", "f", "s", "e", "l", "c", "o", "/", "#", "?"].includes(lower) ||
             ["Delete", "Backspace", "Escape", "F3", "F5", "F9", "Insert", "Enter"].includes(evt.key) ||
             (evt.shiftKey && evt.key === "Delete"));
         const isAppModifier =
-          (ctrl && !evt.altKey && ["k", "w", "n", "r", "q", "u", "e", "f", "tab"].includes(lower)) ||
+          (ctrl && !evt.altKey && ["k", "w", "n", "r", "q", "u", "e", "f", "tab", ","].includes(lower)) ||
           (ctrl && !evt.altKey && /^[1-9]$/.test(evt.key)) ||
           (ctrl && !evt.altKey && evt.shiftKey && ["l", "r", ">", ".", "<", ","].includes(lower)) ||
           (ctrl && evt.altKey && lower === "u");
@@ -792,7 +802,11 @@ export function ReadingPane({
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
               e.preventDefault();
-              void handleQuickReplySubmit();
+              if (confirmShortcutSend && quickReply.trim().length > 0 && !sendingQuick) {
+                setConfirmQuickSendOpen(true);
+              } else {
+                void handleQuickReplySubmit();
+              }
             }
           }}
           placeholder={`快速回复给 ${detail.header.from_name || detail.header.from_addr}（自动保存草稿 · Ctrl+Enter 发送）`}
@@ -806,6 +820,19 @@ export function ReadingPane({
           {sendingQuick ? "发送中..." : "发送"}
         </button>
       </div>
+
+      <ConfirmDialog
+        open={confirmQuickSendOpen}
+        title="确认发送快速回复？"
+        description={`将回复至 ${detail.reply_to?.trim() || detail.header.from_addr}`}
+        cancelLabel="取消"
+        confirmLabel="立即发送"
+        onCancel={() => setConfirmQuickSendOpen(false)}
+        onConfirm={() => {
+          setConfirmQuickSendOpen(false);
+          void handleQuickReplySubmit();
+        }}
+      />
     </section>
   );
 }

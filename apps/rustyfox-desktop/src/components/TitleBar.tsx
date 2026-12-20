@@ -16,6 +16,7 @@ import {
   Rows3,
   Search,
   Server,
+  Settings,
   Shield,
   Square,
   Sun,
@@ -80,6 +81,8 @@ function tabIcon(tab: WorkspaceTab, strokeW: number) {
       return <Server size={13} strokeWidth={strokeW} />;
     case "mcp":
       return <Shield size={13} strokeWidth={strokeW} />;
+    case "settings":
+      return <Settings size={13} strokeWidth={strokeW} />;
   }
 }
 
