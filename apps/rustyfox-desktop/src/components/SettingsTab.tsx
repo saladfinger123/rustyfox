@@ -9,6 +9,7 @@ import {
   HardDrive,
   Keyboard,
   Palette,
+  PenLine,
   RotateCcw,
   Search,
   Settings,
@@ -29,14 +30,18 @@ import type {
   SettingsSection,
   ShellStatus,
   ShortcutScheme,
+  Signature,
   ThemePreference,
+  UndoSendSecs,
 } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { SignatureManager } from "./SignatureManager";
 
 interface SettingsTabProps {
   section?: SettingsSection;
   status: ShellStatus | null;
   accounts: Account[];
+  signatures: Signature[];
   labels: LabelWithCounts[];
   trustedSenders: string[];
   strokeW: number;
@@ -50,6 +55,7 @@ interface SettingsTabProps {
   markReadOnSelect: MarkReadOnSelectMode;
   confirmShortcutSend: boolean;
   composeAutoSaveSecs: ComposeAutoSaveSecs;
+  undoSendSecs: UndoSendSecs;
   defaultSendAccountId: string | null;
   onChangeSection: (section: SettingsSection) => void;
   onSetThemePref: (v: ThemePreference) => void;
@@ -62,12 +68,14 @@ interface SettingsTabProps {
   onSetMarkReadOnSelect: (v: MarkReadOnSelectMode) => void;
   onSetConfirmShortcutSend: (v: boolean) => void;
   onSetComposeAutoSaveSecs: (v: ComposeAutoSaveSecs) => void;
+  onSetUndoSendSecs: (v: UndoSendSecs) => void;
   onSetDefaultSendAccountId: (v: string | null) => void;
   onResetPreferences: () => void;
+  onRefreshSignatures: () => Promise<void>;
   onTrustSender: (addr: string) => Promise<void>;
   onUntrustSender: (addr: string) => Promise<void>;
   onRebuildIndex: () => Promise<void>;
-  onJumpToWorkspaceTab: (kind: "accounts_archive" | "filters_labels" | "mcp", sub?: "accounts" | "archive") => void;
+  onJumpToWorkspaceTab: (kind: "accounts_archive" | "filters_labels" | "mcp" | "contacts", sub?: "accounts" | "archive") => void;
 }
 
 interface ShortcutItem {
@@ -111,6 +119,7 @@ const SHORTCUT_ITEMS: ShortcutItem[] = [
 const NAV_SECTIONS: { id: SettingsSection; label: string }[] = [
   { id: "general", label: "通用与外观" },
   { id: "reading_compose", label: "阅读与写信" },
+  { id: "signatures", label: "自定义签名" },
   { id: "privacy", label: "隐私与安全" },
   { id: "shortcuts", label: "快捷键" },
   { id: "storage_about", label: "存储与关于" },
@@ -122,6 +131,8 @@ function SectionIcon({ id, strokeW }: { id: SettingsSection; strokeW: number }) 
       return <Palette size={15} strokeWidth={strokeW} />;
     case "reading_compose":
       return <BookOpen size={15} strokeWidth={strokeW} />;
+    case "signatures":
+      return <PenLine size={15} strokeWidth={strokeW} />;
     case "privacy":
       return <Shield size={15} strokeWidth={strokeW} />;
     case "shortcuts":
@@ -158,6 +169,7 @@ export function SettingsTab({
   section = "general",
   status,
   accounts,
+  signatures,
   labels,
   trustedSenders,
   strokeW,
@@ -171,6 +183,7 @@ export function SettingsTab({
   markReadOnSelect,
   confirmShortcutSend,
   composeAutoSaveSecs,
+  undoSendSecs,
   defaultSendAccountId,
   onChangeSection,
   onSetThemePref,
@@ -183,8 +196,10 @@ export function SettingsTab({
   onSetMarkReadOnSelect,
   onSetConfirmShortcutSend,
   onSetComposeAutoSaveSecs,
+  onSetUndoSendSecs,
   onSetDefaultSendAccountId,
   onResetPreferences,
+  onRefreshSignatures,
   onTrustSender,
   onUntrustSender,
   onRebuildIndex,
@@ -270,8 +285,13 @@ export function SettingsTab({
   const showMarkReadRow = (isSearching || section === "reading_compose") && matchesKeyword("选中未读邮件 自动标已读 立即 停留 1秒 手动 mark read");
   const showCollapseQuotesRow = (isSearching || section === "reading_compose") && matchesKeyword("折叠引用 历史引用 blockquote 阅读");
   const showConfirmSendRow = (isSearching || section === "reading_compose") && matchesKeyword("Ctrl+Enter 快捷键发信 二次确认 发送确认 confirm send");
+  const showUndoSendRow = (isSearching || section === "reading_compose") && matchesKeyword("撤回发送 延迟发送 5秒 10秒 undo send");
   const showAutoSaveRow = (isSearching || section === "reading_compose") && matchesKeyword("自动保存 草稿 间隔 autosave draft");
   const showDefaultSenderRow = (isSearching || section === "reading_compose") && matchesKeyword("默认发件账户 发件签名 signature 账户");
+  const showSignaturesSection =
+    (isSearching || section === "signatures") &&
+    (matchesKeyword("自定义签名 富文本 签名模板 新建默认 回复默认 signature") ||
+      signatures.some((s) => s.name.toLowerCase().includes(normalizedSearch)));
 
   const showTrustedSendersRow =
     (isSearching || section === "privacy") &&
@@ -291,11 +311,18 @@ export function SettingsTab({
   const showResetRow = (isSearching || section === "storage_about") && matchesKeyword("恢复默认偏好 重置 reset preferences");
 
   const anyGeneralVisible = showThemeRow || showAccentRow || showDensityRow || showLayoutRow || showFontSizeRow;
-  const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showAutoSaveRow || showDefaultSenderRow;
+  const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
+  const anySignaturesVisible = showSignaturesSection;
   const anyPrivacyVisible = showTrustedSendersRow || showSecurityNotesRow;
   const anyShortcutsVisible = showShortcutSchemeRow || showShortcutTableRow;
   const anyStorageVisible = showPathsRow || showRebuildRow || showQuickJumpsRow || showAboutRow || showResetRow;
-  const anyMatchAtAll = anyGeneralVisible || anyReadingVisible || anyPrivacyVisible || anyShortcutsVisible || anyStorageVisible;
+  const anyMatchAtAll =
+    anyGeneralVisible ||
+    anyReadingVisible ||
+    anySignaturesVisible ||
+    anyPrivacyVisible ||
+    anyShortcutsVisible ||
+    anyStorageVisible;
 
   const selectedDefaultAcctValue =
     defaultSendAccountId && imapAccounts.some((a) => a.id === defaultSendAccountId)
@@ -642,6 +669,35 @@ export function SettingsTab({
                     </div>
                   )}
 
+                  {showUndoSendRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">发送邮件延迟撤回（Undo Send）</span>
+                        <span className="rf-setting-desc">点击发送后提供短暂倒计时缓冲，可一键撤销并返回编辑。</span>
+                      </div>
+                      <div className="rf-segmented" role="radiogroup" aria-label="发送延迟撤回时长">
+                        {(
+                          [
+                            [0, "关闭"],
+                            [5, "5 秒"],
+                            [10, "10 秒"],
+                          ] as const
+                        ).map(([secs, label]) => (
+                          <button
+                            key={secs}
+                            type="button"
+                            role="radio"
+                            aria-checked={undoSendSecs === secs}
+                            className="rf-segmented-btn"
+                            onClick={() => onSetUndoSendSecs(secs)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   {showAutoSaveRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
@@ -698,14 +754,26 @@ export function SettingsTab({
                         <button
                           type="button"
                           className="rf-btn-secondary"
-                          onClick={() => onJumpToWorkspaceTab("accounts_archive", "accounts")}
+                          onClick={() => onChangeSection("signatures")}
                         >
-                          <span>前往管理发件签名</span>
+                          <span>管理自定义签名</span>
                           <ArrowRight size={12} />
                         </button>
                       </div>
                     </div>
                   )}
+                </div>
+              )}
+
+              {/* 2.5 自定义签名 */}
+              {anySignaturesVisible && (
+                <div>
+                  <div className="rf-settings-group-title">自定义签名</div>
+                  <SignatureManager
+                    accounts={accounts}
+                    signatures={signatures}
+                    onChanged={onRefreshSignatures}
+                  />
                 </div>
               )}
 

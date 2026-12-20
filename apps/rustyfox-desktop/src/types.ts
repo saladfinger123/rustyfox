@@ -274,9 +274,58 @@ export type AccentMode = "blue" | "copper";
 export type DensityMode = "compact" | "comfortable";
 export type PaneLayout = "right" | "bottom";
 export type ShortcutScheme = "default" | "outlook" | "gmail";
-export type SettingsSection = "general" | "reading_compose" | "privacy" | "shortcuts" | "storage_about";
+export type SettingsSection =
+  | "general"
+  | "reading_compose"
+  | "signatures"
+  | "privacy"
+  | "shortcuts"
+  | "storage_about";
 export type MarkReadOnSelectMode = "immediate" | "delay_1s" | "manual";
 export type ComposeAutoSaveSecs = 0 | 15 | 30 | 60;
+export type UndoSendSecs = 0 | 5 | 10;
+
+export interface Signature {
+  id: string;
+  name: string;
+  account_id: string | null;
+  html_body: string;
+  text_body: string;
+  is_default_new: boolean;
+  is_default_reply: boolean;
+  updated_at: number;
+}
+
+export interface Contact {
+  id: string;
+  display_name: string;
+  email: string;
+  group_name: string;
+  notes: string;
+  frequency: number;
+  last_used_at: number;
+  created_at: number;
+}
+
+export interface ContactSuggestion {
+  display_name: string;
+  email: string;
+  group_name: string;
+  frequency: number;
+  last_used_at: number;
+  is_saved_contact: boolean;
+}
+
+export interface DraftAttachmentView {
+  id: string;
+  draft_id: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  content_id: string | null;
+  is_inline: boolean;
+  data_uri: string | null;
+}
 
 export interface ImapConnectionTestResult {
   ok: boolean;
@@ -301,6 +350,10 @@ export interface ComposeAttachment {
   base64?: string;
   source_message_id?: string;
   source_part_index?: number;
+  draft_attachment_id?: string;
+  content_id?: string;
+  is_inline?: boolean;
+  data_uri?: string;
 }
 
 export interface ComposeData {
@@ -315,6 +368,8 @@ export interface ComposeData {
   references: string[];
   attachments: ComposeAttachment[];
   draftId?: string | null;
+  signatureId?: string | null;
+  composeKind?: "new" | "reply" | "forward";
   dirty: boolean;
 }
 
@@ -330,9 +385,10 @@ export type WorkspaceTab =
       closable: true;
       section: "accounts" | "archive";
     }
+  | { id: "tab_contacts"; kind: "contacts"; title: string; closable: true }
   | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true }
   | {
-      id: string;
+      id: "tab_settings";
       kind: "settings";
       title: string;
       closable: true;

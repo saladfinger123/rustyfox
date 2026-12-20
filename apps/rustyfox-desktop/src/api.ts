@@ -3,7 +3,10 @@ import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialo
 import type {
   Account,
   AuditLogEntry,
+  Contact,
+  ContactSuggestion,
   Draft,
+  DraftAttachmentView,
   FilterAction,
   FilterCondition,
   FilterMatchMode,
@@ -21,6 +24,7 @@ import type {
   ProviderPreset,
   RenderedMessage,
   ShellStatus,
+  Signature,
   SyncSummary,
 } from "./types";
 
@@ -202,6 +206,54 @@ let previewDrafts: Draft[] = [
     text_body: "周明你好，两笔金额已核对无误，可安排开票。",
     in_reply_to: "<demo1@partner.cn>",
     updated_at: 1797759000,
+  },
+];
+
+const previewDraftAttachments: Record<string, DraftAttachmentView[]> = {};
+
+let previewNamedSignatures: Signature[] = [
+  {
+    id: "sig_demo_formal",
+    name: "正式商务",
+    account_id: "demo_acc_1",
+    html_body: "<p><strong>Yulin</strong> · RustyFox</p><p>demo@rustyfox.local</p>",
+    text_body: "Yulin · RustyFox\ndemo@rustyfox.local",
+    is_default_new: true,
+    is_default_reply: false,
+    updated_at: 1797759000,
+  },
+  {
+    id: "sig_demo_short",
+    name: "回复简洁",
+    account_id: null,
+    html_body: "<p>祝好，<br/>Yulin</p>",
+    text_body: "祝好，\nYulin",
+    is_default_new: false,
+    is_default_reply: true,
+    updated_at: 1797759000,
+  },
+];
+
+let previewContacts: Contact[] = [
+  {
+    id: "cnt_demo_1",
+    display_name: "周明 · 财务部",
+    email: "finance@partner.cn",
+    group_name: "合作伙伴",
+    notes: "Q3 发票对接人",
+    frequency: 6,
+    last_used_at: 1797758000,
+    created_at: 1797700000,
+  },
+  {
+    id: "cnt_demo_2",
+    display_name: "林清 · 运营",
+    email: "ops@partner.cn",
+    group_name: "合作伙伴",
+    notes: "",
+    frequency: 3,
+    last_used_at: 1797750000,
+    created_at: 1797700000,
   },
 ];
 
@@ -955,6 +1007,13 @@ export const api = {
     return true;
   },
 
+  async listDraftAttachments(draftId: string): Promise<DraftAttachmentView[]> {
+    if (isTauriRuntime()) {
+      return invoke<DraftAttachmentView[]>("list_draft_attachments", { draftId });
+    }
+    return [...(previewDraftAttachments[draftId] ?? [])];
+  },
+
   async saveDraft(input: {
     id?: string | null;
     account_id: string;
@@ -965,6 +1024,17 @@ export const api = {
     html_body?: string;
     text_body: string;
     in_reply_to?: string | null;
+    attachments?: {
+      id?: string;
+      filename: string;
+      content_type?: string;
+      base64?: string;
+      source_message_id?: string;
+      source_part_index?: number;
+      draft_attachment_id?: string;
+      content_id?: string;
+      is_inline?: boolean;
+    }[];
   }): Promise<Draft> {
     if (isTauriRuntime()) return invoke<Draft>("save_draft", { input });
     const draft: Draft = {
@@ -982,6 +1052,18 @@ export const api = {
     const idx = previewDrafts.findIndex((d) => d.id === draft.id);
     if (idx >= 0) previewDrafts[idx] = draft;
     else previewDrafts.unshift(draft);
+    if (input.attachments) {
+      previewDraftAttachments[draft.id] = input.attachments.map((a, i) => ({
+        id: a.draft_attachment_id || a.id || `da_${Date.now()}_${i}`,
+        draft_id: draft.id,
+        filename: a.filename,
+        content_type: a.content_type || "application/octet-stream",
+        size_bytes: a.base64 ? Math.floor((a.base64.length * 3) / 4) : 0,
+        content_id: a.content_id ?? null,
+        is_inline: Boolean(a.is_inline),
+        data_uri: a.is_inline && a.base64 ? `data:${a.content_type || "image/png"};base64,${a.base64}` : null,
+      }));
+    }
     return draft;
   },
 
@@ -1001,12 +1083,16 @@ export const api = {
       base64?: string;
       source_message_id?: string;
       source_part_index?: number;
+      draft_attachment_id?: string;
+      content_id?: string;
+      is_inline?: boolean;
     }[];
     draft_id?: string | null;
   }): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
     if (isTauriRuntime()) return invoke("send_email_ui", { input });
     if (input.draft_id) {
       previewDrafts = previewDrafts.filter((d) => d.id !== input.draft_id);
+      delete previewDraftAttachments[input.draft_id];
     }
     return {
       message_id: `msg_${Date.now()}`,
@@ -1170,13 +1256,182 @@ export const api = {
       .join("\r\n");
   },
 
-  async pickPath(kind: "mbox-file" | "folder" | "save-mbox"): Promise<string | null> {
+  async listSignatures(): Promise<Signature[]> {
+    if (isTauriRuntime()) return invoke<Signature[]>("list_signatures");
+    return [...previewNamedSignatures];
+  },
+
+  async upsertSignature(input: {
+    id?: string | null;
+    name: string;
+    account_id?: string | null;
+    html_body: string;
+    text_body: string;
+    is_default_new?: boolean;
+    is_default_reply?: boolean;
+  }): Promise<Signature> {
+    if (isTauriRuntime()) return invoke<Signature>("upsert_signature", { input });
+    const sig: Signature = {
+      id: input.id || `sig_${Date.now()}`,
+      name: input.name.trim() || "未命名签名",
+      account_id: input.account_id || null,
+      html_body: input.html_body,
+      text_body: input.text_body,
+      is_default_new: Boolean(input.is_default_new),
+      is_default_reply: Boolean(input.is_default_reply),
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    if (sig.is_default_new) {
+      previewNamedSignatures.forEach((s) => {
+        if (s.account_id === sig.account_id && s.id !== sig.id) s.is_default_new = false;
+      });
+    }
+    if (sig.is_default_reply) {
+      previewNamedSignatures.forEach((s) => {
+        if (s.account_id === sig.account_id && s.id !== sig.id) s.is_default_reply = false;
+      });
+    }
+    const idx = previewNamedSignatures.findIndex((s) => s.id === sig.id);
+    if (idx >= 0) previewNamedSignatures[idx] = sig;
+    else previewNamedSignatures.unshift(sig);
+    return sig;
+  },
+
+  async deleteSignature(signatureId: string): Promise<boolean> {
+    if (isTauriRuntime()) return invoke<boolean>("delete_signature", { signatureId });
+    previewNamedSignatures = previewNamedSignatures.filter((s) => s.id !== signatureId);
+    return true;
+  },
+
+  async setDefaultSignature(
+    accountId: string | null,
+    kind: "new" | "reply",
+    signatureId: string | null,
+  ): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("set_default_signature", {
+        accountId,
+        kind,
+        signatureId,
+      });
+      return;
+    }
+    previewNamedSignatures.forEach((s) => {
+      if (s.account_id === accountId) {
+        if (kind === "new") s.is_default_new = s.id === signatureId;
+        else s.is_default_reply = s.id === signatureId;
+      }
+    });
+  },
+
+  async listContacts(query?: string, groupName?: string): Promise<Contact[]> {
+    if (isTauriRuntime()) {
+      return invoke<Contact[]>("list_contacts", {
+        query: query || null,
+        groupName: groupName || null,
+      });
+    }
+    const q = (query ?? "").trim().toLowerCase();
+    return previewContacts.filter((c) => {
+      if (groupName && c.group_name !== groupName) return false;
+      if (!q) return true;
+      return (
+        c.display_name.toLowerCase().includes(q) ||
+        c.email.toLowerCase().includes(q) ||
+        c.group_name.toLowerCase().includes(q)
+      );
+    });
+  },
+
+  async upsertContact(input: {
+    id?: string | null;
+    display_name: string;
+    email: string;
+    group_name?: string;
+    notes?: string;
+  }): Promise<Contact> {
+    if (isTauriRuntime()) return invoke<Contact>("upsert_contact", { input });
+    const email = input.email.trim().toLowerCase();
+    const existing = previewContacts.find((c) => (input.id ? c.id === input.id : c.email === email));
+    if (existing) {
+      existing.display_name = input.display_name.trim() || email;
+      existing.email = email;
+      existing.group_name = (input.group_name ?? "").trim();
+      existing.notes = (input.notes ?? "").trim();
+      return { ...existing };
+    }
+    const created: Contact = {
+      id: `cnt_${Date.now()}`,
+      display_name: input.display_name.trim() || email.split("@")[0],
+      email,
+      group_name: (input.group_name ?? "").trim(),
+      notes: (input.notes ?? "").trim(),
+      frequency: 0,
+      last_used_at: 0,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    previewContacts.unshift(created);
+    return created;
+  },
+
+  async deleteContact(contactId: string): Promise<boolean> {
+    if (isTauriRuntime()) return invoke<boolean>("delete_contact", { contactId });
+    previewContacts = previewContacts.filter((c) => c.id !== contactId);
+    return true;
+  },
+
+  async suggestContacts(query: string, limit = 8): Promise<ContactSuggestion[]> {
+    if (isTauriRuntime()) return invoke<ContactSuggestion[]>("suggest_contacts", { query, limit });
+    const q = query.trim().toLowerCase();
+    const list: ContactSuggestion[] = previewContacts.map((c) => ({
+      display_name: c.display_name,
+      email: c.email,
+      group_name: c.group_name,
+      frequency: c.frequency + 1,
+      last_used_at: c.last_used_at,
+      is_saved_contact: true,
+    }));
+    return list
+      .filter((c) => !q || c.email.includes(q) || c.display_name.toLowerCase().includes(q))
+      .slice(0, limit);
+  },
+
+  async importContactsVcf(sourcePath: string): Promise<{ imported: number; updated: number }> {
+    if (isTauriRuntime()) {
+      return invoke<{ imported: number; updated: number }>("import_contacts_vcf", { sourcePath });
+    }
+    return { imported: 2, updated: 0 };
+  },
+
+  async exportContactsVcf(destPath: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("export_contacts_vcf", { destPath });
+    return previewContacts.length;
+  },
+
+  async pickPath(kind: "mbox-file" | "folder" | "save-mbox" | "vcf-file" | "save-vcf"): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     if (kind === "save-mbox") {
       const picked = await saveDialog({
         title: "选择导出 mbox 保存路径",
         defaultPath: "export.mbox",
         filters: [{ name: "MBOX 归档", extensions: ["mbox"] }],
+      });
+      return typeof picked === "string" ? picked : null;
+    }
+    if (kind === "save-vcf") {
+      const picked = await saveDialog({
+        title: "导出通讯录为 vCard (.vcf)",
+        defaultPath: "rustyfox-contacts.vcf",
+        filters: [{ name: "vCard 联系人", extensions: ["vcf"] }],
+      });
+      return typeof picked === "string" ? picked : null;
+    }
+    if (kind === "vcf-file") {
+      const picked = await openDialog({
+        title: "选择 vCard (.vcf) 联系人文件",
+        directory: false,
+        multiple: false,
+        filters: [{ name: "vCard 联系人", extensions: ["vcf"] }],
       });
       return typeof picked === "string" ? picked : null;
     }

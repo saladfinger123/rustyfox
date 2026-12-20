@@ -1,0 +1,235 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { api } from "../api";
+import type { ContactSuggestion } from "../types";
+import { extractBareEmail, parseEmailList } from "../utils/mail";
+
+interface RecipientInputProps {
+  value: string;
+  placeholder?: string;
+  ariaLabel: string;
+  onChange: (nextValue: string) => void;
+}
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function isValidRecipientEntry(entry: string): boolean {
+  const bare = extractBareEmail(entry);
+  return SIMPLE_EMAIL_RE.test(bare);
+}
+
+function formatSuggestionEntry(item: ContactSuggestion): string {
+  const name = item.display_name.trim().replace(/[<>",;]/g, "");
+  if (!name || name.toLowerCase() === item.email.toLowerCase()) {
+    return item.email;
+  }
+  return `${name} <${item.email}>`;
+}
+
+export function RecipientInput({
+  value,
+  placeholder,
+  ariaLabel,
+  onChange,
+}: RecipientInputProps) {
+  const [draftText, setDraftText] = useState("");
+  const [focused, setFocused] = useState(false);
+  const [suggestions, setSuggestions] = useState<ContactSuggestion[]>([]);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const reqSeqRef = useRef(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  const pills = useMemo(() => parseEmailList(value), [value]);
+  const existingEmails = useMemo(
+    () => new Set(pills.map((p) => extractBareEmail(p))),
+    [pills],
+  );
+
+  useEffect(() => {
+    if (!focused) {
+      setSuggestions([]);
+      return;
+    }
+    const q = draftText.trim();
+    const seq = ++reqSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void api
+        .suggestContacts(q, 8)
+        .then((items) => {
+          if (reqSeqRef.current !== seq) return;
+          const filtered = items.filter((item) => !existingEmails.has(item.email.toLowerCase()));
+          setSuggestions(filtered);
+          setHighlightIdx(0);
+        })
+        .catch(() => {
+          if (reqSeqRef.current === seq) setSuggestions([]);
+        });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [draftText, focused, existingEmails]);
+
+  const commitRawEntries = (raw: string) => {
+    const incoming = parseEmailList(raw);
+    if (incoming.length === 0) return;
+    const seen = new Set(pills.map((p) => extractBareEmail(p)));
+    const merged = [...pills];
+    for (const item of incoming) {
+      const bare = extractBareEmail(item);
+      if (!seen.has(bare)) {
+        seen.add(bare);
+        merged.push(item);
+      }
+    }
+    onChange(merged.join(", "));
+  };
+
+  const removePillAt = (idx: number) => {
+    const next = pills.filter((_, i) => i !== idx);
+    onChange(next.join(", "));
+  };
+
+  const pickSuggestion = (item: ContactSuggestion) => {
+    commitRawEntries(formatSuggestionEntry(item));
+    setDraftText("");
+    setSuggestions([]);
+    inputRef.current?.focus();
+  };
+
+  return (
+    <div
+      ref={wrapperRef}
+      className="rf-recipient-wrap"
+      onClick={() => inputRef.current?.focus()}
+    >
+      {pills.map((entry, idx) => {
+        const valid = isValidRecipientEntry(entry);
+        return (
+          <span
+            key={`${entry}_${idx}`}
+            className={`rf-recipient-pill${valid ? "" : " invalid"}`}
+            title={valid ? entry : `邮箱格式可能无效：${entry}`}
+          >
+            <span className="rf-recipient-pill-text">{entry}</span>
+            <button
+              type="button"
+              className="rf-recipient-pill-x"
+              aria-label={`移除 ${entry}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                removePillAt(idx);
+              }}
+            >
+              <X size={10} />
+            </button>
+          </span>
+        );
+      })}
+      <input
+        ref={inputRef}
+        className="rf-recipient-input"
+        aria-label={ariaLabel}
+        value={draftText}
+        placeholder={pills.length === 0 ? placeholder : ""}
+        onFocus={() => setFocused(true)}
+        onBlur={() => {
+          window.setTimeout(() => {
+            if (!wrapperRef.current?.contains(document.activeElement)) {
+              if (draftText.trim()) {
+                commitRawEntries(draftText);
+                setDraftText("");
+              }
+              setFocused(false);
+              setSuggestions([]);
+            }
+          }, 120);
+        }}
+        onChange={(e) => {
+          const val = e.target.value;
+          if (/[,;\n]/.test(val)) {
+            const parts = val.split(/[,;\n]+/);
+            const tail = parts.pop() ?? "";
+            const head = parts.join(", ");
+            if (head.trim()) commitRawEntries(head);
+            setDraftText(tail);
+          } else {
+            setDraftText(val);
+          }
+        }}
+        onPaste={(e) => {
+          const pasted = e.clipboardData.getData("text");
+          if (/[,;\n]/.test(pasted)) {
+            e.preventDefault();
+            commitRawEntries(`${draftText} ${pasted}`);
+            setDraftText("");
+          }
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown" && suggestions.length > 0) {
+            e.preventDefault();
+            setHighlightIdx((i) => (i + 1) % suggestions.length);
+            return;
+          }
+          if (e.key === "ArrowUp" && suggestions.length > 0) {
+            e.preventDefault();
+            setHighlightIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+            return;
+          }
+          if (e.key === "Escape" && suggestions.length > 0) {
+            e.preventDefault();
+            setSuggestions([]);
+            return;
+          }
+          if (e.key === "Enter" || e.key === "Tab") {
+            if (suggestions.length > 0 && draftText.trim().length > 0) {
+              e.preventDefault();
+              pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
+              return;
+            }
+            if (draftText.trim().length > 0) {
+              e.preventDefault();
+              commitRawEntries(draftText);
+              setDraftText("");
+              return;
+            }
+          }
+          if (e.key === "Backspace" && draftText.length === 0 && pills.length > 0) {
+            e.preventDefault();
+            removePillAt(pills.length - 1);
+          }
+        }}
+      />
+
+      {focused && suggestions.length > 0 && (
+        <div className="rf-recipient-dropdown" role="listbox" aria-label="联系人联想建议">
+          {suggestions.map((item, idx) => (
+            <button
+              key={item.email}
+              type="button"
+              role="option"
+              aria-selected={idx === highlightIdx}
+              className={`rf-recipient-option${idx === highlightIdx ? " active" : ""}`}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                pickSuggestion(item);
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                <strong style={{ fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {item.display_name || item.email}
+                </strong>
+                {item.group_name && <span className="rf-badge-tag">{item.group_name}</span>}
+                {!item.is_saved_contact && (
+                  <span style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>历史往来</span>
+                )}
+              </div>
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                {item.email}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

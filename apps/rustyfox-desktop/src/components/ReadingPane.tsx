@@ -10,6 +10,7 @@ import {
   FileCode,
   Forward,
   MailOpen,
+  Maximize2,
   Paperclip,
   Reply,
   ReplyAll,
@@ -47,6 +48,7 @@ interface ReadingPaneProps {
   onReply: (mode: "reply" | "reply_all" | "forward", detail: RenderedMessage) => void;
   onMailto: (to: string, subject?: string) => void;
   onQuickSend: (detail: RenderedMessage, text: string) => Promise<void>;
+  onPopOutQuickReply?: (detail: RenderedMessage, text: string) => void;
   onTrustSender: (senderAddr: string) => Promise<void>;
   onToggleStar: (id: string, starred: boolean) => void;
   onToggleRead: (id: string, read: boolean) => void;
@@ -129,6 +131,7 @@ export function ReadingPane({
   onReply,
   onMailto,
   onQuickSend,
+  onPopOutQuickReply,
   onTrustSender,
   onToggleStar,
   onToggleRead,
@@ -811,6 +814,24 @@ export function ReadingPane({
           }}
           placeholder={`快速回复给 ${detail.header.from_name || detail.header.from_addr}（自动保存草稿 · Ctrl+Enter 发送）`}
         />
+        {onPopOutQuickReply && (
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            title="弹出为完整写信标签页（可加附件、排版、选签名）"
+            onClick={() => {
+              const draftText = quickReply;
+              hadQuickDraftRef.current = false;
+              quickEditedRef.current = false;
+              setQuickReply("");
+              void api.deleteDraft(`qr_${detail.header.id}`).catch(() => {});
+              onPopOutQuickReply(detail, draftText);
+            }}
+          >
+            <Maximize2 size={12} strokeWidth={strokeW} />
+            <span>弹出写信</span>
+          </button>
+        )}
         <button
           type="button"
           className="rf-btn-primary"

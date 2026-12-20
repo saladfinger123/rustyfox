@@ -1739,3 +1739,194 @@ button.rf-label-pill {
   font-weight: 600;
   color: var(--ink-tertiary);
 }
+
+/* Recipient pill input & autocomplete */
+.rf-recipient-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  min-height: 28px;
+  cursor: text;
+}
+
+.rf-recipient-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 260px;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--edge);
+  background: var(--surface-1);
+  font-size: 11.5px;
+  color: var(--ink-primary);
+}
+
+.rf-recipient-pill.invalid {
+  border-color: var(--status-danger);
+  color: var(--status-danger);
+}
+
+.rf-recipient-pill-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rf-recipient-pill-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border: none;
+  background: transparent;
+  color: var(--ink-tertiary);
+  cursor: pointer;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.rf-recipient-pill-x:hover {
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+}
+
+.rf-recipient-input {
+  flex: 1;
+  min-width: 140px;
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  height: 24px;
+  padding: 0 4px;
+}
+
+.rf-recipient-input:focus-visible {
+  outline: none;
+}
+
+.rf-recipient-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  max-width: 440px;
+  max-height: 240px;
+  overflow-y: auto;
+  z-index: 60;
+  margin-top: 2px;
+  padding: 4px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-dialog);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rf-recipient-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-primary);
+  text-align: left;
+  cursor: pointer;
+}
+
+.rf-recipient-option:hover,
+.rf-recipient-option.active {
+  background: var(--surface-selected);
+}
+
+/* Signature Manager & inline images */
+.rf-sig-grid {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.rf-sig-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-row);
+  background: var(--surface-2);
+}
+
+.rf-sig-item {
+  padding: 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: var(--surface-1);
+  cursor: pointer;
+}
+
+.rf-sig-item:hover {
+  border-color: var(--edge);
+}
+
+.rf-sig-item.active {
+  border-color: var(--accent);
+  background: var(--surface-selected);
+}
+
+.rf-sig-editor-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-row);
+  background: var(--surface-2);
+}
+
+.rf-sig-editor-box {
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-control);
+  background: var(--surface-canvas);
+  overflow: hidden;
+}
+
+.rf-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--edge);
+  background: var(--surface-1);
+}
+
+.rf-sig-tiptap .ProseMirror {
+  min-height: 110px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.rf-inline-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 4px;
+  margin: 4px 0;
+  border: 1px solid var(--edge);
+}
+
+.rf-sig-block {
+  color: var(--ink-secondary);
+}

@@ -42,7 +42,11 @@ interface MailListProps {
   onOpenMailContextMenu: (msg: MessageHeader, x: number, y: number) => void;
   onToggleStar: (id: string, starred: boolean) => Promise<void>;
   onOpenCompose: (init?: Partial<ComposeData> & { title?: string }) => void;
-  onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
+  onOpenDraft?: (draft: Draft) => void;
+  onOpenSingletonTab: (
+    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts",
+    section?: "accounts" | "archive",
+  ) => void;
   onDeleteDraft: (draftId: string) => Promise<void>;
   onDragStartMessages?: (payload: DragMessagesPayload) => void;
   onDragEndMessages?: () => void;
@@ -80,6 +84,7 @@ export function MailList({
   onOpenMailContextMenu,
   onToggleStar,
   onOpenCompose,
+  onOpenDraft,
   onOpenSingletonTab,
   onDeleteDraft,
   onDragStartMessages,
@@ -277,7 +282,11 @@ export function MailList({
             {virtualItems.map((vRow) => {
               if (isDraftsView) {
                 const d = drafts[vRow.index];
-                const openDraft = () =>
+                const openDraft = () => {
+                  if (onOpenDraft) {
+                    onOpenDraft(d);
+                    return;
+                  }
                   onOpenCompose({
                     draftId: d.id,
                     accountId: d.account_id,
@@ -290,6 +299,7 @@ export function MailList({
                     inReplyTo: d.in_reply_to,
                     title: d.subject || "未命名草稿",
                   });
+                };
                 return (
                   <div
                     key={d.id}

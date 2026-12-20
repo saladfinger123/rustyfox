@@ -9,6 +9,7 @@ import type {
   ResolvedTheme,
   ShortcutScheme,
   ThemePreference,
+  UndoSendSecs,
 } from "../types";
 import { getPreviewQueryParam, readStored } from "../utils/mail";
 
@@ -44,6 +45,19 @@ function readFontSize(): number {
     // Ignore storage errors
   }
   return 14;
+}
+
+function readUndoSendSecs(): UndoSendSecs {
+  try {
+    const raw = localStorage.getItem("rf.undoSendSecs");
+    if (raw !== null) {
+      const n = Number(raw);
+      if (n === 0 || n === 5 || n === 10) return n;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 5;
 }
 
 function readDefaultSendAccountId(): string | null {
@@ -102,6 +116,7 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     readBooleanStored("rf.confirmShortcutSend", false),
   );
   const [composeAutoSaveSecs, setComposeAutoSaveSecs] = useState<ComposeAutoSaveSecs>(readAutoSaveSecs);
+  const [undoSendSecs, setUndoSendSecs] = useState<UndoSendSecs>(readUndoSendSecs);
   const [defaultSendAccountId, setDefaultSendAccountId] = useState<string | null>(readDefaultSendAccountId);
 
   // Listen to OS dark/light theme changes
@@ -132,6 +147,7 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
       localStorage.setItem("rf.markReadOnSelect", markReadOnSelect);
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
+      localStorage.setItem("rf.undoSendSecs", String(undoSendSecs));
       if (defaultSendAccountId) {
         localStorage.setItem("rf.defaultSendAccountId", defaultSendAccountId);
       } else {
@@ -153,6 +169,7 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     markReadOnSelect,
     confirmShortcutSend,
     composeAutoSaveSecs,
+    undoSendSecs,
     defaultSendAccountId,
     micaApplied,
   ]);
@@ -196,6 +213,7 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     setMarkReadOnSelect("immediate");
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
+    setUndoSendSecs(5);
     setDefaultSendAccountId(null);
   }, []);
 
@@ -212,6 +230,7 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     markReadOnSelect,
     confirmShortcutSend,
     composeAutoSaveSecs,
+    undoSendSecs,
     defaultSendAccountId,
     setThemePref,
     setAccent,
@@ -223,6 +242,7 @@ export function useSettings({ micaApplied }: UseSettingsOptions) {
     setMarkReadOnSelect,
     setConfirmShortcutSend,
     setComposeAutoSaveSecs,
+    setUndoSendSecs,
     setDefaultSendAccountId,
     zoomFont,
     cycleTheme,

@@ -17,7 +17,10 @@ interface UseShortcutsParams {
   onRequestCloseTab: (tabId: string) => void;
   onOpenCompose: () => void;
   onOpenMessageTab: (messageId: string, subject: string) => void;
-  onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
+  onOpenSingletonTab: (
+    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts",
+    section?: "accounts" | "archive",
+  ) => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onToggleCmdk: () => void;
   onDismissOverlays: () => void;

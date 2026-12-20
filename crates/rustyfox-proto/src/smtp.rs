@@ -24,6 +24,8 @@ pub struct OutgoingAttachment {
     pub filename: String,
     pub content_type: String,
     pub bytes: Vec<u8>,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,7 +76,12 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
         builder = builder.message_id(Some(mid.trim().to_string()));
     }
 
-    if mail.attachments.is_empty() {
+    let (inline_atts, regular_atts): (Vec<&OutgoingAttachment>, Vec<&OutgoingAttachment>) = mail
+        .attachments
+        .iter()
+        .partition(|att| att.is_inline && att.content_id.as_deref().is_some_and(|c| !c.trim().is_empty()));
+
+    if inline_atts.is_empty() && regular_atts.is_empty() {
         return match &mail.html_body {
             Some(html) => builder
                 .multipart(
@@ -98,8 +105,37 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
         };
     }
 
-    let mut mixed = match &mail.html_body {
-        Some(html) => MultiPart::mixed().multipart(
+    let body_multipart = match (&mail.html_body, inline_atts.is_empty()) {
+        (Some(html), false) => {
+            let alt = MultiPart::alternative()
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_PLAIN)
+                        .body(mail.text_body.clone()),
+                )
+                .singlepart(
+                    SinglePart::builder()
+                        .header(ContentType::TEXT_HTML)
+                        .body(html.clone()),
+                );
+            let mut related = MultiPart::related().multipart(alt);
+            for att in &inline_atts {
+                let ct = ContentType::parse(&att.content_type).unwrap_or_else(|_| {
+                    ContentType::parse("application/octet-stream").expect("fallback ct")
+                });
+                let cid = att
+                    .content_id
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(['<', '>'])
+                    .to_string();
+                let part = Attachment::new_inline(cid).body(att.bytes.clone(), ct);
+                related = related.singlepart(part);
+            }
+            Some(related)
+        }
+        (Some(html), true) => Some(
             MultiPart::alternative()
                 .singlepart(
                     SinglePart::builder()
@@ -112,6 +148,21 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
                         .body(html.clone()),
                 ),
         ),
+        (None, _) => None,
+    };
+
+    if regular_atts.is_empty() {
+        return match body_multipart {
+            Some(mp) => builder.multipart(mp).map_err(|e| SmtpError::Mime(e.to_string())),
+            None => builder
+                .header(ContentType::TEXT_PLAIN)
+                .body(mail.text_body.clone())
+                .map_err(|e| SmtpError::Mime(e.to_string())),
+        };
+    }
+
+    let mut mixed = match body_multipart {
+        Some(mp) => MultiPart::mixed().multipart(mp),
         None => MultiPart::mixed().singlepart(
             SinglePart::builder()
                 .header(ContentType::TEXT_PLAIN)
@@ -119,7 +170,7 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
         ),
     };
 
-    for att in &mail.attachments {
+    for att in &regular_atts {
         let ct = ContentType::parse(&att.content_type)
             .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("fallback ct"));
         let part = Attachment::new(att.filename.clone()).body(att.bytes.clone(), ct);
@@ -208,11 +259,22 @@ mod tests {
             in_reply_to: Some("<root@qq.com>".into()),
             references: vec!["<root@qq.com>".into(), "<prev@163.com>".into()],
             message_id: Some("<reply-99@qq.com>".into()),
-            attachments: vec![OutgoingAttachment {
-                filename: "budget.pdf".into(),
-                content_type: "application/pdf".into(),
-                bytes: b"%PDF-1.4\n".to_vec(),
-            }],
+            attachments: vec![
+                OutgoingAttachment {
+                    filename: "budget.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    bytes: b"%PDF-1.4\n".to_vec(),
+                    content_id: None,
+                    is_inline: false,
+                },
+                OutgoingAttachment {
+                    filename: "shot.png".into(),
+                    content_type: "image/png".into(),
+                    bytes: vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+                    content_id: Some("shot1@rustyfox.local".into()),
+                    is_inline: true,
+                },
+            ],
         })
         .expect("build mixed mime");
 
@@ -221,7 +283,9 @@ mod tests {
         let raw_bytes = msg.formatted();
         let raw_text = String::from_utf8_lossy(&raw_bytes);
         assert!(raw_text.contains("multipart/mixed"));
+        assert!(raw_text.contains("multipart/related"));
         assert!(raw_text.contains("multipart/alternative"));
+        assert!(raw_text.contains("Content-ID: <shot1@rustyfox.local>") || raw_text.contains("shot1@rustyfox.local"));
         assert!(raw_text.contains("In-Reply-To: <root@qq.com>"));
         assert!(raw_text.contains("References:"));
         assert!(raw_text.contains("<root@qq.com>"));
@@ -243,9 +307,15 @@ mod tests {
         );
         assert_eq!(parsed.header.rfc_message_id.as_deref(), Some("<reply-99@qq.com>"));
         assert_eq!(parsed.header.in_reply_to.as_deref(), Some("<root@qq.com>"));
-        assert_eq!(parsed.attachments.len(), 1);
-        assert_eq!(parsed.attachments[0].filename, "budget.pdf");
-        let (fname, att_bytes) = extract_attachment_bytes(&raw_bytes, 0).expect("extract att");
+        assert!(parsed.attachments.iter().any(|a| a.filename == "budget.pdf"));
+        assert!(parsed.attachments.iter().any(|a| a.content_id.as_deref() == Some("shot1@rustyfox.local")));
+        let budget_idx = parsed
+            .attachments
+            .iter()
+            .find(|a| a.filename == "budget.pdf")
+            .unwrap()
+            .part_index;
+        let (fname, att_bytes) = extract_attachment_bytes(&raw_bytes, budget_idx).expect("extract att");
         assert_eq!(fname, "budget.pdf");
         assert_eq!(att_bytes, b"%PDF-1.4\n");
     }

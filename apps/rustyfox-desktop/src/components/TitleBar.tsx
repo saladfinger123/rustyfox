@@ -20,6 +20,7 @@ import {
   Shield,
   Square,
   Sun,
+  Users,
   X,
 } from "lucide-react";
 import type { RefObject } from "react";
@@ -79,6 +80,8 @@ function tabIcon(tab: WorkspaceTab, strokeW: number) {
       return <Filter size={13} strokeWidth={strokeW} />;
     case "accounts_archive":
       return <Server size={13} strokeWidth={strokeW} />;
+    case "contacts":
+      return <Users size={13} strokeWidth={strokeW} />;
     case "mcp":
       return <Shield size={13} strokeWidth={strokeW} />;
     case "settings":

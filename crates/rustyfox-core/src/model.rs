@@ -165,3 +165,49 @@ pub struct LabelWithCounts {
     pub total_count: u32,
     pub unread_count: u32,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signature {
+    pub id: String,
+    pub name: String,
+    pub account_id: Option<String>,
+    pub html_body: String,
+    pub text_body: String,
+    pub is_default_new: bool,
+    pub is_default_reply: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contact {
+    pub id: String,
+    pub display_name: String,
+    pub email: String,
+    pub group_name: String,
+    pub notes: String,
+    pub frequency: u32,
+    pub last_used_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactSuggestion {
+    pub display_name: String,
+    pub email: String,
+    pub group_name: String,
+    pub frequency: u32,
+    pub last_used_at: i64,
+    pub is_saved_contact: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachmentMeta {
+    pub id: String,
+    pub draft_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+    pub staging_rel_path: String,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
+}

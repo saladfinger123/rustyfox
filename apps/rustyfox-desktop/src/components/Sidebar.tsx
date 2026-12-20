@@ -15,6 +15,7 @@ import {
   Settings,
   Star,
   Trash2,
+  Users,
 } from "lucide-react";
 import type {
   Account,
@@ -41,7 +42,10 @@ interface SidebarProps {
   onSelectSpecialView: (view: "all" | "unread" | "starred") => void;
   onSelectFolder: (accountId: string, folderId: string) => void;
   onJumpToLabel: (labelName: string) => void;
-  onOpenSingletonTab: (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => void;
+  onOpenSingletonTab: (
+    kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts",
+    section?: "accounts" | "archive",
+  ) => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onOpenFolderContextMenu: (account: Account, folder: Folder, x: number, y: number) => void;
   onRequestCreateFolder: (accountId: string, parentFolder?: Folder | null) => void;
@@ -261,6 +265,17 @@ export function Sidebar({
       </div>
 
       <div className="rf-rail-footer">
+        <button
+          type="button"
+          className="rf-nav-item"
+          onClick={() => onOpenSingletonTab("contacts")}
+          title="通讯录与历史联系人"
+        >
+          <span className="rf-nav-left">
+            <Users size={15} strokeWidth={strokeW} />
+            {!railCollapsed && <span className="rf-nav-label">通讯录</span>}
+          </span>
+        </button>
         <button
           type="button"
           className="rf-nav-item"

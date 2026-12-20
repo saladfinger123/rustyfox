@@ -8,6 +8,7 @@ import { AccountsAndArchiveTab } from "./components/AccountsAndArchiveTab";
 import { CommandPalette } from "./components/CommandPalette";
 import { ComposeTab } from "./components/ComposeTab";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ContactsTab } from "./components/ContactsTab";
 import { FiltersAndLabelsTab } from "./components/FiltersAndLabelsTab";
 import { MailList } from "./components/MailList";
 import { McpTab } from "./components/McpTab";
@@ -21,7 +22,9 @@ import { useSettings } from "./hooks/useSettings";
 import { useShortcuts } from "./hooks/useShortcuts";
 import type {
   Account,
+  ComposeAttachment,
   ComposeData,
+  Draft,
   DragMessagesPayload,
   Folder,
   MessageHeader,
@@ -37,6 +40,13 @@ import {
   getPreviewQueryParam,
   parseEmailList,
 } from "./utils/mail";
+import {
+  applySignatureToHtml,
+  buildSignatureBlockText,
+  hydrateDraftInlineImages,
+  prepareHtmlForCidSend,
+  resolveDefaultSignature,
+} from "./utils/signatures";
 
 function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
   const base: WorkspaceTab[] = [{ id: "mail", kind: "mail", title: "邮件", closable: false }];
@@ -69,6 +79,10 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
   if (tabParam === "mcp") {
     base.push({ id: "tab_mcp", kind: "mcp", title: "MCP 与审计", closable: true });
     return { tabs: base, activeId: "tab_mcp" };
+  }
+  if (tabParam === "contacts") {
+    base.push({ id: "tab_contacts", kind: "contacts", title: "通讯录", closable: true });
+    return { tabs: base, activeId: "tab_contacts" };
   }
   if (tabParam === "accounts" || tabParam === "archive") {
     base.push({
@@ -272,13 +286,15 @@ export function App() {
 
   // Tab openers & close handlers
   const openSingletonTab = useCallback(
-    (kind: "filters_labels" | "mcp" | "accounts_archive", section?: "accounts" | "archive") => {
+    (kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts", section?: "accounts" | "archive") => {
       const id =
         kind === "filters_labels"
           ? "tab_filters_labels"
           : kind === "mcp"
             ? "tab_mcp"
-            : "tab_accounts_archive";
+            : kind === "contacts"
+              ? "tab_contacts"
+              : "tab_accounts_archive";
       setTabs((prev) => {
         const exists = prev.find((t) => t.id === id);
         if (exists) {
@@ -289,6 +305,9 @@ export function App() {
         }
         if (kind === "filters_labels") {
           return [...prev, { id: "tab_filters_labels", kind: "filters_labels", title: "过滤器与标签", closable: true }];
+        }
+        if (kind === "contacts") {
+          return [...prev, { id: "tab_contacts", kind: "contacts", title: "通讯录", closable: true }];
         }
         if (kind === "mcp") {
           return [...prev, { id: "tab_mcp", kind: "mcp", title: "MCP 与审计", closable: true }];
@@ -337,18 +356,36 @@ export function App() {
         return;
       }
 
-      const sig = (!init?.draftId ? mailbox.signaturesByAccount[chosenAcct] : undefined)?.trim() ?? "";
+      const composeKind = init?.composeKind ?? "new";
       let htmlBody = init?.htmlBody ?? "<p></p>";
       let textBody = init?.textBody ?? "";
-      if (sig) {
-        const sigHtml = `<p><br/></p><p>-- <br/>${escapeHtmlInline(sig).replace(/\r?\n/g, "<br/>")}</p>`;
-        const sigText = `\n\n-- \n${sig}`;
-        if (!init?.htmlBody && !init?.textBody) {
-          htmlBody = sigHtml;
-          textBody = sigText;
-        } else if (htmlBody.startsWith("<p></p>")) {
-          htmlBody = `<p></p>${sigHtml}${htmlBody.slice("<p></p>".length)}`;
-          textBody = `${sigText}${textBody}`;
+      let signatureId: string | null = init?.signatureId ?? null;
+
+      if (!init?.draftId) {
+        const defaultNamedSig = resolveDefaultSignature(mailbox.signatures, chosenAcct, composeKind);
+        if (defaultNamedSig) {
+          signatureId = defaultNamedSig.id;
+          htmlBody = applySignatureToHtml(htmlBody, defaultNamedSig);
+          const sigText = buildSignatureBlockText(defaultNamedSig);
+          if (sigText) {
+            textBody = textBody ? `${textBody}${sigText}` : sigText;
+          }
+        } else {
+          const legacySig = mailbox.signaturesByAccount[chosenAcct]?.trim() ?? "";
+          if (legacySig) {
+            const sigHtml = `<div data-rf-signature="1"><hr id="FMSigSeperator" style="width: 210px; height: 1px; border: 0; background-color: #d6d3cd; margin: 12px 0 8px 0;" /><p>${escapeHtmlInline(legacySig).replace(/\r?\n/g, "<br/>")}</p></div>`;
+            const sigText = `\r\n\r\n--------------\r\n${legacySig}`;
+            if (!init?.htmlBody && !init?.textBody) {
+              htmlBody = `<p></p>${sigHtml}`;
+              textBody = sigText;
+            } else if (htmlBody.startsWith("<p></p>")) {
+              htmlBody = `<p></p>${sigHtml}${htmlBody.slice("<p></p>".length)}`;
+              textBody = `${sigText}${textBody}`;
+            } else {
+              htmlBody = `${htmlBody}${sigHtml}`;
+              textBody = `${textBody}${sigText}`;
+            }
+          }
         }
       }
 
@@ -374,14 +411,59 @@ export function App() {
               references: init?.references ?? [],
               attachments: init?.attachments ?? [],
               draftId: init?.draftId ?? null,
-              dirty: false,
+              signatureId,
+              composeKind,
+              dirty: Boolean(init?.dirty),
             },
           },
         ];
       });
       setActiveTabId(id);
     },
-    [mailbox.accounts, mailbox.activeAccountId, mailbox.signaturesByAccount, openSingletonTab, settings.defaultSendAccountId],
+    [
+      mailbox.accounts,
+      mailbox.activeAccountId,
+      mailbox.signatures,
+      mailbox.signaturesByAccount,
+      openSingletonTab,
+      settings.defaultSendAccountId,
+    ],
+  );
+
+  const openDraftInCompose = useCallback(
+    (d: Draft) => {
+      void api
+        .listDraftAttachments(d.id)
+        .catch(() => [])
+        .then((persisted) => {
+          const atts: ComposeAttachment[] = persisted.map((p) => ({
+            id: p.id,
+            draft_attachment_id: p.id,
+            filename: p.filename,
+            content_type: p.content_type,
+            size_bytes: p.size_bytes,
+            content_id: p.content_id ?? undefined,
+            is_inline: p.is_inline,
+            data_uri: p.data_uri ?? undefined,
+          }));
+          const rawHtml = d.html_body || `<p>${escapeHtmlInline(d.text_body).replace(/\r?\n/g, "<br/>")}</p>`;
+          const hydratedHtml = hydrateDraftInlineImages(rawHtml, atts);
+          openComposeTab({
+            draftId: d.id,
+            accountId: d.account_id,
+            to: d.to_addrs,
+            cc: d.cc_addrs,
+            bcc: d.bcc_addrs,
+            subject: d.subject,
+            htmlBody: hydratedHtml,
+            textBody: d.text_body,
+            inReplyTo: d.in_reply_to,
+            attachments: atts,
+            title: d.subject || "未命名草稿",
+          });
+        });
+    },
+    [openComposeTab],
   );
 
   const openMessageTab = useCallback((messageId: string, subject: string) => {
@@ -518,10 +600,83 @@ export function App() {
             inReplyTo: mode === "forward" ? null : msg.header.rfc_message_id,
             references,
             attachments,
+            composeKind: mode === "forward" ? "forward" : "reply",
           });
         })
         .catch((err) => {
           toast.error(`生成引用内容失败：${String(err)}`);
+        });
+    },
+    [mailbox.accounts, openComposeTab],
+  );
+
+  const handlePopOutQuickReply = useCallback(
+    (msg: RenderedMessage, quickText: string) => {
+      const subject = buildReplySubject(msg.header.subject, "reply");
+      const replyTarget = msg.reply_to?.trim() || msg.header.from_addr;
+      const chosenImap =
+        mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
+        mailbox.accounts.find((a) => a.kind === "imap");
+      const references = Array.from(
+        new Set([
+          ...(msg.header.references ?? []),
+          ...(msg.header.rfc_message_id ? [msg.header.rfc_message_id] : []),
+        ]),
+      );
+      const fromDisplay = msg.header.from_name
+        ? `${msg.header.from_name} <${msg.header.from_addr}>`
+        : msg.header.from_addr;
+      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString();
+      const plainHeader = `在 ${dateDisplay}，${fromDisplay} 写道：`;
+      const leadHtml = quickText.trim()
+        ? `<p>${escapeHtmlInline(quickText).replace(/\r?\n/g, "<br/>")}</p>`
+        : "<p></p>";
+      const leadText = quickText.trim()
+        ? `${quickText}${formatPlaintextQuote(plainHeader, msg.text_body)}`
+        : formatPlaintextQuote(plainHeader, msg.text_body);
+
+      void api
+        .buildReplyQuote({
+          chinese_locale: true,
+          from: fromDisplay,
+          date_display: dateDisplay,
+          to: msg.header.to_addrs,
+          subject: msg.header.subject,
+          original_html: msg.sanitized_html,
+          original_text: msg.text_body,
+        })
+        .then((quoteFragment) => {
+          const cleanQuote = DOMPurify.sanitize(quoteFragment, {
+            USE_PROFILES: { html: true },
+            FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+            FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+          });
+          openComposeTab({
+            accountId: chosenImap?.id ?? msg.header.account_id,
+            to: replyTarget,
+            cc: "",
+            bcc: "",
+            subject,
+            htmlBody: `${leadHtml}${cleanQuote}`,
+            textBody: leadText,
+            inReplyTo: msg.header.rfc_message_id,
+            references,
+            composeKind: "reply",
+            dirty: quickText.trim().length > 0,
+          });
+        })
+        .catch(() => {
+          openComposeTab({
+            accountId: chosenImap?.id ?? msg.header.account_id,
+            to: replyTarget,
+            subject,
+            htmlBody: leadHtml,
+            textBody: leadText,
+            inReplyTo: msg.header.rfc_message_id,
+            references,
+            composeKind: "reply",
+            dirty: quickText.trim().length > 0,
+          });
         });
     },
     [mailbox.accounts, openComposeTab],
@@ -688,8 +843,10 @@ export function App() {
                 tabId={ctab.id}
                 data={ctab.compose}
                 accounts={mailbox.accounts}
+                signatures={mailbox.signatures}
                 confirmShortcutSend={settings.confirmShortcutSend}
                 autoSaveSecs={settings.composeAutoSaveSecs}
+                undoSendSecs={settings.undoSendSecs}
                 onChange={(updater, nextTitle) => {
                   setTabs((prev) =>
                     prev.map((t) =>
@@ -728,6 +885,7 @@ export function App() {
             onReply={handleReplyAction}
             onMailto={(to, subject) => openComposeTab({ to, subject: subject ?? "" })}
             onQuickSend={mailbox.handleQuickSend}
+            onPopOutQuickReply={handlePopOutQuickReply}
             onTrustSender={mailbox.handleTrustSender}
             onToggleStar={(id, starred) => void mailbox.handleToggleStar(id, starred)}
             onToggleRead={(id, read) => void mailbox.handleToggleRead(id, read)}
@@ -766,6 +924,8 @@ export function App() {
             }}
             onSignatureSaved={() => void mailbox.refreshShellAndAccounts()}
           />
+        ) : activeTab.kind === "contacts" ? (
+          <ContactsTab onComposeTo={(to) => openComposeTab({ to })} />
         ) : activeTab.kind === "mcp" ? (
           <McpTab onPolicySaved={() => void mailbox.refreshShellAndAccounts()} />
         ) : activeTab.kind === "settings" ? (
@@ -773,6 +933,7 @@ export function App() {
             section={activeTab.section}
             status={mailbox.status}
             accounts={mailbox.accounts}
+            signatures={mailbox.signatures}
             labels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
             strokeW={settings.strokeW}
@@ -786,6 +947,7 @@ export function App() {
             markReadOnSelect={settings.markReadOnSelect}
             confirmShortcutSend={settings.confirmShortcutSend}
             composeAutoSaveSecs={settings.composeAutoSaveSecs}
+            undoSendSecs={settings.undoSendSecs}
             defaultSendAccountId={settings.defaultSendAccountId}
             onChangeSection={(sec) =>
               setTabs((prev) =>
@@ -802,8 +964,10 @@ export function App() {
             onSetMarkReadOnSelect={settings.setMarkReadOnSelect}
             onSetConfirmShortcutSend={settings.setConfirmShortcutSend}
             onSetComposeAutoSaveSecs={settings.setComposeAutoSaveSecs}
+            onSetUndoSendSecs={settings.setUndoSendSecs}
             onSetDefaultSendAccountId={settings.setDefaultSendAccountId}
             onResetPreferences={settings.resetPreferences}
+            onRefreshSignatures={mailbox.refreshSignatures}
             onTrustSender={mailbox.handleTrustSender}
             onUntrustSender={mailbox.handleUntrustSender}
             onRebuildIndex={mailbox.handleRebuildIndex}
@@ -892,6 +1056,7 @@ export function App() {
                   }}
                   onToggleStar={mailbox.handleToggleStar}
                   onOpenCompose={openComposeTab}
+                  onOpenDraft={openDraftInCompose}
                   onOpenSingletonTab={openSingletonTab}
                   onDeleteDraft={mailbox.handleDeleteDraft}
                   onDragStartMessages={setDraggingPayload}
@@ -922,6 +1087,7 @@ export function App() {
                   onReply={handleReplyAction}
                   onMailto={(to, subject) => openComposeTab({ to, subject: subject ?? "" })}
                   onQuickSend={mailbox.handleQuickSend}
+                  onPopOutQuickReply={handlePopOutQuickReply}
                   onTrustSender={mailbox.handleTrustSender}
                   onToggleStar={(id, starred) => void mailbox.handleToggleStar(id, starred)}
                   onToggleRead={(id, read) => void mailbox.handleToggleRead(id, read)}
@@ -1359,9 +1525,20 @@ export function App() {
               cc_addrs: c.cc,
               bcc_addrs: c.bcc,
               subject: c.subject,
-              html_body: c.htmlBody,
+              html_body: prepareHtmlForCidSend(c.htmlBody, c.attachments),
               text_body: c.textBody,
               in_reply_to: c.inReplyTo ?? null,
+              attachments: c.attachments.map((att) => ({
+                id: att.id,
+                filename: att.filename,
+                content_type: att.content_type,
+                base64: att.draft_attachment_id ? undefined : att.base64,
+                source_message_id: att.source_message_id,
+                source_part_index: att.source_part_index,
+                draft_attachment_id: att.draft_attachment_id,
+                content_id: att.content_id,
+                is_inline: att.is_inline,
+              })),
             })
             .then(() => {
               toast.success("已存入草稿箱");
@@ -1494,6 +1671,7 @@ export function App() {
         onOpenAccountsTab={() => openSingletonTab("accounts_archive", "accounts")}
         onOpenArchiveTab={() => openSingletonTab("accounts_archive", "archive")}
         onOpenFiltersTab={() => openSingletonTab("filters_labels")}
+        onOpenContactsTab={() => openSingletonTab("contacts")}
         onOpenSettings={openSettingsTab}
         onRebuildIndex={() => void mailbox.handleRebuildIndex()}
       />

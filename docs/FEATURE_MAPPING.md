@@ -8,10 +8,10 @@
 
 ```mermaid
 flowchart LR
-  UI["React 19 UI (App / Sidebar / MailList / ReadingPane / ComposeTab / SettingsTab / Tabs)"] --> Hooks["Hooks (useMailbox / useSettings / useShortcuts)"]
+  UI["React 19 UI (App / Sidebar / MailList / ReadingPane / ComposeTab / ContactsTab / SettingsTab / Tabs)"] --> Hooks["Hooks (useMailbox / useSettings / useShortcuts)"]
   Hooks --> API["IPC 封装 (src/api.ts + plugin-dialog)"]
-  API --> Host["Tauri 2 宿主 (src-tauri/src/lib.rs · 56 IPC + 2 Events)"]
-  Host --> Core["rustyfox-core (MIME / MUTF-7 / EML / 搜索 DSL / 会话 / 过滤 / HTML 消毒)"]
+  API --> Host["Tauri 2 宿主 (src-tauri/src/lib.rs · 67 IPC + 2 Events)"]
+  Host --> Core["rustyfox-core (MIME / MUTF-7 / vCard / EML / 搜索 DSL / 会话 / 过滤 / HTML 消毒)"]
   Host --> Storage["rustyfox-storage (EmlStore SSOT / SQLite WAL+FTS5 / mbox / CredMan)"]
   Host --> Proto["rustyfox-proto (rustls / IMAP 同步+写回+IDLE+目录管理 / SMTP / 远程图片代理)"]
   Host --> McpCore["rustyfox-mcp-core (axum HTTP / 策略鉴权 / 审计限流 / 19 Tools)"]
@@ -27,10 +27,11 @@ flowchart LR
 
 | 功能域 | 前端入口（UI / Hook） | Tauri IPC / Event | Rust 后端核心实现 | 持久化 / 外部交互 | 自动化测试与门禁 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **账户生命周期、预设与发件签名** | `AccountsAndArchiveTab.tsx`, `useMailbox.ts`, `api.ts` | `list_presets`, `lookup_preset`, `list_accounts`, `test_imap_connection`, `add_imap_account`, `update_imap_account`, `delete_account`, `list_account_signatures`, `set_account_signature` | `rustyfox-core::presets`（12 组主流 IMAP+SMTP 预设）, `rustyfox-proto::imap::probe_imap_tls`, `rustyfox-storage::db`（账户/签名 CRUD）, `secrets.rs` | `accounts`, `folders`, `account_signatures` 表；密码/授权码存 Windows 凭据管理器；删除账户可选是否清理磁盘 `Mail/<account>` | `presets::tests::*`, `db::tests::account_and_folder_lifecycle_...` |
+| **账户生命周期、预设与自定义签名系统** | `AccountsAndArchiveTab.tsx`, `SignatureManager.tsx`, `ComposeTab.tsx`, `useMailbox.ts` | `list_presets`, `lookup_preset`, `list_accounts`, `test_imap_connection`, `add_imap_account`, `update_imap_account`, `delete_account`, `list_signatures`, `upsert_signature`, `delete_signature`, `set_default_signature`, `list_account_signatures`, `set_account_signature` | `rustyfox-core::presets`, `rustyfox-proto::imap::probe_imap_tls`, `rustyfox-storage::db`（多套命名富文本签名与按账户新邮件/回复默认策略）, `secrets.rs` | `accounts`, `folders`, `signatures`, `account_signatures` 表；密码/授权码存 Windows 凭据管理器；规范 `<hr id="FMSigSeperator">` 分隔线 | `presets::tests::*`, `db::tests::account_and_folder_lifecycle_...`, `db::tests::signatures_contacts_suggestions_...` |
+| **通讯录、历史联系人联想与 vCard 导入** | `ContactsTab.tsx`, `RecipientInput.tsx`, `ComposeTab.tsx` | `list_contacts`, `upsert_contact`, `delete_contact`, `suggest_contacts`, `import_contacts_vcf`, `export_contacts_vcf` | `rustyfox-core::vcard`（vCard 2.1/3.0/4.0 + QP + GB18030/UTF-8 解析导出）, `rustyfox-storage::db`（通讯录 + `messages` 历史往来频次聚合联想） | `contacts` 表；发信自动更新收件人频次与最近往来时间；支持导入 Foxmail `.vcf` | `vcard::tests::parses_foxmail_qp_...`, `db::tests::signatures_contacts_suggestions_...` |
 | **文件夹管理与拖拽归档** | `Sidebar.tsx`, `MailList.tsx`, `App.tsx`, `useMailbox.ts` | `list_folders`, `create_folder`, `rename_folder`, `delete_folder`, `mark_folder_all_read`, `empty_trash_folder`, `move_messages_to_folder` | `rustyfox-core::mime::encode_mutf7_folder`, `rustyfox-proto::imap`（`CREATE`/`RENAME`/`DELETE`/`STORE`/`MOVE`/`EXPUNGE`）, `rustyfox-storage::db` & `eml_store` | 重命名/删除/清空废纸篓同步维护磁盘 `.eml` 目录树与 `imap_pending_ops` | `mime::tests::encodes_and_decodes_mutf7_folders_roundtrip`, `imap::tests::folder_crud_helpers_...`, `src-tauri` `validates_folder_leaf_names_safely` |
 | **IMAP 同步、StartTLS、IDLE 与双向写回** | `TitleBar.tsx`, `useMailbox.ts`, `useShortcuts.ts` | `sync_account_ui`, Event `mailbox-updated`, `set_message_flags`, `move_messages_to_role`, `move_messages_to_folder`, `restore_messages_to_folders`, `delete_messages_permanently` | `rustyfox-proto::imap`（`StartTls`/`ImplicitTls`、`STORE`/`MOVE`/`COPY`+`EXPUNGE`/`APPEND`、写回上限防阻塞）, `sync.rs`（两阶段拉取+`UID FETCH` 失败保护+`UIDVALIDITY` 重建）, `idle.rs`（25m 续期+指数退避） | `folders.uid_validity/last_uid`, `imap_pending_ops`（写回失败重试队列） | `rustyfox-proto` `imap::tests::*`, `sync::tests::*` |
-| **写信、回复/转发、Bcc、附件与草稿** | `ComposeTab.tsx`, `ReadingPane.tsx`, `App.tsx`, `utils/mail.ts` | `send_email_ui`, `save_draft`, `get_draft`, `list_drafts`, `delete_draft`, `build_reply_quote_ui` | `rustyfox-proto::smtp`（`OutgoingEmail`/`OutgoingAttachment`、Mixed+Alternative MIME）, `rustyfox-core::html::build_reply_quote`, `eml.rs::extract_reply_to` | 发送后按真实 `sent_folder` 目录落盘 `.eml` 并入库 `messages`，`auto_append_sent=true` 时 IMAP `APPEND`；草稿存 `drafts` 表 | `smtp::tests::*`, `html::tests::builds_reply_quote_...`, `app-gates/mail-send` |
+| **写信、回复/转发、草稿附件、内嵌贴图与 5s 撤回** | `ComposeTab.tsx`, `RecipientInput.tsx`, `ReadingPane.tsx`, `App.tsx`, `utils/signatures.ts` | `send_email_ui`, `save_draft`, `get_draft`, `list_drafts`, `delete_draft`, `list_draft_attachments`, `build_reply_quote_ui` | `rustyfox-proto::smtp`（`OutgoingEmail`/`OutgoingAttachment`、Mixed + Related `cid:` + Alternative MIME）, `rustyfox-storage::eml_store`（`DraftStaging/` 安全暂存与自动清理）, `rustyfox-core::html::build_reply_quote` | 发送后按真实 `sent_folder` 目录落盘 `.eml` 并入库 `messages`，`auto_append_sent=true` 时 IMAP `APPEND`；`drafts` + `draft_attachments` 持久化附件；支持 `Ctrl+V` 贴图、5/10 秒撤回发送、快速回复弹出写信 | `smtp::tests::*`, `html::tests::builds_reply_quote_...`, `db::tests::signatures_contacts_suggestions_...`, `app-gates/mail-send` |
 | **邮件列表、分页、CJK 双路搜索与会话聚合** | `MailList.tsx`, `TitleBar.tsx`, `useMailbox.ts` | `search_messages`（分页 `limit`/`offset` 返回 `MessageListPage`） | `rustyfox-core::search`（DSL 解析）, `threading.rs` + `eml.rs` + `db.rs::resolve_thread_id`, `db.rs::search_messages_page` | `messages`（`search_norm LIKE` 1-2 字兜底）+ `messages_fts`（FTS5 `trigram` ≥3 字） | `db::tests::searches_...`, `db::tests::aggregates_reply_threads_and_paginates_search`, `threading::tests::*`, `oracles/search-query` |
 | **阅读窗格、`cid:` 内嵌图、远程图与源码** | `ReadingPane.tsx`, `RawSourceModal.tsx`, `src-tauri/src/lib.rs` | `get_message_detail`, `get_message_raw_source`, `fetch_remote_images`, `list_trusted_remote_senders`, `trust_remote_sender`, `untrust_remote_sender`, `open_external_url` | `rustyfox-core::html`（`ammonia` 消毒、`resolve_cid_images`）, `rustyfox-proto::remote_img`（CRLF 拦截+SSRF 内网屏蔽+相对重定向+4 并发+5 MB 上限+拦截 SVG） | `trusted_remote_senders` 表；`srcdoc` iframe 强制 CSP 与外链双拦截 | `html::tests::strips_scripts_...`, `remote_img::tests::*`, `src-tauri` `validates_external_urls_and_mcp_policy` |
 | **附件按需提取与安全落盘** | `ReadingPane.tsx` | `extract_attachment_to_downloads` | `rustyfox-core::eml::extract_attachment_bytes`, `rustyfox-core::mime::sanitize_windows_filename`, `src-tauri::write_attachment_safely` | 仅从 `.eml` 按需解码；写入 Downloads 前去 ADS/保留名、重名递增并写 `:Zone.Identifier` | `eml::tests::parses_gb18030_...`, `src-tauri` `attachment_write_sanitizes_deduplicates_and_writes_motw` |
@@ -45,13 +46,14 @@ flowchart LR
 
 定义于 [`apps/rustyfox-desktop/src-tauri/src/lib.rs`](../apps/rustyfox-desktop/src-tauri/src/lib.rs)，前端统一通过 [`apps/rustyfox-desktop/src/api.ts`](../apps/rustyfox-desktop/src/api.ts) 调用。
 
-### 3.1 IPC 命令（共 56 个）
+### 3.1 IPC 命令（共 67 个）
 - **窗口与工具（5）**：`get_shell_status`、`set_window_theme`、`open_external_url`、`open_data_dir`、`build_reply_quote_ui`
-- **账户与签名（9）**：`list_presets`、`lookup_preset`、`list_accounts`、`test_imap_connection`、`add_imap_account`、`update_imap_account`、`delete_account`、`list_account_signatures`、`set_account_signature`
+- **账户与自定义签名（13）**：`list_presets`、`lookup_preset`、`list_accounts`、`test_imap_connection`、`add_imap_account`、`update_imap_account`、`delete_account`、`list_account_signatures`、`set_account_signature`、`list_signatures`、`upsert_signature`、`delete_signature`、`set_default_signature`
+- **通讯录与联系人（6）**：`list_contacts`、`upsert_contact`、`delete_contact`、`suggest_contacts`、`import_contacts_vcf`、`export_contacts_vcf`
 - **文件夹管理（6）**：`list_folders`、`create_folder`、`rename_folder`、`delete_folder`、`mark_folder_all_read`、`empty_trash_folder`
 - **邮件读取、操作、远程图与附件（13）**：`search_messages`、`get_message_detail`、`get_message_raw_source`、`set_message_flags`、`move_messages_to_role`、`move_messages_to_folder`、`restore_messages_to_folders`、`delete_messages_permanently`、`extract_attachment_to_downloads`、`fetch_remote_images`、`list_trusted_remote_senders`、`trust_remote_sender`、`untrust_remote_sender`
 - **标签与过滤规则（10）**：`list_labels`、`upsert_label`、`delete_label`、`get_labels_for_messages`、`set_messages_label`、`list_filters`、`upsert_filter`、`delete_filter`、`reorder_filters`、`run_filters_on_folder`
-- **草稿、发信、同步与导入导出（10）**：`save_draft`、`get_draft`、`list_drafts`、`delete_draft`、`send_email_ui`、`sync_account_ui`、`import_mbox_ui`、`import_eml_ui`、`export_mbox_ui`、`rebuild_index_ui`
+- **草稿、发信、同步与导入导出（11）**：`save_draft`、`get_draft`、`list_drafts`、`delete_draft`、`list_draft_attachments`、`send_email_ui`、`sync_account_ui`、`import_mbox_ui`、`import_eml_ui`、`export_mbox_ui`、`rebuild_index_ui`
 - **MCP 控制与审计（3）**：`get_mcp_settings`、`save_mcp_policy_ui`、`list_mcp_audit_log`
 
 ### 3.2 后端推送事件（共 2 个）
@@ -103,8 +105,9 @@ flowchart LR
   - [`0001_init.sql`](../crates/rustyfox-storage/migrations/0001_init.sql)：`accounts`, `folders`, `messages`（含部分唯一索引与双路搜索字段）, `message_bodies`, `attachments`, `labels`, `message_labels`, `drafts`, `mcp_audit_log`, `messages_fts`（FTS5 trigram）
   - [`0002_filters_and_labels.sql`](../crates/rustyfox-storage/migrations/0002_filters_and_labels.sql)：`filters`
   - [`0003_phase2_sync_and_prefs.sql`](../crates/rustyfox-storage/migrations/0003_phase2_sync_and_prefs.sql)：`imap_pending_ops`, `trusted_remote_senders`, `account_signatures`
+  - [`0004_signatures_contacts_draft_atts.sql`](../crates/rustyfox-storage/migrations/0004_signatures_contacts_draft_atts.sql)：`signatures`, `contacts`, `draft_attachments`
 - **工程脚本与测试门禁**：
   - 构建/校验脚本：[`cargo-arm64.ps1`](../scripts/cargo-arm64.ps1)、[`verify_pe_arm64.py`](../scripts/verify_pe_arm64.py)、[`check_ui_hygiene.py`](../scripts/check_ui_hygiene.py)、[`bootstrap-env.ps1`](../scripts/bootstrap-env.ps1)
   - 单元门禁（`specs/oracles/`）：`mime-headers`、`search-query`
   - 整应用行为门禁（`specs/app-gates/`）：`mail-send`（CLI 发信 + SMTP/SQLite 验证）、`mcp-policy`（MCP 策略鉴权 + 限流验证）
-  - Workspace 与宿主单测：Workspace 51 项 + `src-tauri` 5 项（共 56 项）
+  - Workspace 与宿主单测：Workspace 53 项 + `src-tauri` 5 项（共 58 项）

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Node as TiptapNode, mergeAttributes } from "@tiptap/core";
 import { useEditor, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import {
   Bold,
   Code,
+  Image as ImageIcon,
   Italic,
   List,
   ListOrdered,
   Paperclip,
+  PenLine,
   Quote,
   Redo2,
   Save,
@@ -17,20 +20,74 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
-import type { Account, ComposeAttachment, ComposeAutoSaveSecs, ComposeData } from "../types";
+import type {
+  Account,
+  ComposeAttachment,
+  ComposeAutoSaveSecs,
+  ComposeData,
+  Signature,
+  UndoSendSecs,
+} from "../types";
+import {
+  applySignatureToHtml,
+  prepareHtmlForCidSend,
+  resolveDefaultSignature,
+} from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { RecipientInput } from "./RecipientInput";
 
 interface ComposeTabProps {
   tabId: string;
   data: ComposeData;
   accounts: Account[];
+  signatures: Signature[];
   confirmShortcutSend?: boolean;
   autoSaveSecs?: ComposeAutoSaveSecs;
+  undoSendSecs?: UndoSendSecs;
   onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
 }
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+
+const InlineImage = TiptapNode.create({
+  name: "inlineImage",
+  inline: true,
+  group: "inline",
+  draggable: true,
+  addAttributes() {
+    return {
+      src: { default: null },
+      alt: { default: "" },
+      "data-cid": { default: null },
+    };
+  },
+  parseHTML() {
+    return [{ tag: "img[src]" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["img", mergeAttributes(HTMLAttributes, { class: "rf-inline-img" })];
+  },
+});
+
+const SignatureBlock = TiptapNode.create({
+  name: "signatureBlock",
+  group: "block",
+  content: "block+",
+  defining: true,
+  addAttributes() {
+    return {
+      "data-rf-signature": { default: "1" },
+      "data-rf-sig-id": { default: "" },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-rf-signature="1"]' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["div", mergeAttributes(HTMLAttributes, { class: "rf-sig-block" }), 0];
+  },
+});
 
 function formatAttachSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -60,26 +117,51 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function toDraftAttachmentPayload(attachments: ComposeAttachment[]) {
+  return attachments.map((att) => ({
+    id: att.id,
+    filename: att.filename,
+    content_type: att.content_type,
+    base64: att.draft_attachment_id ? undefined : att.base64,
+    source_message_id: att.source_message_id,
+    source_part_index: att.source_part_index,
+    draft_attachment_id: att.draft_attachment_id,
+    content_id: att.content_id,
+    is_inline: att.is_inline,
+  }));
+}
+
 export function ComposeTab({
   tabId,
   data,
   accounts,
+  signatures,
   confirmShortcutSend = false,
   autoSaveSecs = 30,
+  undoSendSecs = 5,
   onChange,
   onSent,
 }: ComposeTabProps) {
   const [sending, setSending] = useState(false);
+  const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const editSeqRef = useRef(0);
+  const undoTimerRef = useRef<number | null>(null);
+  const undoIntervalRef = useRef<number | null>(null);
+  const undoToastIdRef = useRef<string | number | null>(null);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const dataRef = useRef(data);
+  dataRef.current = data;
 
   const sendableAccounts = accounts.filter((a) => a.kind === "imap");
   const canSendAccount = sendableAccounts.some((a) => a.id === data.accountId);
+  const availableSignatures = signatures.filter(
+    (s) => s.account_id === null || s.account_id === data.accountId,
+  );
 
   const emitDirtyChange = useCallback(
     (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => {
@@ -93,7 +175,7 @@ export function ComposeTab({
     data.htmlBody || `<p>${escapeHtml(data.textBody).replace(/\r\n/g, "\n").replace(/\n/g, "<br/>")}</p>`;
 
   const editor = useEditor({
-    extensions: [StarterKit],
+    extensions: [StarterKit, InlineImage, SignatureBlock],
     content: initialContent,
     onUpdate: ({ editor: ed }) => {
       const htmlBody = ed.getHTML();
@@ -107,10 +189,34 @@ export function ComposeTab({
     },
   });
 
-  const handleAttachFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
+  const clearUndoTimers = useCallback(() => {
+    if (undoTimerRef.current !== null) {
+      window.clearTimeout(undoTimerRef.current);
+      undoTimerRef.current = null;
+    }
+    if (undoIntervalRef.current !== null) {
+      window.clearInterval(undoIntervalRef.current);
+      undoIntervalRef.current = null;
+    }
+    if (undoToastIdRef.current !== null) {
+      toast.dismiss(undoToastIdRef.current);
+      undoToastIdRef.current = null;
+    }
+    setUndoCountdown(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearUndoTimers();
+    };
+  }, [clearUndoTimers]);
+
+  const handleAttachFiles = async (fileList: FileList | File[] | null) => {
+    if (!fileList) return;
+    const files = Array.isArray(fileList) ? fileList : Array.from(fileList);
+    if (files.length === 0) return;
     const added: ComposeAttachment[] = [];
-    for (const file of Array.from(fileList)) {
+    for (const file of files) {
       if (file.size > MAX_ATTACHMENT_BYTES) {
         toast.error(`附件「${file.name}」超过 25 MB 限制，已跳过`);
         continue;
@@ -119,10 +225,11 @@ export function ComposeTab({
         const base64 = await readFileAsBase64(file);
         added.push({
           id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          filename: file.name,
+          filename: file.name || "attachment.bin",
           content_type: file.type || "application/octet-stream",
           size_bytes: file.size,
           base64,
+          is_inline: false,
         });
       } catch (err) {
         toast.error(`读取附件「${file.name}」失败：${String(err)}`);
@@ -137,29 +244,151 @@ export function ComposeTab({
     }
   };
 
+  const handlePasteInlineImage = async (file: File) => {
+    if (file.size > MAX_ATTACHMENT_BYTES) {
+      toast.error("粘贴的图片超过 25 MB 限制");
+      return;
+    }
+    try {
+      const mime = file.type || "image/png";
+      const ext = mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
+      const filename = file.name && file.name !== "image.png" ? file.name : `paste_${Date.now()}.${ext}`;
+      const base64 = await readFileAsBase64(file);
+      const cid = `inline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}@rustyfox.local`;
+      const dataUri = `data:${mime};base64,${base64}`;
+      const newAtt: ComposeAttachment = {
+        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        filename,
+        content_type: mime,
+        size_bytes: file.size,
+        base64,
+        content_id: cid,
+        is_inline: true,
+        data_uri: dataUri,
+      };
+      emitDirtyChange((prev) => ({
+        ...prev,
+        attachments: [...prev.attachments, newAtt],
+        dirty: true,
+      }));
+      editor
+        ?.chain()
+        .focus()
+        .insertContent({
+          type: "inlineImage",
+          attrs: { src: dataUri, alt: filename, "data-cid": cid },
+        })
+        .run();
+      toast.success(`已粘贴内嵌图片：${filename}`);
+    } catch (err) {
+      toast.error(`粘贴图片失败：${String(err)}`);
+    }
+  };
+
+  const handleApplySignature = useCallback(
+    (sigId: string | null) => {
+      if (!editor) return;
+      const sig = sigId ? signatures.find((s) => s.id === sigId) ?? null : null;
+      const nextHtml = applySignatureToHtml(editor.getHTML(), sig);
+      editor.commands.setContent(nextHtml, { emitUpdate: false });
+      const nextText = editor.getText();
+      emitDirtyChange((prev) => ({
+        ...prev,
+        signatureId: sig?.id ?? null,
+        htmlBody: editor.getHTML(),
+        textBody: nextText,
+        dirty: true,
+      }));
+    },
+    [editor, signatures, emitDirtyChange],
+  );
+
+  const handleSwitchAccount = (nextAccountId: string) => {
+    const defSig = resolveDefaultSignature(signatures, nextAccountId, data.composeKind ?? "new");
+    if (editor) {
+      const nextHtml = applySignatureToHtml(editor.getHTML(), defSig);
+      editor.commands.setContent(nextHtml, { emitUpdate: false });
+      const nextText = editor.getText();
+      emitDirtyChange((prev) => ({
+        ...prev,
+        accountId: nextAccountId,
+        signatureId: defSig?.id ?? null,
+        htmlBody: editor.getHTML(),
+        textBody: nextText,
+        dirty: true,
+      }));
+    } else {
+      emitDirtyChange((prev) => ({
+        ...prev,
+        accountId: nextAccountId,
+        signatureId: defSig?.id ?? null,
+        dirty: true,
+      }));
+    }
+  };
+
+  const syncStagedAttachments = useCallback(async (draftId: string) => {
+    try {
+      const persisted = await api.listDraftAttachments(draftId);
+      if (persisted.length === 0) return;
+      onChangeRef.current((prev) => {
+        if (prev.draftId !== draftId) return prev;
+        const byId = new Map(persisted.map((p) => [p.id, p]));
+        return {
+          ...prev,
+          attachments: prev.attachments.map((att) => {
+            const matched = byId.get(att.draft_attachment_id ?? att.id);
+            if (!matched) return att;
+            return {
+              ...att,
+              id: matched.id,
+              draft_attachment_id: matched.id,
+              size_bytes: matched.size_bytes,
+              data_uri: att.data_uri ?? matched.data_uri ?? undefined,
+            };
+          }),
+        };
+      });
+    } catch {
+      // ignore sync error
+    }
+  }, []);
+
   useEffect(() => {
     const hasContent =
       Boolean(data.to.trim()) ||
       Boolean(data.cc.trim()) ||
       Boolean(data.bcc.trim()) ||
       Boolean(data.subject.trim()) ||
-      Boolean(data.textBody.trim());
-    if (!data.dirty || !data.accountId || !canSendAccount || sending || !hasContent || autoSaveSecs === 0) {
+      Boolean(data.textBody.trim()) ||
+      data.attachments.length > 0;
+    if (
+      autoSaveSecs <= 0 ||
+      !data.dirty ||
+      !data.accountId ||
+      !canSendAccount ||
+      sending ||
+      undoCountdown !== null ||
+      !hasContent
+    ) {
       return;
     }
     const capturedSeq = editSeqRef.current;
     const timer = window.setTimeout(() => {
+      const snap = dataRef.current;
+      const htmlToSave = prepareHtmlForCidSend(snap.htmlBody, snap.attachments);
       void api
         .saveDraft({
-          id: data.draftId ?? null,
-          account_id: data.accountId,
-          to_addrs: data.to,
-          cc_addrs: data.cc,
-          bcc_addrs: data.bcc,
-          subject: data.subject,
-          html_body: data.htmlBody,
-          text_body: data.textBody,
-          in_reply_to: data.inReplyTo ?? null,
+          id: snap.draftId ?? null,
+          account_id: snap.accountId,
+          to_addrs: snap.to,
+          cc_addrs: snap.cc,
+          bcc_addrs: snap.bcc,
+          subject: snap.subject,
+          html_body: htmlToSave,
+          text_body: snap.textBody,
+          in_reply_to: snap.inReplyTo ?? null,
+          attachments: toDraftAttachmentPayload(snap.attachments),
         })
         .then((saved) => {
           const now = new Date();
@@ -170,6 +399,9 @@ export function ComposeTab({
             draftId: saved.id,
             dirty: editSeqRef.current === capturedSeq ? false : prev.dirty,
           }));
+          if (snap.attachments.length > 0) {
+            void syncStagedAttachments(saved.id);
+          }
         })
         .catch(() => {
           // Keep dirty=true so manual save / close guard still protects content.
@@ -177,6 +409,7 @@ export function ComposeTab({
     }, autoSaveSecs * 1000);
     return () => window.clearTimeout(timer);
   }, [
+    autoSaveSecs,
     data.dirty,
     data.accountId,
     data.draftId,
@@ -187,9 +420,11 @@ export function ComposeTab({
     data.htmlBody,
     data.textBody,
     data.inReplyTo,
+    data.attachments.length,
     canSendAccount,
     sending,
-    autoSaveSecs,
+    undoCountdown,
+    syncStagedAttachments,
   ]);
 
   const handleSaveDraft = async () => {
@@ -199,6 +434,7 @@ export function ComposeTab({
     }
     const capturedSeq = editSeqRef.current;
     try {
+      const htmlToSave = prepareHtmlForCidSend(data.htmlBody, data.attachments);
       const saved = await api.saveDraft({
         id: data.draftId ?? null,
         account_id: data.accountId,
@@ -206,9 +442,10 @@ export function ComposeTab({
         cc_addrs: data.cc,
         bcc_addrs: data.bcc,
         subject: data.subject,
-        html_body: data.htmlBody,
+        html_body: htmlToSave,
         text_body: data.textBody,
         in_reply_to: data.inReplyTo ?? null,
+        attachments: toDraftAttachmentPayload(data.attachments),
       });
       const now = new Date();
       const pad = (n: number) => String(n).padStart(2, "0");
@@ -218,13 +455,78 @@ export function ComposeTab({
         draftId: saved.id,
         dirty: editSeqRef.current === capturedSeq ? false : prev.dirty,
       }));
-      toast.success("草稿已保存至草稿箱");
+      if (data.attachments.length > 0) {
+        await syncStagedAttachments(saved.id);
+      }
+      toast.success("草稿与附件已保存至草稿箱");
     } catch (err) {
       toast.error(`保存草稿失败：${String(err)}`);
     }
   };
 
-  const handleSend = async () => {
+  const executeSendNow = useCallback(async () => {
+    clearUndoTimers();
+    const snap = dataRef.current;
+    if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
+      toast.error("请先添加或选择有效的 IMAP 发件账户");
+      return;
+    }
+    const toList = snap.to
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (toList.length === 0) {
+      toast.error("请填写至少一个收件人");
+      return;
+    }
+    const ccList = snap.cc
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const bccList = snap.bcc
+      .split(/[,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    setSending(true);
+    try {
+      const htmlForSend = prepareHtmlForCidSend(snap.htmlBody, snap.attachments);
+      const res = await api.sendEmail({
+        account_id: snap.accountId,
+        to: toList,
+        cc: ccList,
+        bcc: bccList,
+        subject: snap.subject || "(无主题)",
+        text_body: snap.textBody,
+        html_body: htmlForSend,
+        in_reply_to: snap.inReplyTo ?? null,
+        references: snap.references,
+        attachments: snap.attachments.map((att) => ({
+          filename: att.filename,
+          content_type: att.content_type,
+          base64: att.draft_attachment_id ? undefined : att.base64,
+          source_message_id: att.source_message_id,
+          source_part_index: att.source_part_index,
+          draft_attachment_id: att.draft_attachment_id,
+          content_id: att.content_id,
+          is_inline: att.is_inline,
+        })),
+        draft_id: snap.draftId ?? null,
+      });
+      toast.success(res.mode === "demo" || res.mode === "demo-local" ? "演示模式：邮件已模拟发送" : "邮件已发送");
+      if (res.warning) {
+        toast.warning(res.warning);
+      }
+      onSent(tabId);
+    } catch (err) {
+      toast.error(`发送失败：${String(err)}`);
+    } finally {
+      setSending(false);
+    }
+  }, [clearUndoTimers, onSent, sendableAccounts, tabId]);
+
+  const handleSend = () => {
+    if (sending || undoCountdown !== null) return;
     if (!data.accountId || !canSendAccount) {
       toast.error("请先添加或选择有效的 IMAP 发件账户");
       return;
@@ -237,47 +539,35 @@ export function ComposeTab({
       toast.error("请填写至少一个收件人");
       return;
     }
-    const ccList = data.cc
-      .split(/[,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const bccList = data.bcc
-      .split(/[,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    setSending(true);
-    try {
-      const res = await api.sendEmail({
-        account_id: data.accountId,
-        to: toList,
-        cc: ccList,
-        bcc: bccList,
-        subject: data.subject || "(无主题)",
-        text_body: data.textBody,
-        html_body: data.htmlBody,
-        in_reply_to: data.inReplyTo ?? null,
-        references: data.references,
-        attachments: data.attachments.map((att) => ({
-          filename: att.filename,
-          content_type: att.content_type,
-          base64: att.base64,
-          source_message_id: att.source_message_id,
-          source_part_index: att.source_part_index,
-        })),
-        draft_id: data.draftId ?? null,
-      });
-      toast.success(res.mode === "demo" ? "演示模式：邮件已模拟发送" : "邮件已发送");
-      if (res.warning) {
-        toast.warning(res.warning);
-      }
-      onSent(tabId);
-    } catch (err) {
-      toast.error(`发送失败：${String(err)}`);
-    } finally {
-      setSending(false);
+    if (undoSendSecs <= 0) {
+      void executeSendNow();
+      return;
     }
+    setUndoCountdown(undoSendSecs);
+    let remaining = undoSendSecs;
+    undoIntervalRef.current = window.setInterval(() => {
+      remaining -= 1;
+      if (remaining > 0) {
+        setUndoCountdown(remaining);
+      }
+    }, 1000);
+    undoTimerRef.current = window.setTimeout(() => {
+      void executeSendNow();
+    }, undoSendSecs * 1000);
+    undoToastIdRef.current = toast(`将在 ${undoSendSecs} 秒后发送「${data.subject || "(无主题)"}」`, {
+      duration: undoSendSecs * 1000 + 400,
+      action: {
+        label: "撤销发送",
+        onClick: () => {
+          clearUndoTimers();
+          toast.info("已撤销发送，可继续编辑邮件");
+        },
+      },
+    });
   };
+
+  const regularAttachments = data.attachments.filter((a) => !a.is_inline);
+  const inlineAttachments = data.attachments.filter((a) => a.is_inline);
 
   return (
     <div
@@ -300,14 +590,17 @@ export function ComposeTab({
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
-          if (confirmShortcutSend && !sending && canSendAccount && data.to.trim().length > 0) {
+          if (confirmShortcutSend && !sending && undoCountdown === null && canSendAccount && data.to.trim().length > 0) {
             setConfirmSendOpen(true);
           } else {
-            void handleSend();
+            handleSend();
           }
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
           void handleSaveDraft();
+        } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a") {
+          e.preventDefault();
+          fileInputRef.current?.click();
         }
       }}
     >
@@ -322,20 +615,42 @@ export function ComposeTab({
         }}
       />
       <div className="rf-compose-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button
-            type="button"
-            className="rf-btn-primary"
-            disabled={sending || sendableAccounts.length === 0 || !canSendAccount}
-            onClick={() => void handleSend()}
-          >
-            <Send size={13} strokeWidth={1.75} />
-            <span>{sending ? "发送中..." : "发送 (Ctrl+Enter)"}</span>
-          </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          {undoCountdown !== null ? (
+            <>
+              <button
+                type="button"
+                className="rf-btn-danger"
+                onClick={() => {
+                  clearUndoTimers();
+                  toast.info("已撤销发送，可继续编辑邮件");
+                }}
+              >
+                撤销发送（{undoCountdown}s）
+              </button>
+              <button
+                type="button"
+                className="rf-btn-primary"
+                onClick={() => void executeSendNow()}
+              >
+                立即发送
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="rf-btn-primary"
+              disabled={sending || sendableAccounts.length === 0 || !canSendAccount}
+              onClick={handleSend}
+            >
+              <Send size={13} strokeWidth={1.75} />
+              <span>{sending ? "发送中..." : "发送 (Ctrl+Enter)"}</span>
+            </button>
+          )}
           <button
             type="button"
             className="rf-btn-secondary"
-            disabled={sendableAccounts.length === 0 || !canSendAccount}
+            disabled={sendableAccounts.length === 0 || !canSendAccount || undoCountdown !== null}
             onClick={() => void handleSaveDraft()}
           >
             <Save size={13} strokeWidth={1.75} />
@@ -344,11 +659,31 @@ export function ComposeTab({
           <button
             type="button"
             className="rf-btn-secondary"
+            disabled={undoCountdown !== null}
             onClick={() => fileInputRef.current?.click()}
+            title="添加附件 (Ctrl+Shift+A)"
           >
             <Paperclip size={13} strokeWidth={1.75} />
             <span>添加附件</span>
           </button>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            <PenLine size={12} style={{ color: "var(--ink-tertiary)" }} />
+            <select
+              className="rf-input"
+              aria-label="选择邮件签名"
+              disabled={undoCountdown !== null}
+              style={{ height: 28, fontSize: 12, padding: "0 8px", minWidth: 120 }}
+              value={data.signatureId ?? ""}
+              onChange={(e) => handleApplySignature(e.target.value || null)}
+            >
+              <option value="">无签名</option>
+              {availableSignatures.map((s) => (
+                <option key={s.id} value={s.id}>
+                  签名：{s.name}
+                </option>
+              ))}
+            </select>
+          </div>
           {data.dirty ? (
             <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
               未保存改动
@@ -362,7 +697,7 @@ export function ComposeTab({
           )}
         </div>
         <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-          加密传输 · 已就绪
+          支持粘贴截图 · 拖拽附件
         </span>
       </div>
 
@@ -371,8 +706,9 @@ export function ComposeTab({
           <span className="rf-compose-label">发件账户</span>
           <select
             className="rf-compose-select"
+            disabled={undoCountdown !== null}
             value={canSendAccount ? data.accountId : ""}
-            onChange={(e) => emitDirtyChange((prev) => ({ ...prev, accountId: e.target.value, dirty: true }))}
+            onChange={(e) => handleSwitchAccount(e.target.value)}
           >
             {sendableAccounts.length === 0 ? (
               <option value="" disabled>
@@ -389,35 +725,36 @@ export function ComposeTab({
         </div>
         <div className="rf-compose-row">
           <span className="rf-compose-label">收件人</span>
-          <input
-            className="rf-compose-input"
+          <RecipientInput
+            ariaLabel="收件人"
             value={data.to}
-            onChange={(e) => emitDirtyChange((prev) => ({ ...prev, to: e.target.value, dirty: true }))}
-            placeholder="多个收件人用逗号分隔，例如 alice@qq.com, bob@163.com"
+            placeholder="输入姓名或邮箱自动联想，回车确认..."
+            onChange={(next) => emitDirtyChange((prev) => ({ ...prev, to: next, dirty: true }))}
           />
         </div>
         <div className="rf-compose-row">
           <span className="rf-compose-label">抄送</span>
-          <input
-            className="rf-compose-input"
+          <RecipientInput
+            ariaLabel="抄送"
             value={data.cc}
-            onChange={(e) => emitDirtyChange((prev) => ({ ...prev, cc: e.target.value, dirty: true }))}
-            placeholder="可选"
+            placeholder="可选（Cc）"
+            onChange={(next) => emitDirtyChange((prev) => ({ ...prev, cc: next, dirty: true }))}
           />
         </div>
         <div className="rf-compose-row">
           <span className="rf-compose-label">密送</span>
-          <input
-            className="rf-compose-input"
+          <RecipientInput
+            ariaLabel="密送"
             value={data.bcc}
-            onChange={(e) => emitDirtyChange((prev) => ({ ...prev, bcc: e.target.value, dirty: true }))}
             placeholder="可选（Bcc）"
+            onChange={(next) => emitDirtyChange((prev) => ({ ...prev, bcc: next, dirty: true }))}
           />
         </div>
         <div className="rf-compose-row">
           <span className="rf-compose-label">主题</span>
           <input
             className="rf-compose-input"
+            disabled={undoCountdown !== null}
             value={data.subject}
             onChange={(e) =>
               emitDirtyChange(
@@ -430,9 +767,9 @@ export function ComposeTab({
         </div>
       </div>
 
-      {data.attachments.length > 0 && (
+      {(regularAttachments.length > 0 || inlineAttachments.length > 0) && (
         <div className="rf-attachments" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)" }}>
-          {data.attachments.map((att) => (
+          {regularAttachments.map((att) => (
             <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }}>
               <Paperclip size={12} strokeWidth={1.7} />
               <span>{att.filename}</span>
@@ -453,6 +790,39 @@ export function ComposeTab({
                     dirty: true,
                   }))
                 }
+              >
+                <X size={11} />
+              </button>
+            </span>
+          ))}
+          {inlineAttachments.map((att) => (
+            <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }} title="正文内嵌图片（发信时自动以 cid: 发送）">
+              <ImageIcon size={12} strokeWidth={1.7} />
+              <span>内嵌：{att.filename}</span>
+              {att.size_bytes !== undefined && att.size_bytes > 0 && (
+                <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+                  {formatAttachSize(att.size_bytes)}
+                </span>
+              )}
+              <button
+                type="button"
+                className="rf-icon-btn"
+                style={{ width: 18, height: 18 }}
+                title="移除内嵌图片"
+                onClick={() => {
+                  if (editor && att.content_id) {
+                    const doc = new DOMParser().parseFromString(editor.getHTML(), "text/html");
+                    doc.querySelectorAll(`img[data-cid="${att.content_id}"]`).forEach((el) => el.remove());
+                    editor.commands.setContent(doc.body.innerHTML, { emitUpdate: false });
+                  }
+                  emitDirtyChange((prev) => ({
+                    ...prev,
+                    htmlBody: editor?.getHTML() ?? prev.htmlBody,
+                    textBody: editor?.getText() ?? prev.textBody,
+                    attachments: prev.attachments.filter((x) => x.id !== att.id),
+                    dirty: true,
+                  }));
+                }}
               >
                 <X size={11} />
               </button>
@@ -518,7 +888,33 @@ export function ComposeTab({
         </button>
       </div>
 
-      <div className="rf-tiptap-editor">
+      <div
+        className="rf-tiptap-editor"
+        onPaste={(e) => {
+          const items = Array.from(e.clipboardData?.items ?? []);
+          const imageFiles: File[] = [];
+          const otherFiles: File[] = [];
+          for (const item of items) {
+            if (item.kind !== "file") continue;
+            const file = item.getAsFile();
+            if (!file) continue;
+            if (file.type.startsWith("image/")) {
+              imageFiles.push(file);
+            } else {
+              otherFiles.push(file);
+            }
+          }
+          if (imageFiles.length > 0 || otherFiles.length > 0) {
+            e.preventDefault();
+            for (const img of imageFiles) {
+              void handlePasteInlineImage(img);
+            }
+            if (otherFiles.length > 0) {
+              void handleAttachFiles(otherFiles);
+            }
+          }
+        }}
+      >
         <EditorContent editor={editor} />
       </div>
 
@@ -527,11 +923,11 @@ export function ComposeTab({
         title="确认发送此邮件？"
         description={`将发送至 ${data.to.trim() || "(未填收件人)"} · 主题「${data.subject.trim() || "(无主题)"}」`}
         cancelLabel="继续编辑"
-        confirmLabel="立即发送"
+        confirmLabel={undoSendSecs > 0 ? `发送（${undoSendSecs}s 内可撤回）` : "立即发送"}
         onCancel={() => setConfirmSendOpen(false)}
         onConfirm={() => {
           setConfirmSendOpen(false);
-          void handleSend();
+          handleSend();
         }}
       />
     </div>

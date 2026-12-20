@@ -196,6 +196,82 @@ impl EmlStore {
         }
     }
 
+    pub fn draft_staging_root(&self) -> PathBuf {
+        self.data_root.join("DraftStaging")
+    }
+
+    pub fn write_draft_attachment(
+        &self,
+        draft_id: &str,
+        att_id: &str,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<String, StorageError> {
+        let draft_seg = sanitize_path_segment(draft_id);
+        let att_seg = sanitize_path_segment(att_id);
+        let file_seg = sanitize_path_segment(filename);
+        let rel = format!("DraftStaging/{draft_seg}/{att_seg}_{file_seg}");
+        let full = self.resolve_rel_path(&rel)?;
+        let root = self.draft_staging_root();
+        if !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe draft attachment path: {rel}"),
+            )));
+        }
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full, bytes)?;
+        Ok(rel)
+    }
+
+    pub fn read_draft_attachment(&self, staging_rel_path: &str) -> Result<Vec<u8>, StorageError> {
+        let full = self.resolve_rel_path(staging_rel_path)?;
+        let root = self.draft_staging_root();
+        if !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe draft attachment path: {staging_rel_path}"),
+            )));
+        }
+        Ok(std::fs::read(full)?)
+    }
+
+    pub fn delete_draft_attachment(&self, staging_rel_path: &str) -> Result<bool, StorageError> {
+        let full = self.resolve_rel_path(staging_rel_path)?;
+        let root = self.draft_staging_root();
+        if !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe draft attachment path: {staging_rel_path}"),
+            )));
+        }
+        match std::fs::remove_file(&full) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn delete_draft_staging_dir(&self, draft_id: &str) -> Result<bool, StorageError> {
+        let draft_seg = sanitize_path_segment(draft_id);
+        let rel = format!("DraftStaging/{draft_seg}");
+        let full = self.resolve_rel_path(&rel)?;
+        let root = self.draft_staging_root();
+        if full == root || !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe draft staging dir: {rel}"),
+            )));
+        }
+        if !full.exists() {
+            return Ok(false);
+        }
+        std::fs::remove_dir_all(&full)?;
+        Ok(true)
+    }
+
     pub fn extract_attachment(
         &self,
         eml_rel_path: &str,

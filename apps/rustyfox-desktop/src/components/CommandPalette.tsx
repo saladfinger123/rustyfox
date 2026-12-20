@@ -23,6 +23,7 @@ interface CommandPaletteProps {
   onOpenAccountsTab: () => void;
   onOpenArchiveTab: () => void;
   onOpenFiltersTab: () => void;
+  onOpenContactsTab: () => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onRebuildIndex: () => void;
 }
@@ -60,6 +61,7 @@ export function CommandPalette({
   onOpenAccountsTab,
   onOpenArchiveTab,
   onOpenFiltersTab,
+  onOpenContactsTab,
   onOpenSettings,
   onRebuildIndex,
 }: CommandPaletteProps) {
@@ -109,6 +111,9 @@ export function CommandPalette({
                   <span className="rf-search-kbd">Ctrl+Alt+U</span>
                 </Command.Item>
               )}
+              <Command.Item onSelect={() => run(onOpenContactsTab)}>
+                <span>打开通讯录与联系人管理（支持 .vcf 导入）</span>
+              </Command.Item>
               <Command.Item onSelect={() => run(onOpenFiltersTab)}>
                 <span>打开过滤器（邮件规则）与标签管理</span>
               </Command.Item>
@@ -124,6 +129,9 @@ export function CommandPalette({
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("reading_compose"))}>
                 <span>设置：阅读与写信</span>
+              </Command.Item>
+              <Command.Item onSelect={() => run(() => onOpenSettings("signatures"))}>
+                <span>设置：自定义签名管理</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("privacy"))}>
                 <span>设置：隐私与安全</span>

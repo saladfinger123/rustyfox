@@ -11,6 +11,7 @@ import type {
   MessageHeader,
   RenderedMessage,
   ShellStatus,
+  Signature,
 } from "../types";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
 
@@ -41,6 +42,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
   const [labelsByMsg, setLabelsByMsg] = useState<Record<string, Label[]>>({});
   const [trustedSenders, setTrustedSenders] = useState<string[]>([]);
   const [signaturesByAccount, setSignaturesByAccount] = useState<Record<string, string>>({});
+  const [signatures, setSignatures] = useState<Signature[]>([]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
@@ -87,12 +89,13 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
   const refreshShellAndAccounts = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
-      const [st, accts, lbls, trusted, sigs] = await Promise.all([
+      const [st, accts, lbls, trusted, sigs, namedSigs] = await Promise.all([
         api.getShellStatus(),
         api.listAccounts(),
         api.listLabels(),
         api.listTrustedRemoteSenders(),
         api.listAccountSignatures(),
+        api.listSignatures(),
       ]);
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
@@ -108,6 +111,7 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
       setLabels(lbls);
       setTrustedSenders(trusted);
       setSignaturesByAccount(sigs);
+      setSignatures(namedSigs);
       setFoldersByAccount(map);
 
       if (!activeAccountId && !specialView && accts.length > 0) {
@@ -698,6 +702,15 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     });
   }, []);
 
+  const refreshSignatures = useCallback(async () => {
+    try {
+      const list = await api.listSignatures();
+      setSignatures(list);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
   return {
     status,
     accounts,
@@ -726,6 +739,8 @@ export function useMailbox({ activeMessageTabId }: UseMailboxOptions) {
     labelsByMsg,
     trustedSenders,
     signaturesByAccount,
+    signatures,
+    refreshSignatures,
     selectedId,
     setSelectedId,
     checkedIds,

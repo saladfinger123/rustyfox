@@ -8,3 +8,4 @@ pub mod model;
 pub mod presets;
 pub mod search;
 pub mod threading;
+pub mod vcard;

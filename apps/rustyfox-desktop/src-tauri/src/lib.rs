@@ -16,10 +16,12 @@ use rustyfox_core::{
     html::{build_reply_quote, resolve_cid_images, sanitize_email_html},
     mime::{encode_mutf7_folder, sanitize_windows_filename},
     model::{
-        Account, AccountKind, AttachmentMeta, Draft, Folder, FolderRole, Label, LabelWithCounts,
-        MessageDetail, MessageHeader, TlsMode,
+        Account, AccountKind, AttachmentMeta, Contact, ContactSuggestion, Draft,
+        DraftAttachmentMeta, Folder, FolderRole, Label, LabelWithCounts, MessageDetail,
+        MessageHeader, Signature, TlsMode,
     },
-    presets::{PROVIDER_PRESETS, ProviderPreset, lookup_preset_by_email},
+    presets::{ProviderPreset, PROVIDER_PRESETS, lookup_preset_by_email},
+    vcard::{export_vcard, parse_vcard},
 };
 use rustyfox_mcp_core::{
     McpContext, McpPolicy,
@@ -170,6 +172,31 @@ struct UpdateImapAccountInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct DraftAttachmentInput {
+    id: Option<String>,
+    filename: String,
+    content_type: Option<String>,
+    base64: Option<String>,
+    source_message_id: Option<String>,
+    source_part_index: Option<usize>,
+    draft_attachment_id: Option<String>,
+    content_id: Option<String>,
+    is_inline: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct DraftAttachmentView {
+    id: String,
+    draft_id: String,
+    filename: String,
+    content_type: String,
+    size_bytes: u64,
+    content_id: Option<String>,
+    is_inline: bool,
+    data_uri: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct DraftInput {
     id: Option<String>,
     account_id: String,
@@ -180,6 +207,7 @@ struct DraftInput {
     html_body: Option<String>,
     text_body: String,
     in_reply_to: Option<String>,
+    attachments: Option<Vec<DraftAttachmentInput>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -189,6 +217,35 @@ struct SendAttachmentInput {
     base64: Option<String>,
     source_message_id: Option<String>,
     source_part_index: Option<usize>,
+    draft_attachment_id: Option<String>,
+    content_id: Option<String>,
+    is_inline: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SignatureInput {
+    id: Option<String>,
+    name: String,
+    account_id: Option<String>,
+    html_body: String,
+    text_body: String,
+    is_default_new: Option<bool>,
+    is_default_reply: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ContactInput {
+    id: Option<String>,
+    display_name: String,
+    email: String,
+    group_name: Option<String>,
+    notes: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VcardImportResult {
+    imported: usize,
+    updated: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1904,7 +1961,110 @@ fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, St
         updated_at: Utc::now().timestamp(),
     };
     store.save_draft(&draft).map_err(|e| e.to_string())?;
+
+    if let Some(att_inputs) = input.attachments {
+        let eml_store = state.eml_store()?;
+        let existing_atts: HashMap<String, DraftAttachmentMeta> = store
+            .list_draft_attachments(&draft.id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|a| (a.id.clone(), a))
+            .collect();
+        let mut next_metas: Vec<DraftAttachmentMeta> = Vec::new();
+
+        for att in att_inputs {
+            if let Some(ref existing_id) = att.draft_attachment_id
+                && let Some(prev) = existing_atts.get(existing_id)
+            {
+                next_metas.push(prev.clone());
+                continue;
+            }
+            let safe_name = sanitize_windows_filename(&att.filename);
+            let ct = att
+                .content_type
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            let bytes = if let Some(ref b64) = att.base64 {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| format!("草稿附件 {} 解码失败: {e}", att.filename))?
+            } else if let (Some(src_mid), Some(part_idx)) =
+                (att.source_message_id.as_deref(), att.source_part_index)
+            {
+                let src_detail = store
+                    .get_message_detail(src_mid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("找不到源邮件 {src_mid}"))?;
+                let raw_src = eml_store
+                    .read_eml(&src_detail.header.eml_rel_path)
+                    .map_err(|e| e.to_string())?;
+                let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx)
+                    .ok_or_else(|| format!("源邮件缺少附件索引 {part_idx}"))?;
+                bytes
+            } else {
+                continue;
+            };
+            let att_id = att
+                .id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("da_{}", Uuid::new_v4().simple()));
+            let rel = eml_store
+                .write_draft_attachment(&draft.id, &att_id, &safe_name, &bytes)
+                .map_err(|e| format!("暂存草稿附件失败: {e}"))?;
+            next_metas.push(DraftAttachmentMeta {
+                id: att_id,
+                draft_id: draft.id.clone(),
+                filename: safe_name,
+                content_type: ct,
+                size_bytes: bytes.len() as u64,
+                staging_rel_path: rel,
+                content_id: att.content_id.filter(|s| !s.trim().is_empty()),
+                is_inline: att.is_inline.unwrap_or(false),
+            });
+        }
+        store
+            .replace_draft_attachments(&draft.id, &next_metas)
+            .map_err(|e| e.to_string())?;
+    }
+
     Ok(draft)
+}
+
+#[tauri::command]
+fn list_draft_attachments(
+    state: State<'_, AppState>,
+    draft_id: String,
+) -> Result<Vec<DraftAttachmentView>, String> {
+    let store = state.open_store()?;
+    let eml_store = state.eml_store()?;
+    let metas = store
+        .list_draft_attachments(&draft_id)
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::with_capacity(metas.len());
+    for m in metas {
+        let data_uri = if m.is_inline
+            && m.size_bytes <= 5 * 1024 * 1024
+            && m.content_type.to_ascii_lowercase().starts_with("image/")
+        {
+            eml_store.read_draft_attachment(&m.staging_rel_path).ok().map(|bytes| {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                format!("data:{};base64,{b64}", m.content_type)
+            })
+        } else {
+            None
+        };
+        out.push(DraftAttachmentView {
+            id: m.id,
+            draft_id: m.draft_id,
+            filename: m.filename,
+            content_type: m.content_type,
+            size_bytes: m.size_bytes,
+            content_id: m.content_id,
+            is_inline: m.is_inline,
+            data_uri,
+        });
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -1990,6 +2150,134 @@ fn set_account_signature(
 }
 
 #[tauri::command]
+fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Signature>, String> {
+    let store = state.open_store()?;
+    store.list_signatures().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_signature(
+    state: State<'_, AppState>,
+    input: SignatureInput,
+) -> Result<Signature, String> {
+    let store = state.open_store()?;
+    let sig = Signature {
+        id: input.id.unwrap_or_default(),
+        name: input.name,
+        account_id: input.account_id.filter(|s| !s.trim().is_empty()),
+        html_body: sanitize_email_html(&input.html_body),
+        text_body: input.text_body,
+        is_default_new: input.is_default_new.unwrap_or(false),
+        is_default_reply: input.is_default_reply.unwrap_or(false),
+        updated_at: Utc::now().timestamp(),
+    };
+    store.upsert_signature(&sig).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_signature(state: State<'_, AppState>, signature_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store
+        .delete_signature(&signature_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_default_signature(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    kind: String,
+    signature_id: Option<String>,
+) -> Result<(), String> {
+    let store = state.open_store()?;
+    store
+        .set_default_signature(account_id.as_deref(), &kind, signature_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_contacts(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    group_name: Option<String>,
+) -> Result<Vec<Contact>, String> {
+    let store = state.open_store()?;
+    store
+        .list_contacts(query.as_deref(), group_name.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn upsert_contact(state: State<'_, AppState>, input: ContactInput) -> Result<Contact, String> {
+    let store = state.open_store()?;
+    let contact = Contact {
+        id: input.id.unwrap_or_default(),
+        display_name: input.display_name,
+        email: input.email,
+        group_name: input.group_name.unwrap_or_default(),
+        notes: input.notes.unwrap_or_default(),
+        frequency: 0,
+        last_used_at: 0,
+        created_at: Utc::now().timestamp(),
+    };
+    store.upsert_contact(&contact).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_contact(state: State<'_, AppState>, contact_id: String) -> Result<bool, String> {
+    let store = state.open_store()?;
+    store.delete_contact(&contact_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn suggest_contacts(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<ContactSuggestion>, String> {
+    let store = state.open_store()?;
+    store
+        .suggest_contacts(&query, limit.unwrap_or(10))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn import_contacts_vcf(
+    state: State<'_, AppState>,
+    source_path: String,
+) -> Result<VcardImportResult, String> {
+    let path = PathBuf::from(source_path.trim());
+    let raw = std::fs::read(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
+    let parsed = parse_vcard(&raw);
+    if parsed.is_empty() {
+        return Err("未在 .vcf 文件中解析到有效邮箱联系人".into());
+    }
+    let store = state.open_store()?;
+    let (imported, updated) = store
+        .import_contacts_batch(&parsed)
+        .map_err(|e| e.to_string())?;
+    Ok(VcardImportResult { imported, updated })
+}
+
+#[tauri::command]
+fn export_contacts_vcf(
+    state: State<'_, AppState>,
+    dest_path: String,
+) -> Result<usize, String> {
+    let store = state.open_store()?;
+    let contacts = store.list_contacts(None, None).map_err(|e| e.to_string())?;
+    let vcf = export_vcard(&contacts);
+    let path = PathBuf::from(dest_path.trim());
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, vcf.as_bytes()).map_err(|e| format!("写入 vCard 文件失败: {e}"))?;
+    Ok(contacts.len())
+}
+
+#[tauri::command]
 async fn send_email_ui(
     state: State<'_, AppState>,
     input: SendEmailInput,
@@ -2025,6 +2313,14 @@ async fn send_email_ui(
                 base64::engine::general_purpose::STANDARD
                     .decode(b64.trim())
                     .map_err(|e| format!("附件 {} 解码失败: {e}", att.filename))?
+            } else if let Some(ref draft_att_id) = att.draft_attachment_id {
+                let meta = store
+                    .get_draft_attachment(draft_att_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("找不到暂存草稿附件 {draft_att_id}"))?;
+                eml_store
+                    .read_draft_attachment(&meta.staging_rel_path)
+                    .map_err(|e| format!("读取草稿附件 {} 失败: {e}", att.filename))?
             } else if let (Some(src_mid), Some(part_idx)) =
                 (att.source_message_id.as_deref(), att.source_part_index)
             {
@@ -2045,6 +2341,8 @@ async fn send_email_ui(
                 filename: safe_name,
                 content_type: ct,
                 bytes,
+                content_id: att.content_id.filter(|s| !s.trim().is_empty()),
+                is_inline: att.is_inline.unwrap_or(false),
             });
         }
 
@@ -2104,6 +2402,9 @@ async fn send_email_ui(
     let draft_id = input.draft_id.clone();
     let msg_id_c = msg_id.clone();
     let raw_for_append = raw_eml.clone();
+    let to_for_contacts = input.to.clone();
+    let cc_for_contacts = input.cc.clone().unwrap_or_default();
+    let bcc_for_contacts = input.bcc.clone().unwrap_or_default();
 
     let (rel_path, sent_imap_name) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
         let store = StorageStore::open_file(&data_dir_c.join("rustyfox.db"))
@@ -2150,6 +2451,11 @@ async fn send_email_ui(
             detail.header.date_ts = now_ts;
         }
         store.insert_message(&detail).map_err(|e| e.to_string())?;
+        let mut all_rcpts = Vec::new();
+        all_rcpts.extend(to_for_contacts);
+        all_rcpts.extend(cc_for_contacts);
+        all_rcpts.extend(bcc_for_contacts);
+        let _ = store.record_contact_usage(&all_rcpts);
         if let Some(ref did) = draft_id {
             let _ = store.delete_draft(did);
         }
@@ -3065,6 +3371,7 @@ pub fn run() {
             get_draft,
             list_drafts,
             delete_draft,
+            list_draft_attachments,
             send_email_ui,
             sync_account_ui,
             import_mbox_ui,
@@ -3078,6 +3385,16 @@ pub fn run() {
             untrust_remote_sender,
             list_account_signatures,
             set_account_signature,
+            list_signatures,
+            upsert_signature,
+            delete_signature,
+            set_default_signature,
+            list_contacts,
+            upsert_contact,
+            delete_contact,
+            suggest_contacts,
+            import_contacts_vcf,
+            export_contacts_vcf,
             get_mcp_settings,
             save_mcp_policy_ui,
             list_mcp_audit_log,
