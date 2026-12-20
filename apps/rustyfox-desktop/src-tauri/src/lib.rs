@@ -5,7 +5,10 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use base64::Engine;
@@ -44,9 +47,16 @@ use rustyfox_storage::{
     import_eml_dir_with_progress, import_mbox_path_with_progress, rebuild_index,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{Emitter, Manager, State};
+use tauri::{
+    Emitter, Manager, State,
+    menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
+
+const TRAY_ID: &str = "rustyfox-tray";
 
 struct AppState {
     data_dir: PathBuf,
@@ -60,6 +70,26 @@ struct AppState {
     mcp_endpoint: Mutex<String>,
     mcp_running: Mutex<bool>,
     idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    close_to_tray: AtomicBool,
+    desktop_notifications: AtomicBool,
+    last_notified_message: Mutex<Option<NewMailTarget>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NewMailTarget {
+    account_id: String,
+    folder_id: String,
+    message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct NewMailArrivedEvent {
+    count: usize,
+    account_id: String,
+    folder_id: String,
+    message_id: String,
+    title: String,
+    body: String,
 }
 
 impl AppState {
@@ -474,6 +504,175 @@ fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
     store.list_accounts().map_err(|e| e.to_string())
 }
 
+fn format_tray_tooltip(unread_total: u32) -> String {
+    if unread_total > 0 {
+        format!("RustyFox · {unread_total} 封未读")
+    } else {
+        "RustyFox · 全部已读".to_string()
+    }
+}
+
+fn update_tray_tooltip(app: &tauri::AppHandle, unread_total: u32) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(format_tray_tooltip(unread_total)));
+    }
+}
+
+fn compute_total_unread(data_dir: &Path) -> u32 {
+    let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) else {
+        return 0;
+    };
+    let Ok(accounts) = store.list_accounts() else {
+        return 0;
+    };
+    let mut total = 0u32;
+    for acct in accounts {
+        if let Ok(folders) = store.list_folders(&acct.id) {
+            for f in folders {
+                if !matches!(f.role, FolderRole::Trash | FolderRole::Junk | FolderRole::Drafts) {
+                    total = total.saturating_add(f.unread_count);
+                }
+            }
+        }
+    }
+    total
+}
+
+fn reveal_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn format_new_mail_notification(items: &[MessageHeader]) -> Option<(String, String)> {
+    if items.is_empty() {
+        return None;
+    }
+    if items.len() == 1 {
+        let m = &items[0];
+        let sender = m
+            .from_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(m.from_addr.as_str());
+        let subj = if m.subject.trim().is_empty() {
+            "(无主题)"
+        } else {
+            m.subject.trim()
+        };
+        let snippet = m.snippet.trim();
+        let body = if snippet.is_empty() {
+            subj.to_string()
+        } else {
+            format!("{subj}\n{snippet}")
+        };
+        return Some((sender.to_string(), body));
+    }
+    let title = format!("RustyFox · 收到 {} 封新邮件", items.len());
+    let preview: Vec<String> = items
+        .iter()
+        .take(2)
+        .map(|m| {
+            let sender = m
+                .from_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(m.from_addr.as_str());
+            let subj = if m.subject.trim().is_empty() {
+                "(无主题)"
+            } else {
+                m.subject.trim()
+            };
+            format!("{sender}: {subj}")
+        })
+        .collect();
+    Some((title, preview.join("\n")))
+}
+
+fn notify_new_inbox_messages(app: &tauri::AppHandle, data_dir: &Path, new_ids: &[String]) {
+    if new_ids.is_empty() {
+        return;
+    }
+    let st = app.state::<AppState>();
+    let enabled = st.desktop_notifications.load(Ordering::Relaxed);
+    let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db")) else {
+        return;
+    };
+    let mut unread_headers = Vec::new();
+    for id in new_ids {
+        if let Ok(Some(detail)) = store.get_message_detail(id)
+            && !detail.header.is_read
+        {
+            unread_headers.push(detail.header);
+        }
+    }
+    unread_headers.sort_by_key(|h| std::cmp::Reverse(h.date_ts));
+    let Some((title, body)) = format_new_mail_notification(&unread_headers) else {
+        return;
+    };
+    let latest = &unread_headers[0];
+    let target = NewMailTarget {
+        account_id: latest.account_id.clone(),
+        folder_id: latest.folder_id.clone(),
+        message_id: latest.id.clone(),
+    };
+    if let Ok(mut guard) = st.last_notified_message.lock() {
+        *guard = Some(target.clone());
+    }
+    let _ = app.emit(
+        "new-mail-arrived",
+        NewMailArrivedEvent {
+            count: unread_headers.len(),
+            account_id: target.account_id,
+            folder_id: target.folder_id,
+            message_id: target.message_id,
+            title: title.clone(),
+            body: body.clone(),
+        },
+    );
+    if enabled {
+        let _ = app.notification().builder().title(&title).body(&body).show();
+    }
+}
+
+#[tauri::command]
+fn set_app_behavior_prefs(
+    state: State<'_, AppState>,
+    close_to_tray: bool,
+    desktop_notifications: bool,
+) -> Result<(), String> {
+    state.close_to_tray.store(close_to_tray, Ordering::Relaxed);
+    state
+        .desktop_notifications
+        .store(desktop_notifications, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn update_tray_unread_count(app: tauri::AppHandle, unread_total: u32) -> Result<(), String> {
+    update_tray_tooltip(&app, unread_total);
+    Ok(())
+}
+
+#[tauri::command]
+fn send_test_notification(app: tauri::AppHandle) -> Result<(), String> {
+    app.notification()
+        .builder()
+        .title("RustyFox 桌面通知已就绪")
+        .body("当 IMAP IDLE 后台收到新邮件时，将在此处第一时间提醒您。")
+        .show()
+        .map_err(|e| format!("发送系统通知失败: {e}"))
+}
+
+#[tauri::command]
+fn quit_app(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 fn spawn_idle_for_account(
     app_handle: tauri::AppHandle,
     data_dir: PathBuf,
@@ -504,27 +703,25 @@ fn spawn_idle_for_account(
             let app2 = app_for_cb.clone();
             let dir2 = dir_for_cb.clone();
             tauri::async_runtime::spawn(async move {
-                let sync_ok = tokio::task::spawn_blocking(move || {
-                    let Ok(store) = StorageStore::open_file(&dir2.join("rustyfox.db")) else {
-                        return false;
-                    };
-                    let Ok(eml_store) = EmlStore::new(&dir2) else {
-                        return false;
-                    };
-                    let Ok(Some(acct)) = store.get_account(&aid) else {
-                        return false;
-                    };
-                    let Ok(pw) = WindowsCredentialStore.get(&format!("account:{}", acct.id)) else {
-                        return false;
-                    };
+                let dir_bg = dir2.clone();
+                let sync_res = tokio::task::spawn_blocking(move || {
+                    let store = StorageStore::open_file(&dir_bg.join("rustyfox.db")).ok()?;
+                    let eml_store = EmlStore::new(&dir_bg).ok()?;
+                    let acct = store.get_account(&aid).ok()??;
+                    let pw = WindowsCredentialStore.get(&format!("account:{}", acct.id)).ok()?;
                     let rt = tokio::runtime::Handle::current();
-                    rt.block_on(sync_account_imap(&store, &eml_store, &acct, &pw, 100))
-                        .is_ok()
+                    rt.block_on(sync_account_imap(&store, &eml_store, &acct, &pw, 100)).ok()
                 })
                 .await
-                .unwrap_or(false);
-                if sync_ok {
+                .ok()
+                .flatten();
+                if let Some(summary) = sync_res {
                     let _ = app2.emit("mailbox-updated", ());
+                    let unread = compute_total_unread(&dir2);
+                    update_tray_tooltip(&app2, unread);
+                    if !summary.newly_fetched_inbox_ids.is_empty() {
+                        notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
+                    }
                 }
             });
         })
@@ -2554,6 +2751,7 @@ async fn send_email_ui(
 
 #[tauri::command]
 async fn sync_account_ui(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<SyncSummary, String> {
@@ -2570,13 +2768,15 @@ async fn sync_account_ui(
             folders_synced: 1,
             messages_fetched: 0,
             filters_matched: 0,
+            newly_fetched_inbox_ids: Vec::new(),
         });
     }
     let password = WindowsCredentialStore
         .get(&format!("account:{}", account.id))
         .map_err(|e| format!("未找到 IMAP 授权码: {e}"))?;
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || {
+    let dir_after = data_dir.clone();
+    let summary = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let store = StorageStore::open_file(&data_dir.join("rustyfox.db"))
             .map_err(|e| e.to_string())?;
@@ -2585,7 +2785,14 @@ async fn sync_account_ui(
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    let unread = compute_total_unread(&dir_after);
+    update_tray_tooltip(&app, unread);
+    if !summary.newly_fetched_inbox_ids.is_empty() {
+        notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
+    }
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -3602,6 +3809,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_decorum::init())
         .setup(move |app| {
             let mut mica_applied = false;
@@ -3639,7 +3847,76 @@ pub fn run() {
                 mcp_endpoint: Mutex::new(initial_bind.clone()),
                 mcp_running: Mutex::new(false),
                 idle_handles: Mutex::new(HashMap::new()),
+                close_to_tray: AtomicBool::new(true),
+                desktop_notifications: AtomicBool::new(true),
+                last_notified_message: Mutex::new(None),
             });
+
+            // Build Windows system tray icon & context menu
+            if let Ok(item_show) = MenuItemBuilder::with_id("tray_show_hide", "显示 / 隐藏 RustyFox").build(app)
+                && let Ok(item_sync) = MenuItemBuilder::with_id("tray_sync_all", "立即同步全部账户").build(app)
+                && let Ok(item_compose) = MenuItemBuilder::with_id("tray_compose", "新建邮件").build(app)
+                && let Ok(sep) = PredefinedMenuItem::separator(app)
+                && let Ok(item_quit) = MenuItemBuilder::with_id("tray_quit", "退出 RustyFox").build(app)
+                && let Ok(tray_menu) = MenuBuilder::new(app)
+                    .items(&[&item_show, &item_sync, &item_compose, &sep, &item_quit])
+                    .build()
+            {
+                let initial_unread = compute_total_unread(&data_dir);
+                let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+                    .menu(&tray_menu)
+                    .show_menu_on_left_click(false)
+                    .tooltip(format_tray_tooltip(initial_unread))
+                    .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                        "tray_show_hide" => {
+                            if let Some(win) = app_handle.get_webview_window("main") {
+                                let visible = win.is_visible().unwrap_or(false);
+                                let minimized = win.is_minimized().unwrap_or(false);
+                                if visible && !minimized {
+                                    let _ = win.hide();
+                                } else {
+                                    reveal_main_window(app_handle);
+                                }
+                            }
+                        }
+                        "tray_sync_all" => {
+                            let _ = app_handle.emit("tray-action", "sync_all");
+                        }
+                        "tray_compose" => {
+                            reveal_main_window(app_handle);
+                            let _ = app_handle.emit("tray-action", "compose");
+                        }
+                        "tray_quit" => {
+                            let _ = app_handle.emit("tray-action", "quit");
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                        | TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            let app_handle = tray.app_handle();
+                            reveal_main_window(app_handle);
+                            let st = app_handle.state::<AppState>();
+                            if let Ok(mut guard) = st.last_notified_message.lock()
+                                && let Some(target) = guard.take()
+                            {
+                                let _ = app_handle.emit("open-message", target);
+                            }
+                        }
+                        _ => {}
+                    });
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    builder = builder.icon(icon);
+                }
+                let _ = builder.build(app);
+            }
 
             if !demo_mode
                 && let Ok(store) = StorageStore::open_file(&data_dir.join("rustyfox.db"))
@@ -3692,6 +3969,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_shell_status,
             set_window_theme,
+            set_app_behavior_prefs,
+            update_tray_unread_count,
+            send_test_notification,
+            quit_app,
             list_presets,
             lookup_preset,
             list_accounts,
@@ -3837,6 +4118,46 @@ mod tests {
         let huge = vec![0u8; 5 * 1024 * 1024 + 1];
         let huge_preview = build_attachment_preview("big.pdf".into(), "application/pdf".into(), &huge);
         assert_eq!(huge_preview.kind, "unsupported");
+
+        assert_eq!(format_tray_tooltip(0), "RustyFox · 全部已读");
+        assert_eq!(format_tray_tooltip(7), "RustyFox · 7 封未读");
+        assert!(format_new_mail_notification(&[]).is_none());
+
+        let sample_hdr = |id: &str, name: Option<&str>, subj: &str, snippet: &str| MessageHeader {
+            id: id.into(),
+            account_id: "a1".into(),
+            folder_id: "f1".into(),
+            imap_uid: Some(1),
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: vec![],
+            thread_id: id.into(),
+            subject: subj.into(),
+            from_name: name.map(Into::into),
+            from_addr: "alice@example.com".into(),
+            to_addrs: "me@example.com".into(),
+            cc_addrs: String::new(),
+            date_ts: 1_797_700_000,
+            snippet: snippet.into(),
+            is_read: false,
+            is_starred: false,
+            has_attachment: false,
+            size_bytes: 128,
+            eml_rel_path: "Mail/a1/INBOX/2026-12/m.eml".into(),
+            content_sha256: "sha".into(),
+        };
+        let (t1, b1) = format_new_mail_notification(&[sample_hdr("m1", Some("周明"), "发票核对", "请查看附件")]).unwrap();
+        assert_eq!(t1, "周明");
+        assert!(b1.contains("发票核对") && b1.contains("请查看附件"));
+
+        let (t2, b2) = format_new_mail_notification(&[
+            sample_hdr("m1", Some("周明"), "发票核对", ""),
+            sample_hdr("m2", None, "会议纪要", ""),
+            sample_hdr("m3", Some("李雷"), "项目进度", ""),
+        ])
+        .unwrap();
+        assert_eq!(t2, "RustyFox · 收到 3 封新邮件");
+        assert!(b2.contains("周明: 发票核对") && b2.contains("alice@example.com: 会议纪要"));
 
         #[cfg(target_os = "windows")]
         {

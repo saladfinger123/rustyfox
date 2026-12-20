@@ -125,6 +125,12 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
   const [mailSort, setMailSort] = useState<MailSortBy>(() =>
     readStored("rf.mailSort", ["date_desc", "date_asc", "from_asc", "subject_asc", "size_desc"] as const, "date_desc"),
   );
+  const [closeToTray, setCloseToTray] = useState<boolean>(() =>
+    readBooleanStored("rf.closeToTray", true),
+  );
+  const [desktopNotifications, setDesktopNotifications] = useState<boolean>(() =>
+    readBooleanStored("rf.desktopNotifications", true),
+  );
 
   // Listen to OS dark/light theme changes
   useEffect(() => {
@@ -157,6 +163,8 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
       localStorage.setItem("rf.undoSendSecs", String(undoSendSecs));
       localStorage.setItem("rf.conversationMode", String(conversationMode));
       localStorage.setItem("rf.mailSort", mailSort);
+      localStorage.setItem("rf.closeToTray", String(closeToTray));
+      localStorage.setItem("rf.desktopNotifications", String(desktopNotifications));
       if (defaultSendAccountId) {
         localStorage.setItem("rf.defaultSendAccountId", defaultSendAccountId);
       } else {
@@ -166,6 +174,7 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
       // ignore storage quota errors
     }
     void api.setWindowTheme(resolvedTheme === "dark").catch(() => {});
+    void api.setAppBehaviorPrefs(closeToTray, desktopNotifications).catch(() => {});
   }, [
     resolvedTheme,
     themePref,
@@ -181,6 +190,8 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     undoSendSecs,
     conversationMode,
     mailSort,
+    closeToTray,
+    desktopNotifications,
     defaultSendAccountId,
     micaApplied,
   ]);
@@ -231,6 +242,8 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     setUndoSendSecs(5);
     setConversationMode(false);
     setMailSort("date_desc");
+    setCloseToTray(true);
+    setDesktopNotifications(true);
     setDefaultSendAccountId(null);
   }, []);
 
@@ -250,6 +263,8 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     undoSendSecs,
     conversationMode,
     mailSort,
+    closeToTray,
+    desktopNotifications,
     defaultSendAccountId,
     setThemePref,
     setAccent,
@@ -265,6 +280,8 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     setConversationMode,
     toggleConversationMode,
     setMailSort,
+    setCloseToTray,
+    setDesktopNotifications,
     setDefaultSendAccountId,
     zoomFont,
     cycleTheme,

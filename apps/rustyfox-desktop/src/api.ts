@@ -1667,6 +1667,30 @@ export const api = {
       : `<p>${esc(input.original_text).replace(/\r\n/g, "\n").replace(/\n/g, "<br/>")}</p>`;
     return `<br/><div class="rf-quote-divider">${divider}</div><blockquote class="rf-quote" style="margin:8px 0 0 0;padding-left:10px;border-left:2px solid #d6d3cd;"><div class="rf-quote-meta" style="font-size:12px;color:#57534e;margin-bottom:8px;"><div><b>发件人:</b> ${esc(input.from)}</div><div><b>发送时间:</b> ${esc(input.date_display)}</div><div><b>收件人:</b> ${esc(input.to)}</div><div><b>主题:</b> ${esc(input.subject)}</div></div>${body}</blockquote>`;
   },
+
+  async setAppBehaviorPrefs(closeToTray: boolean, desktopNotifications: boolean): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("set_app_behavior_prefs", { closeToTray, desktopNotifications });
+    }
+  },
+
+  async updateTrayUnreadCount(unreadTotal: number): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("update_tray_unread_count", { unreadTotal });
+    }
+  },
+
+  async sendTestNotification(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("send_test_notification");
+    }
+  },
+
+  async quitApp(): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke("quit_app");
+    }
+  },
 };
 
 function evalPreviewCond(c: FilterCondition, d: RenderedMessage): boolean {

@@ -56,6 +56,8 @@ interface SettingsTabProps {
   confirmShortcutSend: boolean;
   composeAutoSaveSecs: ComposeAutoSaveSecs;
   undoSendSecs: UndoSendSecs;
+  closeToTray: boolean;
+  desktopNotifications: boolean;
   defaultSendAccountId: string | null;
   onChangeSection: (section: SettingsSection) => void;
   onSetThemePref: (v: ThemePreference) => void;
@@ -69,6 +71,8 @@ interface SettingsTabProps {
   onSetConfirmShortcutSend: (v: boolean) => void;
   onSetComposeAutoSaveSecs: (v: ComposeAutoSaveSecs) => void;
   onSetUndoSendSecs: (v: UndoSendSecs) => void;
+  onSetCloseToTray: (v: boolean) => void;
+  onSetDesktopNotifications: (v: boolean) => void;
   onSetDefaultSendAccountId: (v: string | null) => void;
   onResetPreferences: () => void;
   onRefreshSignatures: () => Promise<void>;
@@ -184,6 +188,8 @@ export function SettingsTab({
   confirmShortcutSend,
   composeAutoSaveSecs,
   undoSendSecs,
+  closeToTray,
+  desktopNotifications,
   defaultSendAccountId,
   onChangeSection,
   onSetThemePref,
@@ -197,6 +203,8 @@ export function SettingsTab({
   onSetConfirmShortcutSend,
   onSetComposeAutoSaveSecs,
   onSetUndoSendSecs,
+  onSetCloseToTray,
+  onSetDesktopNotifications,
   onSetDefaultSendAccountId,
   onResetPreferences,
   onRefreshSignatures,
@@ -281,6 +289,8 @@ export function SettingsTab({
   const showDensityRow = (isSearching || section === "general") && matchesKeyword("邮件列表密度 紧凑 舒适 density compact comfortable");
   const showLayoutRow = (isSearching || section === "general") && matchesKeyword("阅读窗格布局 右侧分栏 底部阅读 layout right bottom");
   const showFontSizeRow = (isSearching || section === "general") && matchesKeyword("阅读正文字号 字体 大小 font size 缩放 预览");
+  const showTrayRow = (isSearching || section === "general") && matchesKeyword("系统托盘 最小化 关闭 后台保活 tray close idle");
+  const showNotifyRow = (isSearching || section === "general") && matchesKeyword("桌面通知 原生通知 新邮件提醒 notification toast");
 
   const showMarkReadRow = (isSearching || section === "reading_compose") && matchesKeyword("选中未读邮件 自动标已读 立即 停留 1秒 手动 mark read");
   const showCollapseQuotesRow = (isSearching || section === "reading_compose") && matchesKeyword("折叠引用 历史引用 blockquote 阅读");
@@ -310,7 +320,7 @@ export function SettingsTab({
   const showAboutRow = (isSearching || section === "storage_about") && matchesKeyword("关于 版本 架构 Mica Decorum 诊断信息 about");
   const showResetRow = (isSearching || section === "storage_about") && matchesKeyword("恢复默认偏好 重置 reset preferences");
 
-  const anyGeneralVisible = showThemeRow || showAccentRow || showDensityRow || showLayoutRow || showFontSizeRow;
+  const anyGeneralVisible = showThemeRow || showAccentRow || showDensityRow || showLayoutRow || showFontSizeRow || showTrayRow || showNotifyRow;
   const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
   const anySignaturesVisible = showSignaturesSection;
   const anyPrivacyVisible = showTrustedSendersRow || showSecurityNotesRow;
@@ -554,6 +564,49 @@ export function SettingsTab({
                         >
                           底部阅读
                         </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {showTrayRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">关闭窗口时最小化至系统托盘</span>
+                        <span className="rf-setting-desc">开启后点击关闭按钮仅隐藏窗口，后台持续运行 IMAP IDLE 推送；需退出请右键托盘图标选择「退出 RustyFox」。</span>
+                      </div>
+                      <SettingSwitch
+                        checked={closeToTray}
+                        label="关闭窗口时最小化至系统托盘"
+                        onToggle={onSetCloseToTray}
+                      />
+                    </div>
+                  )}
+
+                  {showNotifyRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">Windows 原生新邮件桌面通知</span>
+                        <span className="rf-setting-desc">后台同步收到未读收件箱新邮件时弹出系统通知（多封自动合并防刷屏，点击托盘可直达新邮件）。</span>
+                      </div>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                        <button
+                          type="button"
+                          className="rf-btn-secondary"
+                          disabled={!desktopNotifications}
+                          onClick={() => {
+                            void api
+                              .sendTestNotification()
+                              .then(() => toast.success("已发送系统测试通知"))
+                              .catch((err) => toast.error(`测试通知失败：${String(err)}`));
+                          }}
+                        >
+                          发送测试通知
+                        </button>
+                        <SettingSwitch
+                          checked={desktopNotifications}
+                          label="Windows 原生新邮件桌面通知"
+                          onToggle={onSetDesktopNotifications}
+                        />
                       </div>
                     </div>
                   )}

@@ -6,9 +6,12 @@
   "permissions": [
     "core:default",
     "core:window:allow-minimize",
+    "core:window:allow-unminimize",
     "core:window:allow-maximize",
     "core:window:allow-unmaximize",
     "core:window:allow-toggle-maximize",
+    "core:window:allow-show",
+    "core:window:allow-hide",
     "core:window:allow-close",
     "core:window:allow-destroy",
     "core:window:allow-start-dragging",
@@ -17,6 +20,7 @@
     "core:window:allow-set-theme",
     "decorum:allow-show-snap-overlay",
     "dialog:allow-open",
-    "dialog:allow-save"
+    "dialog:allow-save",
+    "notification:default"
   ]
 }

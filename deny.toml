@@ -8,10 +8,14 @@ targets = [
 all-features = false
 
 [advisories]
-ignore = []
+ignore = [
+    # Transitive via async-imap 0.11; no upstream replacement yet.
+    { id = "RUSTSEC-2026-0543", reason = "chrono is pulled transitively by async-imap 0.11" },
+]
 
 [licenses]
 confidence-threshold = 0.8
+unused-allowed-license = "allow"
 allow = [
     "MIT",
     "Apache-2.0",

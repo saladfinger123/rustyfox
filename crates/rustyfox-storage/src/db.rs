@@ -127,8 +127,13 @@ impl StorageStore {
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -64000;",
         )?;
+        if data_dir.is_some() {
+            conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
+        }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
         if version < 4 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
@@ -4250,5 +4255,32 @@ mod tests {
         assert!(!updated_b1.header.is_read);
         let junk_fld = store.get_folder(&updated_b1.header.folder_id).unwrap().unwrap();
         assert_eq!(junk_fld.role, FolderRole::Junk);
+    }
+
+    #[test]
+    fn configures_sqlite_performance_and_integrity_pragmas() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_pragmas_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
+
+        let fk: i64 = store.conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0)).unwrap();
+        let sync: i64 = store.conn.query_row("PRAGMA synchronous;", [], |r| r.get(0)).unwrap();
+        let temp: i64 = store.conn.query_row("PRAGMA temp_store;", [], |r| r.get(0)).unwrap();
+        let cache: i64 = store.conn.query_row("PRAGMA cache_size;", [], |r| r.get(0)).unwrap();
+        let journal: String = store.conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).unwrap();
+        let mmap: i64 = store.conn.query_row("PRAGMA mmap_size;", [], |r| r.get(0)).unwrap();
+
+        assert_eq!(fk, 1);
+        assert_eq!(sync, 1); // NORMAL
+        assert_eq!(temp, 2); // MEMORY
+        assert_eq!(cache, -64000);
+        assert_eq!(journal.to_lowercase(), "wal");
+        assert!(mmap >= 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

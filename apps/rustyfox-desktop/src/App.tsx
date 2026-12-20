@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
@@ -187,6 +188,8 @@ export function App() {
   const selectedIdRef = useRef<string | null>(null);
 
   const settings = useSettings();
+  const closeToTrayRef = useRef(settings.closeToTray);
+  closeToTrayRef.current = settings.closeToTray;
 
   const mailbox = useMailbox({
     activeMessageTabId: activeTab?.kind === "message" ? activeTab.messageId : null,
@@ -201,6 +204,15 @@ export function App() {
       mailbox.status?.mica_applied && isTauriRuntime() ? "true" : "false",
     );
   }, [mailbox.status?.mica_applied]);
+
+  // Keep Windows system tray tooltip synced with total unread count (excluding Trash/Junk/Drafts)
+  useEffect(() => {
+    const totalUnread = mailbox.allFolders.reduce((sum, f) => {
+      if (f.role === "trash" || f.role === "junk" || f.role === "drafts") return sum;
+      return sum + (f.unread_count || 0);
+    }, 0);
+    void api.updateTrayUnreadCount(totalUnread).catch(() => {});
+  }, [mailbox.allFolders]);
 
   // Cancel any pending delayed mark-read timer on folder/view/mode change or unmount
   useEffect(() => {
@@ -263,6 +275,11 @@ export function App() {
     void win
       .onCloseRequested((event) => {
         if (allowWindowCloseRef.current) return;
+        if (closeToTrayRef.current) {
+          event.preventDefault();
+          void win.hide();
+          return;
+        }
         const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
         if (hasDirty) {
           event.preventDefault();
@@ -730,6 +747,96 @@ export function App() {
     Boolean(permDeleteTarget) ||
     Boolean(rawSourceTarget);
 
+  const jumpToMessageTarget = useCallback(
+    (target: { account_id: string; folder_id: string; message_id: string }) => {
+      mailbox.setSpecialView(null);
+      mailbox.setSearchInput("");
+      mailbox.setActiveAccountId(target.account_id);
+      mailbox.setActiveFolderId(target.folder_id);
+      mailbox.setSelectedId(target.message_id);
+      setActiveTabId("mail");
+    },
+    [mailbox],
+  );
+
+  // Listen for Windows system tray menu actions, tray wake-to-message, and new-mail-arrived events
+  const openComposeTabRef = useRef(openComposeTab);
+  openComposeTabRef.current = openComposeTab;
+  const syncAllAccountsRef = useRef<() => void>(() => {});
+  syncAllAccountsRef.current = () => {
+    const imaps = mailbox.accounts.filter((a) => a.kind === "imap");
+    if (imaps.length === 0) {
+      void mailbox.handleSyncActive();
+      return;
+    }
+    void Promise.allSettled(imaps.map((a) => api.syncAccount(a.id))).then(() => {
+      void mailbox.refreshShellAndAccounts();
+      void mailbox.refreshMessages();
+    });
+  };
+  const jumpToMessageTargetRef = useRef(jumpToMessageTarget);
+  jumpToMessageTargetRef.current = jumpToMessageTarget;
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    const unlisteners: (() => void)[] = [];
+    void Promise.all([
+      listen<string>("tray-action", (evt) => {
+        const action = evt.payload;
+        if (action === "compose") {
+          openComposeTabRef.current();
+        } else if (action === "sync_all") {
+          syncAllAccountsRef.current();
+          toast.info("正在后台同步全部 IMAP 账户...");
+        } else if (action === "quit") {
+          const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
+          if (hasDirty) {
+            const win = getCurrentWindow();
+            void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});
+            setWindowCloseConfirmOpen(true);
+          } else {
+            allowWindowCloseRef.current = true;
+            void api.quitApp();
+          }
+        }
+      }),
+      listen<{ account_id: string; folder_id: string; message_id: string }>("open-message", (evt) => {
+        if (evt.payload?.message_id) {
+          jumpToMessageTargetRef.current(evt.payload);
+        }
+      }),
+      listen<{
+        count: number;
+        account_id: string;
+        folder_id: string;
+        message_id: string;
+        title: string;
+        body: string;
+      }>("new-mail-arrived", (evt) => {
+        const p = evt.payload;
+        if (!p?.message_id) return;
+        toast(p.title, {
+          description: p.body,
+          action: {
+            label: "查看",
+            onClick: () => jumpToMessageTargetRef.current(p),
+          },
+        });
+      }),
+    ]).then((fns) => {
+      if (cancelled) {
+        fns.forEach((fn) => fn());
+      } else {
+        unlisteners.push(...fns);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlisteners.forEach((fn) => fn());
+    };
+  }, []);
+
   useShortcuts({
     activeTab,
     activeTabId,
@@ -987,6 +1094,8 @@ export function App() {
             confirmShortcutSend={settings.confirmShortcutSend}
             composeAutoSaveSecs={settings.composeAutoSaveSecs}
             undoSendSecs={settings.undoSendSecs}
+            closeToTray={settings.closeToTray}
+            desktopNotifications={settings.desktopNotifications}
             defaultSendAccountId={settings.defaultSendAccountId}
             onChangeSection={(sec) =>
               setTabs((prev) =>
@@ -1004,6 +1113,8 @@ export function App() {
             onSetConfirmShortcutSend={settings.setConfirmShortcutSend}
             onSetComposeAutoSaveSecs={settings.setComposeAutoSaveSecs}
             onSetUndoSendSecs={settings.setUndoSendSecs}
+            onSetCloseToTray={settings.setCloseToTray}
+            onSetDesktopNotifications={settings.setDesktopNotifications}
             onSetDefaultSendAccountId={settings.setDefaultSendAccountId}
             onResetPreferences={settings.resetPreferences}
             onRefreshSignatures={mailbox.refreshSignatures}
@@ -1643,7 +1754,7 @@ export function App() {
         onSecondary={() => {
           allowWindowCloseRef.current = true;
           setWindowCloseConfirmOpen(false);
-          if (isTauriRuntime()) void getCurrentWindow().destroy();
+          if (isTauriRuntime()) void api.quitApp();
         }}
         onConfirm={() => {
           const dirtyCompose = tabs.filter(
@@ -1662,14 +1773,25 @@ export function App() {
                   cc_addrs: c.cc,
                   bcc_addrs: c.bcc,
                   subject: c.subject,
-                  html_body: c.htmlBody,
+                  html_body: prepareHtmlForCidSend(c.htmlBody, c.attachments),
                   text_body: c.textBody,
                   in_reply_to: c.inReplyTo ?? null,
+                  attachments: c.attachments.map((att) => ({
+                    id: att.id,
+                    filename: att.filename,
+                    content_type: att.content_type,
+                    base64: att.draft_attachment_id ? undefined : att.base64,
+                    source_message_id: att.source_message_id,
+                    source_part_index: att.source_part_index,
+                    draft_attachment_id: att.draft_attachment_id,
+                    content_id: att.content_id,
+                    is_inline: att.is_inline,
+                  })),
                 });
               }
               allowWindowCloseRef.current = true;
               setWindowCloseConfirmOpen(false);
-              if (isTauriRuntime()) await getCurrentWindow().destroy();
+              if (isTauriRuntime()) await api.quitApp();
             } catch (err) {
               toast.error(`保存草稿失败，已取消退出：${String(err)}`);
             } finally {

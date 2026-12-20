@@ -32,7 +32,7 @@ export function formatPlaintextQuote(headerLine: string, body: string): string {
 
 export function parseEmailList(raw: string): string[] {
   return raw
-    .split(/[,;]+/)
+    .split(/[,;，；]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -47,7 +47,8 @@ export function escapeHtmlInline(s: string): string {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 /**

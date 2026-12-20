@@ -34,7 +34,8 @@ export function buildSignatureBlockHtml(sig: Signature): string {
   return `<div data-rf-signature="1" data-rf-sig-id="${sig.id}">${SIG_SEPARATOR_HTML}${inner}</div>`;
 }
 
-export function buildSignatureBlockText(sig: Signature): string {
+export function buildSignatureBlockText(sig: Signature | null | undefined): string {
+  if (!sig) return "";
   const clean = sig.text_body.trim();
   if (!clean) return "";
   return `${SIG_SEPARATOR_TEXT}${clean}`;

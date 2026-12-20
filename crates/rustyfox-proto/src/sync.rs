@@ -25,6 +25,8 @@ pub struct SyncSummary {
     pub folders_synced: usize,
     pub messages_fetched: usize,
     pub filters_matched: usize,
+    #[serde(default)]
+    pub newly_fetched_inbox_ids: Vec<String>,
 }
 
 fn flags_to_bools<'a>(flags: impl Iterator<Item = async_imap::types::Flag<'a>>) -> (bool, bool) {
@@ -56,6 +58,7 @@ pub async fn sync_account_imap(
             folders_synced: 0,
             messages_fetched: 0,
             filters_matched: 0,
+            newly_fetched_inbox_ids: Vec::new(),
         });
     }
 
@@ -116,6 +119,7 @@ where
         folders_synced: 0,
         messages_fetched: 0,
         filters_matched: 0,
+        newly_fetched_inbox_ids: Vec::new(),
     };
 
     for mbox in raw_folders {
@@ -337,11 +341,20 @@ where
                     store
                         .insert_message(&detail)
                         .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    let mut notify_candidate = folder.role == FolderRole::Inbox
+                        && folder.last_uid > 0
+                        && !is_read;
                     if folder.role == FolderRole::Inbox
                         && let Ok(plan) = store.apply_filters_to_message(&detail.header.id, false)
                         && plan.has_matches()
                     {
                         summary.filters_matched += 1;
+                        if plan.mark_read || plan.move_to_trash || plan.move_to_junk {
+                            notify_candidate = false;
+                        }
+                    }
+                    if notify_candidate {
+                        summary.newly_fetched_inbox_ids.push(detail.header.id.clone());
                     }
                     summary.messages_fetched += 1;
                 }
