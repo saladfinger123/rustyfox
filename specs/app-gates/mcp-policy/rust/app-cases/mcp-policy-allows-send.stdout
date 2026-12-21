@@ -1,1 +1,1 @@
-{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"{\n  \"eml_rel_path\": \"Mail/acc1/Sent/2026-12/[..].eml\",\n  \"message_id\": \"[..]\",\n  \"status\": \"sent\"\n}","type":"text"}],"isError":false}}
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"{\n  \"eml_rel_path\": \"Mail/acc1/[..]/[..].eml\",\n  \"message_id\": \"[..]\",\n  \"status\": \"sent\"\n}","type":"text"}],"isError":false}}
