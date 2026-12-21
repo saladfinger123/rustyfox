@@ -33,9 +33,12 @@ import { toast } from "sonner";
 import { api } from "../api";
 import { translate, useI18n } from "../i18n";
 import type {
+  Account,
   AccountSyncPolicy,
   AttachmentMeta,
+  Folder,
   LabelWithCounts,
+  MessageHeader,
   RenderedMessage,
   ResolvedLanguage,
   ResolvedTheme,
@@ -44,6 +47,11 @@ import type {
 import { buildReplySubject, formatSize } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
+import {
+  MessageHeaderMeta,
+  SubjectContextMenu,
+  type SubjectMenuState,
+} from "./MessageHeaderMeta";
 
 interface MailtoExtra {
   cc?: string;
@@ -57,9 +65,13 @@ interface ReadingPaneProps {
   error?: string | null;
   allLabels: LabelWithCounts[];
   trustedSenders: string[];
+  accounts?: Account[];
+  folders?: Folder[];
   resolvedTheme: ResolvedTheme;
   darkSafePaper?: boolean;
   onToggleDarkSafePaper?: () => void;
+  headerExpanded?: boolean;
+  onToggleHeaderExpanded?: () => void;
   fontSize: number;
   collapseQuotesDefault?: boolean;
   confirmShortcutSend?: boolean;
@@ -75,10 +87,16 @@ interface ReadingPaneProps {
   onOpenInTab?: (id: string, subject: string) => void;
   onViewSource?: (detail: RenderedMessage) => void;
   onReply: (mode: "reply" | "reply_all" | "forward", detail: RenderedMessage) => void;
+  onReplyToAddress?: (detail: RenderedMessage, targetAddr: string) => void;
   onMailto: (to: string, subject?: string, extra?: MailtoExtra) => void;
+  onSearchAddress?: (query: string) => void;
+  onOpenContacts?: (query?: string) => void;
   onQuickSend: (detail: RenderedMessage, text: string) => Promise<void>;
   onPopOutQuickReply?: (detail: RenderedMessage, text: string) => void;
   onTrustSender: (senderAddr: string) => Promise<void>;
+  onUntrustSender?: (senderAddr: string) => Promise<void> | void;
+  onRejectSender?: (header: MessageHeader) => Promise<void> | void;
+  onSelectFolder?: (accountId: string, folderId: string) => void;
   onToggleStar: (id: string, starred: boolean) => void;
   onToggleRead: (id: string, read: boolean) => void;
   onToggleLabel: (messageId: string, labelName: string, attach: boolean) => Promise<void>;
@@ -644,12 +662,23 @@ interface StackedThreadCardProps {
   collapseQuotes: boolean;
   highlightTerms: string[];
   strokeW: number;
+  accounts: Account[];
+  folders: Folder[];
+  trustedSenders: string[];
   shouldLoadRemote: boolean;
   loadingRemote: boolean;
   resolvedImages: Record<string, string>;
   onToggleExpand: () => void;
   onRetryLoad: (item: ThreadItem) => void;
   onReplyItem: (mode: "reply" | "reply_all" | "forward", item: ThreadItem) => void;
+  onReplyOnlyItem?: (item: ThreadItem, targetAddr: string) => void;
+  onMailto: (to: string) => void;
+  onSearchAddress?: (query: string) => void;
+  onOpenContacts?: (query?: string) => void;
+  onTrustSender: (senderAddr: string) => Promise<void>;
+  onUntrustSender?: (senderAddr: string) => Promise<void> | void;
+  onRejectSender?: (header: MessageHeader) => Promise<void> | void;
+  onSelectFolder?: (accountId: string, folderId: string) => void;
   onViewSourceItem?: (item: ThreadItem) => void;
   onExportEml: (messageId: string, subject: string) => void;
   onPreviewAttachment: (messageId: string, att: AttachmentMeta) => void;
@@ -666,12 +695,23 @@ function StackedThreadCard({
   collapseQuotes,
   highlightTerms,
   strokeW,
+  accounts,
+  folders,
+  trustedSenders,
   shouldLoadRemote,
   loadingRemote,
   resolvedImages,
   onToggleExpand,
   onRetryLoad,
   onReplyItem,
+  onReplyOnlyItem,
+  onMailto,
+  onSearchAddress,
+  onOpenContacts,
+  onTrustSender,
+  onUntrustSender,
+  onRejectSender,
+  onSelectFolder,
   onViewSourceItem,
   onExportEml,
   onPreviewAttachment,
@@ -679,6 +719,7 @@ function StackedThreadCard({
 }: StackedThreadCardProps) {
   const { t, lang } = useI18n();
   const cardIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [headerExpanded, setHeaderExpanded] = useState(false);
   const srcDoc = useMemo(() => {
     if (!expanded || !item.body_loaded) return "";
     const { html, isPlainText } = prepareBodyHtmlWithRemoteImages(
@@ -743,11 +784,26 @@ function StackedThreadCard({
       {expanded && (
         <div className="rf-conv-card-body">
           <div className="rf-conv-card-subbar">
-            <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", flexWrap: "wrap", gap: 8 }}>
-              <span>{t("reading.fromColon")}{item.header.from_addr}</span>
-              <span>{t("reading.toColon")}{item.header.to_addrs}</span>
-              {item.header.cc_addrs && <span>{t("reading.ccColon")}{item.header.cc_addrs}</span>}
-            </div>
+            <MessageHeaderMeta
+              header={item.header}
+              variant="compact"
+              expanded={headerExpanded}
+              onToggleExpanded={() => setHeaderExpanded((v) => !v)}
+              accounts={accounts}
+              folders={folders}
+              trustedSenders={trustedSenders}
+              strokeW={strokeW}
+              onMailto={onMailto}
+              onReplyOnly={
+                onReplyOnlyItem ? (addr) => onReplyOnlyItem(item, addr) : undefined
+              }
+              onSearchAddress={onSearchAddress}
+              onOpenContacts={onOpenContacts}
+              onTrustSender={onTrustSender}
+              onUntrustSender={onUntrustSender}
+              onRejectSender={onRejectSender}
+              onSelectFolder={onSelectFolder}
+            />
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
               <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyThis")} onClick={() => onReplyItem("reply", item)}>
                 <Reply size={12} strokeWidth={strokeW} />
@@ -825,9 +881,13 @@ export function ReadingPane({
   error = null,
   allLabels,
   trustedSenders,
+  accounts = [],
+  folders = [],
   resolvedTheme,
   darkSafePaper: darkSafePaperProp,
   onToggleDarkSafePaper,
+  headerExpanded: headerExpandedProp,
+  onToggleHeaderExpanded,
   fontSize,
   collapseQuotesDefault = true,
   confirmShortcutSend = false,
@@ -843,10 +903,16 @@ export function ReadingPane({
   onOpenInTab,
   onViewSource,
   onReply,
+  onReplyToAddress,
   onMailto,
+  onSearchAddress,
+  onOpenContacts,
   onQuickSend,
   onPopOutQuickReply,
   onTrustSender,
+  onUntrustSender,
+  onRejectSender,
+  onSelectFolder,
   onToggleStar,
   onToggleRead,
   onToggleLabel,
@@ -857,6 +923,11 @@ export function ReadingPane({
   const [localDarkSafePaper, setLocalDarkSafePaper] = useState(false);
   const darkSafePaper = darkSafePaperProp ?? localDarkSafePaper;
   const toggleDarkSafePaper = onToggleDarkSafePaper ?? (() => setLocalDarkSafePaper((v) => !v));
+  const [localHeaderExpanded, setLocalHeaderExpanded] = useState(false);
+  const headerExpanded = headerExpandedProp ?? localHeaderExpanded;
+  const toggleHeaderExpanded =
+    onToggleHeaderExpanded ?? (() => setLocalHeaderExpanded((v) => !v));
+  const [subjectMenu, setSubjectMenu] = useState<SubjectMenuState | null>(null);
   const [collapseQuotes, setCollapseQuotes] = useState(collapseQuotesDefault);
   const [showThreadList, setShowThreadList] = useState(true);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
@@ -1009,6 +1080,7 @@ export function ReadingPane({
   useEffect(() => {
     setQuickReply("");
     setLabelMenuOpen(false);
+    setSubjectMenu(null);
     setAllowRemoteForMsg(false);
     setResolvedImages({});
     setLoadingRemote(false);
@@ -1810,7 +1882,14 @@ export function ReadingPane({
 
       <div className="rf-reading-head">
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-          <h1 className="rf-reading-subject">
+          <h1
+            className="rf-reading-subject"
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setSubjectMenu({ x: e.clientX, y: e.clientY });
+            }}
+          >
             {detail.header.subject}
             {isStackedConv && (
               <span className="rf-thread-count-badge mono tabular" style={{ marginLeft: 8, verticalAlign: "middle" }}>
@@ -1852,19 +1931,27 @@ export function ReadingPane({
 
         {!isStackedConv && (
           <>
-            <div className="rf-reading-meta">
-              <span>
-                {t("reading.fromColon")}
-                <strong>{detail.header.from_name || detail.header.from_addr}</strong> &lt;
-                {detail.header.from_addr}&gt;
-              </span>
-              <span>{t("reading.toColon")}{detail.header.to_addrs}</span>
-              {detail.header.cc_addrs && <span>{t("reading.ccColon")}{detail.header.cc_addrs}</span>}
-              <span className="tabular mono">{formatDateTime(detail.header.date_ts)}</span>
-              <span className="mono" style={{ color: "var(--ink-tertiary)" }}>
-                {detail.header.imap_uid === null ? t("reading.localArchiveTag") : t("reading.syncedTag")}
-              </span>
-            </div>
+            <MessageHeaderMeta
+              header={detail.header}
+              replyTo={detail.reply_to}
+              variant="main"
+              expanded={headerExpanded}
+              onToggleExpanded={toggleHeaderExpanded}
+              accounts={accounts}
+              folders={folders}
+              trustedSenders={trustedSenders}
+              strokeW={strokeW}
+              onMailto={(to) => onMailto(to)}
+              onReplyOnly={
+                onReplyToAddress ? (addr) => onReplyToAddress(detail, addr) : undefined
+              }
+              onSearchAddress={onSearchAddress}
+              onOpenContacts={onOpenContacts}
+              onTrustSender={onTrustSender}
+              onUntrustSender={onUntrustSender}
+              onRejectSender={onRejectSender}
+              onSelectFolder={onSelectFolder}
+            />
 
             <AttachmentStrip
               messageId={detail.header.id}
@@ -2075,6 +2162,9 @@ export function ReadingPane({
               collapseQuotes={collapseQuotes}
               highlightTerms={highlightTerms}
               strokeW={strokeW}
+              accounts={accounts}
+              folders={folders}
+              trustedSenders={trustedSenders}
               shouldLoadRemote={allowRemoteForMsg || isSenderTrusted(item.header.from_addr)}
               loadingRemote={loadingRemote}
               resolvedImages={resolvedImages}
@@ -2092,6 +2182,22 @@ export function ReadingPane({
               onReplyItem={(mode, it) => {
                 void ensureItemLoaded(it).then((loaded) => onReply(mode, toRenderedFromItem(loaded)));
               }}
+              onReplyOnlyItem={
+                onReplyToAddress
+                  ? (it, addr) => {
+                      void ensureItemLoaded(it).then((loaded) =>
+                        onReplyToAddress(toRenderedFromItem(loaded), addr),
+                      );
+                    }
+                  : undefined
+              }
+              onMailto={(to) => onMailto(to)}
+              onSearchAddress={onSearchAddress}
+              onOpenContacts={onOpenContacts}
+              onTrustSender={onTrustSender}
+              onUntrustSender={onUntrustSender}
+              onRejectSender={onRejectSender}
+              onSelectFolder={onSelectFolder}
               onViewSourceItem={
                 onViewSource
                   ? (it) => {
@@ -2188,6 +2294,12 @@ export function ReadingPane({
         partIndex={previewTarget?.att.part_index ?? null}
         filename={previewTarget?.att.filename ?? ""}
         onClose={() => setPreviewTarget(null)}
+      />
+
+      <SubjectContextMenu
+        menu={subjectMenu}
+        header={detail.header}
+        onDismiss={() => setSubjectMenu(null)}
       />
     </section>
   );

@@ -18,14 +18,22 @@ import { isValidRecipientEntry } from "./RecipientInput";
 
 interface ContactsTabProps {
   onComposeTo: (to: string) => void;
+  initialSearch?: string;
 }
 
-export function ContactsTab({ onComposeTo }: ContactsTabProps) {
+export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProps) {
   const { t, lang } = useI18n();
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [loading, setLoading] = useState(false);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [activeGroup, setActiveGroup] = useState<string>("__all__");
+
+  useEffect(() => {
+    if (initialSearch) {
+      setSearch(initialSearch);
+      setActiveGroup("__all__");
+    }
+  }, [initialSearch]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [displayName, setDisplayName] = useState("");

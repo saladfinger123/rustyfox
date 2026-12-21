@@ -121,6 +121,9 @@ export function useSettings() {
   const [collapseQuotesDefault, setCollapseQuotesDefault] = useState<boolean>(() =>
     readBooleanStored("rf.collapseQuotesDefault", true),
   );
+  const [headerExpanded, setHeaderExpanded] = useState<boolean>(() =>
+    readBooleanStored("rf.headerExpanded", false),
+  );
   const [darkSafePaper, setDarkSafePaper] = useState<boolean>(() =>
     readBooleanStored("rf.darkSafePaper", false),
   );
@@ -181,6 +184,7 @@ export function useSettings() {
       localStorage.setItem("rf.shortcutScheme", shortcutScheme);
       localStorage.setItem("rf.fontSize", String(fontSize));
       localStorage.setItem("rf.collapseQuotesDefault", String(collapseQuotesDefault));
+      localStorage.setItem("rf.headerExpanded", String(headerExpanded));
       localStorage.setItem("rf.darkSafePaper", String(darkSafePaper));
       localStorage.setItem("rf.markReadOnSelect", markReadOnSelect);
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
@@ -210,6 +214,7 @@ export function useSettings() {
     shortcutScheme,
     fontSize,
     collapseQuotesDefault,
+    headerExpanded,
     darkSafePaper,
     markReadOnSelect,
     confirmShortcutSend,
@@ -272,6 +277,10 @@ export function useSettings() {
     setConversationMode((v) => !v);
   }, []);
 
+  const toggleHeaderExpanded = useCallback(() => {
+    setHeaderExpanded((v) => !v);
+  }, []);
+
   const resetPreferences = useCallback(() => {
     setLanguagePref("system");
     setThemePref("system");
@@ -281,6 +290,7 @@ export function useSettings() {
     setShortcutScheme("default");
     setFontSizeState(14);
     setCollapseQuotesDefault(true);
+    setHeaderExpanded(false);
     setDarkSafePaper(false);
     setMarkReadOnSelect("immediate");
     setConfirmShortcutSend(false);
@@ -306,6 +316,7 @@ export function useSettings() {
     shortcutScheme,
     fontSize,
     collapseQuotesDefault,
+    headerExpanded,
     darkSafePaper,
     markReadOnSelect,
     confirmShortcutSend,
@@ -325,6 +336,8 @@ export function useSettings() {
     setShortcutScheme,
     setFontSize,
     setCollapseQuotesDefault,
+    setHeaderExpanded,
+    toggleHeaderExpanded,
     setDarkSafePaper,
     setMarkReadOnSelect,
     setConfirmShortcutSend,

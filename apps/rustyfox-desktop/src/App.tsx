@@ -368,6 +368,7 @@ export function App() {
     (
       kind: "filters_labels" | "mcp" | "accounts_archive" | "contacts" | "attachments",
       section?: "accounts" | "archive",
+      initialSearch?: string,
     ) => {
       const id =
         kind === "filters_labels"
@@ -385,13 +386,25 @@ export function App() {
           if (kind === "accounts_archive" && section) {
             return prev.map((t) => (t.id === id && t.kind === "accounts_archive" ? { ...t, section } : t));
           }
+          if (kind === "contacts" && initialSearch !== undefined) {
+            return prev.map((t) => (t.id === id && t.kind === "contacts" ? { ...t, initialSearch } : t));
+          }
           return prev;
         }
         if (kind === "filters_labels") {
           return [...prev, { id: "tab_filters_labels", kind: "filters_labels", title: localizedSingletonTitle("filters_labels", lang), closable: true }];
         }
         if (kind === "contacts") {
-          return [...prev, { id: "tab_contacts", kind: "contacts", title: localizedSingletonTitle("contacts", lang), closable: true }];
+          return [
+            ...prev,
+            {
+              id: "tab_contacts",
+              kind: "contacts",
+              title: localizedSingletonTitle("contacts", lang),
+              closable: true,
+              initialSearch,
+            },
+          ];
         }
         if (kind === "attachments") {
           return [...prev, { id: "tab_attachments", kind: "attachments", title: localizedSingletonTitle("attachments", lang), closable: true }];
@@ -642,9 +655,9 @@ export function App() {
   };
 
   const handleReplyAction = useCallback(
-    (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage) => {
+    (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage, overrideTo?: string) => {
       const subject = buildReplySubject(msg.header.subject, mode, lang);
-      const replyTarget = msg.reply_to?.trim() || msg.header.from_addr;
+      const replyTarget = overrideTo?.trim() || msg.reply_to?.trim() || msg.header.from_addr;
       const chosenImap =
         mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
         mailbox.accounts.find((a) => a.kind === "imap");
@@ -830,6 +843,34 @@ export function App() {
       mailbox.setActiveFolderId(null);
     },
     [mailbox],
+  );
+
+  const searchAddressGlobal = useCallback(
+    (query: string) => {
+      setActiveTabId("mail");
+      mailbox.setSpecialView("all");
+      mailbox.setActiveFolderId(null);
+      mailbox.setSearchInput(query);
+    },
+    [mailbox],
+  );
+
+  const jumpToFolder = useCallback(
+    (accountId: string, folderId: string) => {
+      setActiveTabId("mail");
+      mailbox.setSpecialView(null);
+      mailbox.setSearchInput("");
+      mailbox.setActiveAccountId(accountId);
+      mailbox.setActiveFolderId(folderId);
+    },
+    [mailbox],
+  );
+
+  const openContactsWithQuery = useCallback(
+    (query?: string) => {
+      openSingletonTab("contacts", undefined, query ?? "");
+    },
+    [openSingletonTab],
   );
 
   const hasModalOpen =
@@ -1065,9 +1106,13 @@ export function App() {
             detail={mailbox.tabDetails[activeTab.messageId] ?? null}
             allLabels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
+            accounts={mailbox.accounts}
+            folders={mailbox.allFolders}
             resolvedTheme={settings.resolvedTheme}
             darkSafePaper={settings.darkSafePaper}
             onToggleDarkSafePaper={() => settings.setDarkSafePaper((v) => !v)}
+            headerExpanded={settings.headerExpanded}
+            onToggleHeaderExpanded={settings.toggleHeaderExpanded}
             fontSize={settings.fontSize}
             collapseQuotesDefault={settings.collapseQuotesDefault}
             confirmShortcutSend={settings.confirmShortcutSend}
@@ -1090,6 +1135,7 @@ export function App() {
             }}
             onViewSource={(msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject })}
             onReply={handleReplyAction}
+            onReplyToAddress={(msg, addr) => handleReplyAction("reply", msg, addr)}
             onMailto={(to, subject, extra) =>
               openComposeTab({
                 to,
@@ -1100,9 +1146,14 @@ export function App() {
                 htmlBody: extra?.body ? `<p>${escapeHtmlInline(extra.body).replace(/\r?\n/g, "<br/>")}</p>` : undefined,
               })
             }
+            onSearchAddress={searchAddressGlobal}
+            onOpenContacts={openContactsWithQuery}
             onQuickSend={mailbox.handleQuickSend}
             onPopOutQuickReply={handlePopOutQuickReply}
             onTrustSender={mailbox.handleTrustSender}
+            onUntrustSender={mailbox.handleUntrustSender}
+            onRejectSender={mailbox.handleRejectSender}
+            onSelectFolder={jumpToFolder}
             onToggleStar={(id, starred) => void mailbox.handleToggleStar(id, starred)}
             onToggleRead={(id, read) => void mailbox.handleToggleRead(id, read)}
             onToggleLabel={(mid, lbl, attach) => mailbox.handleToggleLabel([mid], lbl, attach)}
@@ -1143,7 +1194,10 @@ export function App() {
             onPolicySaved={() => void mailbox.refreshSyncPolicies()}
           />
         ) : activeTab.kind === "contacts" ? (
-          <ContactsTab onComposeTo={(to) => openComposeTab({ to })} />
+          <ContactsTab
+            initialSearch={activeTab.initialSearch}
+            onComposeTo={(to) => openComposeTab({ to })}
+          />
         ) : activeTab.kind === "attachments" ? (
           <AttachmentsTab
             accounts={mailbox.accounts}
@@ -1371,9 +1425,13 @@ export function App() {
                   error={mailbox.detailError}
                   allLabels={mailbox.labels}
                   trustedSenders={mailbox.trustedSenders}
+                  accounts={mailbox.accounts}
+                  folders={mailbox.allFolders}
                   resolvedTheme={settings.resolvedTheme}
                   darkSafePaper={settings.darkSafePaper}
                   onToggleDarkSafePaper={() => settings.setDarkSafePaper((v) => !v)}
+                  headerExpanded={settings.headerExpanded}
+                  onToggleHeaderExpanded={settings.toggleHeaderExpanded}
                   fontSize={settings.fontSize}
                   collapseQuotesDefault={settings.collapseQuotesDefault}
                   confirmShortcutSend={settings.confirmShortcutSend}
@@ -1392,6 +1450,7 @@ export function App() {
                   onOpenInTab={openMessageTab}
                   onViewSource={(msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject })}
                   onReply={handleReplyAction}
+                  onReplyToAddress={(msg, addr) => handleReplyAction("reply", msg, addr)}
                   onMailto={(to, subject, extra) =>
                     openComposeTab({
                       to,
@@ -1402,9 +1461,14 @@ export function App() {
                       htmlBody: extra?.body ? `<p>${escapeHtmlInline(extra.body).replace(/\r?\n/g, "<br/>")}</p>` : undefined,
                     })
                   }
+                  onSearchAddress={searchAddressGlobal}
+                  onOpenContacts={openContactsWithQuery}
                   onQuickSend={mailbox.handleQuickSend}
                   onPopOutQuickReply={handlePopOutQuickReply}
                   onTrustSender={mailbox.handleTrustSender}
+                  onUntrustSender={mailbox.handleUntrustSender}
+                  onRejectSender={mailbox.handleRejectSender}
+                  onSelectFolder={jumpToFolder}
                   onToggleStar={(id, starred) => void mailbox.handleToggleStar(id, starred)}
                   onToggleRead={(id, read) => void mailbox.handleToggleRead(id, read)}
                   onToggleLabel={(mid, lbl, attach) => mailbox.handleToggleLabel([mid], lbl, attach)}

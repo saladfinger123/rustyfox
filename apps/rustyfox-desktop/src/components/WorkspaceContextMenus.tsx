@@ -52,7 +52,7 @@ export interface WorkspaceContextMenusProps {
   onRequestEmptyTrash: (folder: Folder) => void;
 }
 
-function useClampedMenuPosition(
+export function useClampedMenuPosition(
   anchorX: number | undefined,
   anchorY: number | undefined,
   menuRef: React.RefObject<HTMLDivElement | null>,

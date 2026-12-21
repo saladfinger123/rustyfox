@@ -988,9 +988,15 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<AttachmentCenterPage, StorageError> {
+        let pdf_cond = "(LOWER(a.content_type) LIKE '%pdf%' OR LOWER(a.filename) LIKE '%.pdf')";
+        let doc_cond = "(LOWER(a.filename) LIKE '%.doc' OR LOWER(a.filename) LIKE '%.docx' OR LOWER(a.filename) LIKE '%.odt' OR LOWER(a.filename) LIKE '%.rtf' OR LOWER(a.filename) LIKE '%.txt' OR LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.ppt' OR LOWER(a.filename) LIKE '%.pptx' OR LOWER(a.content_type) LIKE '%word%' OR LOWER(a.content_type) LIKE '%presentation%')";
+        let sheet_cond = "(LOWER(a.filename) LIKE '%.xls' OR LOWER(a.filename) LIKE '%.xlsx' OR LOWER(a.filename) LIKE '%.csv' OR LOWER(a.filename) LIKE '%.ods' OR LOWER(a.content_type) LIKE '%excel%' OR LOWER(a.content_type) LIKE '%spreadsheet%')";
+        let image_cond = "(LOWER(a.content_type) LIKE 'image/%' OR LOWER(a.filename) LIKE '%.png' OR LOWER(a.filename) LIKE '%.jpg' OR LOWER(a.filename) LIKE '%.jpeg' OR LOWER(a.filename) LIKE '%.gif' OR LOWER(a.filename) LIKE '%.webp' OR LOWER(a.filename) LIKE '%.bmp')";
+        let archive_cond = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
+
         let mut wheres: Vec<String> = vec![
-            // Exclude tiny inline CID logos/icons (< 4 KB), while keeping real attachments and large pasted screenshots.
-            "(a.content_id IS NULL OR a.size_bytes >= 4096)".to_string(),
+            // Exclude inline CID body/signature images regardless of size while keeping regular attachments.
+            format!("(a.content_id IS NULL OR TRIM(a.content_id) = '' OR NOT {image_cond})"),
         ];
         let mut args: Vec<Value> = Vec::new();
 
@@ -1008,12 +1014,6 @@ impl StorageStore {
                 "(LOWER(a.filename) LIKE ?{n} ESCAPE '\\' OR LOWER(m.subject) LIKE ?{n} ESCAPE '\\' OR LOWER(m.from_addr) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name, '')) LIKE ?{n} ESCAPE '\\')"
             ));
         }
-
-        let pdf_cond = "(LOWER(a.content_type) LIKE '%pdf%' OR LOWER(a.filename) LIKE '%.pdf')";
-        let doc_cond = "(LOWER(a.filename) LIKE '%.doc' OR LOWER(a.filename) LIKE '%.docx' OR LOWER(a.filename) LIKE '%.odt' OR LOWER(a.filename) LIKE '%.rtf' OR LOWER(a.filename) LIKE '%.txt' OR LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.ppt' OR LOWER(a.filename) LIKE '%.pptx' OR LOWER(a.content_type) LIKE '%word%' OR LOWER(a.content_type) LIKE '%presentation%')";
-        let sheet_cond = "(LOWER(a.filename) LIKE '%.xls' OR LOWER(a.filename) LIKE '%.xlsx' OR LOWER(a.filename) LIKE '%.csv' OR LOWER(a.filename) LIKE '%.ods' OR LOWER(a.content_type) LIKE '%excel%' OR LOWER(a.content_type) LIKE '%spreadsheet%')";
-        let image_cond = "(LOWER(a.content_type) LIKE 'image/%' OR LOWER(a.filename) LIKE '%.png' OR LOWER(a.filename) LIKE '%.jpg' OR LOWER(a.filename) LIKE '%.jpeg' OR LOWER(a.filename) LIKE '%.gif' OR LOWER(a.filename) LIKE '%.webp' OR LOWER(a.filename) LIKE '%.bmp')";
-        let archive_cond = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
 
         match kind.map(str::trim).unwrap_or("all") {
             "pdf" => wheres.push(pdf_cond.to_string()),

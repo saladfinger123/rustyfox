@@ -85,6 +85,90 @@ export function extractBareEmail(entry: string): string {
   return (match ? match[1] : entry).trim().toLowerCase();
 }
 
+export interface ParsedAddress {
+  raw: string;
+  name: string;
+  address: string;
+  domain: string;
+  valid: boolean;
+}
+
+const SIMPLE_ADDR_RE = /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/;
+
+function unquoteDisplayName(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).replace(/\\(["\\])/g, "$1").trim();
+  }
+  return trimmed;
+}
+
+export function getEmailDomain(email: string): string {
+  const at = email.lastIndexOf("@");
+  if (at < 0 || at === email.length - 1) return "";
+  return email.slice(at + 1).trim().toLowerCase();
+}
+
+export function parseAddressEntry(entry: string): ParsedAddress {
+  const raw = entry.trim();
+  if (!raw) {
+    return { raw: "", name: "", address: "", domain: "", valid: false };
+  }
+  const angleMatch = raw.match(/^(.*)<([^>]+)>\s*$/);
+  if (angleMatch) {
+    const rawName = unquoteDisplayName(angleMatch[1]);
+    const address = angleMatch[2].trim();
+    const valid = SIMPLE_ADDR_RE.test(address);
+    const name = rawName && rawName.toLowerCase() === address.toLowerCase() ? "" : rawName;
+    return {
+      raw,
+      name,
+      address,
+      domain: valid ? getEmailDomain(address) : "",
+      valid,
+    };
+  }
+  const valid = SIMPLE_ADDR_RE.test(raw);
+  return {
+    raw,
+    name: "",
+    address: raw,
+    domain: valid ? getEmailDomain(raw) : "",
+    valid,
+  };
+}
+
+export function parseAddressList(raw: string): ParsedAddress[] {
+  if (!raw || !raw.trim()) return [];
+  return parseEmailList(raw)
+    .map(parseAddressEntry)
+    .filter((a) => a.raw.length > 0);
+}
+
+export function dedupeAddresses(addrs: ParsedAddress[]): ParsedAddress[] {
+  const seen = new Set<string>();
+  const out: ParsedAddress[] = [];
+  for (const addr of addrs) {
+    const key = (addr.valid ? addr.address : addr.raw).trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(addr);
+  }
+  return out;
+}
+
+export function formatAddressFull(addr: ParsedAddress): string {
+  if (!addr.valid) return addr.raw;
+  if (addr.name && addr.name.toLowerCase() !== addr.address.toLowerCase()) {
+    return `${addr.name} <${addr.address}>`;
+  }
+  return addr.address;
+}
+
+export function formatAddressListCopy(addrs: ParsedAddress[], sep: ", " | "; "): string {
+  return addrs.map(formatAddressFull).filter(Boolean).join(sep);
+}
+
 export function escapeHtmlInline(s: string): string {
   return s
     .replace(/&/g, "&amp;")

@@ -63,12 +63,13 @@ fn format_addresses<'a>(addrs: impl Iterator<Item = &'a Address<'a>>) -> String 
         for item in addr.iter() {
             let email = item.address().unwrap_or("").trim();
             let name = item.name().map(decode_rfc2047_header).unwrap_or_default();
-            if !name.is_empty() && !email.is_empty() {
-                parts.push(format!("{name} <{email}>"));
+            let trimmed_name = name.trim();
+            if !trimmed_name.is_empty() && !email.is_empty() && !trimmed_name.eq_ignore_ascii_case(email) {
+                parts.push(format!("{trimmed_name} <{email}>"));
             } else if !email.is_empty() {
                 parts.push(email.to_string());
-            } else if !name.is_empty() {
-                parts.push(name);
+            } else if !trimmed_name.is_empty() {
+                parts.push(trimmed_name.to_string());
             }
         }
     }
@@ -618,7 +619,7 @@ mod tests {
         let raw = concat!(
             "From: sender@qq.com\r\n",
             "Reply-To: Support Team <support@qq.com>\r\n",
-            "To: user@163.com\r\n",
+            "To: user@163.com, \"dup@corp.com\" <dup@corp.com>\r\n",
             "Message-ID: <reply-2@qq.com>\r\n",
             "In-Reply-To: <reply-1@qq.com>\r\n",
             "References: <root@qq.com> <reply-1@qq.com>\r\n",
@@ -640,6 +641,7 @@ mod tests {
             },
         );
         assert_eq!(detail.header.thread_id, "thr_<root@qq.com>");
+        assert_eq!(detail.header.to_addrs, "user@163.com, dup@corp.com");
         assert_eq!(
             detail.header.references,
             vec!["<root@qq.com>".to_string(), "<reply-1@qq.com>".to_string()]

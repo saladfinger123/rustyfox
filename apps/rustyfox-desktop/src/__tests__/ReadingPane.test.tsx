@@ -11,7 +11,7 @@ import {
   prepareBodyHtmlWithRemoteImages,
   safeEmlFilename,
 } from "../components/ReadingPane";
-import type { RenderedMessage } from "../types";
+import type { Account, Folder, RenderedMessage } from "../types";
 
 function sampleDetail(overrides?: Partial<RenderedMessage>): RenderedMessage {
   return {
@@ -596,5 +596,298 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       ]),
     );
     expect(previewCalls.length).toBe(0);
+  });
+
+  it("supports collapsible recipient header, self/duplicate/reply-to hints, inline filter, and address hyperlinks", async () => {
+    const accounts: Account[] = [
+      {
+        id: "acc1",
+        kind: "imap",
+        email: "me@corp.sa",
+        display_name: "Me",
+        imap_host: "imap.corp.sa",
+        imap_port: 993,
+        imap_tls: "implicit_tls",
+        smtp_host: "smtp.corp.sa",
+        smtp_port: 465,
+        smtp_tls: "implicit_tls",
+        username: "me@corp.sa",
+        send_imap_id: false,
+        auto_append_sent: true,
+      },
+    ];
+    const folders: Folder[] = [
+      {
+        id: "inbox",
+        account_id: "acc1",
+        imap_name: "INBOX",
+        display_name: "收件箱",
+        role: "inbox",
+        uid_validity: 1,
+        last_uid: 10,
+        unread_count: 1,
+      },
+    ];
+    const toList = [
+      "a1@corp.sa",
+      "a2@corp.sa",
+      "me@corp.sa",
+      "dup@partner.cn <dup@partner.cn>",
+      "a5@corp.sa",
+      "a6@corp.sa",
+      "a7@corp.sa",
+      "a8@corp.sa",
+    ].join(", ");
+    const ccList = ["dup@partner.cn", "c1@vendor.ae", "c2@vendor.ae", "c3@gmail.com"].join(", ");
+    const detailMany = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        from_name: "boss@fake-corp.com",
+        from_addr: "real@other.net",
+        to_addrs: toList,
+        cc_addrs: ccList,
+        size_bytes: 2048,
+      },
+      reply_to: "reply@diff.org",
+    });
+
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "list_contacts") return [];
+      return null;
+    });
+
+    const onMailto = vi.fn();
+    const onSelectFolder = vi.fn();
+    render(
+      <ReadingPane
+        detail={detailMany}
+        allLabels={[]}
+        trustedSenders={[]}
+        accounts={accounts}
+        folders={folders}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={onMailto}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+        onSelectFolder={onSelectFolder}
+      />,
+    );
+
+    // Collapsed by default: shows summary count badges and Me badge
+    const expandBtn = screen.getByRole("button", { name: "展开收发件人" });
+    expect(expandBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("我")).toBeTruthy();
+    expect(screen.getByText("等 8 人")).toBeTruthy();
+    expect(screen.getByText("4 人")).toBeTruthy();
+
+    // Clicking address link calls onMailto without expanding header
+    fireEvent.click(screen.getByRole("link", { name: /a1@corp\.sa/ }));
+    expect(onMailto).toHaveBeenCalledWith("a1@corp.sa");
+    expect(screen.getByRole("button", { name: "展开收发件人" }).getAttribute("aria-expanded")).toBe("false");
+
+    // Expand header
+    fireEvent.click(expandBtn);
+    expect(screen.getByRole("button", { name: "收起收发件人" }).getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("回复地址与发件人不同")).toBeTruthy();
+    expect(screen.getByText("显示名包含另一邮箱，请核实真实发件地址")).toBeTruthy();
+
+    // Redundant name==email collapsed cleanly and duplicate in Cc marked .is-dup
+    const dupLinks = screen.getAllByRole("link", { name: "dup@partner.cn" });
+    expect(dupLinks).toHaveLength(2);
+    expect(dupLinks[0].textContent).toBe("dup@partner.cn");
+    expect(dupLinks[1].className).toContain("is-dup");
+
+    // Folder pill jumps cleanly
+    fireEvent.click(screen.getByRole("button", { name: "收件箱" }));
+    expect(onSelectFolder).toHaveBeenCalledWith("acc1", "inbox");
+
+    // Inline filter box appears when >= 10 unique recipients
+    const filterInput = screen.getByRole("textbox", { name: "筛选收发件人" });
+    fireEvent.change(filterInput, { target: { value: "gmail" } });
+    expect(screen.getByRole("link", { name: "c3@gmail.com" }).className).toContain("is-match");
+    expect(screen.getByRole("link", { name: "a1@corp.sa" }).className).toContain("is-dimmed");
+    fireEvent.keyDown(filterInput, { key: "Escape" });
+    expect((filterInput as HTMLInputElement).value).toBe("");
+  });
+
+  it("opens address & subject context menus with copy, search, reply-only, deduped contact add, and trust/reject actions", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const upsertCalls: unknown[] = [];
+    let existingList: Array<{
+      id: string;
+      display_name: string;
+      email: string;
+      group_name: string;
+      notes: string;
+      frequency: number;
+      last_used_at: number;
+      created_at: number;
+    }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "list_contacts") return existingList;
+      if (cmd === "upsert_contact") {
+        upsertCalls.push(args);
+        return {
+          id: "cnt_new",
+          display_name: "Alice",
+          email: "alice@example.com",
+          group_name: "",
+          notes: "",
+          frequency: 0,
+          last_used_at: 0,
+          created_at: 0,
+        };
+      }
+      return null;
+    });
+
+    const detailMulti = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        from_name: "Sender One",
+        from_addr: "sender@example.com",
+        to_addrs: "Alice <alice@example.com>, bob@partner.cn",
+        cc_addrs: "",
+        rfc_message_id: "<msg-ctx@example.com>",
+        eml_rel_path: "Mail/acc1/INBOX/2026-12/ctx.eml",
+      },
+    });
+
+    const onReplyToAddress = vi.fn();
+    const onSearchAddress = vi.fn();
+    const onOpenContacts = vi.fn();
+    const onTrustSender = vi.fn(async () => {});
+    const onUntrustSender = vi.fn(async () => {});
+    const onRejectSender = vi.fn(async () => {});
+
+    const { rerender } = render(
+      <ReadingPane
+        detail={detailMulti}
+        allLabels={[]}
+        trustedSenders={["sender@example.com"]}
+        resolvedTheme="light"
+        fontSize={14}
+        headerExpanded
+        onToggleHeaderExpanded={vi.fn()}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onReplyToAddress={onReplyToAddress}
+        onMailto={vi.fn()}
+        onSearchAddress={onSearchAddress}
+        onOpenContacts={onOpenContacts}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={onTrustSender}
+        onUntrustSender={onUntrustSender}
+        onRejectSender={onRejectSender}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // Right-click sender (already trusted) -> untrust & reject available
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Sender One/ }), { clientX: 40, clientY: 60 });
+    expect(screen.getByRole("menuitem", { name: "取消信任远程图片" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制名称与邮箱" }));
+    expect(writeText).toHaveBeenLastCalledWith("Sender One <sender@example.com>");
+
+    // Right-click sender again -> reject sender
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Sender One/ }), { clientX: 40, clientY: 60 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "拒收此发件人（移入垃圾邮件）" }));
+    expect(onRejectSender).toHaveBeenCalledWith(detailMulti.header);
+
+    // Right-click recipient row item -> semicolon copy, reply-only, search cc:, add contact (not existing)
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Alice/ }), { clientX: 100, clientY: 100 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "以分号复制当前行 (2)" }));
+    expect(writeText).toHaveBeenLastCalledWith("Alice <alice@example.com>; bob@partner.cn");
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Alice/ }), { clientX: 100, clientY: 100 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "仅回复 TA" }));
+    expect(onReplyToAddress).toHaveBeenCalledWith(detailMulti, "Alice <alice@example.com>");
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Alice/ }), { clientX: 100, clientY: 100 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "查找抄送 TA 的邮件" }));
+    expect(onSearchAddress).toHaveBeenCalledWith("cc:alice@example.com");
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Alice/ }), { clientX: 100, clientY: 100 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加到通讯录" }));
+    await waitFor(() => expect(upsertCalls).toHaveLength(1));
+
+    // When contact already exists, menu switches to view-in-contacts and never overwrites notes/group
+    existingList = [
+      {
+        id: "c1",
+        display_name: "Alice Saved",
+        email: "alice@example.com",
+        group_name: "VIP",
+        notes: "keep me",
+        frequency: 5,
+        last_used_at: 100,
+        created_at: 10,
+      },
+    ];
+    rerender(
+      <ReadingPane
+        detail={detailMulti}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        headerExpanded
+        onToggleHeaderExpanded={vi.fn()}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onReplyToAddress={onReplyToAddress}
+        onMailto={vi.fn()}
+        onSearchAddress={onSearchAddress}
+        onOpenContacts={onOpenContacts}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={onTrustSender}
+        onUntrustSender={onUntrustSender}
+        onRejectSender={onRejectSender}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByRole("link", { name: /Alice/ }), { clientX: 100, clientY: 100 });
+    const viewContactItem = await screen.findByRole("menuitem", { name: "在通讯录中查看" });
+    fireEvent.click(viewContactItem);
+    expect(onOpenContacts).toHaveBeenCalledWith("alice@example.com");
+    expect(upsertCalls).toHaveLength(1);
+
+    // Subject right-click menu copies .eml path and dismisses on Escape
+    const heading = screen.getByRole("heading", { name: "增值税发票与远程图片测试" });
+    fireEvent.contextMenu(heading, { clientX: 80, clientY: 40 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制 .eml 相对路径" }));
+    expect(writeText).toHaveBeenLastCalledWith("Mail/acc1/INBOX/2026-12/ctx.eml");
+
+    fireEvent.contextMenu(heading, { clientX: 80, clientY: 40 });
+    expect(screen.getByRole("menu")).toBeTruthy();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 });

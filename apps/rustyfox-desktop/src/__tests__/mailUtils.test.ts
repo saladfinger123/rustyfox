@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   buildReplySubject,
+  dedupeAddresses,
   escapeHtmlInline,
   extractBareEmail,
+  formatAddressFull,
+  formatAddressListCopy,
   formatPlaintextQuote,
+  getEmailDomain,
+  parseAddressEntry,
+  parseAddressList,
   parseEmailList,
 } from "../utils/mail";
 
@@ -40,5 +46,40 @@ describe("mail utility helpers", () => {
     const quoted = formatPlaintextQuote("在 2026-12-20，Alice 写道：", "第一行\n第二行");
     expect(quoted).toContain("> 第一行");
     expect(quoted).toContain("> 第二行");
+  });
+
+  it("parses, normalizes redundant names, deduplicates, and formats address lists", () => {
+    expect(parseAddressEntry('"Doe, John" <john@example.com>')).toEqual({
+      raw: '"Doe, John" <john@example.com>',
+      name: "Doe, John",
+      address: "john@example.com",
+      domain: "example.com",
+      valid: true,
+    });
+    expect(parseAddressEntry("dup@corp.cn <dup@corp.cn>")).toEqual({
+      raw: "dup@corp.cn <dup@corp.cn>",
+      name: "",
+      address: "dup@corp.cn",
+      domain: "corp.cn",
+      valid: true,
+    });
+    expect(parseAddressEntry("undisclosed-recipients:;").valid).toBe(false);
+    expect(getEmailDomain("User@Sub.Example.ORG")).toBe("sub.example.org");
+
+    const parsed = parseAddressList(
+      '张三 <zhang@cn.org>, dup@corp.cn <dup@corp.cn>, ZHANG@cn.org, "Bob \\"B\\"" <bob@test.io>',
+    );
+    expect(parsed).toHaveLength(4);
+    expect(formatAddressFull(parsed[1])).toBe("dup@corp.cn");
+    expect(parsed[3].name).toBe('Bob "B"');
+
+    const deduped = dedupeAddresses(parsed);
+    expect(deduped).toHaveLength(3);
+    expect(formatAddressListCopy(deduped, "; ")).toBe(
+      "张三 <zhang@cn.org>; dup@corp.cn; Bob \"B\" <bob@test.io>",
+    );
+    expect(formatAddressListCopy(deduped, ", ")).toBe(
+      "张三 <zhang@cn.org>, dup@corp.cn, Bob \"B\" <bob@test.io>",
+    );
   });
 });

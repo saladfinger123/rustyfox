@@ -3,10 +3,10 @@ use std::collections::HashMap;
 use base64::Engine;
 use rustyfox_core::{
     eml::{ParseEmlParams, extract_attachments_by_indices, extract_reply_to, parse_eml_bytes},
-    html::{build_reply_quote, resolve_cid_images, sanitize_email_html},
+    html::{build_reply_quote, percent_decode_cid, resolve_cid_images, sanitize_email_html},
     model::{
-        Account, AccountKind, AttachmentCenterPage, FolderRole, MessageDetail, MessageHeader,
-        MessageSortBy, MessageSyncState,
+        Account, AccountKind, AttachmentCenterPage, AttachmentMeta, FolderRole, MessageDetail,
+        MessageHeader, MessageSortBy, MessageSyncState,
     },
 };
 use rustyfox_proto::{
@@ -210,70 +210,125 @@ fn infer_safe_inline_image_mime(att_ct: &str, filename: &str, bytes: &[u8]) -> &
     }
 }
 
-fn render_html_with_cids(
+fn clean_cid_token(raw: &str) -> String {
+    raw.trim().trim_matches(['<', '>']).trim().to_ascii_lowercase()
+}
+
+pub(crate) fn render_html_and_visible_attachments(
     eml_store: Option<&EmlStore>,
     detail: &MessageDetail,
     raw_eml_opt: Option<&[u8]>,
-) -> Option<String> {
-    let sanitized = detail.html_body.as_deref().map(sanitize_email_html)?;
-    let has_cids = detail
-        .attachments
-        .iter()
-        .any(|a| a.content_id.is_some());
+) -> (Option<String>, Vec<AttachmentMeta>) {
+    let Some(sanitized) = detail.html_body.as_deref().map(sanitize_email_html) else {
+        return (None, detail.attachments.clone());
+    };
+    let has_cids = detail.attachments.iter().any(|a| a.content_id.is_some());
     if !has_cids {
-        return Some(sanitized);
+        return (Some(sanitized), detail.attachments.clone());
     }
 
-    let owned_raw;
-    let raw_bytes = match raw_eml_opt {
-        Some(r) => r,
-        None => {
-            let store = eml_store?;
-            owned_raw = store.read_eml(&detail.header.eml_rel_path).ok()?;
-            &owned_raw
+    let owned_raw = match raw_eml_opt {
+        Some(_) => None,
+        None if !detail.header.eml_rel_path.is_empty() => {
+            eml_store.and_then(|store| store.read_eml(&detail.header.eml_rel_path).ok())
         }
+        None => None,
+    };
+    let raw_bytes_opt = raw_eml_opt.or(owned_raw.as_deref());
+
+    let sanitized_lower = sanitized.to_ascii_lowercase();
+    let mut inlined_part_indices = std::collections::HashSet::new();
+
+    let resolved = if let Some(raw_bytes) = raw_bytes_opt {
+        const MAX_CID_PART_BYTES: usize = 5 * 1024 * 1024;
+        const MAX_CID_TOTAL_BYTES: usize = 15 * 1024 * 1024;
+        let candidate_indices: Vec<usize> = detail
+            .attachments
+            .iter()
+            .filter(|att| {
+                att.content_id.as_deref().is_some_and(|c| !clean_cid_token(c).is_empty())
+                    && (att.size_bytes as usize) <= MAX_CID_PART_BYTES
+            })
+            .map(|att| att.part_index)
+            .collect();
+        let extracted = extract_attachments_by_indices(raw_bytes, &candidate_indices);
+
+        let mut total_bytes = 0usize;
+        let mut cid_map = HashMap::new();
+        for att in &detail.attachments {
+            let Some(ref cid) = att.content_id else {
+                continue;
+            };
+            if clean_cid_token(cid).is_empty() {
+                continue;
+            }
+            if att.size_bytes as usize > MAX_CID_PART_BYTES {
+                continue;
+            }
+            if let Some(bytes) = extracted.get(&att.part_index) {
+                if bytes.len() > MAX_CID_PART_BYTES
+                    || total_bytes.saturating_add(bytes.len()) > MAX_CID_TOTAL_BYTES
+                {
+                    continue;
+                }
+                total_bytes += bytes.len();
+                let ct = infer_safe_inline_image_mime(&att.content_type, &att.filename, bytes);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                cid_map.insert(cid.clone(), format!("data:{ct};base64,{b64}"));
+            }
+        }
+        let out = resolve_cid_images(&sanitized, &cid_map);
+        let out_lower = out.to_ascii_lowercase();
+        for att in &detail.attachments {
+            let Some(ref raw_cid) = att.content_id else {
+                continue;
+            };
+            if !cid_map.contains_key(raw_cid) {
+                continue;
+            }
+            let clean = clean_cid_token(raw_cid);
+            if clean.is_empty() {
+                continue;
+            }
+            let decoded = percent_decode_cid(&clean);
+            let replaced = [clean.as_str(), decoded.as_str()].iter().any(|token| {
+                let needle = format!("cid:{token}");
+                sanitized_lower.contains(&needle) && !out_lower.contains(&needle)
+            });
+            if replaced {
+                inlined_part_indices.insert(att.part_index);
+            }
+        }
+        out
+    } else {
+        sanitized
     };
 
-    const MAX_CID_PART_BYTES: usize = 5 * 1024 * 1024;
-    const MAX_CID_TOTAL_BYTES: usize = 15 * 1024 * 1024;
-    let candidate_indices: Vec<usize> = detail
+    let has_data_img = resolved.to_ascii_lowercase().contains("data:image/");
+    let visible_attachments = detail
         .attachments
         .iter()
         .filter(|att| {
-            att.content_id
-                .as_deref()
-                .is_some_and(|c| !c.trim().trim_matches(['<', '>']).trim().is_empty())
-                && (att.size_bytes as usize) <= MAX_CID_PART_BYTES
-        })
-        .map(|att| att.part_index)
-        .collect();
-    let extracted = extract_attachments_by_indices(raw_bytes, &candidate_indices);
-
-    let mut total_bytes = 0usize;
-    let mut cid_map = HashMap::new();
-    for att in &detail.attachments {
-        let Some(ref cid) = att.content_id else {
-            continue;
-        };
-        if cid.trim().trim_matches(['<', '>']).trim().is_empty() {
-            continue;
-        }
-        if att.size_bytes as usize > MAX_CID_PART_BYTES {
-            continue;
-        }
-        if let Some(bytes) = extracted.get(&att.part_index) {
-            if bytes.len() > MAX_CID_PART_BYTES
-                || total_bytes.saturating_add(bytes.len()) > MAX_CID_TOTAL_BYTES
-            {
-                continue;
+            if inlined_part_indices.contains(&att.part_index) {
+                return false;
             }
-            total_bytes += bytes.len();
-            let ct = infer_safe_inline_image_mime(&att.content_type, &att.filename, bytes);
-            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-            cid_map.insert(cid.clone(), format!("data:{ct};base64,{b64}"));
-        }
-    }
-    Some(resolve_cid_images(&sanitized, &cid_map))
+            // BodyOnly HTML has already had `cid:` replaced with `data:image/` during IMAP hydration.
+            if detail.header.sync_state == MessageSyncState::BodyOnly
+                && att
+                    .content_id
+                    .as_deref()
+                    .is_some_and(|c| !clean_cid_token(c).is_empty())
+                && att.content_type.to_ascii_lowercase().starts_with("image/")
+                && has_data_img
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    (Some(resolved), visible_attachments)
 }
 
 fn build_rendered_message_sync(
@@ -298,7 +353,8 @@ fn build_rendered_message_sync(
         .map_err(|e| e.to_string())?;
     let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
 
-    let sanitized_html = render_html_with_cids(eml_store, &detail, raw_main.as_deref());
+    let (sanitized_html, visible_attachments) =
+        render_html_and_visible_attachments(eml_store, &detail, raw_main.as_deref());
     let headers = store
         .list_thread_headers(&detail.header.thread_id)
         .map_err(|e| e.to_string())?;
@@ -307,7 +363,7 @@ fn build_rendered_message_sync(
             header: detail.header.clone(),
             text_body: detail.text_body.clone(),
             sanitized_html: sanitized_html.clone(),
-            attachments: detail.attachments.clone(),
+            attachments: visible_attachments.clone(),
             body_loaded: true,
         }]
     } else {
@@ -319,7 +375,7 @@ fn build_rendered_message_sync(
                         header,
                         text_body: detail.text_body.clone(),
                         sanitized_html: sanitized_html.clone(),
-                        attachments: detail.attachments.clone(),
+                        attachments: visible_attachments.clone(),
                         body_loaded: true,
                     }
                 } else {
@@ -339,7 +395,7 @@ fn build_rendered_message_sync(
         header: detail.header,
         text_body: detail.text_body,
         sanitized_html,
-        attachments: detail.attachments,
+        attachments: visible_attachments,
         labels,
         thread,
         reply_to,
@@ -612,12 +668,13 @@ pub(crate) async fn get_thread_item_body(
         else {
             return Ok(None);
         };
-        let sanitized_html = render_html_with_cids(eml_store.as_ref(), &detail, None);
+        let (sanitized_html, visible_attachments) =
+            render_html_and_visible_attachments(eml_store.as_ref(), &detail, None);
         Ok(Some(ThreadItem {
             header: detail.header,
             text_body: detail.text_body,
             sanitized_html,
-            attachments: detail.attachments,
+            attachments: visible_attachments,
             body_loaded: true,
         }))
     })

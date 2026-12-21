@@ -222,7 +222,7 @@ pub fn sanitize_email_html(raw_html: &str) -> String {
 
 const MAX_CID_RESOLVED_HTML_BYTES: usize = 32 * 1024 * 1024;
 
-fn percent_decode_cid(input: &str) -> String {
+pub fn percent_decode_cid(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;

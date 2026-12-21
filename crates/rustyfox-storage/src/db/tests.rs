@@ -930,17 +930,52 @@ use crate::EmlStore;
                 true,
                 false,
                 300 * 1024,
-                vec![AttachmentMeta {
-                    id: "att_png".into(),
-                    message_id: "m_b1".into(),
-                    filename: "team.png".into(),
-                    content_type: "image/png".into(),
-                    size_bytes: 500_000,
-                    content_id: None,
-                    part_index: 0,
-                imap_section: None,
-                is_cached: true,
-                }],
+                vec![
+                    AttachmentMeta {
+                        id: "att_png".into(),
+                        message_id: "m_b1".into(),
+                        filename: "team.png".into(),
+                        content_type: "image/png".into(),
+                        size_bytes: 500_000,
+                        content_id: None,
+                        part_index: 0,
+                        imap_section: None,
+                        is_cached: true,
+                    },
+                    AttachmentMeta {
+                        id: "att_inline_body".into(),
+                        message_id: "m_b1".into(),
+                        filename: "image.png".into(),
+                        content_type: "image/png".into(),
+                        size_bytes: 40_960,
+                        content_id: Some("img_body@ex.com".into()),
+                        part_index: 1,
+                        imap_section: None,
+                        is_cached: true,
+                    },
+                    AttachmentMeta {
+                        id: "att_inline_sig_octet".into(),
+                        message_id: "m_b1".into(),
+                        filename: "sig.jpg".into(),
+                        content_type: "application/octet-stream".into(),
+                        size_bytes: 20_000,
+                        content_id: Some("sig_banner@ex.com".into()),
+                        part_index: 2,
+                        imap_section: None,
+                        is_cached: true,
+                    },
+                    AttachmentMeta {
+                        id: "att_doc_with_cid".into(),
+                        message_id: "m_b1".into(),
+                        filename: "note.pdf".into(),
+                        content_type: "application/pdf".into(),
+                        size_bytes: 12_000,
+                        content_id: Some("doc_part@ex.com".into()),
+                        part_index: 3,
+                        imap_section: None,
+                        is_cached: true,
+                    },
+                ],
             ))
             .unwrap();
 
@@ -965,18 +1000,28 @@ use crate::EmlStore;
         assert_eq!(sorted_size[0].id, "m_b1");
         assert_eq!(sorted_size[1].id, "m_a2");
 
-        // 3. Attachments Center queries
+        // 3. Attachments Center queries (inline CID body/signature images excluded regardless of size)
         let all_atts = store
             .list_attachments_center("", Some("all"), Some("acc_m3"), Some("size_desc"), 20, 0)
             .unwrap();
-        assert_eq!(all_atts.total, 3);
+        assert_eq!(all_atts.total, 4);
         assert_eq!(all_atts.items[0].filename, "team.png");
+        let names: Vec<&str> = all_atts.items.iter().map(|i| i.filename.as_str()).collect();
+        assert!(names.contains(&"note.pdf"));
+        assert!(!names.contains(&"image.png"));
+        assert!(!names.contains(&"sig.jpg"));
+
+        let only_img = store
+            .list_attachments_center("", Some("image"), Some("acc_m3"), None, 20, 0)
+            .unwrap();
+        assert_eq!(only_img.total, 1);
+        assert_eq!(only_img.items[0].filename, "team.png");
 
         let only_pdf = store
             .list_attachments_center("", Some("pdf"), Some("acc_m3"), None, 20, 0)
             .unwrap();
-        assert_eq!(only_pdf.total, 1);
-        assert_eq!(only_pdf.items[0].filename, "Q4_Report.pdf");
+        assert_eq!(only_pdf.total, 2);
+        assert!(only_pdf.items.iter().any(|i| i.filename == "Q4_Report.pdf"));
 
         let only_sheet = store
             .list_attachments_center("budget", Some("sheet"), None, None, 20, 0)

@@ -12,6 +12,7 @@ use crate::{
             is_blocked_executable_attachment, validate_binary_attachment_preview,
             write_attachment_safely, write_bytes_with_motw,
         },
+        messages::render_html_and_visible_attachments,
         org_mcp::{resolve_mcp_stdio_command_from_exe, validate_external_http_url},
     },
     mailto::{extract_mailto_from_args, parse_mailto_uri},
@@ -447,4 +448,127 @@ use crate::{
             assert!(motw.contains("ZoneId=3"));
         }
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn hides_resolved_inline_cid_images_from_visible_attachments() {
+        use rustyfox_core::model::{AttachmentMeta, MessageDetail, MessageSyncState};
+
+        let raw_eml = concat!(
+            "From: a@corp.cn\r\n",
+            "To: b@corp.cn\r\n",
+            "Subject: Inline Image Test\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=\"B1\"\r\n\r\n",
+            "--B1\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Body <img src=\"cid:img1@corp.cn\" /></p>\r\n",
+            "--B1\r\n",
+            "Content-Type: image/png; name=\"image.png\"\r\n",
+            "Content-ID: <img1@corp.cn>\r\n",
+            "Content-Disposition: inline; filename=\"image.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--B1\r\n",
+            "Content-Type: image/png; name=\"unused.png\"\r\n",
+            "Content-ID: <unused@corp.cn>\r\n",
+            "Content-Disposition: attachment; filename=\"unused.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--B1\r\n",
+            "Content-Type: application/pdf; name=\"contract.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"contract.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--B1--\r\n"
+        )
+        .as_bytes();
+
+        let make_header = |sync_state: MessageSyncState| MessageHeader {
+            id: "m_cid".into(),
+            account_id: "acc1".into(),
+            folder_id: "inbox".into(),
+            imap_uid: Some(1),
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: vec![],
+            thread_id: "t_cid".into(),
+            subject: "Inline Image Test".into(),
+            from_name: None,
+            from_addr: "a@corp.cn".into(),
+            to_addrs: "b@corp.cn".into(),
+            cc_addrs: String::new(),
+            date_ts: 0,
+            snippet: String::new(),
+            is_read: true,
+            is_starred: false,
+            has_attachment: true,
+            size_bytes: raw_eml.len() as u64,
+            eml_rel_path: String::new(),
+            content_sha256: String::new(),
+            sync_state,
+        };
+
+        let atts = vec![
+            AttachmentMeta {
+                id: "att_0".into(),
+                message_id: "m_cid".into(),
+                filename: "image.png".into(),
+                content_type: "image/png".into(),
+                size_bytes: 8,
+                content_id: Some("img1@corp.cn".into()),
+                part_index: 0,
+                imap_section: None,
+                is_cached: true,
+            },
+            AttachmentMeta {
+                id: "att_1".into(),
+                message_id: "m_cid".into(),
+                filename: "unused.png".into(),
+                content_type: "image/png".into(),
+                size_bytes: 8,
+                content_id: Some("unused@corp.cn".into()),
+                part_index: 1,
+                imap_section: None,
+                is_cached: true,
+            },
+            AttachmentMeta {
+                id: "att_2".into(),
+                message_id: "m_cid".into(),
+                filename: "contract.pdf".into(),
+                content_type: "application/pdf".into(),
+                size_bytes: 9,
+                content_id: None,
+                part_index: 2,
+                imap_section: None,
+                is_cached: true,
+            },
+        ];
+
+        // Full message: inline cid image is replaced with data URI and stripped; unreferenced cid & PDF stay.
+        let full_detail = MessageDetail {
+            header: make_header(MessageSyncState::Full),
+            text_body: String::new(),
+            html_body: Some("<p>Body <img src=\"cid:img1@corp.cn\" /></p>".into()),
+            attachments: atts.clone(),
+        };
+        let (rendered_html, visible) =
+            render_html_and_visible_attachments(None, &full_detail, Some(raw_eml));
+        let html = rendered_html.unwrap();
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(!html.contains("cid:img1@corp.cn"));
+        let names: Vec<&str> = visible.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, vec!["unused.png", "contract.pdf"]);
+
+        // BodyOnly message: cid was already replaced with data URI during IMAP hydration.
+        let body_only_detail = MessageDetail {
+            header: make_header(MessageSyncState::BodyOnly),
+            text_body: String::new(),
+            html_body: Some("<p>Body <img src=\"data:image/png;base64,iVBORw0KGgo=\" /></p>".into()),
+            attachments: vec![atts[0].clone(), atts[2].clone()],
+        };
+        let (_bo_html, bo_visible) =
+            render_html_and_visible_attachments(None, &body_only_detail, None);
+        let bo_names: Vec<&str> = bo_visible.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(bo_names, vec!["contract.pdf"]);
     }
