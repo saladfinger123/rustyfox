@@ -6,8 +6,12 @@
     ],
     "windows": {
       "nsis": {
+        "template": "nsis/installer.nsi",
         "installerHooks": "nsis/hooks.nsh",
-        "languages": ["English", "SimpChinese"]
+        "languages": ["English", "SimpChinese"],
+        "customLanguageFiles": {
+          "SimpChinese": "nsis/SimpChinese.nsh"
+        }
       }
     }
   }
