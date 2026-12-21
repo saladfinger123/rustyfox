@@ -433,15 +433,19 @@ fn host_matches_suffix(host: &str, suffix: &str) -> bool {
     host == clean || host.ends_with(&format!(".{clean}"))
 }
 
+fn is_excluded_exmail_mx(mx_host: &str) -> bool {
+    let lower = mx_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    host_matches_suffix(&lower, "exmail.qq.com")
+        || (lower.starts_with("mxbiz") && host_matches_suffix(&lower, "qq.com"))
+}
+
 pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
     let lower = mx_host.trim().trim_end_matches('.').to_ascii_lowercase();
     if lower.is_empty() {
         return None;
     }
     // Never match Tencent Exmail (exmail.qq.com / mxbiz*.qq.com).
-    if host_matches_suffix(&lower, "exmail.qq.com")
-        || (lower.starts_with("mxbiz") && host_matches_suffix(&lower, "qq.com"))
-    {
+    if is_excluded_exmail_mx(&lower) {
         return None;
     }
 
@@ -987,6 +991,7 @@ where
     }
 
     if let Some((_, primary_mx)) = mx_records.first()
+        && !mx_records.iter().any(|(_, h)| is_excluded_exmail_mx(h))
         && let Some(mx_base) = extract_registrable_base_domain(primary_mx)
         && mx_base != domain
     {
@@ -1322,5 +1327,33 @@ mod tests {
         assert_eq!(res4.smtp_host, "smtp.probe-co.io");
         assert_eq!(res4.smtp_port, 587);
         assert_eq!(res4.smtp_tls, TlsMode::StartTls);
+
+        // Exmail MX (mxbiz*.qq.com / exmail.qq.com) must NOT fall through to qq.com ISPDB.
+        let fetched_urls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let fetched_cb = fetched_urls.clone();
+        let exmail_res = discover_mail_config_with(
+            "u@corp-exmail.example",
+            move |url| {
+                let urls = fetched_cb.clone();
+                async move {
+                    urls.lock().unwrap().push(url.clone());
+                    if url.contains("type=MX") {
+                        Some(r#"{"Answer":[{"type":15,"data":"10 mxbiz1.qq.com."}]}"#.into())
+                    } else {
+                        None
+                    }
+                }
+            },
+            |_, _, _, _| async { false },
+        )
+        .await;
+        assert!(exmail_res.is_err());
+        assert!(
+            !fetched_urls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|u| u.contains("thunderbird.net/v1.1/qq.com"))
+        );
     }
 }

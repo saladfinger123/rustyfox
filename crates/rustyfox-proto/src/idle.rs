@@ -96,10 +96,7 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
         .await;
 
         let (mut session, caps) = match conn_res {
-            Ok(pair) => {
-                backoff = cfg.initial_backoff;
-                pair
-            }
+            Ok(pair) => pair,
             Err(_) => {
                 if sleep_interruptible(backoff, &mut shutdown_rx).await {
                     break;
@@ -113,11 +110,13 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
 
         if !supports_idle {
             let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
-            if sleep_interruptible(cfg.poll_fallback_interval, &mut shutdown_rx).await {
-                break;
+            // Stay in polling mode without re-logging in on every interval solely to re-check CAPABILITY.
+            loop {
+                if sleep_interruptible(cfg.poll_fallback_interval, &mut shutdown_rx).await {
+                    return;
+                }
+                on_change(account.id.clone());
             }
-            on_change(account.id.clone());
-            continue;
         }
 
         if tokio::time::timeout(IMAP_IO_TIMEOUT, session.select("INBOX"))
@@ -693,5 +692,72 @@ mod tests {
             .expect("shutdown timely")
             .expect("task clean");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_idle_server_logs_in_only_once_across_multiple_poll_ticks() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let logins = Arc::new(AtomicUsize::new(0));
+        let logins_srv = Arc::clone(&logins);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else { break };
+                let logins_srv = Arc::clone(&logins_srv);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] Ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else { break };
+                        if n == 0 { break; }
+                        let mut parts = line.trim().splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        match cmd.as_str() {
+                            "LOGIN" => {
+                                logins_srv.fetch_add(1, Ordering::SeqCst);
+                                let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                            }
+                            "LOGOUT" => {
+                                let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                break;
+                            }
+                            _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                        }
+                    }
+                });
+            }
+        });
+        let (tx, rx) = watch::channel(false);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_cb = Arc::clone(&ticks);
+        let handle = tokio::spawn(run_idle_loop_with_connector(
+            test_account(),
+            "pw".into(),
+            rx,
+            move |_| { ticks_cb.fetch_add(1, Ordering::SeqCst); },
+            IdleLoopConfig {
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(40),
+                idle_renew_interval: Duration::from_secs(5),
+                poll_fallback_interval: Duration::from_millis(15),
+            },
+            move || connect_plain_imap(addr),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ticks.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle).await.unwrap().unwrap();
+        srv.abort();
+        assert_eq!(logins.load(Ordering::SeqCst), 1);
     }
 }

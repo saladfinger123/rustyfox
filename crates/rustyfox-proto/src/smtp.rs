@@ -5,7 +5,7 @@ use lettre::{
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
     transport::smtp::{
         authentication::Credentials,
-        client::{Tls, TlsParameters},
+        client::{Certificate, CertificateStore, Tls, TlsParameters},
     },
 };
 use rustyfox_core::model::{Account, TlsMode};
@@ -219,6 +219,22 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
         .map_err(|e| SmtpError::Mime(e.to_string()))
 }
 
+const SMTP_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn build_smtp_tls_params(host: &str) -> Result<TlsParameters, SmtpError> {
+    let ders = crate::tls::load_validated_native_cert_ders()
+        .map_err(|e| SmtpError::Transport(e.to_string()))?;
+    let mut builder = TlsParameters::builder(host.to_string())
+        .certificate_store(CertificateStore::None);
+    for der in ders {
+        let cert = Certificate::from_der(der).map_err(|e| SmtpError::Transport(e.to_string()))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
+        .build()
+        .map_err(|e| SmtpError::Transport(e.to_string()))
+}
+
 async fn send_email_to_plaintext_sink(
     sink_host: &str,
     sink_port: u16,
@@ -228,12 +244,16 @@ async fn send_email_to_plaintext_sink(
     let raw_bytes = msg.formatted();
     let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(sink_host)
         .port(sink_port)
+        .timeout(Some(SMTP_SEND_TIMEOUT))
         .build();
-    transport
-        .send(msg)
-        .await
-        .map_err(|e| SmtpError::Transport(e.to_string()))?;
-    Ok(raw_bytes)
+    match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send(msg)).await {
+        Err(_) => Err(SmtpError::Transport(format!(
+            "SMTP delivery timed out after {}s",
+            SMTP_SEND_TIMEOUT.as_secs()
+        ))),
+        Ok(Err(e)) => Err(SmtpError::Transport(e.to_string())),
+        Ok(Ok(_)) => Ok(raw_bytes),
+    }
 }
 
 /// Send an email via `lettre` over pure-Rust `rustls` and return the exact RFC 5322 bytes sent.
@@ -252,8 +272,7 @@ pub async fn send_email(
     let msg = build_mime_message(mail)?;
     let raw_bytes = msg.formatted();
 
-    let tls_params = TlsParameters::new(account.smtp_host.clone())
-        .map_err(|e| SmtpError::Transport(e.to_string()))?;
+    let tls_params = build_smtp_tls_params(&account.smtp_host)?;
     let tls = match account.smtp_tls {
         TlsMode::ImplicitTls => Tls::Wrapper(tls_params),
         TlsMode::StartTls => Tls::Required(tls_params),
@@ -263,12 +282,16 @@ pub async fn send_email(
         .port(account.smtp_port)
         .tls(tls)
         .credentials(creds)
+        .timeout(Some(SMTP_SEND_TIMEOUT))
         .build();
-    transport
-        .send(msg)
-        .await
-        .map_err(|e| SmtpError::Transport(e.to_string()))?;
-    Ok(raw_bytes)
+    match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send(msg)).await {
+        Err(_) => Err(SmtpError::Transport(format!(
+            "SMTP delivery timed out after {}s",
+            SMTP_SEND_TIMEOUT.as_secs()
+        ))),
+        Ok(Err(e)) => Err(SmtpError::Transport(e.to_string())),
+        Ok(Ok(_)) => Ok(raw_bytes),
+    }
 }
 
 const SMTP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -279,8 +302,7 @@ pub async fn probe_smtp_tls(account: &Account, password: &str) -> Result<(), Smt
     if host.is_empty() {
         return Err(SmtpError::Transport("SMTP server host is empty".into()));
     }
-    let tls_params =
-        TlsParameters::new(host.to_string()).map_err(|e| SmtpError::Transport(e.to_string()))?;
+    let tls_params = build_smtp_tls_params(host)?;
     let tls = match account.smtp_tls {
         TlsMode::ImplicitTls => Tls::Wrapper(tls_params),
         TlsMode::StartTls => Tls::Required(tls_params),
@@ -583,5 +605,11 @@ mod tests {
         let mut empty_acct = Account::new_local_archive("a", "A");
         empty_acct.smtp_host = String::new();
         assert!(probe_smtp_tls(&empty_acct, "pw").await.is_err());
+    }
+
+    #[test]
+    fn builds_smtp_tls_params_from_windows_native_roots() {
+        let params = build_smtp_tls_params("smtp.example.com").expect("native cert TLS params");
+        assert_eq!(params.domain(), "smtp.example.com");
     }
 }
