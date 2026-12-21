@@ -1,9 +1,9 @@
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -44,6 +44,8 @@ mod tests;
 
 const PROTOCOL_VERSION: &str = "2025-11-25";
 
+pub type SyncLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
 #[derive(Clone)]
 pub struct McpContext {
     pub data_dir: PathBuf,
@@ -53,6 +55,8 @@ pub struct McpContext {
     pub test_password_override: Option<String>,
     pub db_pool: StoragePool,
     pub event_bus: McpEventBus,
+    pub sync_locks: SyncLockMap,
+    pub global_storage_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl McpContext {
@@ -69,6 +73,8 @@ impl McpContext {
             test_password_override: None,
             db_pool,
             event_bus: McpEventBus::default(),
+            sync_locks: Arc::new(Mutex::new(HashMap::new())),
+            global_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
 
@@ -80,6 +86,27 @@ impl McpContext {
     pub fn with_event_bus(mut self, event_bus: McpEventBus) -> Self {
         self.event_bus = event_bus;
         self
+    }
+
+    pub fn with_sync_locks(mut self, sync_locks: SyncLockMap) -> Self {
+        self.sync_locks = sync_locks;
+        self
+    }
+
+    pub fn with_global_storage_lock(
+        mut self,
+        global_storage_lock: Arc<tokio::sync::RwLock<()>>,
+    ) -> Self {
+        self.global_storage_lock = global_storage_lock;
+        self
+    }
+
+    pub fn account_sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn with_test_password(mut self, password: Option<String>) -> Self {

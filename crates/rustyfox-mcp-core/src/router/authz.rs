@@ -32,39 +32,64 @@ pub struct UntrustedMessageOutput {
     pub attachments: Vec<AttachmentMeta>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn enqueue_imap_writeback_if_online(
     store: &StorageStore,
     account_id: &str,
+    message_id: &str,
     op_kind: &str,
     src_folder: Option<&Folder>,
     target_folder: Option<&Folder>,
     imap_uid: Option<u32>,
     payload_json: &str,
-) {
-    let Some(uid) = imap_uid else {
-        return;
-    };
-    let Some(src) = src_folder else {
-        return;
-    };
-    let Ok(Some(acct)) = store.get_account(account_id) else {
-        return;
+) -> Result<(), String> {
+    let Some(acct) = store.get_account(account_id).map_err(|e| e.to_string())? else {
+        return Ok(());
     };
     if acct.kind != AccountKind::Imap {
-        return;
+        return Ok(());
     }
-    if op_kind == "move" && target_folder.is_none_or(|t| t.imap_name == src.imap_name) {
-        return;
+    let (origin_op_id, src_imap, uid) = if let Some(u) = imap_uid {
+        let Some(src) = src_folder else {
+            return Ok(());
+        };
+        (None, src.imap_name.clone(), u)
+    } else if let Some((op_id, origin_src, origin_uid)) = store
+        .get_pending_move_origin(message_id)
+        .map_err(|e| e.to_string())?
+    {
+        (Some(op_id), origin_src, origin_uid)
+    } else {
+        return Ok(());
+    };
+
+    if op_kind == "move" {
+        let Some(dst) = target_folder else {
+            return Ok(());
+        };
+        if dst.imap_name == src_imap {
+            if let Some(op_id) = origin_op_id {
+                store
+                    .cancel_pending_move_and_restore_uid(op_id, message_id, &dst.id, uid)
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(());
+        }
     }
-    let _ = store.enqueue_imap_op(
-        &acct.id,
-        op_kind,
-        &src.imap_name,
-        target_folder.map(|t| t.imap_name.as_str()),
-        uid,
-        payload_json,
-        "",
-    );
+
+    store
+        .enqueue_imap_op_for_message(
+            &acct.id,
+            op_kind,
+            &src_imap,
+            target_folder.map(|t| t.imap_name.as_str()),
+            uid,
+            payload_json,
+            "",
+            Some(message_id),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub(super) enum AuthzError {

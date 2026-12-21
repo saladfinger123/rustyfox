@@ -460,16 +460,20 @@ pub(crate) async fn send_email_ui(
         && account.auto_append_sent
         && std::env::var("SMTP_HOST").is_err()
         && let Some(pw) = password_opt
-        && let Err(e) =
-            imap_append_message(&account, &pw, &sent_imap_name, &raw_for_append, true).await
     {
-        warning = Some(format!(
-            "{}: {e}",
-            state.tr(
-                "邮件已发送，但同步写入远端「已发送」失败",
-                "Email sent, but appending to remote Sent folder failed",
-            )
-        ));
+        let _global_guard = state.global_storage_lock.read().await;
+        let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
+        if let Err(e) =
+            imap_append_message(&account, &pw, &sent_imap_name, &raw_for_append, true).await
+        {
+            warning = Some(format!(
+                "{}: {e}",
+                state.tr(
+                    "邮件已发送，但同步写入远端「已发送」失败",
+                    "Email sent, but appending to remote Sent folder failed",
+                )
+            ));
+        }
     }
 
     Ok(SendEmailOutput {
@@ -507,6 +511,7 @@ pub(crate) async fn sync_account_ui(
             newly_fetched_inbox_ids: Vec::new(),
         });
     }
+    let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
     let password = WindowsCredentialStore
         .get(&format!("account:{}", account.id))
@@ -617,6 +622,7 @@ pub(crate) async fn sync_folder_older_ui(
             newly_fetched_inbox_ids: Vec::new(),
         });
     }
+    let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
     let password = WindowsCredentialStore
         .get(&format!("account:{}", account.id))
@@ -665,6 +671,11 @@ pub(crate) async fn import_mbox_ui(
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
     let fallback_archive = state.tr("本地归档", "Local Archive").to_string();
+    let _global_guard = state.global_storage_lock.read().await;
+    let _acct_guard = match merge_account_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(aid) => Some(state.account_sync_lock(aid).lock_owned().await),
+        None => None,
+    };
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
         archive_name: if archive_name.trim().is_empty() {
@@ -699,6 +710,11 @@ pub(crate) async fn import_eml_ui(
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
     let fallback_archive = state.tr("本地归档", "Local Archive").to_string();
+    let _global_guard = state.global_storage_lock.read().await;
+    let _acct_guard = match merge_account_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(aid) => Some(state.account_sync_lock(aid).lock_owned().await),
+        None => None,
+    };
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
         archive_name: if archive_name.trim().is_empty() {
@@ -741,6 +757,7 @@ pub(crate) async fn export_mbox_ui(
 
 #[tauri::command]
 pub(crate) async fn rebuild_index_ui(state: State<'_, AppState>) -> Result<ImportStats, String> {
+    let _global_guard = state.global_storage_lock.write().await;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {

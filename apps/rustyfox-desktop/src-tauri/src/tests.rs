@@ -389,7 +389,8 @@ use crate::{
             update_in_flight: AtomicBool::new(false),
             approved_read_paths: Mutex::new(HashSet::new()),
             approved_write_paths: Mutex::new(HashSet::new()),
-            sync_locks: Mutex::new(HashMap::new()),
+            sync_locks: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            global_storage_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             last_full_reconcile: Mutex::new(HashMap::new()),
             sync_dirty: Mutex::new(HashSet::new()),
         };

@@ -439,7 +439,22 @@ pub(crate) async fn ensure_full_eml_for_message(
     }
 
     let acct = acct_opt.ok_or_else(|| state.tr("找不到邮件所属账户", "Account not found").to_string())?;
-    if acct.kind != AccountKind::Imap || detail.header.imap_uid.is_none() {
+    let has_origin = if detail.header.imap_uid.is_some() {
+        true
+    } else {
+        let pool_o = state.db_pool.clone();
+        let mid_o = message_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            pool_o
+                .get()
+                .ok()
+                .and_then(|s| s.get_pending_move_origin(&mid_o).ok().flatten())
+                .is_some()
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if acct.kind != AccountKind::Imap || !has_origin {
         return Err(state
             .tr(
                 "该离线邮件未关联本地 .eml 文件",
@@ -448,6 +463,7 @@ pub(crate) async fn ensure_full_eml_for_message(
             .to_string());
     }
 
+    let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
     let password = WindowsCredentialStore
         .get(&format!("account:{}", acct.id))
@@ -625,6 +641,7 @@ pub(crate) async fn hydrate_message_content(
     }
 
     let acct = acct_opt.ok_or_else(|| state.tr("找不到邮件所属账户", "Account not found").to_string())?;
+    let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
     let password = WindowsCredentialStore
         .get(&format!("account:{}", acct.id))
@@ -753,35 +770,68 @@ pub(crate) async fn set_message_flags(
         let mut updated = 0usize;
         let mut grouped: HashMap<(String, String), ImapFlagGroup> = HashMap::new();
 
-        for id in &message_ids {
-            if !demo_mode
-                && let Some(detail) = store.get_message_detail(id).map_err(|e| e.to_string())?
-                && let Some(uid) = detail.header.imap_uid
-                && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
-                && acct.kind == AccountKind::Imap
-                && let Some(folder) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
-                && let Ok(op_id) = store.enqueue_imap_op(
-                    &acct.id,
-                    "set_flags",
-                    &folder.imap_name,
-                    None,
-                    uid,
-                    &payload_for_phase_a,
-                    "",
-                )
-            {
-                let key = (acct.id.clone(), folder.imap_name.clone());
-                let entry = grouped
-                    .entry(key)
-                    .or_insert_with(|| (acct, folder.imap_name, Vec::new(), Vec::new()));
-                entry.2.push(uid);
-                entry.3.push(op_id);
+        store.begin_tx().map_err(|e| e.to_string())?;
+        let tx_res = (|| -> Result<(), String> {
+            for id in &message_ids {
+                let detail_opt = store.get_message_detail(id).map_err(|e| e.to_string())?;
+                let changed = store
+                    .set_message_flags(id, is_read, is_starred)
+                    .map_err(|e| e.to_string())?;
+                if changed {
+                    updated += 1;
+                }
+                if !demo_mode
+                    && changed
+                    && let Some(detail) = detail_opt
+                    && let Some(acct) = store
+                        .get_account(&detail.header.account_id)
+                        .map_err(|e| e.to_string())?
+                    && acct.kind == AccountKind::Imap
+                {
+                    let origin = if let Some(uid) = detail.header.imap_uid {
+                        store
+                            .get_folder(&detail.header.folder_id)
+                            .map_err(|e| e.to_string())?
+                            .map(|f| (f.imap_name, uid))
+                    } else {
+                        store
+                            .get_pending_move_origin(id)
+                            .map_err(|e| e.to_string())?
+                            .map(|(_, src_imap, uid)| (src_imap, uid))
+                    };
+                    if let Some((src_imap, uid)) = origin {
+                        let op_id = store
+                            .enqueue_imap_op_for_message(
+                                &acct.id,
+                                "set_flags",
+                                &src_imap,
+                                None,
+                                uid,
+                                &payload_for_phase_a,
+                                "",
+                                Some(id),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let key = (acct.id.clone(), src_imap.clone());
+                        let entry = grouped
+                            .entry(key)
+                            .or_insert_with(|| (acct, src_imap, Vec::new(), Vec::new()));
+                        if !entry.2.contains(&uid) {
+                            entry.2.push(uid);
+                        }
+                        if !entry.3.contains(&op_id) {
+                            entry.3.push(op_id);
+                        }
+                    }
+                }
             }
-            if store
-                .set_message_flags(id, is_read, is_starred)
-                .map_err(|e| e.to_string())?
-            {
-                updated += 1;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => store.commit_tx().map_err(|e| e.to_string())?,
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err(e);
             }
         }
         Ok((updated, grouped.into_values().collect()))
@@ -792,6 +842,7 @@ pub(crate) async fn set_message_flags(
     // Phase B: serialize against concurrent account sync via account_sync_lock and finalize op rows.
     if !demo_mode {
         for (acct, folder_imap, uids, op_ids) in groups {
+            let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
@@ -839,51 +890,95 @@ pub(crate) async fn move_messages_to_role(
         let mut moved = 0usize;
         let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
-        for id in &message_ids {
-            let Some(detail) = store.get_message_detail(id).map_err(|e| e.to_string())? else {
-                continue;
-            };
-            let mut target = match store
-                .find_folder_by_role(&detail.header.account_id, role)
-                .map_err(|e| e.to_string())?
-            {
-                Some(f) => f,
-                None => store
-                    .get_or_create_folder(&detail.header.account_id, imap_name, role)
-                    .map_err(|e| e.to_string())?,
-            };
-            if target.display_name == imap_name && display_name != imap_name {
-                target.display_name = display_name.to_string();
-                let _ = store.upsert_folder(&target);
+        let mut deferred_moves: Vec<rustyfox_storage::PendingEmlMove> = Vec::new();
+        store.begin_tx().map_err(|e| e.to_string())?;
+        let tx_res = (|| -> Result<(), String> {
+            for id in &message_ids {
+                let Some(detail) = store.get_message_detail(id).map_err(|e| e.to_string())? else {
+                    continue;
+                };
+                let mut target = match store
+                    .find_folder_by_role(&detail.header.account_id, role)
+                    .map_err(|e| e.to_string())?
+                {
+                    Some(f) => f,
+                    None => store
+                        .get_or_create_folder(&detail.header.account_id, imap_name, role)
+                        .map_err(|e| e.to_string())?,
+                };
+                if target.display_name == imap_name && display_name != imap_name {
+                    target.display_name = display_name.to_string();
+                    let _ = store.upsert_folder(&target);
+                }
+                let (was_moved, mv_plan) = store
+                    .move_message_db_only(id, &target.id, true)
+                    .map_err(|e| e.to_string())?;
+                if was_moved {
+                    moved += 1;
+                    if let Some(mv) = mv_plan {
+                        deferred_moves.push(mv);
+                    }
+                }
+                if !demo_mode
+                    && was_moved
+                    && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
+                    && acct.kind == AccountKind::Imap
+                {
+                    let origin = if let Some(uid) = detail.header.imap_uid {
+                        store
+                            .get_folder(&detail.header.folder_id)
+                            .map_err(|e| e.to_string())?
+                            .map(|f| (None, f.imap_name, uid))
+                    } else {
+                        store
+                            .get_pending_move_origin(id)
+                            .map_err(|e| e.to_string())?
+                            .map(|(op_id, src_imap, uid)| (Some(op_id), src_imap, uid))
+                    };
+                    if let Some((origin_op_id, src_imap, uid)) = origin {
+                        if src_imap == target.imap_name {
+                            if let Some(op_id) = origin_op_id {
+                                store
+                                    .cancel_pending_move_and_restore_uid(op_id, id, &target.id, uid)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        } else {
+                            let op_id = store
+                                .enqueue_imap_op_for_message(
+                                    &acct.id,
+                                    "move",
+                                    &src_imap,
+                                    Some(&target.imap_name),
+                                    uid,
+                                    "{}",
+                                    "",
+                                    Some(id),
+                                )
+                                .map_err(|e| e.to_string())?;
+                            let key = (acct.id.clone(), src_imap.clone(), target.imap_name.clone());
+                            let entry = grouped
+                                .entry(key)
+                                .or_insert_with(|| (acct, src_imap, target.imap_name.clone(), Vec::new(), Vec::new()));
+                            if !entry.3.contains(&uid) {
+                                entry.3.push(uid);
+                            }
+                            if !entry.4.contains(&op_id) {
+                                entry.4.push(op_id);
+                            }
+                        }
+                    }
+                }
             }
-            if !demo_mode
-                && let Some(uid) = detail.header.imap_uid
-                && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
-                && acct.kind == AccountKind::Imap
-                && let Some(src_fld) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
-                && src_fld.imap_name != target.imap_name
-                && let Ok(op_id) = store.enqueue_imap_op(
-                    &acct.id,
-                    "move",
-                    &src_fld.imap_name,
-                    Some(&target.imap_name),
-                    uid,
-                    "{}",
-                    "",
-                )
-            {
-                let key = (acct.id.clone(), src_fld.imap_name.clone(), target.imap_name.clone());
-                let entry = grouped
-                    .entry(key)
-                    .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new(), Vec::new()));
-                entry.3.push(uid);
-                entry.4.push(op_id);
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                store.commit_tx().map_err(|e| e.to_string())?;
+                store.apply_pending_eml_moves(&deferred_moves);
             }
-            if store
-                .move_message_to_folder(id, &target.id)
-                .map_err(|e| e.to_string())?
-            {
-                moved += 1;
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err(e);
             }
         }
         Ok((moved, grouped.into_values().collect()))
@@ -893,6 +988,7 @@ pub(crate) async fn move_messages_to_role(
 
     if !demo_mode {
         for (acct, src_imap, dst_imap, uids, op_ids) in groups {
+            let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
@@ -926,47 +1022,91 @@ pub(crate) async fn restore_messages_to_folders(
         let mut restored = 0usize;
         let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
-        for item in items {
-            let Some(detail) = store
-                .get_message_detail(&item.message_id)
-                .map_err(|e| e.to_string())?
-            else {
-                continue;
-            };
-            let Some(target) = store.get_folder(&item.folder_id).map_err(|e| e.to_string())? else {
-                continue;
-            };
-            if target.account_id != detail.header.account_id {
-                continue;
+        let mut deferred_moves: Vec<rustyfox_storage::PendingEmlMove> = Vec::new();
+        store.begin_tx().map_err(|e| e.to_string())?;
+        let tx_res = (|| -> Result<(), String> {
+            for item in items {
+                let Some(detail) = store
+                    .get_message_detail(&item.message_id)
+                    .map_err(|e| e.to_string())?
+                else {
+                    continue;
+                };
+                let Some(target) = store.get_folder(&item.folder_id).map_err(|e| e.to_string())? else {
+                    continue;
+                };
+                if target.account_id != detail.header.account_id {
+                    continue;
+                }
+                let (was_moved, mv_plan) = store
+                    .move_message_db_only(&item.message_id, &item.folder_id, true)
+                    .map_err(|e| e.to_string())?;
+                if was_moved {
+                    restored += 1;
+                    if let Some(mv) = mv_plan {
+                        deferred_moves.push(mv);
+                    }
+                }
+                if !demo_mode
+                    && was_moved
+                    && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
+                    && acct.kind == AccountKind::Imap
+                {
+                    let origin = if let Some(uid) = detail.header.imap_uid {
+                        store
+                            .get_folder(&detail.header.folder_id)
+                            .map_err(|e| e.to_string())?
+                            .map(|f| (None, f.imap_name, uid))
+                    } else {
+                        store
+                            .get_pending_move_origin(&item.message_id)
+                            .map_err(|e| e.to_string())?
+                            .map(|(op_id, src_imap, uid)| (Some(op_id), src_imap, uid))
+                    };
+                    if let Some((origin_op_id, src_imap, uid)) = origin {
+                        if src_imap == target.imap_name {
+                            if let Some(op_id) = origin_op_id {
+                                store
+                                    .cancel_pending_move_and_restore_uid(op_id, &item.message_id, &target.id, uid)
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        } else {
+                            let op_id = store
+                                .enqueue_imap_op_for_message(
+                                    &acct.id,
+                                    "move",
+                                    &src_imap,
+                                    Some(&target.imap_name),
+                                    uid,
+                                    "{}",
+                                    "",
+                                    Some(&item.message_id),
+                                )
+                                .map_err(|e| e.to_string())?;
+                            let key = (acct.id.clone(), src_imap.clone(), target.imap_name.clone());
+                            let entry = grouped
+                                .entry(key)
+                                .or_insert_with(|| (acct, src_imap, target.imap_name.clone(), Vec::new(), Vec::new()));
+                            if !entry.3.contains(&uid) {
+                                entry.3.push(uid);
+                            }
+                            if !entry.4.contains(&op_id) {
+                                entry.4.push(op_id);
+                            }
+                        }
+                    }
+                }
             }
-            if !demo_mode
-                && let Some(uid) = detail.header.imap_uid
-                && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
-                && acct.kind == AccountKind::Imap
-                && let Some(src_fld) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
-                && src_fld.imap_name != target.imap_name
-                && let Ok(op_id) = store.enqueue_imap_op(
-                    &acct.id,
-                    "move",
-                    &src_fld.imap_name,
-                    Some(&target.imap_name),
-                    uid,
-                    "{}",
-                    "",
-                )
-            {
-                let key = (acct.id.clone(), src_fld.imap_name.clone(), target.imap_name.clone());
-                let entry = grouped
-                    .entry(key)
-                    .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new(), Vec::new()));
-                entry.3.push(uid);
-                entry.4.push(op_id);
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                store.commit_tx().map_err(|e| e.to_string())?;
+                store.apply_pending_eml_moves(&deferred_moves);
             }
-            if store
-                .move_message_to_folder(&item.message_id, &item.folder_id)
-                .map_err(|e| e.to_string())?
-            {
-                restored += 1;
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err(e);
             }
         }
         Ok((restored, grouped.into_values().collect()))
@@ -976,6 +1116,7 @@ pub(crate) async fn restore_messages_to_folders(
 
     if !demo_mode {
         for (acct, src_imap, dst_imap, uids, op_ids) in groups {
+            let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
@@ -1001,6 +1142,7 @@ pub(crate) async fn delete_messages_permanently(
     message_ids: Vec<String>,
 ) -> Result<usize, String> {
     let pool = state.db_pool.clone();
+    let data_dir_del = state.data_dir.clone();
     let demo_mode = state.demo_mode;
     type ImapDelGroup = (Account, String, Vec<u32>, Vec<i64>);
     let (deleted, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapDelGroup>), String> {
@@ -1008,35 +1150,85 @@ pub(crate) async fn delete_messages_permanently(
         let mut deleted = 0usize;
         let mut grouped: HashMap<(String, String), ImapDelGroup> = HashMap::new();
 
-        for id in &message_ids {
-            if !demo_mode
-                && let Some(detail) = store.get_message_detail(id).map_err(|e| e.to_string())?
-                && let Some(uid) = detail.header.imap_uid
-                && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
-                && acct.kind == AccountKind::Imap
-                && let Some(fld) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
-                && let Ok(op_id) = store.enqueue_imap_op(
-                    &acct.id,
-                    "delete_permanent",
-                    &fld.imap_name,
-                    None,
-                    uid,
-                    "{}",
-                    "",
-                )
-            {
-                let key = (acct.id.clone(), fld.imap_name.clone());
-                let entry = grouped
-                    .entry(key)
-                    .or_insert_with(|| (acct, fld.imap_name, Vec::new(), Vec::new()));
-                entry.2.push(uid);
-                entry.3.push(op_id);
+        let mut deleted_emls: Vec<String> = Vec::new();
+        let mut affected_folders: std::collections::HashSet<String> = std::collections::HashSet::new();
+        store.begin_tx().map_err(|e| e.to_string())?;
+        let tx_res = (|| -> Result<(), String> {
+            for id in &message_ids {
+                let detail_opt = store.get_message_detail(id).map_err(|e| e.to_string())?;
+                let origin = if !demo_mode
+                    && let Some(ref detail) = detail_opt
+                    && let Some(acct) = store
+                        .get_account(&detail.header.account_id)
+                        .map_err(|e| e.to_string())?
+                    && acct.kind == AccountKind::Imap
+                {
+                    if let Some(uid) = detail.header.imap_uid {
+                        store
+                            .get_folder(&detail.header.folder_id)
+                            .map_err(|e| e.to_string())?
+                            .map(|f| (acct, f.imap_name, uid))
+                    } else {
+                        store
+                            .get_pending_move_origin(id)
+                            .map_err(|e| e.to_string())?
+                            .map(|(_, src_imap, uid)| (acct, src_imap, uid))
+                    }
+                } else {
+                    None
+                };
+                if let Some((folder_id, eml_rel)) = store
+                    .delete_message_db_only(id)
+                    .map_err(|e| e.to_string())?
+                {
+                    deleted += 1;
+                    affected_folders.insert(folder_id);
+                    if !eml_rel.is_empty() {
+                        deleted_emls.push(eml_rel);
+                    }
+                    if let Some((acct, src_imap, uid)) = origin {
+                        let op_id = store
+                            .enqueue_imap_op_for_message(
+                                &acct.id,
+                                "delete_permanent",
+                                &src_imap,
+                                None,
+                                uid,
+                                "{}",
+                                "",
+                                Some(id),
+                            )
+                            .map_err(|e| e.to_string())?;
+                        let key = (acct.id.clone(), src_imap.clone());
+                        let entry = grouped
+                            .entry(key)
+                            .or_insert_with(|| (acct, src_imap, Vec::new(), Vec::new()));
+                        if !entry.2.contains(&uid) {
+                            entry.2.push(uid);
+                        }
+                        if !entry.3.contains(&op_id) {
+                            entry.3.push(op_id);
+                        }
+                    }
+                }
             }
-            if store
-                .delete_message_permanently(id)
-                .map_err(|e| e.to_string())?
-            {
-                deleted += 1;
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                store.commit_tx().map_err(|e| e.to_string())?;
+                if let Ok(eml_store) = EmlStore::new(&data_dir_del) {
+                    for rel in deleted_emls {
+                        let _ = eml_store.delete_eml(&rel);
+                    }
+                }
+                for fid in affected_folders {
+                    let _ = store.refresh_folder_unread_count(&fid);
+                }
+            }
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err(e);
             }
         }
         Ok((deleted, grouped.into_values().collect()))
@@ -1046,6 +1238,7 @@ pub(crate) async fn delete_messages_permanently(
 
     if !demo_mode {
         for (acct, folder_imap, uids, op_ids) in groups {
+            let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore

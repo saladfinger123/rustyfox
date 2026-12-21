@@ -412,19 +412,30 @@ async fn resolve_attachment_bytes(
         if let Some(m) = meta
             && let Some(ref sec) = m.imap_section
             && !sec.trim().is_empty()
-            && let Some(uid) = detail.header.imap_uid
             && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
             && acct.kind == AccountKind::Imap
-            && let Some(folder) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
         {
-            return Ok(LocalResolution::FetchSection {
-                acct,
-                folder_imap: folder.imap_name,
-                uid,
-                section: sec.clone(),
-                filename: m.filename.clone(),
-                content_type: m.content_type.clone(),
-            });
+            let origin = if let Some(uid) = detail.header.imap_uid {
+                store
+                    .get_folder(&detail.header.folder_id)
+                    .map_err(|e| e.to_string())?
+                    .map(|f| (f.imap_name, uid))
+            } else {
+                store
+                    .get_pending_move_origin(&detail.header.id)
+                    .map_err(|e| e.to_string())?
+                    .map(|(_, src_imap, uid)| (src_imap, uid))
+            };
+            if let Some((folder_imap, uid)) = origin {
+                return Ok(LocalResolution::FetchSection {
+                    acct,
+                    folder_imap,
+                    uid,
+                    section: sec.clone(),
+                    filename: m.filename.clone(),
+                    content_type: m.content_type.clone(),
+                });
+            }
         }
 
         Ok(LocalResolution::NeedsFullHydrate)
@@ -458,6 +469,8 @@ async fn resolve_attachment_bytes(
                         state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
                     )
                 })?;
+            let _global_guard = state.global_storage_lock.read().await;
+            let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
             let bytes = fetch_imap_attachment_section(&acct, &password, &folder_imap, uid, &section)
                 .await
                 .map_err(|e| e.to_string())?;

@@ -339,6 +339,11 @@ pub(crate) fn spawn_idle_for_account(
             let app2 = app_for_cb.clone();
             let dir2 = dir_for_cb.clone();
             tauri::async_runtime::spawn(async move {
+                let global_lock = app2.state::<AppState>().global_storage_lock.clone();
+                let Ok(_global_guard) = global_lock.try_read_owned() else {
+                    app2.state::<AppState>().mark_sync_dirty(&aid);
+                    return;
+                };
                 let lock = app2.state::<AppState>().account_sync_lock(&aid);
                 let Ok(_sync_guard) = lock.try_lock_owned() else {
                     app2.state::<AppState>().mark_sync_dirty(&aid);

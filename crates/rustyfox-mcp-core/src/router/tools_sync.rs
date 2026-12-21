@@ -344,21 +344,36 @@ pub(super) fn dispatch_sync_tool(
             let src_folder = store
                 .get_folder(&detail.header.folder_id)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let changed = store
-                .set_message_flags(&input.message_id, input.is_read, input.is_starred)
-                .map_err(|e| (-32000, e.to_string()))?;
-            if changed && (input.is_read.is_some() || input.is_starred.is_some()) {
-                let payload = json!({ "is_read": input.is_read, "is_starred": input.is_starred }).to_string();
-                super::authz::enqueue_imap_writeback_if_online(
-                    &store,
-                    &detail.header.account_id,
-                    "set_flags",
-                    src_folder.as_ref(),
-                    None,
-                    detail.header.imap_uid,
-                    &payload,
-                );
-            }
+            store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+            let tx_res = (|| -> Result<bool, String> {
+                let changed = store
+                    .set_message_flags(&input.message_id, input.is_read, input.is_starred)
+                    .map_err(|e| e.to_string())?;
+                if changed && (input.is_read.is_some() || input.is_starred.is_some()) {
+                    let payload = json!({ "is_read": input.is_read, "is_starred": input.is_starred }).to_string();
+                    super::authz::enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        &input.message_id,
+                        "set_flags",
+                        src_folder.as_ref(),
+                        None,
+                        detail.header.imap_uid,
+                        &payload,
+                    )?;
+                }
+                Ok(changed)
+            })();
+            let changed = match tx_res {
+                Ok(c) => {
+                    store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                    c
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err((-32000, e));
+                }
+            };
             super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", &input.message_id)?;
             Ok(ok(to_tool_payload(SetMessageFlagsOutput {
                 updated: changed,
@@ -405,20 +420,38 @@ pub(super) fn dispatch_sync_tool(
             let src_folder = store
                 .get_folder(&detail.header.folder_id)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let moved = store
-                .move_message_to_folder(&input.message_id, &input.target_folder_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            if moved {
-                super::authz::enqueue_imap_writeback_if_online(
-                    &store,
-                    &detail.header.account_id,
-                    "move",
-                    src_folder.as_ref(),
-                    Some(&target_folder),
-                    detail.header.imap_uid,
-                    "{}",
-                );
-            }
+            store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+            let tx_res = (|| -> Result<(bool, Option<rustyfox_storage::PendingEmlMove>), String> {
+                let (moved, mv_plan) = store
+                    .move_message_db_only(&input.message_id, &input.target_folder_id, true)
+                    .map_err(|e| e.to_string())?;
+                if moved {
+                    super::authz::enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        &input.message_id,
+                        "move",
+                        src_folder.as_ref(),
+                        Some(&target_folder),
+                        detail.header.imap_uid,
+                        "{}",
+                    )?;
+                }
+                Ok((moved, mv_plan))
+            })();
+            let moved = match tx_res {
+                Ok((m, mv_plan)) => {
+                    store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                    if let Some(mv) = mv_plan {
+                        store.apply_pending_eml_moves(&[mv]);
+                    }
+                    m
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err((-32000, e));
+                }
+            };
             super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", &input.target_folder_id)?;
             Ok(ok(to_tool_payload(MoveMessageOutput {
                 moved,
@@ -456,19 +489,36 @@ pub(super) fn dispatch_sync_tool(
                     .get_or_create_folder(&detail.header.account_id, "Archive", FolderRole::Archive)
                     .map_err(|e| (-32000, e.to_string()))?,
             };
-            let moved = store
-                .move_message_to_folder(&input.message_id, &archive_fld.id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            if moved {
-                super::authz::enqueue_imap_writeback_if_online(
-                    &store,
-                    &detail.header.account_id,
-                    "move",
-                    src_folder.as_ref(),
-                    Some(&archive_fld),
-                    detail.header.imap_uid,
-                    "{}",
-                );
+            store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+            let tx_res = (|| -> Result<Option<rustyfox_storage::PendingEmlMove>, String> {
+                let (moved, mv_plan) = store
+                    .move_message_db_only(&input.message_id, &archive_fld.id, true)
+                    .map_err(|e| e.to_string())?;
+                if moved {
+                    super::authz::enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        &input.message_id,
+                        "move",
+                        src_folder.as_ref(),
+                        Some(&archive_fld),
+                        detail.header.imap_uid,
+                        "{}",
+                    )?;
+                }
+                Ok(mv_plan)
+            })();
+            match tx_res {
+                Ok(mv_plan) => {
+                    store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                    if let Some(mv) = mv_plan {
+                        store.apply_pending_eml_moves(&[mv]);
+                    }
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err((-32000, e));
+                }
             }
             super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", &input.message_id)?;
             Ok(ok(to_tool_payload(ArchiveMessageOutput {
@@ -588,19 +638,39 @@ pub(super) fn dispatch_sync_tool(
                 .get_folder(&detail.header.folder_id)
                 .map_err(|e| (-32000, e.to_string()))?;
             if permanent {
-                let deleted = store
-                    .delete_message_permanently(&mid)
-                    .map_err(|e| (-32000, e.to_string()))?;
-                if deleted {
-                    super::authz::enqueue_imap_writeback_if_online(
-                        &store,
-                        &detail.header.account_id,
-                        "delete_permanent",
-                        src_folder.as_ref(),
-                        None,
-                        detail.header.imap_uid,
-                        "{}",
-                    );
+                store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+                let tx_res = (|| -> Result<Option<(String, String)>, String> {
+                    let del = store
+                        .delete_message_db_only(&mid)
+                        .map_err(|e| e.to_string())?;
+                    if del.is_some() {
+                        super::authz::enqueue_imap_writeback_if_online(
+                            &store,
+                            &detail.header.account_id,
+                            &mid,
+                            "delete_permanent",
+                            src_folder.as_ref(),
+                            None,
+                            detail.header.imap_uid,
+                            "{}",
+                        )?;
+                    }
+                    Ok(del)
+                })();
+                match tx_res {
+                    Ok(del) => {
+                        store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                        if let Some((folder_id, eml_rel)) = del {
+                            if !eml_rel.is_empty() {
+                                let _ = eml_store.delete_eml(&eml_rel);
+                            }
+                            let _ = store.refresh_folder_unread_count(&folder_id);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = store.rollback_tx();
+                        return Err((-32000, e));
+                    }
                 }
                 super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "deleted_permanent", &mid)?;
                 Ok(ok(to_tool_payload(DeleteMessageOutput {
@@ -619,19 +689,36 @@ pub(super) fn dispatch_sync_tool(
                         .get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)
                         .map_err(|e| (-32000, e.to_string()))?,
                 };
-                let moved = store
-                    .move_message_to_folder(&mid, &trash.id)
-                    .map_err(|e| (-32000, e.to_string()))?;
-                if moved {
-                    super::authz::enqueue_imap_writeback_if_online(
-                        &store,
-                        &detail.header.account_id,
-                        "move",
-                        src_folder.as_ref(),
-                        Some(&trash),
-                        detail.header.imap_uid,
-                        "{}",
-                    );
+                store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+                let tx_res = (|| -> Result<Option<rustyfox_storage::PendingEmlMove>, String> {
+                    let (moved, mv_plan) = store
+                        .move_message_db_only(&mid, &trash.id, true)
+                        .map_err(|e| e.to_string())?;
+                    if moved {
+                        super::authz::enqueue_imap_writeback_if_online(
+                            &store,
+                            &detail.header.account_id,
+                            &mid,
+                            "move",
+                            src_folder.as_ref(),
+                            Some(&trash),
+                            detail.header.imap_uid,
+                            "{}",
+                        )?;
+                    }
+                    Ok(mv_plan)
+                })();
+                match tx_res {
+                    Ok(mv_plan) => {
+                        store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                        if let Some(mv) = mv_plan {
+                            store.apply_pending_eml_moves(&[mv]);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = store.rollback_tx();
+                        return Err((-32000, e));
+                    }
                 }
                 super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "moved_to_trash", &mid)?;
                 Ok(ok(to_tool_payload(DeleteMessageOutput {

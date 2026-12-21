@@ -70,6 +70,8 @@ pub(super) async fn handle_sync_now(
         Err(err_val) => return Ok(err_val),
     };
 
+    let _global_guard = ctx.global_storage_lock.read().await;
+    let _sync_guard = ctx.account_sync_lock(&acct.id).lock_owned().await;
     let ctx_sync = ctx.clone();
     let acct_clone = acct.clone();
     let res = tokio::task::spawn_blocking(move || {

@@ -241,6 +241,8 @@ pub fn run() {
 
             let db_pool = StoragePool::for_data_dir(&data_dir);
             let mcp_event_bus = McpEventBus::default();
+            let sync_locks = std::sync::Arc::new(Mutex::new(HashMap::new()));
+            let global_storage_lock = std::sync::Arc::new(tokio::sync::RwLock::new(()));
             app.manage(AppState {
                 data_dir: data_dir.clone(),
                 policy_path: policy_path.clone(),
@@ -263,7 +265,8 @@ pub fn run() {
                 update_in_flight: AtomicBool::new(false),
                 approved_read_paths: Mutex::new(HashSet::new()),
                 approved_write_paths: Mutex::new(HashSet::new()),
-                sync_locks: Mutex::new(HashMap::new()),
+                sync_locks: std::sync::Arc::clone(&sync_locks),
+                global_storage_lock: std::sync::Arc::clone(&global_storage_lock),
                 last_full_reconcile: Mutex::new(HashMap::new()),
                 sync_dirty: Mutex::new(HashSet::new()),
             });
@@ -364,7 +367,9 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let ctx = McpContext::new(data_dir, policy_path, "http")
                 .with_pool(db_pool)
-                .with_event_bus(mcp_event_bus);
+                .with_event_bus(mcp_event_bus)
+                .with_sync_locks(sync_locks)
+                .with_global_storage_lock(global_storage_lock);
             tauri::async_runtime::spawn(async move {
                 match spawn_embedded_http_server(ctx, &initial_bind, bearer_token).await {
                     Ok(handle) => {

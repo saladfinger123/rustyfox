@@ -45,7 +45,8 @@ pub(crate) struct AppState {
     pub(crate) update_in_flight: AtomicBool,
     pub(crate) approved_read_paths: Mutex<HashSet<String>>,
     pub(crate) approved_write_paths: Mutex<HashSet<String>>,
-    pub(crate) sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) sync_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) global_storage_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
     pub(crate) sync_dirty: Mutex<HashSet<String>>,
 }
