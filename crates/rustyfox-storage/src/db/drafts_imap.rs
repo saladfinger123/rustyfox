@@ -16,7 +16,10 @@ pub struct PendingImapOp {
     pub attempts: u32,
     pub last_error: String,
     pub created_at: i64,
+    pub message_id: Option<String>,
 }
+
+const PENDING_OP_MAX_ATTEMPTS: i64 = 5;
 
 impl StorageStore {
     pub fn save_draft(&self, draft: &Draft) -> Result<(), StorageError> {
@@ -252,11 +255,132 @@ impl StorageStore {
         payload_json: &str,
         last_error: &str,
     ) -> Result<i64, StorageError> {
+        self.enqueue_imap_op_for_message(
+            account_id,
+            op_kind,
+            src_folder_imap,
+            target_folder_imap,
+            uid,
+            payload_json,
+            last_error,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_imap_op_for_message(
+        &self,
+        account_id: &str,
+        op_kind: &str,
+        src_folder_imap: &str,
+        target_folder_imap: Option<&str>,
+        uid: u32,
+        payload_json: &str,
+        last_error: &str,
+        message_id: Option<&str>,
+    ) -> Result<i64, StorageError> {
         let initial_attempts: i64 = if last_error.trim().is_empty() { 0 } else { 1 };
+        let msg_id_clean = message_id.map(str::trim).filter(|s| !s.is_empty());
+
+        match op_kind {
+            "set_flags" => {
+                let existing: Option<(i64, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT id, payload_json FROM imap_pending_ops
+                         WHERE account_id = ?1 AND op_kind = 'set_flags'
+                           AND src_folder_imap = ?2 AND uid = ?3 AND attempts < ?4
+                         ORDER BY id DESC LIMIT 1",
+                        params![account_id, src_folder_imap, uid, PENDING_OP_MAX_ATTEMPTS],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((existing_id, old_payload)) = existing {
+                    let mut merged: serde_json::Value =
+                        serde_json::from_str(&old_payload).unwrap_or_else(|_| serde_json::json!({}));
+                    let incoming: serde_json::Value =
+                        serde_json::from_str(payload_json).unwrap_or_else(|_| serde_json::json!({}));
+                    if let (Some(dst), Some(src)) = (merged.as_object_mut(), incoming.as_object()) {
+                        for k in ["is_read", "is_starred"] {
+                            if let Some(v) = src.get(k)
+                                && !v.is_null()
+                            {
+                                dst.insert(k.to_string(), v.clone());
+                            }
+                        }
+                    }
+                    let merged_str = serde_json::to_string(&merged)?;
+                    self.conn.execute(
+                        "UPDATE imap_pending_ops
+                         SET payload_json = ?1,
+                             last_error = CASE WHEN ?2 = '' THEN last_error ELSE ?2 END,
+                             message_id = COALESCE(message_id, ?3)
+                         WHERE id = ?4",
+                        params![merged_str, last_error, msg_id_clean, existing_id],
+                    )?;
+                    return Ok(existing_id);
+                }
+            }
+            "move" => {
+                let existing_id: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM imap_pending_ops
+                         WHERE account_id = ?1 AND op_kind = 'move'
+                           AND src_folder_imap = ?2 AND uid = ?3 AND attempts < ?4
+                         ORDER BY id DESC LIMIT 1",
+                        params![account_id, src_folder_imap, uid, PENDING_OP_MAX_ATTEMPTS],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = existing_id {
+                    self.conn.execute(
+                        "UPDATE imap_pending_ops
+                         SET target_folder_imap = ?1,
+                             payload_json = ?2,
+                             last_error = CASE WHEN ?3 = '' THEN last_error ELSE ?3 END,
+                             message_id = COALESCE(message_id, ?4)
+                         WHERE id = ?5",
+                        params![target_folder_imap, payload_json, last_error, msg_id_clean, id],
+                    )?;
+                    return Ok(id);
+                }
+            }
+            "delete_permanent" => {
+                self.conn.execute(
+                    "DELETE FROM imap_pending_ops
+                     WHERE account_id = ?1 AND op_kind IN ('set_flags', 'move')
+                       AND src_folder_imap = ?2 AND uid = ?3 AND attempts < ?4",
+                    params![account_id, src_folder_imap, uid, PENDING_OP_MAX_ATTEMPTS],
+                )?;
+                let existing_id: Option<i64> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM imap_pending_ops
+                         WHERE account_id = ?1 AND op_kind = 'delete_permanent'
+                           AND src_folder_imap = ?2 AND uid = ?3 AND attempts < ?4
+                         ORDER BY id DESC LIMIT 1",
+                        params![account_id, src_folder_imap, uid, PENDING_OP_MAX_ATTEMPTS],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(id) = existing_id {
+                    self.conn.execute(
+                        "UPDATE imap_pending_ops
+                         SET message_id = COALESCE(message_id, ?1)
+                         WHERE id = ?2",
+                        params![msg_id_clean, id],
+                    )?;
+                    return Ok(id);
+                }
+            }
+            _ => {}
+        }
+
         self.conn.execute(
             "INSERT INTO imap_pending_ops (
-                account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at, message_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 account_id,
                 op_kind,
@@ -266,15 +390,60 @@ impl StorageStore {
                 payload_json,
                 initial_attempts,
                 last_error,
-                Utc::now().timestamp()
+                Utc::now().timestamp(),
+                msg_id_clean,
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Return the latest live pending `move` origin `(op_id, src_folder_imap, uid)` for a locally moved message.
+    pub fn get_pending_move_origin(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(i64, String, u32)>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, src_folder_imap, uid FROM imap_pending_ops
+                 WHERE message_id = ?1 AND op_kind = 'move' AND attempts < ?2
+                 ORDER BY id DESC LIMIT 1",
+                params![message_id, PENDING_OP_MAX_ATTEMPTS],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Cancel a pending move when a message is moved back to its origin folder and restore its UID if free.
+    pub fn cancel_pending_move_and_restore_uid(
+        &self,
+        op_id: i64,
+        message_id: &str,
+        target_folder_id: &str,
+        uid: u32,
+    ) -> Result<bool, StorageError> {
+        self.delete_pending_imap_op(op_id)?;
+        let occupied: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 LIMIT 1",
+                params![target_folder_id, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if occupied.is_none() {
+            let n = self.conn.execute(
+                "UPDATE messages SET imap_uid = ?1 WHERE id = ?2 AND imap_uid IS NULL",
+                params![uid, message_id],
+            )?;
+            return Ok(n > 0);
+        }
+        Ok(false)
+    }
+
     pub fn list_pending_imap_ops(&self, account_id: &str) -> Result<Vec<PendingImapOp>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at
+            "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at, message_id
              FROM imap_pending_ops
              WHERE account_id = ?1
              ORDER BY id ASC",
@@ -291,6 +460,7 @@ impl StorageStore {
                 attempts: r.get::<_, i64>(7)?.max(0) as u32,
                 last_error: r.get(8)?,
                 created_at: r.get(9)?,
+                message_id: r.get(10)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

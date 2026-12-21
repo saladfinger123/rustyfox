@@ -77,6 +77,70 @@ impl EmlStore {
         Ok(std::fs::read(&file_canon)?)
     }
 
+    /// Compute a collision-free target relative path for moving an `.eml` without modifying disk.
+    pub fn plan_move_eml_rel_path(
+        &self,
+        old_rel_path: &str,
+        account_id: &str,
+        target_folder_path: &str,
+        date_ts: i64,
+        msg_id: &str,
+    ) -> Result<String, StorageError> {
+        let mut candidate_rel = build_eml_rel_path(account_id, target_folder_path, date_ts, msg_id);
+        if candidate_rel == old_rel_path {
+            return Ok(candidate_rel);
+        }
+        let mut new_full = self.resolve_mail_path(&candidate_rel)?;
+        let mut suffix = 1usize;
+        while new_full.exists() {
+            candidate_rel = build_eml_rel_path(
+                account_id,
+                target_folder_path,
+                date_ts,
+                &format!("{msg_id}_{suffix}"),
+            );
+            new_full = self.resolve_mail_path(&candidate_rel)?;
+            suffix += 1;
+        }
+        Ok(candidate_rel)
+    }
+
+    /// Move an `.eml` file to a pre-planned relative path (called after DB transaction commit).
+    pub fn move_eml_to_rel(
+        &self,
+        old_rel_path: &str,
+        new_rel_path: &str,
+    ) -> Result<(), StorageError> {
+        if old_rel_path == new_rel_path {
+            return Ok(());
+        }
+        let old_full = self.resolve_mail_path(old_rel_path)?;
+        if !old_full.is_file() {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("source .eml missing on disk: {old_rel_path}"),
+            )));
+        }
+        let new_full = self.resolve_mail_path(new_rel_path)?;
+        if let Some(parent) = new_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::rename(&old_full, &new_full) {
+            Ok(()) => {}
+            Err(_) => {
+                let bytes = std::fs::read(&old_full)?;
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&new_full)?;
+                f.write_all(&bytes)?;
+                f.sync_all()?;
+                std::fs::remove_file(&old_full)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Move an `.eml` file atomically to a target folder bucket under `Mail/`,
     /// avoiding overwrites with `_1`, `_2` suffixes when a collision occurs.
     pub fn move_eml(
@@ -94,38 +158,9 @@ impl EmlStore {
                 format!("source .eml missing on disk: {old_rel_path}"),
             )));
         }
-        let mut candidate_rel = build_eml_rel_path(account_id, target_folder_path, date_ts, msg_id);
-        if candidate_rel == old_rel_path {
-            return Ok(candidate_rel);
-        }
-        let mut new_full = self.resolve_mail_path(&candidate_rel)?;
-        let mut suffix = 1usize;
-        while new_full.exists() {
-            candidate_rel = build_eml_rel_path(
-                account_id,
-                target_folder_path,
-                date_ts,
-                &format!("{msg_id}_{suffix}"),
-            );
-            new_full = self.resolve_mail_path(&candidate_rel)?;
-            suffix += 1;
-        }
-        if let Some(parent) = new_full.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match std::fs::rename(&old_full, &new_full) {
-            Ok(()) => {}
-            Err(_) => {
-                let bytes = std::fs::read(&old_full)?;
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&new_full)?;
-                f.write_all(&bytes)?;
-                f.sync_all()?;
-                std::fs::remove_file(&old_full)?;
-            }
-        }
+        let candidate_rel =
+            self.plan_move_eml_rel_path(old_rel_path, account_id, target_folder_path, date_ts, msg_id)?;
+        self.move_eml_to_rel(old_rel_path, &candidate_rel)?;
         Ok(candidate_rel)
     }
 

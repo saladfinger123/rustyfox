@@ -383,7 +383,13 @@ impl StorageStore {
         Ok((updated, uids))
     }
 
-    pub fn empty_trash_folder(&self, folder_id: &str) -> Result<(usize, Vec<u32>), StorageError> {
+    /// Delete all messages in a Trash folder inside the current DB transaction without touching disk.
+    /// Returns `(deleted_count, imap_uids, eml_rel_paths, account_id, folder_seg)`.
+    #[allow(clippy::type_complexity)]
+    pub fn empty_trash_folder_db_only(
+        &self,
+        folder_id: &str,
+    ) -> Result<(usize, Vec<u32>, Vec<String>, String, String), StorageError> {
         let folder = self.get_folder(folder_id)?.ok_or_else(|| {
             StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -396,51 +402,59 @@ impl StorageStore {
                 "only Trash folders can be emptied",
             )));
         }
-
         let trash_seg = if !folder.display_name.trim().is_empty() {
             folder.display_name.clone()
         } else {
             folder.imap_name.clone()
         };
+        let rows: Vec<(Option<u32>, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT imap_uid, eml_rel_path FROM messages WHERE folder_id = ?1")?;
+            let mapped = stmt.query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        self.conn.execute(
+            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE folder_id = ?1)",
+            params![folder_id],
+        )?;
+        self.conn
+            .execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
+        let deleted_count = rows.len();
+        let uids: Vec<u32> = rows.iter().filter_map(|(uid, _)| *uid).collect();
+        let rels: Vec<String> = rows
+            .into_iter()
+            .map(|(_, rel)| rel)
+            .filter(|r| !r.is_empty())
+            .collect();
+        Ok((deleted_count, uids, rels, folder.account_id, trash_seg))
+    }
 
+    pub fn unlink_folder_emls(&self, account_id: &str, folder_seg: &str, rels: &[String]) {
+        if let Some(eml_store) = self.eml_store() {
+            for rel in rels {
+                if !rel.is_empty() {
+                    let _ = eml_store.delete_eml(rel);
+                }
+            }
+            eml_store.prune_empty_folder_dirs(account_id, folder_seg);
+        }
+    }
+
+    pub fn empty_trash_folder(&self, folder_id: &str) -> Result<(usize, Vec<u32>), StorageError> {
         self.begin_tx()?;
-        let op = (|| -> Result<Vec<(Option<u32>, String)>, StorageError> {
-            let rows: Vec<(Option<u32>, String)> = {
-                let mut stmt = self
-                    .conn
-                    .prepare("SELECT imap_uid, eml_rel_path FROM messages WHERE folder_id = ?1")?;
-                let mapped = stmt.query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                mapped.collect::<Result<Vec<_>, _>>()?
-            };
-            self.conn.execute(
-                "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE folder_id = ?1)",
-                params![folder_id],
-            )?;
-            self.conn
-                .execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
-            Ok(rows)
-        })();
-        let rows = match op {
-            Ok(rows) => {
+        let res = self.empty_trash_folder_db_only(folder_id);
+        let (deleted_count, uids, rels, account_id, trash_seg) = match res {
+            Ok(v) => {
                 self.commit_tx()?;
-                rows
+                v
             }
             Err(e) => {
                 let _ = self.rollback_tx();
                 return Err(e);
             }
         };
-        let deleted_count = rows.len();
-        let uids: Vec<u32> = rows.iter().filter_map(|(uid, _)| *uid).collect();
-
-        if let Some(eml_store) = self.eml_store() {
-            for (_, rel) in rows {
-                if !rel.is_empty() {
-                    let _ = eml_store.delete_eml(&rel);
-                }
-            }
-            eml_store.prune_empty_folder_dirs(&folder.account_id, &trash_seg);
-        }
+        self.unlink_folder_emls(&account_id, &trash_seg, &rels);
         self.refresh_folder_unread_counts()?;
         Ok((deleted_count, uids))
     }

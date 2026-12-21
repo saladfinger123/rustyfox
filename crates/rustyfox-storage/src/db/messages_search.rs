@@ -18,6 +18,14 @@ use super::{
 pub const SUBJECT_THREAD_WINDOW_SECS: i64 = 30 * 86_400;
 pub const MAX_THREAD_MESSAGES: usize = 100;
 
+/// Deferred filesystem `.eml` move to execute only after the enclosing SQLite transaction commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEmlMove {
+    pub message_id: String,
+    pub old_rel: String,
+    pub new_rel: String,
+}
+
 impl StorageStore {
     /// Check whether a message already exists in this account/folder using
     /// `rfc_message_id` first, then `(folder_id, subject, date_ts)` fallback.
@@ -491,20 +499,14 @@ impl StorageStore {
         self.move_message_to_folder_inner(message_id, target_folder_id, true)
     }
 
-    pub(super) fn move_message_to_folder_quiet(
-        &self,
-        message_id: &str,
-        target_folder_id: &str,
-    ) -> Result<bool, StorageError> {
-        self.move_message_to_folder_inner(message_id, target_folder_id, false)
-    }
-
-    fn move_message_to_folder_inner(
+    /// Update a message's folder and planned `.eml` path inside the current DB transaction
+    /// without touching disk; caller must invoke `apply_pending_eml_moves` after `COMMIT`.
+    pub fn move_message_db_only(
         &self,
         message_id: &str,
         target_folder_id: &str,
         refresh_unread: bool,
-    ) -> Result<bool, StorageError> {
+    ) -> Result<(bool, Option<PendingEmlMove>), StorageError> {
         let current: Option<(String, String, i64, String)> = self
             .conn
             .query_row(
@@ -514,16 +516,16 @@ impl StorageStore {
             )
             .optional()?;
         let Some((account_id, old_folder_id, date_ts, old_eml_rel_path)) = current else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if old_folder_id == target_folder_id {
-            return Ok(true);
+            return Ok((true, None));
         }
         let Some(target_folder) = self.get_folder(target_folder_id)? else {
-            return Ok(false);
+            return Ok((false, None));
         };
         if target_folder.account_id != account_id {
-            return Ok(false);
+            return Ok((false, None));
         }
 
         let target_folder_seg = if !target_folder.display_name.trim().is_empty() {
@@ -532,49 +534,103 @@ impl StorageStore {
             target_folder.imap_name.as_str()
         };
 
-        let moved_disk_rel = if let Some(eml_store) = self.eml_store()
+        let pending_move = if let Some(eml_store) = self.eml_store()
             && !old_eml_rel_path.is_empty()
             && eml_store
                 .resolve_mail_path(&old_eml_rel_path)
                 .is_ok_and(|p| p.is_file())
         {
-            Some((
-                eml_store.clone(),
-                eml_store.move_eml(
-                    &old_eml_rel_path,
-                    &account_id,
-                    target_folder_seg,
-                    date_ts,
-                    message_id,
-                )?,
-            ))
+            let planned_rel = eml_store.plan_move_eml_rel_path(
+                &old_eml_rel_path,
+                &account_id,
+                target_folder_seg,
+                date_ts,
+                message_id,
+            )?;
+            (planned_rel != old_eml_rel_path).then(|| PendingEmlMove {
+                message_id: message_id.to_string(),
+                old_rel: old_eml_rel_path.clone(),
+                new_rel: planned_rel,
+            })
         } else {
             None
         };
 
-        let new_rel = moved_disk_rel
+        let new_rel = pending_move
             .as_ref()
-            .map(|(_, rel)| rel.as_str())
+            .map(|m| m.new_rel.as_str())
             .unwrap_or(old_eml_rel_path.as_str());
 
-        let db_res = self.conn.execute(
+        let updated = self.conn.execute(
             "UPDATE messages SET folder_id = ?1, eml_rel_path = ?2, imap_uid = NULL WHERE id = ?3",
             params![target_folder_id, new_rel, message_id],
-        );
-        let updated = match db_res {
-            Ok(n) => n,
-            Err(e) => {
-                if let Some((ref store, ref rel)) = moved_disk_rel {
-                    store.rollback_move_eml(rel, &old_eml_rel_path);
-                }
-                return Err(e.into());
-            }
-        };
+        )?;
         if updated > 0 && refresh_unread {
             self.refresh_folder_unread_count(&old_folder_id)?;
             self.refresh_folder_unread_count(target_folder_id)?;
         }
-        Ok(updated > 0)
+        Ok((updated > 0, if updated > 0 { pending_move } else { None }))
+    }
+
+    /// Execute deferred `.eml` moves on disk after a SQLite transaction has committed.
+    /// If an OS move fails, restores `messages.eml_rel_path` to avoid dangling DB paths.
+    pub fn apply_pending_eml_moves(&self, moves: &[PendingEmlMove]) {
+        if moves.is_empty() {
+            return;
+        }
+        let Some(eml_store) = self.eml_store() else {
+            return;
+        };
+        for mv in moves {
+            if let Err(err) = eml_store.move_eml_to_rel(&mv.old_rel, &mv.new_rel) {
+                eprintln!(
+                    "[storage] post-commit .eml move failed for {} ('{}' -> '{}'): {err}; restoring DB eml_rel_path",
+                    mv.message_id, mv.old_rel, mv.new_rel
+                );
+                let _ = self.conn.execute(
+                    "UPDATE messages SET eml_rel_path = ?1 WHERE id = ?2 AND eml_rel_path = ?3",
+                    params![mv.old_rel, mv.message_id, mv.new_rel],
+                );
+            }
+        }
+    }
+
+    fn move_message_to_folder_inner(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+        refresh_unread: bool,
+    ) -> Result<bool, StorageError> {
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let res = self.move_message_db_only(message_id, target_folder_id, refresh_unread);
+        match res {
+            Ok((moved, pending_move)) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                if let Some(mv) = pending_move {
+                    self.apply_pending_eml_moves(&[mv]);
+                }
+                Ok(moved)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn mark_message_manually_fetched(&self, message_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET manually_fetched = 1 WHERE id = ?1",
+            params![message_id],
+        )?;
+        Ok(())
     }
 
     fn build_search_filter(
@@ -1418,12 +1474,21 @@ impl StorageStore {
                 let mut sql = String::from(
                     "SELECT m.rowid, m.id, m.eml_rel_path, m.subject, m.from_name, m.from_addr, m.to_addrs, m.cc_addrs
                      FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
                      WHERE m.account_id = ?1
                        AND m.date_ts > 0
                        AND m.date_ts < ?2
                        AND m.is_starred = 0
+                       AND m.manually_fetched = 0
                        AND m.imap_uid IS NOT NULL
-                       AND NOT EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)",
+                       AND f.role NOT IN ('sent', 'drafts')
+                       AND NOT EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM imap_pending_ops p
+                           WHERE p.account_id = m.account_id
+                             AND p.src_folder_imap = f.imap_name
+                             AND p.uid = m.imap_uid
+                       )",
                 );
                 let mut bind: Vec<rusqlite::types::Value> = vec![
                     rusqlite::types::Value::Text(account_id.to_string()),

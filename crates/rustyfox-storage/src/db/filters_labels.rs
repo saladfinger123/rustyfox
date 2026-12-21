@@ -389,6 +389,28 @@ impl StorageStore {
         message_id: &str,
         dry_run: bool,
     ) -> Result<(FilterEvalPlan, Option<rustyfox_core::model::Folder>), StorageError> {
+        let (plan, target, pending_move) =
+            self.apply_filters_to_message_deferred(message_id, dry_run)?;
+        if let Some(mv) = pending_move {
+            self.apply_pending_eml_moves(&[mv]);
+        }
+        Ok((plan, target))
+    }
+
+    /// Evaluate and apply enabled filter rules inside the current transaction without moving
+    /// `.eml` files on disk yet; caller must invoke `apply_pending_eml_moves` after `COMMIT`.
+    pub fn apply_filters_to_message_deferred(
+        &self,
+        message_id: &str,
+        dry_run: bool,
+    ) -> Result<
+        (
+            FilterEvalPlan,
+            Option<rustyfox_core::model::Folder>,
+            Option<super::PendingEmlMove>,
+        ),
+        StorageError,
+    > {
         let rules = self.list_filters()?;
         self.apply_given_filters_to_message(&rules, message_id, dry_run, true)
     }
@@ -399,20 +421,34 @@ impl StorageStore {
         message_id: &str,
         dry_run: bool,
         refresh_unread: bool,
-    ) -> Result<(FilterEvalPlan, Option<rustyfox_core::model::Folder>), StorageError> {
+    ) -> Result<
+        (
+            FilterEvalPlan,
+            Option<rustyfox_core::model::Folder>,
+            Option<super::PendingEmlMove>,
+        ),
+        StorageError,
+    > {
         let Some(detail) = self.get_message_detail(message_id)? else {
-            return Ok((FilterEvalPlan::default(), None));
+            return Ok((FilterEvalPlan::default(), None, None));
         };
         let plan = evaluate_filters(rules, &detail);
         if dry_run || !plan.has_matches() {
-            return Ok((plan, None));
+            return Ok((plan, None, None));
         }
 
         let own_tx = self.is_autocommit();
         if own_tx {
             self.begin_tx()?;
         }
-        let res = (|| -> Result<(FilterEvalPlan, Option<rustyfox_core::model::Folder>), StorageError> {
+        let res = (|| -> Result<
+            (
+                FilterEvalPlan,
+                Option<rustyfox_core::model::Folder>,
+                Option<super::PendingEmlMove>,
+            ),
+            StorageError,
+        > {
             if plan.mark_read || plan.mark_unread || plan.star {
                 let read_opt = if plan.mark_read {
                     Some(true)
@@ -459,14 +495,13 @@ impl StorageStore {
                 None
             };
 
-            if let Some(ref fld) = target_folder {
-                if refresh_unread {
-                    let _ = self.move_message_to_folder(message_id, &fld.id)?;
-                } else {
-                    let _ = self.move_message_to_folder_quiet(message_id, &fld.id)?;
-                }
-            }
-            Ok((plan, target_folder))
+            let pending_move = if let Some(ref fld) = target_folder {
+                let (_, mv) = self.move_message_db_only(message_id, &fld.id, refresh_unread)?;
+                mv
+            } else {
+                None
+            };
+            Ok((plan, target_folder, pending_move))
         })();
         if own_tx {
             match res {
@@ -522,52 +557,129 @@ impl StorageStore {
             dry_run,
             previews: Vec::new(),
         };
+        let mut deferred_moves: Vec<super::PendingEmlMove> = Vec::new();
         for (msg_id, subject, from_addr, orig_uid) in rows {
-            let (plan, target_fld) = self.apply_given_filters_to_message(&rules, &msg_id, dry_run, false)?;
-            if plan.has_matches() {
-                if !dry_run
-                    && is_imap_acct
-                    && let Some(uid) = orig_uid
-                    && let Some(ref src) = src_folder
-                {
-                    let read_opt = if plan.mark_read {
-                        Some(true)
-                    } else if plan.mark_unread {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    let star_opt = plan.star.then_some(true);
-                    if read_opt.is_some() || star_opt.is_some() {
-                        let payload = serde_json::json!({
-                            "is_read": read_opt,
-                            "is_starred": star_opt,
-                        })
-                        .to_string();
-                        let _ = self.enqueue_imap_op(
-                            &src.account_id,
-                            "set_flags",
-                            &src.imap_name,
-                            None,
-                            uid,
-                            &payload,
-                            "",
-                        );
-                    }
-                    if let Some(ref dst) = target_fld
-                        && dst.imap_name != src.imap_name
-                    {
-                        let _ = self.enqueue_imap_op(
-                            &src.account_id,
-                            "move",
-                            &src.imap_name,
-                            Some(&dst.imap_name),
-                            uid,
-                            "{}",
-                            "",
-                        );
+            if dry_run {
+                let (plan, _target_fld, _) =
+                    self.apply_given_filters_to_message(&rules, &msg_id, true, false)?;
+                if plan.has_matches() {
+                    report.matched += 1;
+                    if report.previews.len() < 50 {
+                        let mut actions = Vec::new();
+                        if plan.mark_read {
+                            actions.push("标为已读".to_string());
+                        }
+                        if plan.mark_unread {
+                            actions.push("标为未读".to_string());
+                        }
+                        if plan.star {
+                            actions.push("加星标".to_string());
+                        }
+                        for lbl in &plan.add_labels {
+                            actions.push(format!("贴标签:{lbl}"));
+                        }
+                        if let Some(ref fid) = plan.move_to_folder_id {
+                            actions.push(format!("移动:{fid}"));
+                        } else if plan.archive {
+                            actions.push("归档".to_string());
+                        } else if plan.move_to_trash {
+                            actions.push("移至已删除".to_string());
+                        } else if plan.move_to_junk {
+                            actions.push("移至垃圾邮件".to_string());
+                        }
+                        report.previews.push(FilterMatchPreview {
+                            message_id: msg_id,
+                            subject,
+                            from_addr,
+                            matched_rules: plan.matched_rule_names,
+                            actions_summary: actions,
+                        });
                     }
                 }
+                continue;
+            }
+
+            let own_tx = self.is_autocommit();
+            if own_tx {
+                self.begin_tx()?;
+            }
+            let per_msg = (|| -> Result<(FilterEvalPlan, Option<super::PendingEmlMove>), StorageError> {
+                let (plan, target_fld, pending_move) =
+                    self.apply_given_filters_to_message(&rules, &msg_id, false, false)?;
+                if plan.has_matches()
+                    && is_imap_acct
+                    && let Some(ref src) = src_folder
+                {
+                    let origin = if let Some(uid) = orig_uid {
+                        Some((None, src.imap_name.clone(), uid))
+                    } else {
+                        self.get_pending_move_origin(&msg_id)?
+                            .map(|(op_id, origin_src, origin_uid)| (Some(op_id), origin_src, origin_uid))
+                    };
+                    if let Some((origin_op_id, origin_src, uid)) = origin {
+                        let read_opt = if plan.mark_read {
+                            Some(true)
+                        } else if plan.mark_unread {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        let star_opt = plan.star.then_some(true);
+                        if read_opt.is_some() || star_opt.is_some() {
+                            let payload = serde_json::json!({
+                                "is_read": read_opt,
+                                "is_starred": star_opt,
+                            })
+                            .to_string();
+                            self.enqueue_imap_op_for_message(
+                                &src.account_id,
+                                "set_flags",
+                                &origin_src,
+                                None,
+                                uid,
+                                &payload,
+                                "",
+                                Some(&msg_id),
+                            )?;
+                        }
+                        if let Some(ref dst) = target_fld {
+                            if dst.imap_name != origin_src {
+                                self.enqueue_imap_op_for_message(
+                                    &src.account_id,
+                                    "move",
+                                    &origin_src,
+                                    Some(&dst.imap_name),
+                                    uid,
+                                    "{}",
+                                    "",
+                                    Some(&msg_id),
+                                )?;
+                            } else if let Some(op_id) = origin_op_id {
+                                self.cancel_pending_move_and_restore_uid(op_id, &msg_id, &dst.id, uid)?;
+                            }
+                        }
+                    }
+                }
+                Ok((plan, pending_move))
+            })();
+            let (plan, pending_move) = match per_msg {
+                Ok(v) => {
+                    if own_tx {
+                        self.commit_tx()?;
+                    }
+                    v
+                }
+                Err(e) => {
+                    if own_tx {
+                        let _ = self.rollback_tx();
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(mv) = pending_move {
+                deferred_moves.push(mv);
+            }
+            if plan.has_matches() {
                 report.matched += 1;
                 if report.previews.len() < 50 {
                     let mut actions = Vec::new();
@@ -601,6 +713,9 @@ impl StorageStore {
                     });
                 }
             }
+        }
+        if !deferred_moves.is_empty() {
+            self.apply_pending_eml_moves(&deferred_moves);
         }
         if !dry_run && report.matched > 0 {
             self.refresh_folder_unread_counts()?;

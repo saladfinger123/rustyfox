@@ -1149,7 +1149,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, 9);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1852,9 +1852,138 @@ use crate::EmlStore;
         }
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 8);
+        assert_eq!(ver, 9);
         assert!(store.is_folder_sync_initialized("f_uv").unwrap());
         assert!(store.is_folder_sync_initialized("f_msg").unwrap());
         assert!(!store.is_folder_sync_initialized("f_empty").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_2a_pending_op_coalescing_post_commit_move_and_retention_exclusions() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_2a_stor_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "a1".into(),
+            kind: AccountKind::Imap,
+            email: "u@example.com".into(),
+            display_name: "U".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "u@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let inbox = store.get_or_create_folder("a1", "INBOX", FolderRole::Inbox).unwrap();
+        let archive = store.get_or_create_folder("a1", "Archive", FolderRole::Archive).unwrap();
+        let _trash = store.get_or_create_folder("a1", "Trash", FolderRole::Trash).unwrap();
+        let sent = store.get_or_create_folder("a1", "Sent", FolderRole::Sent).unwrap();
+        let drafts = store.get_or_create_folder("a1", "Drafts", FolderRole::Drafts).unwrap();
+
+        let (rel1, sha1) = eml_store.write_eml("a1", "INBOX", 100, "m1", b"Subject: One\r\n\r\nhi").unwrap();
+        let make_msg = |id: &str, fid: &str, uid: u32, date_ts: i64, rel: &str, sha: &str| {
+            rustyfox_core::model::MessageDetail {
+                header: MessageHeader {
+                    id: id.into(),
+                    account_id: "a1".into(),
+                    folder_id: fid.into(),
+                    imap_uid: Some(uid),
+                    rfc_message_id: Some(format!("<{id}@example.com>")),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    thread_id: format!("t_{id}"),
+                    subject: format!("Subj {id}"),
+                    from_name: None,
+                    from_addr: "s@example.com".into(),
+                    to_addrs: "u@example.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts,
+                    snippet: "hi".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 20,
+                    eml_rel_path: rel.into(),
+                    content_sha256: sha.into(),
+                    sync_state: MessageSyncState::Full,
+                },
+                text_body: "hi".into(),
+                html_body: None,
+                attachments: Vec::new(),
+            }
+        };
+        store.insert_message(&make_msg("m1", &inbox.id, 10, 100, &rel1, &sha1)).unwrap();
+
+        // Coalescing set_flags merges non-null fields; move chains update destination; undo restores UID.
+        let sf1 = store.enqueue_imap_op_for_message("a1", "set_flags", "INBOX", None, 10, r#"{"is_read":true,"is_starred":null}"#, "", Some("m1")).unwrap();
+        let sf2 = store.enqueue_imap_op_for_message("a1", "set_flags", "INBOX", None, 10, r#"{"is_read":null,"is_starred":true}"#, "", Some("m1")).unwrap();
+        assert_eq!(sf1, sf2);
+        let ops = store.list_pending_imap_ops("a1").unwrap();
+        assert_eq!(ops.len(), 1);
+        let p: serde_json::Value = serde_json::from_str(&ops[0].payload_json).unwrap();
+        assert_eq!(p["is_read"], true);
+        assert_eq!(p["is_starred"], true);
+
+        let mv1 = store.enqueue_imap_op_for_message("a1", "move", "INBOX", Some("Archive"), 10, "{}", "", Some("m1")).unwrap();
+        let mv2 = store.enqueue_imap_op_for_message("a1", "move", "INBOX", Some("Trash"), 10, "{}", "", Some("m1")).unwrap();
+        assert_eq!(mv1, mv2);
+        assert_eq!(store.get_pending_move_origin("m1").unwrap(), Some((mv1, "INBOX".to_string(), 10)));
+        assert_eq!(
+            store.list_pending_imap_ops("a1").unwrap().iter().find(|o| o.id == mv1).unwrap().target_folder_imap.as_deref(),
+            Some("Trash")
+        );
+
+        // Post-commit move leaves disk untouched until apply_pending_eml_moves; rollback touches nothing.
+        store.begin_tx().unwrap();
+        let (moved, mv_plan) = store.move_message_db_only("m1", &archive.id, false).unwrap();
+        assert!(moved);
+        let mv_plan = mv_plan.unwrap();
+        assert!(eml_store.resolve_mail_path(&rel1).unwrap().is_file());
+        assert!(!eml_store.resolve_mail_path(&mv_plan.new_rel).unwrap().exists());
+        store.rollback_tx().unwrap();
+        assert_eq!(store.get_message_detail("m1").unwrap().unwrap().header.folder_id, inbox.id);
+        assert!(eml_store.resolve_mail_path(&rel1).unwrap().is_file());
+
+        store.begin_tx().unwrap();
+        let (_, mv_plan) = store.move_message_db_only("m1", &archive.id, false).unwrap();
+        let mv_plan = mv_plan.unwrap();
+        store.commit_tx().unwrap();
+        assert!(eml_store.resolve_mail_path(&rel1).unwrap().is_file());
+        store.apply_pending_eml_moves(std::slice::from_ref(&mv_plan));
+        assert!(!eml_store.resolve_mail_path(&rel1).unwrap().exists());
+        assert!(eml_store.resolve_mail_path(&mv_plan.new_rel).unwrap().is_file());
+
+        // Cancel pending move back to origin restores UID.
+        assert!(store.cancel_pending_move_and_restore_uid(mv1, "m1", &inbox.id, 10).unwrap());
+        assert_eq!(store.get_message_detail("m1").unwrap().unwrap().header.imap_uid, Some(10));
+
+        // delete_permanent replaces prior set_flags/move ops for the same (src, uid).
+        store.enqueue_imap_op_for_message("a1", "move", "INBOX", Some("Trash"), 10, "{}", "", Some("m1")).unwrap();
+        store.enqueue_imap_op_for_message("a1", "delete_permanent", "INBOX", None, 10, "{}", "", Some("m1")).unwrap();
+        let ops_after_del = store.list_pending_imap_ops("a1").unwrap();
+        assert_eq!(ops_after_del.len(), 1);
+        assert_eq!(ops_after_del[0].op_kind, "delete_permanent");
+
+        // Retention pruning skips Sent, Drafts, manually_fetched, and pending-op UIDs.
+        store.insert_message(&make_msg("m_old_ok", &inbox.id, 11, 100, "", "")).unwrap();
+        store.insert_message(&make_msg("m_manual", &inbox.id, 12, 100, "", "")).unwrap();
+        store.mark_message_manually_fetched("m_manual").unwrap();
+        store.insert_message(&make_msg("m_pending", &inbox.id, 13, 100, "", "")).unwrap();
+        store.enqueue_imap_op_for_message("a1", "set_flags", "INBOX", None, 13, r#"{"is_read":true}"#, "", Some("m_pending")).unwrap();
+        store.insert_message(&make_msg("m_sent", &sent.id, 14, 100, "", "")).unwrap();
+        store.insert_message(&make_msg("m_draft", &drafts.id, 15, 100, "", "")).unwrap();
+        let _ = store.prune_expired_local_messages_in_folders("a1", None, 500, RetentionPolicy::PruneLocal).unwrap();
+        assert!(store.get_message_detail("m_old_ok").unwrap().is_none());
+        assert!(store.get_message_detail("m_manual").unwrap().is_some());
+        assert!(store.get_message_detail("m_pending").unwrap().is_some());
+        assert!(store.get_message_detail("m_sent").unwrap().is_some());
+        assert!(store.get_message_detail("m_draft").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }

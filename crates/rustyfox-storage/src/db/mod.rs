@@ -21,6 +21,7 @@ pub use accounts_folders::RebuildMessageRow;
 pub use drafts_imap::PendingImapOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
 pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};
+pub use messages_search::PendingEmlMove;
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_filters_and_labels.sql");
@@ -30,6 +31,7 @@ const MIGRATION_0005: &str = include_str!("../../migrations/0005_threading_and_s
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_perf_indexes.sql");
 const MIGRATION_0007: &str = include_str!("../../migrations/0007_account_sync_policy.sql");
 const MIGRATION_0008: &str = include_str!("../../migrations/0008_folders_sync_init.sql");
+const MIGRATION_0009: &str = include_str!("../../migrations/0009_pending_op_origin.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -81,7 +83,7 @@ impl StorageStore {
             conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 8 {
+        if version < 9 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -189,6 +191,10 @@ impl StorageStore {
                 if cur < 8 {
                     conn.execute_batch(MIGRATION_0008)?;
                     conn.execute_batch("PRAGMA user_version = 8;")?;
+                }
+                if cur < 9 {
+                    conn.execute_batch(MIGRATION_0009)?;
+                    conn.execute_batch("PRAGMA user_version = 9;")?;
                 }
                 Ok(())
             })();
