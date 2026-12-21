@@ -374,46 +374,63 @@ pub(crate) fn spawn_idle_for_account(
                     let dir_bg = dir2.clone();
                     let aid_bg = aid.clone();
                     let pool_bg = st.db_pool.clone();
-                    let sync_res = tokio::task::spawn_blocking(move || {
-                        let store = pool_bg.get().ok()?;
-                        let eml_store = EmlStore::new(&dir_bg).ok()?;
-                        let acct = store.get_account(&aid_bg).ok()??;
-                        let pw = WindowsCredentialStore.get(&format!("account:{}", acct.id)).ok()?;
-                        let rt = tokio::runtime::Handle::current();
-                        rt.block_on(sync_account_imap_with_mode(
-                            &store,
-                            &eml_store,
-                            &acct,
-                            &pw,
-                            max_per_folder,
-                            mode,
-                        ))
-                        .ok()
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if let Some(summary) = sync_res {
-                        if mode == SyncMode::Full {
-                            st.record_full_reconcile(&aid);
+                    let sync_res: Result<Option<rustyfox_proto::sync::SyncSummary>, String> =
+                        tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
+                            let store = pool_bg.get().map_err(|e| e.to_string())?;
+                            let eml_store = EmlStore::new(&dir_bg).map_err(|e| e.to_string())?;
+                            let Some(acct) = store.get_account(&aid_bg).map_err(|e| e.to_string())? else {
+                                return Ok(None);
+                            };
+                            let pw = WindowsCredentialStore
+                                .get(&format!("account:{}", acct.id))
+                                .map_err(|e| e.to_string())?;
+                            let rt = tokio::runtime::Handle::current();
+                            let sum = rt
+                                .block_on(sync_account_imap_with_mode(
+                                    &store,
+                                    &eml_store,
+                                    &acct,
+                                    &pw,
+                                    max_per_folder,
+                                    mode,
+                                ))
+                                .map_err(|e| e.to_string())?;
+                            Ok(Some(sum))
+                        })
+                        .await
+                        .map_err(|e| format!("background sync task failed: {e}"))
+                        .and_then(|inner| inner);
+                    match sync_res {
+                        Ok(Some(summary)) => {
+                            if mode == SyncMode::Full {
+                                st.record_full_reconcile(&aid);
+                            }
+                            if mode == SyncMode::Full
+                                || summary.messages_fetched > 0
+                                || !summary.newly_fetched_inbox_ids.is_empty()
+                            {
+                                let _ = app2.emit("mailbox-updated", ());
+                                let unread = compute_total_unread(&st.db_pool);
+                                update_tray_tooltip(&app2, unread);
+                                if !summary.newly_fetched_inbox_ids.is_empty() {
+                                    notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
+                                }
+                                if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
+                                    st.mcp_event_bus.publish(MailboxChangeEvent {
+                                        account_id: summary.account_id.clone(),
+                                        newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
+                                        messages_fetched: summary.messages_fetched,
+                                    });
+                                }
+                            }
                         }
-                        if mode == SyncMode::Full
-                            || summary.messages_fetched > 0
-                            || !summary.newly_fetched_inbox_ids.is_empty()
-                        {
-                            let _ = app2.emit("mailbox-updated", ());
-                            let unread = compute_total_unread(&st.db_pool);
-                            update_tray_tooltip(&app2, unread);
-                            if !summary.newly_fetched_inbox_ids.is_empty() {
-                                notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
-                            }
-                            if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
-                                st.mcp_event_bus.publish(MailboxChangeEvent {
-                                    account_id: summary.account_id.clone(),
-                                    newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
-                                    messages_fetched: summary.messages_fetched,
-                                });
-                            }
+                        Ok(None) => {}
+                        Err(err) => {
+                            eprintln!("[idle-sync] account {aid} sync failed: {err}");
+                            let _ = app2.emit(
+                                "sync-error",
+                                serde_json::json!({ "account_id": aid, "error": err }),
+                            );
                         }
                     }
                     if !st.take_sync_dirty(&aid) {

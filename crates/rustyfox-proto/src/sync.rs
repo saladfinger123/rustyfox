@@ -20,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     bodystructure::{
         MimePartSpec, decode_transfer_encoding, find_encoding_for_section, parse_bodystructure,
-        section_str_to_path,
+        section_str_to_mime_path, section_str_to_path,
     },
     imap::{
         IMAP_BODY_IDLE_TIMEOUT, IMAP_STREAM_IDLE_TIMEOUT, IMAP_STREAM_MAX_TOTAL, ImapError,
@@ -230,6 +230,82 @@ pub async fn sync_account_imap_with_mode(
         .await
 }
 
+fn is_bodystructure_parse_error(err: &ImapError) -> bool {
+    match err {
+        ImapError::Io(io) => {
+            let msg = io.to_string();
+            msg.contains("BODYSTRUCTURE") && msg.contains("during parsing of")
+        }
+        ImapError::Protocol(msg) => {
+            msg.contains("BODYSTRUCTURE") && msg.contains("during parsing of")
+        }
+        _ => false,
+    }
+}
+
+fn parse_mime_transfer_encoding(raw_mime_hdr: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw_mime_hdr);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-transfer-encoding")
+        {
+            let enc = v.trim();
+            if !enc.is_empty() {
+                return Some(enc.to_string());
+            }
+        }
+    }
+    None
+}
+
+enum FolderStepError {
+    BodystructureParse(ImapError),
+    Other(ImapError),
+}
+
+impl From<ImapError> for FolderStepError {
+    fn from(err: ImapError) -> Self {
+        if is_bodystructure_parse_error(&err) {
+            Self::BodystructureParse(err)
+        } else {
+            Self::Other(err)
+        }
+    }
+}
+
+trait ImapReconnector<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> {
+    async fn reconnect(&mut self) -> Result<(Session<T>, Vec<String>), ImapError>;
+}
+
+struct TlsAccountReconnector<'a> {
+    account: &'a Account,
+    password: &'a str,
+}
+
+impl ImapReconnector<crate::imap::TlsImapStream> for TlsAccountReconnector<'_> {
+    async fn reconnect(&mut self) -> Result<(Session<crate::imap::TlsImapStream>, Vec<String>), ImapError> {
+        let client = connect_imap_tls(self.account).await?;
+        login_and_prepare_session(
+            client,
+            &self.account.username,
+            self.password,
+            self.account.send_imap_id,
+        )
+        .await
+    }
+}
+
+struct NoReconnect;
+
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug> ImapReconnector<T> for NoReconnect {
+    async fn reconnect(&mut self) -> Result<(Session<T>, Vec<String>), ImapError> {
+        Err(ImapError::Protocol("IMAP reconnect unavailable".into()))
+    }
+}
+
+const BS_FALLBACK_AUTO_HYDRATE_CAP_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_FOLDER_RECONNECTS: usize = 3;
+
 pub async fn sync_account_imap_with_policy(
     store: &StorageStore,
     eml_store: &EmlStore,
@@ -250,17 +326,19 @@ pub async fn sync_account_imap_with_policy(
     }
 
     let client = connect_imap_tls(account).await?;
-    let (mut session, caps) =
+    let (mut session, mut caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let summary = sync_session_imap_with_policy(
+    let mut reconnector = TlsAccountReconnector { account, password };
+    let summary = sync_session_imap_with_reconnect(
         store,
         eml_store,
         account,
         &mut session,
-        &caps,
+        &mut caps,
         max_per_folder,
         mode,
         policy,
+        Some(&mut reconnector),
     )
     .await?;
     logout_with_timeout(&mut session).await;
@@ -332,6 +410,37 @@ pub async fn sync_session_imap_with_policy<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let mut caps_owned = caps.to_vec();
+    sync_session_imap_with_reconnect::<T, NoReconnect>(
+        store,
+        eml_store,
+        account,
+        session,
+        &mut caps_owned,
+        max_per_folder,
+        mode,
+        policy,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_session_imap_with_reconnect<T, R>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    caps: &mut Vec<String>,
+    max_per_folder: usize,
+    mode: SyncMode,
+    policy: &AccountSyncPolicy,
+    mut reconnector: Option<&mut R>,
+) -> Result<SyncSummary, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+    R: ImapReconnector<T>,
+{
     // Flush any offline local writebacks before fetching remote state so local edits win cleanly.
     if let Err(err) = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await {
         if matches!(err, ImapError::Io(_) | ImapError::Tls(_)) {
@@ -352,7 +461,7 @@ where
             acc
         });
 
-    let folders_to_sync: Vec<Folder> = match mode {
+    let mut folders_to_sync: Vec<Folder> = match mode {
         SyncMode::IncrementalInbox => {
             let inbox = match store
                 .find_folder_by_role(&account.id, FolderRole::Inbox)
@@ -360,7 +469,7 @@ where
             {
                 Some(f) => f,
                 None => store
-                    .get_or_create_folder(&account.id, "INBOX", FolderRole::Inbox)
+                    .get_or_create_folder_with_display(&account.id, "INBOX", "INBOX", FolderRole::Inbox)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?,
             };
             vec![inbox]
@@ -397,16 +506,15 @@ where
                 let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
                 let role = infer_folder_role(&display_name, &attr_refs);
 
-                let mut folder = store
-                    .get_or_create_folder(&account.id, &imap_name, role)
+                let folder = store
+                    .get_or_create_folder_with_display(&account.id, &imap_name, &display_name, role)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                folder.display_name = display_name;
-                folder.role = role;
                 resolved.push(folder);
             }
             resolved
         }
     };
+    folders_to_sync.sort_by_key(|f| f.role != FolderRole::Inbox);
 
     let now_ts = Utc::now().timestamp();
     let cutoff_ts = compute_window_cutoff(policy.time_window, policy.since_date.as_deref(), now_ts);
@@ -418,340 +526,122 @@ where
         filters_matched: 0,
         newly_fetched_inbox_ids: Vec::new(),
     };
+    let mut synced_folder_ids: Vec<String> = Vec::new();
+    let mut first_err: Option<ImapError> = None;
+    let mut reconnect_budget: usize = MAX_FOLDER_RECONNECTS;
 
-    for mut folder in folders_to_sync {
+    for folder in folders_to_sync {
         if is_folder_excluded(policy, &folder) {
             continue;
         }
         let imap_name = folder.imap_name.clone();
-        let display_name = folder.display_name.clone();
-
-        let mailbox = match with_imap_timeout("IMAP SELECT", async {
-            session
-                .select(&imap_name)
-                .await
-                .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
-        })
-        .await
-        {
-            Ok(m) => m,
-            Err(mapped) => {
-                if matches!(mapped, ImapError::Io(_) | ImapError::Tls(_)) {
-                    return Err(mapped);
+        let mut disable_bs = false;
+        let mut retried_bs = false;
+        loop {
+            match sync_one_folder_with_policy(
+                store,
+                eml_store,
+                account,
+                session,
+                caps,
+                &folder,
+                max_per_folder,
+                mode,
+                policy,
+                cutoff_ts,
+                &pending_uids_by_folder,
+                disable_bs,
+                &mut summary,
+            )
+            .await
+            {
+                Ok(true) => {
+                    synced_folder_ids.push(folder.id.clone());
+                    summary.folders_synced += 1;
+                    break;
                 }
-                continue;
-            }
-        };
-
-        let mut pre_reset_ids: Option<Vec<String>> = None;
-        if let Some(remote_uv) = mailbox.uid_validity {
-            if folder.uid_validity.is_some_and(|local_uv| local_uv != remote_uv) {
-                pre_reset_ids = Some(
-                    store
-                        .list_folder_message_ids(&folder.id)
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?,
-                );
-                store
-                    .clear_folder_imap_uids(&folder.id, Some(remote_uv))
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                folder.uid_validity = Some(remote_uv);
-                folder.last_uid = 0;
-            } else if folder.uid_validity.is_none() {
-                folder.uid_validity = Some(remote_uv);
-            }
-        }
-
-        // `NewOnly` on first sync establishes the current UID watermark without downloading history.
-        if policy.time_window == SyncTimeWindow::NewOnly && folder.last_uid == 0 {
-            let watermark = resolve_remote_max_uid(session, mailbox.uid_next, mailbox.exists).await?;
-            folder.last_uid = watermark;
-            store
-                .upsert_folder(&folder)
-                .map_err(|e| ImapError::Protocol(e.to_string()))?;
-            summary.folders_synced += 1;
-            continue;
-        }
-
-        // Incremental INBOX fetch uses `<last_uid+1>:*` when we have an established UID watermark;
-        // first sync (`last_uid == 0`) or UIDVALIDITY reset runs full phase-1 reconciliation.
-        let use_incremental_range = mode == SyncMode::IncrementalInbox && folder.last_uid > 0;
-
-        let local_rows = store
-            .list_folder_uid_states(&folder.id)
-            .map_err(|e| ImapError::Protocol(e.to_string()))?;
-        let local_by_uid: HashMap<u32, (String, bool, bool)> = local_rows
-            .into_iter()
-            .map(|(id, uid, read, starred)| (uid, (id, read, starred)))
-            .collect();
-
-        let mut missing_uids: Vec<u32> = Vec::new();
-        let mut remote_max_uid = folder.last_uid;
-
-        if use_incremental_range {
-            if mailbox.exists > 0 {
-                let uid_range = format!("{}:*", folder.last_uid.saturating_add(1));
-                let meta_fetches: Vec<_> = {
-                    let stream = with_imap_timeout("IMAP UID FLAGS INCREMENTAL", async {
-                        session
-                            .uid_fetch(&uid_range, "(UID FLAGS)")
-                            .await
-                            .map_err(|e| {
-                                map_imap_err(
-                                    &format!("UID FLAGS incremental fetch failed for '{imap_name}'"),
-                                    e,
-                                )
-                            })
-                    })
-                    .await?;
-                    collect_stream_with_idle_timeout(
-                        "IMAP UID FLAGS INCREMENTAL",
-                        stream,
-                        IMAP_STREAM_IDLE_TIMEOUT,
-                        IMAP_STREAM_MAX_TOTAL,
-                    )
-                    .await?
-                };
-
-                let pending_uids = pending_uids_by_folder.get(&imap_name);
-                for item in meta_fetches {
-                    let Some(uid) = item.uid else {
-                        continue;
-                    };
-                    // RFC 3501 returns the highest existing UID when `<last_uid+1>:*` has no newer UIDs.
-                    if uid <= folder.last_uid {
-                        continue;
-                    }
-                    remote_max_uid = remote_max_uid.max(uid);
-                    let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
-                    if !is_pending && !local_by_uid.contains_key(&uid) {
-                        missing_uids.push(uid);
-                    }
-                }
-            }
-        } else if mailbox.exists > 0 {
-            let window_uids: Option<HashSet<u32>> = match cutoff_ts {
-                Some(cutoff) => Some(search_window_uids(session, &imap_name, cutoff, mailbox.exists).await?),
-                None => None,
-            };
-
-            let fetch_spec = match &window_uids {
-                None => Some("1:*".to_string()),
-                Some(w) => {
-                    let mut union: Vec<u32> = w
-                        .iter()
-                        .copied()
-                        .chain(local_by_uid.keys().copied())
-                        .collect();
-                    union.sort_unstable();
-                    union.dedup();
-                    (!union.is_empty()).then(|| format_uid_set(&union))
-                }
-            };
-
-            if let Some(uid_query) = fetch_spec {
-                let meta_fetches: Vec<_> = {
-                    let stream = with_imap_timeout("IMAP UID FLAGS", async {
-                        session
-                            .uid_fetch(&uid_query, "(UID FLAGS)")
-                            .await
-                            .map_err(|e| map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e))
-                    })
-                    .await?;
-                    collect_stream_with_idle_timeout(
-                        "IMAP UID FLAGS",
-                        stream,
-                        IMAP_STREAM_IDLE_TIMEOUT,
-                        IMAP_STREAM_MAX_TOTAL,
-                    )
-                    .await?
-                };
-
-                let pending_uids = pending_uids_by_folder.get(&imap_name);
-                let mut remote_uids = HashSet::with_capacity(meta_fetches.len());
-                let mut flag_updates: Vec<(String, bool, bool)> = Vec::new();
-
-                for item in meta_fetches {
-                    let Some(uid) = item.uid else {
-                        continue;
-                    };
-                    remote_uids.insert(uid);
-                    remote_max_uid = remote_max_uid.max(uid);
-                    let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
-                    let (remote_read, remote_starred) = flags_to_bools(item.flags());
-                    if let Some((msg_id, local_read, local_starred)) = local_by_uid.get(&uid) {
-                        if !is_pending
-                            && (*local_read != remote_read || *local_starred != remote_starred)
-                        {
-                            flag_updates.push((msg_id.clone(), remote_read, remote_starred));
+                Ok(false) => break,
+                Err(FolderStepError::BodystructureParse(err))
+                    if !retried_bs && reconnector.is_some() =>
+                {
+                    eprintln!(
+                        "[imap] BODYSTRUCTURE parse failed in '{}' for account {}, reconnecting with header-only fallback: {err}",
+                        imap_name, account.id
+                    );
+                    let recon = reconnector.as_mut().expect("checked is_some");
+                    match recon.reconnect().await {
+                        Ok((new_sess, new_caps)) => {
+                            *session = new_sess;
+                            *caps = new_caps;
+                            retried_bs = true;
+                            disable_bs = true;
+                            continue;
                         }
-                    } else if !is_pending
-                        && window_uids.as_ref().is_none_or(|w| w.contains(&uid))
-                    {
-                        missing_uids.push(uid);
-                    }
-                }
-
-                if window_uids.is_none() && remote_uids.is_empty() {
-                    return Err(ImapError::Protocol(format!(
-                        "UID FLAGS fetch returned no UIDs for non-empty folder '{imap_name}' (exists={})",
-                        mailbox.exists
-                    )));
-                }
-
-                let expunged_ids: Vec<String> = local_by_uid
-                    .iter()
-                    .filter(|(uid, _)| !remote_uids.contains(uid))
-                    .map(|(_, (id, _, _))| id.clone())
-                    .collect();
-
-                if !flag_updates.is_empty() || !expunged_ids.is_empty() {
-                    let mut emls_to_unlink: Vec<String> = Vec::new();
-                    store
-                        .begin_tx()
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                    let phase1_res = (|| -> Result<(), ImapError> {
-                        for (id, r, s) in flag_updates {
-                            store
-                                .set_message_flags_quiet(&id, Some(r), Some(s))
-                                .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                        }
-                        for id in expunged_ids {
-                            if let Some((_, rel)) = store
-                                .delete_message_db_only(&id)
-                                .map_err(|e| ImapError::Protocol(e.to_string()))?
-                                && !rel.is_empty()
-                            {
-                                emls_to_unlink.push(rel);
+                        Err(re_err) => {
+                            eprintln!(
+                                "[imap] reconnect after BODYSTRUCTURE failure failed for account {}: {re_err}",
+                                account.id
+                            );
+                            if first_err.is_none() {
+                                first_err = Some(re_err);
                             }
+                            reconnect_budget = 0;
+                            break;
                         }
-                        Ok(())
-                    })();
-                    match phase1_res {
-                        Ok(()) => {
-                            store
-                                .commit_tx()
-                                .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                            for rel in emls_to_unlink {
-                                let _ = eml_store.delete_eml(&rel);
+                    }
+                }
+                Err(FolderStepError::BodystructureParse(err)) | Err(FolderStepError::Other(err)) => {
+                    eprintln!(
+                        "[imap] folder '{}' sync failed for account {}: {err}",
+                        imap_name, account.id
+                    );
+                    let is_transport_err = matches!(err, ImapError::Io(_) | ImapError::Tls(_));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    if is_transport_err {
+                        if reconnect_budget > 0 && let Some(recon) = reconnector.as_mut() {
+                            reconnect_budget -= 1;
+                            match recon.reconnect().await {
+                                Ok((new_sess, new_caps)) => {
+                                    *session = new_sess;
+                                    *caps = new_caps;
+                                    break;
+                                }
+                                Err(re_err) => {
+                                    eprintln!(
+                                        "[imap] reconnect failed for account {}: {re_err}",
+                                        account.id
+                                    );
+                                    reconnect_budget = 0;
+                                    break;
+                                }
                             }
+                        } else {
+                            reconnect_budget = 0;
+                            break;
                         }
-                        Err(e) => {
-                            let _ = store.rollback_tx();
-                            return Err(e);
-                        }
                     }
-                }
-            }
-        } else if !local_by_uid.is_empty() {
-            let mut emls_to_unlink: Vec<String> = Vec::new();
-            store
-                .begin_tx()
-                .map_err(|e| ImapError::Protocol(e.to_string()))?;
-            let clear_res = (|| -> Result<(), ImapError> {
-                for (_, (id, _, _)) in local_by_uid {
-                    if let Some((_, rel)) = store
-                        .delete_message_db_only(&id)
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?
-                        && !rel.is_empty()
-                    {
-                        emls_to_unlink.push(rel);
-                    }
-                }
-                Ok(())
-            })();
-            match clear_res {
-                Ok(()) => {
-                    store
-                        .commit_tx()
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                    for rel in emls_to_unlink {
-                        let _ = eml_store.delete_eml(&rel);
-                    }
-                }
-                Err(e) => {
-                    let _ = store.rollback_tx();
-                    return Err(e);
+                    break;
                 }
             }
         }
-
-        // Phase 2: Fetch missing UIDs newest-first respecting the account's download scope & limits.
-        missing_uids.sort_unstable_by(|a, b| b.cmp(a));
-        let truncated_incremental =
-            use_incremental_range && max_per_folder > 0 && missing_uids.len() > max_per_folder;
-        if max_per_folder > 0 && missing_uids.len() > max_per_folder {
-            missing_uids.truncate(max_per_folder);
+        if reconnect_budget == 0 && first_err.as_ref().is_some_and(|e| matches!(e, ImapError::Io(_) | ImapError::Tls(_))) {
+            break;
         }
-
-        let filter_writebacks_enqueued = fetch_and_store_uids_with_policy(
-            store,
-            eml_store,
-            account,
-            session,
-            &folder,
-            &display_name,
-            &missing_uids,
-            policy,
-            &mut summary,
-        )
-        .await?;
-
-        if !truncated_incremental
-            && let Some(candidate_ids) = pre_reset_ids
-        {
-            let mut ghost_emls: Vec<String> = Vec::new();
-            store
-                .begin_tx()
-                .map_err(|e| ImapError::Protocol(e.to_string()))?;
-            let prune_res = (|| -> Result<(), ImapError> {
-                for id in candidate_ids {
-                    if store
-                        .is_message_imap_uid_null(&id)
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?
-                        && let Some((_, rel)) = store
-                            .delete_message_db_only(&id)
-                            .map_err(|e| ImapError::Protocol(e.to_string()))?
-                        && !rel.is_empty()
-                    {
-                        ghost_emls.push(rel);
-                    }
-                }
-                Ok(())
-            })();
-            match prune_res.and_then(|()| {
-                store
-                    .commit_tx()
-                    .map_err(|e| ImapError::Protocol(e.to_string()))
-            }) {
-                Ok(()) => {
-                    for rel in ghost_emls {
-                        let _ = eml_store.delete_eml(&rel);
-                    }
-                }
-                Err(e) => {
-                    let _ = store.rollback_tx();
-                    return Err(e);
-                }
-            }
-        }
-
-        if !truncated_incremental {
-            folder.last_uid = remote_max_uid;
-        }
-        store
-            .upsert_folder(&folder)
-            .map_err(|e| ImapError::Protocol(e.to_string()))?;
-        if filter_writebacks_enqueued {
-            let _ = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await;
-        }
-        summary.folders_synced += 1;
     }
 
     if let Some(cutoff) = cutoff_ts
         && policy.retention_policy != RetentionPolicy::KeepLocal
+        && !synced_folder_ids.is_empty()
     {
         let pruned_emls = store
-            .prune_expired_local_messages(&account.id, cutoff, policy.retention_policy)
+            .prune_expired_local_messages_in_folders(
+                &account.id,
+                Some(&synced_folder_ids),
+                cutoff,
+                policy.retention_policy,
+            )
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
         for rel in pruned_emls {
             let _ = eml_store.delete_eml(&rel);
@@ -761,7 +651,388 @@ where
     store
         .refresh_folder_unread_counts()
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
+
+    if summary.folders_synced == 0
+        && let Some(err) = first_err
+    {
+        return Err(err);
+    }
     Ok(summary)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_one_folder_with_policy<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    caps: &[String],
+    initial_folder: &Folder,
+    max_per_folder: usize,
+    mode: SyncMode,
+    policy: &AccountSyncPolicy,
+    cutoff_ts: Option<i64>,
+    pending_uids_by_folder: &HashMap<String, HashSet<u32>>,
+    disable_bodystructure: bool,
+    summary: &mut SyncSummary,
+) -> Result<bool, FolderStepError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let mut folder = initial_folder.clone();
+    let imap_name = folder.imap_name.clone();
+    let display_name = folder.display_name.clone();
+
+    let mailbox = match with_imap_timeout("IMAP SELECT", async {
+        session
+            .select(&imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
+    })
+    .await
+    {
+        Ok(m) => m,
+        Err(mapped) => {
+            if matches!(mapped, ImapError::Io(_) | ImapError::Tls(_)) {
+                return Err(FolderStepError::Other(mapped));
+            }
+            eprintln!(
+                "[imap] SELECT '{}' skipped for account {}: {mapped}",
+                imap_name, account.id
+            );
+            return Ok(false);
+        }
+    };
+
+    let sync_initialized = store
+        .is_folder_sync_initialized(&folder.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+
+    let mut pre_reset_ids: Option<Vec<String>> = None;
+    if let Some(remote_uv) = mailbox.uid_validity {
+        if folder.uid_validity.is_some_and(|local_uv| local_uv != remote_uv) {
+            pre_reset_ids = Some(
+                store
+                    .list_folder_message_ids(&folder.id)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?,
+            );
+            store
+                .clear_folder_imap_uids(&folder.id, Some(remote_uv))
+                .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            folder.uid_validity = Some(remote_uv);
+            folder.last_uid = 0;
+        } else if folder.uid_validity.is_none() {
+            folder.uid_validity = Some(remote_uv);
+        }
+    }
+
+    // `NewOnly` on an uninitialized folder (or after UIDVALIDITY reset) advances the watermark
+    // without downloading historical mail or deleting pre-reset local rows.
+    if policy.time_window == SyncTimeWindow::NewOnly
+        && (!sync_initialized || pre_reset_ids.is_some())
+    {
+        let watermark = resolve_remote_max_uid(session, mailbox.uid_next, mailbox.exists).await?;
+        folder.last_uid = watermark;
+        store
+            .upsert_folder(&folder)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        store
+            .mark_folder_sync_initialized(&folder.id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        return Ok(true);
+    }
+
+    // Incremental INBOX fetch uses `<last_uid+1>:*` when we have an established UID watermark;
+    // first sync (`last_uid == 0`) or UIDVALIDITY reset runs full phase-1 reconciliation.
+    let use_incremental_range = mode == SyncMode::IncrementalInbox && folder.last_uid > 0;
+
+    let local_rows = store
+        .list_folder_uid_states(&folder.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    let local_by_uid: HashMap<u32, (String, bool, bool)> = local_rows
+        .into_iter()
+        .map(|(id, uid, read, starred)| (uid, (id, read, starred)))
+        .collect();
+
+    let mut missing_uids: Vec<u32> = Vec::new();
+    let mut remote_max_uid = folder.last_uid;
+    let mut window_applied = false;
+
+    if use_incremental_range {
+        if mailbox.exists > 0 {
+            let uid_range = format!("{}:*", folder.last_uid.saturating_add(1));
+            let meta_fetches: Vec<_> = {
+                let stream = with_imap_timeout("IMAP UID FLAGS INCREMENTAL", async {
+                    session
+                        .uid_fetch(&uid_range, "(UID FLAGS)")
+                        .await
+                        .map_err(|e| {
+                            map_imap_err(
+                                &format!("UID FLAGS incremental fetch failed for '{imap_name}'"),
+                                e,
+                            )
+                        })
+                })
+                .await?;
+                collect_stream_with_idle_timeout(
+                    "IMAP UID FLAGS INCREMENTAL",
+                    stream,
+                    IMAP_STREAM_IDLE_TIMEOUT,
+                    IMAP_STREAM_MAX_TOTAL,
+                )
+                .await?
+            };
+
+            let pending_uids = pending_uids_by_folder.get(&imap_name);
+            for item in meta_fetches {
+                let Some(uid) = item.uid else {
+                    continue;
+                };
+                // RFC 3501 returns the highest existing UID when `<last_uid+1>:*` has no newer UIDs.
+                if uid <= folder.last_uid {
+                    continue;
+                }
+                remote_max_uid = remote_max_uid.max(uid);
+                let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
+                if !is_pending && !local_by_uid.contains_key(&uid) {
+                    missing_uids.push(uid);
+                }
+            }
+        }
+    } else if mailbox.exists > 0 {
+        let window_uids: Option<HashSet<u32>> = match cutoff_ts {
+            Some(cutoff) => {
+                window_applied = true;
+                Some(search_window_uids(session, &imap_name, cutoff, mailbox.exists).await?)
+            }
+            None => None,
+        };
+
+        let fetch_spec = match &window_uids {
+            None => Some("1:*".to_string()),
+            Some(w) => {
+                let mut union: Vec<u32> = w
+                    .iter()
+                    .copied()
+                    .chain(local_by_uid.keys().copied())
+                    .collect();
+                union.sort_unstable();
+                union.dedup();
+                (!union.is_empty()).then(|| format_uid_set(&union))
+            }
+        };
+
+        if let Some(uid_query) = fetch_spec {
+            let meta_fetches: Vec<_> = {
+                let stream = with_imap_timeout("IMAP UID FLAGS", async {
+                    session
+                        .uid_fetch(&uid_query, "(UID FLAGS)")
+                        .await
+                        .map_err(|e| map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e))
+                })
+                .await?;
+                collect_stream_with_idle_timeout(
+                    "IMAP UID FLAGS",
+                    stream,
+                    IMAP_STREAM_IDLE_TIMEOUT,
+                    IMAP_STREAM_MAX_TOTAL,
+                )
+                .await?
+            };
+
+            let pending_uids = pending_uids_by_folder.get(&imap_name);
+            let mut remote_uids = HashSet::with_capacity(meta_fetches.len());
+            let mut flag_updates: Vec<(String, bool, bool)> = Vec::new();
+
+            for item in meta_fetches {
+                let Some(uid) = item.uid else {
+                    continue;
+                };
+                remote_uids.insert(uid);
+                remote_max_uid = remote_max_uid.max(uid);
+                let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
+                let (remote_read, remote_starred) = flags_to_bools(item.flags());
+                if let Some((msg_id, local_read, local_starred)) = local_by_uid.get(&uid) {
+                    if !is_pending
+                        && (*local_read != remote_read || *local_starred != remote_starred)
+                    {
+                        flag_updates.push((msg_id.clone(), remote_read, remote_starred));
+                    }
+                } else if !is_pending
+                    && window_uids.as_ref().is_none_or(|w| w.contains(&uid))
+                {
+                    missing_uids.push(uid);
+                }
+            }
+
+            if remote_uids.is_empty()
+                && (!local_by_uid.is_empty()
+                    || window_uids.as_ref().is_none_or(|w| !w.is_empty()))
+            {
+                return Err(FolderStepError::Other(ImapError::Protocol(format!(
+                    "UID FLAGS fetch returned no UIDs for non-empty folder '{imap_name}' (exists={})",
+                    mailbox.exists
+                ))));
+            }
+
+            let expunged_ids: Vec<String> = local_by_uid
+                .iter()
+                .filter(|(uid, _)| !remote_uids.contains(uid))
+                .map(|(_, (id, _, _))| id.clone())
+                .collect();
+
+            if !flag_updates.is_empty() || !expunged_ids.is_empty() {
+                let mut emls_to_unlink: Vec<String> = Vec::new();
+                store
+                    .begin_tx()
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                let phase1_res = (|| -> Result<(), ImapError> {
+                    for (id, r, s) in flag_updates {
+                        store
+                            .set_message_flags_quiet(&id, Some(r), Some(s))
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    }
+                    for id in expunged_ids {
+                        if let Some((_, rel)) = store
+                            .delete_message_db_only(&id)
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?
+                            && !rel.is_empty()
+                        {
+                            emls_to_unlink.push(rel);
+                        }
+                    }
+                    Ok(())
+                })();
+                match phase1_res {
+                    Ok(()) => {
+                        store
+                            .commit_tx()
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                        for rel in emls_to_unlink {
+                            let _ = eml_store.delete_eml(&rel);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = store.rollback_tx();
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+    } else if !local_by_uid.is_empty() {
+        let mut emls_to_unlink: Vec<String> = Vec::new();
+        store
+            .begin_tx()
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        let clear_res = (|| -> Result<(), ImapError> {
+            for (_, (id, _, _)) in local_by_uid {
+                if let Some((_, rel)) = store
+                    .delete_message_db_only(&id)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?
+                    && !rel.is_empty()
+                {
+                    emls_to_unlink.push(rel);
+                }
+            }
+            Ok(())
+        })();
+        match clear_res {
+            Ok(()) => {
+                store
+                    .commit_tx()
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                for rel in emls_to_unlink {
+                    let _ = eml_store.delete_eml(&rel);
+                }
+            }
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err(e.into());
+            }
+        }
+    }
+
+    // Phase 2: Fetch missing UIDs newest-first respecting the account's download scope & limits.
+    missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+    let max_per_folder_truncated = max_per_folder > 0 && missing_uids.len() > max_per_folder;
+    let truncated_incremental = use_incremental_range && max_per_folder_truncated;
+    if max_per_folder_truncated {
+        missing_uids.truncate(max_per_folder);
+    }
+
+    let (filter_writebacks_enqueued, had_partial_items) = fetch_and_store_uids_with_policy_inner(
+        store,
+        eml_store,
+        account,
+        session,
+        &folder,
+        &display_name,
+        &missing_uids,
+        policy,
+        disable_bodystructure,
+        summary,
+    )
+    .await?;
+
+    // Fail-closed: only prune un-rebound pre-reset rows after a complete, untruncated, full-scope sync.
+    let can_prune_pre_reset = !truncated_incremental
+        && !max_per_folder_truncated
+        && !window_applied
+        && cutoff_ts.is_none()
+        && policy.time_window != SyncTimeWindow::NewOnly
+        && policy.download_scope == SyncDownloadScope::Full
+        && !disable_bodystructure
+        && !had_partial_items;
+    if can_prune_pre_reset && let Some(candidate_ids) = pre_reset_ids {
+        let mut ghost_emls: Vec<String> = Vec::new();
+        store
+            .begin_tx()
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        let prune_res = (|| -> Result<(), ImapError> {
+            for id in candidate_ids {
+                if store
+                    .is_message_imap_uid_null(&id)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?
+                    && let Some((_, rel)) = store
+                        .delete_message_db_only(&id)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?
+                    && !rel.is_empty()
+                {
+                    ghost_emls.push(rel);
+                }
+            }
+            Ok(())
+        })();
+        match prune_res.and_then(|()| {
+            store
+                .commit_tx()
+                .map_err(|e| ImapError::Protocol(e.to_string()))
+        }) {
+            Ok(()) => {
+                for rel in ghost_emls {
+                    let _ = eml_store.delete_eml(&rel);
+                }
+            }
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err(e.into());
+            }
+        }
+    }
+
+    if !truncated_incremental {
+        folder.last_uid = remote_max_uid;
+    }
+    store
+        .upsert_folder(&folder)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    store
+        .mark_folder_sync_initialized(&folder.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    if filter_writebacks_enqueued {
+        let _ = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await;
+    }
+    Ok(true)
 }
 
 fn attachments_from_parsed_bs(
@@ -950,8 +1221,40 @@ async fn fetch_and_store_uids_with_policy<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let (writebacks, _had_partial) = fetch_and_store_uids_with_policy_inner(
+        store,
+        eml_store,
+        account,
+        session,
+        folder,
+        display_name,
+        target_uids,
+        policy,
+        false,
+        summary,
+    )
+    .await?;
+    Ok(writebacks)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_store_uids_with_policy_inner<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    folder: &Folder,
+    display_name: &str,
+    target_uids: &[u32],
+    policy: &AccountSyncPolicy,
+    disable_bodystructure: bool,
+    summary: &mut SyncSummary,
+) -> Result<(bool, bool), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
     if target_uids.is_empty() {
-        return Ok(false);
+        return Ok((false, false));
     }
 
     struct PendingFilterWriteback {
@@ -967,6 +1270,7 @@ where
     }
 
     let mut filter_writebacks_enqueued = false;
+    let mut had_partial_items = false;
     let fast_full_only =
         policy.download_scope == SyncDownloadScope::Full && policy.max_auto_download_mb == 0;
 
@@ -979,10 +1283,15 @@ where
         if fast_full_only {
             full_fetch_uids.extend_from_slice(chunk);
         } else {
+            let fetch_items = if disable_bodystructure {
+                "(UID FLAGS RFC822.SIZE BODY.PEEK[HEADER])"
+            } else {
+                "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])"
+            };
             let meta_fetches: Vec<_> = {
                 let stream = with_imap_timeout("IMAP UID HEADER BODYSTRUCTURE", async {
                     session
-                        .uid_fetch(&uid_set, "(UID FLAGS RFC822.SIZE BODYSTRUCTURE BODY.PEEK[HEADER])")
+                        .uid_fetch(&uid_set, fetch_items)
                         .await
                         .map_err(|e| map_imap_err("UID HEADER/BODYSTRUCTURE fetch failed", e))
                 })
@@ -1002,15 +1311,22 @@ where
                 let raw_hdr = item.header().unwrap_or_default();
                 let (is_read, is_starred) = flags_to_bools(item.flags());
                 let size_bytes = u64::from(item.size.unwrap_or(0));
-                let parsed_bs = item
-                    .bodystructure()
-                    .map(parse_bodystructure)
-                    .unwrap_or_default();
+                let parsed_bs = if disable_bodystructure {
+                    crate::bodystructure::ParsedBodyStructure::default()
+                } else {
+                    item.bodystructure()
+                        .map(parse_bodystructure)
+                        .unwrap_or_default()
+                };
 
-                let can_fetch_full_eml = match policy.download_scope {
-                    SyncDownloadScope::HeadersOnly => false,
-                    SyncDownloadScope::BodyOnly => parsed_bs.attachments.is_empty(),
-                    SyncDownloadScope::Full => max_bytes_cap == 0 || size_bytes <= max_bytes_cap,
+                let can_fetch_full_eml = if disable_bodystructure {
+                    false
+                } else {
+                    match policy.download_scope {
+                        SyncDownloadScope::HeadersOnly => false,
+                        SyncDownloadScope::BodyOnly => parsed_bs.attachments.is_empty(),
+                        SyncDownloadScope::Full => max_bytes_cap == 0 || size_bytes <= max_bytes_cap,
+                    }
                 };
 
                 if can_fetch_full_eml {
@@ -1040,7 +1356,7 @@ where
                     attachments,
                 );
 
-                if policy.download_scope != SyncDownloadScope::HeadersOnly {
+                if !disable_bodystructure && policy.download_scope != SyncDownloadScope::HeadersOnly {
                     let (text_body, html_body, snippet) = fetch_body_sections_on_session(
                         session,
                         uid,
@@ -1054,6 +1370,7 @@ where
                     detail.header.sync_state = MessageSyncState::BodyOnly;
                 }
 
+                had_partial_items = true;
                 partial_items.push(PartialResolvedItem { uid, detail });
             }
         }
@@ -1250,7 +1567,7 @@ where
         }
     }
 
-    Ok(filter_writebacks_enqueued)
+    Ok((filter_writebacks_enqueued, had_partial_items))
 }
 
 /// On-demand hydration of a `headers_only` or `body_only` IMAP message into `body_only` or full `.eml` SSOT.
@@ -1283,7 +1600,8 @@ pub async fn hydrate_message_from_imap(
     let client = connect_imap_tls(account).await?;
     let (mut session, _caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = hydrate_message_on_session(
+    let mut reconnector = TlsAccountReconnector { account, password };
+    let res = hydrate_message_with_reconnect(
         store,
         eml_store,
         account,
@@ -1292,10 +1610,74 @@ pub async fn hydrate_message_from_imap(
         &folder,
         &policy,
         download_full,
+        Some(&mut reconnector),
     )
     .await;
     logout_with_timeout(&mut session).await;
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn hydrate_message_with_reconnect<T, R>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    existing: &MessageDetail,
+    folder: &Folder,
+    policy: &AccountSyncPolicy,
+    download_full: bool,
+    mut reconnector: Option<&mut R>,
+) -> Result<MessageDetail, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+    R: ImapReconnector<T>,
+{
+    match hydrate_message_on_session(
+        store,
+        eml_store,
+        account,
+        session,
+        existing,
+        folder,
+        policy,
+        download_full,
+    )
+    .await
+    {
+        Ok(detail) => Ok(detail),
+        Err(err) if !download_full && is_bodystructure_parse_error(&err) && reconnector.is_some() => {
+            let cap = if policy.max_auto_download_mb > 0 {
+                u64::from(policy.max_auto_download_mb) * 1024 * 1024
+            } else {
+                BS_FALLBACK_AUTO_HYDRATE_CAP_BYTES
+            };
+            if existing.header.size_bytes > cap {
+                return Err(ImapError::Protocol(format!(
+                    "BODYSTRUCTURE unsupported by server and message size ({} bytes) exceeds auto-hydration cap ({} bytes); please download full message",
+                    existing.header.size_bytes, cap
+                )));
+            }
+            eprintln!(
+                "[imap] hydrate BODYSTRUCTURE failed for message {}, reconnecting with full fetch fallback: {err}",
+                existing.header.id
+            );
+            let (new_sess, _caps) = reconnector.as_mut().expect("checked is_some").reconnect().await?;
+            *session = new_sess;
+            hydrate_message_on_session(
+                store,
+                eml_store,
+                account,
+                session,
+                existing,
+                folder,
+                policy,
+                true,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1440,15 +1822,99 @@ pub async fn fetch_imap_attachment_section(
     let client = connect_imap_tls(account).await?;
     let (mut session, _caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = fetch_imap_attachment_section_on_session(
+    let mut reconnector = TlsAccountReconnector { account, password };
+    let res = fetch_imap_attachment_section_with_reconnect(
         &mut session,
         folder_imap_name,
         uid,
         imap_section,
+        Some(&mut reconnector),
     )
     .await;
     logout_with_timeout(&mut session).await;
     res
+}
+
+async fn fetch_imap_attachment_section_with_reconnect<T, R>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    uid: u32,
+    imap_section: &str,
+    mut reconnector: Option<&mut R>,
+) -> Result<Vec<u8>, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+    R: ImapReconnector<T>,
+{
+    match fetch_imap_attachment_section_on_session(session, folder_imap_name, uid, imap_section).await {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if is_bodystructure_parse_error(&err) && reconnector.is_some() => {
+            eprintln!(
+                "[imap] attachment BODYSTRUCTURE failed for UID {uid} section {imap_section}, reconnecting with .MIME header fallback: {err}"
+            );
+            let (new_sess, _caps) = reconnector.as_mut().expect("checked is_some").reconnect().await?;
+            *session = new_sess;
+            fetch_imap_attachment_section_no_bs_on_session(
+                session,
+                folder_imap_name,
+                uid,
+                imap_section,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn fetch_imap_attachment_section_no_bs_on_session<T>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    uid: u32,
+    imap_section: &str,
+) -> Result<Vec<u8>, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let sec_path = section_str_to_path(imap_section)
+        .ok_or_else(|| ImapError::Protocol(format!("invalid IMAP section '{imap_section}'")))?;
+    let mime_path = section_str_to_mime_path(imap_section)
+        .ok_or_else(|| ImapError::Protocol(format!("invalid IMAP section '{imap_section}'")))?;
+    with_imap_timeout("IMAP SELECT ATT FALLBACK", async {
+        session
+            .select(folder_imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))
+    })
+    .await?;
+
+    let uid_str = uid.to_string();
+    let query = format!("(UID BODY.PEEK[{imap_section}.MIME] BODY.PEEK[{imap_section}])");
+    let fetches: Vec<_> = {
+        let stream = with_imap_timeout("IMAP UID FETCH ATT FALLBACK", async {
+            session
+                .uid_fetch(&uid_str, &query)
+                .await
+                .map_err(|e| map_imap_err("UID attachment fallback fetch failed", e))
+        })
+        .await?;
+        collect_stream_with_idle_timeout(
+            "IMAP UID FETCH ATT FALLBACK",
+            stream,
+            IMAP_BODY_IDLE_TIMEOUT,
+            IMAP_STREAM_MAX_TOTAL,
+        )
+        .await?
+    };
+    let item = fetches
+        .into_iter()
+        .find(|f| f.section(&sec_path).is_some())
+        .ok_or_else(|| ImapError::Protocol(format!("attachment section {imap_section} not returned")))?;
+    let encoding = item
+        .section(&mime_path)
+        .and_then(parse_mime_transfer_encoding)
+        .unwrap_or_else(|| "8bit".to_string());
+    let raw = item.section(&sec_path).expect("checked");
+    Ok(decode_transfer_encoding(raw, &encoding))
 }
 
 pub(crate) async fn fetch_imap_attachment_section_on_session<T>(
@@ -2582,6 +3048,472 @@ mod tests {
         assert_eq!(sum_new.messages_fetched, 0);
         let inbox_new = store.find_folder_by_role("acc_new_only", FolderRole::Inbox).unwrap().unwrap();
         assert_eq!(inbox_new.last_uid, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct MockTcpReconnector {
+        addr: std::net::SocketAddr,
+        reconnect_count: Arc<Mutex<usize>>,
+    }
+
+    impl ImapReconnector<TcpStream> for MockTcpReconnector {
+        async fn reconnect(&mut self) -> Result<(Session<TcpStream>, Vec<String>), ImapError> {
+            *self.reconnect_count.lock().unwrap() += 1;
+            let client = Client::new(TcpStream::connect(self.addr).await.map_err(ImapError::Io)?);
+            let mut c = client;
+            let _ = c.read_response().await.map_err(ImapError::Io)?;
+            login_and_prepare_session(c, "a@qq.com", "pw", false).await
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MultiFolderMockState {
+        folders: Vec<(String, String, u32, Vec<MockMsg>)>, // (imap_name, attrs, uv, msgs)
+        bad_bs_uids: HashMap<(String, u32), String>,
+        mime_hdrs: HashMap<(String, u32, String), Vec<u8>>,
+        sections: HashMap<(String, u32, String), Vec<u8>>,
+        fail_fetch_folders: HashSet<String>,
+        return_empty_fetch_folders: HashSet<String>,
+        selected_order: Vec<String>,
+        omit_uidnext: bool,
+    }
+
+    async fn spawn_multi_folder_server(
+        state: Arc<Mutex<MultiFolderMockState>>,
+    ) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] Mock Multi\r\n").await;
+                    let mut selected: Option<String> = None;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(n) = reader.read_line(&mut line).await else { break };
+                        if n == 0 { break; }
+                        let trimmed = line.trim();
+                        let mut parts = trimmed.splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        let rest = parts.next().unwrap_or("");
+                        match cmd.as_str() {
+                            "LOGIN" => {
+                                let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let folders = state.lock().unwrap().folders.clone();
+                                for (name, attrs, _, _) in folders {
+                                    let _ = wr.write_all(format!("* LIST ({attrs}) \"/\" \"{name}\"\r\n").as_bytes()).await;
+                                }
+                                let _ = wr.write_all(format!("{tag} OK LIST\r\n").as_bytes()).await;
+                            }
+                            "SELECT" => {
+                                let folder_arg = rest.trim().trim_matches('"').to_string();
+                                let found = {
+                                    let mut st = state.lock().unwrap();
+                                    st.selected_order.push(folder_arg.clone());
+                                    let omit_un = st.omit_uidnext;
+                                    st.folders
+                                        .iter()
+                                        .find(|(n, _, _, _)| n == &folder_arg)
+                                        .map(|(_, _, uv, msgs)| (*uv, msgs.len(), omit_un, msgs.last().map(|m| m.uid).unwrap_or(0)))
+                                };
+                                if let Some((uv, exists, omit_un, max_uid)) = found {
+                                    selected = Some(folder_arg);
+                                    let uidnext_line = if omit_un {
+                                        String::new()
+                                    } else {
+                                        format!("* OK [UIDNEXT {}] ok\r\n", max_uid + 1)
+                                    };
+                                    let resp = format!(
+                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {uv}] ok\r\n{uidnext_line}{tag} OK [READ-WRITE] SELECT\r\n"
+                                    );
+                                    let _ = wr.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} NO missing\r\n").as_bytes()).await;
+                                }
+                            }
+                            "UID" => {
+                                let cur_folder = selected.clone().unwrap_or_default();
+                                let mut rparts = rest.splitn(3, ' ');
+                                let sub = rparts.next().unwrap_or("").to_ascii_uppercase();
+                                let uid_set = rparts.next().unwrap_or("");
+                                let items = rparts.next().unwrap_or("");
+                                let items_upper = items.to_ascii_uppercase();
+                                let (msgs, bad_bs, mime_hdrs, sections, fail_fetch, empty_fetch) = {
+                                    let st = state.lock().unwrap();
+                                    let msgs = st
+                                        .folders
+                                        .iter()
+                                        .find(|(n, _, _, _)| n == &cur_folder)
+                                        .map(|(_, _, _, m)| m.clone())
+                                        .unwrap_or_default();
+                                    (
+                                        msgs,
+                                        st.bad_bs_uids.clone(),
+                                        st.mime_hdrs.clone(),
+                                        st.sections.clone(),
+                                        st.fail_fetch_folders.contains(&cur_folder),
+                                        st.return_empty_fetch_folders.contains(&cur_folder),
+                                    )
+                                };
+                                if sub == "SEARCH" {
+                                    let ids: Vec<String> = msgs.iter().map(|m| m.uid.to_string()).collect();
+                                    let _ = wr.write_all(format!("* SEARCH {}\r\n{tag} OK SEARCH\r\n", ids.join(" ")).as_bytes()).await;
+                                } else if sub == "FETCH" {
+                                    if fail_fetch {
+                                        let _ = wr.write_all(format!("{tag} NO fetch failed\r\n").as_bytes()).await;
+                                        continue;
+                                    }
+                                    if empty_fetch && !items_upper.contains("BODY") {
+                                        let _ = wr.write_all(format!("{tag} OK empty glitch\r\n").as_bytes()).await;
+                                        continue;
+                                    }
+                                    let allowed = parse_uid_set_for_mock(uid_set, &msgs);
+                                    let want_bs = items_upper.contains("BODYSTRUCTURE");
+                                    let want_full = items_upper.contains("BODY.PEEK[]") || items_upper.contains("BODY[]");
+                                    let want_hdr = items_upper.contains("BODY.PEEK[HEADER]") || items_upper.contains("BODY[HEADER]");
+                                    let want_size = items_upper.contains("RFC822.SIZE");
+                                    let mut requested_secs: Vec<String> = Vec::new();
+                                    let mut scan = items;
+                                    while let Some(idx) = scan.to_ascii_uppercase().find("BODY.PEEK[") {
+                                        let after = &scan[idx + "BODY.PEEK[".len()..];
+                                        if let Some(end) = after.find(']') {
+                                            let sec = &after[..end];
+                                            if !sec.is_empty() && !sec.eq_ignore_ascii_case("HEADER") {
+                                                requested_secs.push(sec.to_string());
+                                            }
+                                            scan = &after[end + 1..];
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    for (seq_idx, m) in msgs.iter().enumerate() {
+                                        if !allowed.contains(&m.uid) { continue; }
+                                        let flag_str = match (m.seen, m.flagged) {
+                                            (true, true) => "\\Seen \\Flagged",
+                                            (true, false) => "\\Seen",
+                                            (false, true) => "\\Flagged",
+                                            (false, false) => "",
+                                        };
+                                        if want_bs && let Some(bs) = bad_bs.get(&(cur_folder.clone(), m.uid)) {
+                                            let line = format!(
+                                                "* {} FETCH (UID {} FLAGS ({flag_str}) RFC822.SIZE {} BODYSTRUCTURE {bs})\r\n",
+                                                seq_idx + 1,
+                                                m.uid,
+                                                m.raw.len()
+                                            );
+                                            let _ = wr.write_all(line.as_bytes()).await;
+                                            break;
+                                        }
+                                        if want_full {
+                                            let hdr = format!(
+                                                "* {} FETCH (UID {} FLAGS ({flag_str}) BODY[] {{{}}}\r\n",
+                                                seq_idx + 1,
+                                                m.uid,
+                                                m.raw.len()
+                                            );
+                                            let _ = wr.write_all(hdr.as_bytes()).await;
+                                            let _ = wr.write_all(&m.raw).await;
+                                            let _ = wr.write_all(b")\r\n").await;
+                                        } else {
+                                            let mut head = format!("* {} FETCH (UID {} FLAGS ({flag_str})", seq_idx + 1, m.uid);
+                                            if want_size {
+                                                head.push_str(&format!(" RFC822.SIZE {}", m.raw.len()));
+                                            }
+                                            let _ = wr.write_all(head.as_bytes()).await;
+                                            if want_hdr {
+                                                let end = m.raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(m.raw.len());
+                                                let h = &m.raw[..end];
+                                                let _ = wr.write_all(format!(" BODY[HEADER] {{{}}}\r\n", h.len()).as_bytes()).await;
+                                                let _ = wr.write_all(h).await;
+                                            }
+                                            for sec in &requested_secs {
+                                                if let Some(base) = sec.strip_suffix(".MIME")
+                                                    && let Some(mh) = mime_hdrs.get(&(cur_folder.clone(), m.uid, base.to_string()))
+                                                {
+                                                    let _ = wr.write_all(format!(" BODY[{sec}] {{{}}}\r\n", mh.len()).as_bytes()).await;
+                                                    let _ = wr.write_all(mh).await;
+                                                } else if let Some(sb) = sections.get(&(cur_folder.clone(), m.uid, sec.clone())) {
+                                                    let _ = wr.write_all(format!(" BODY[{sec}] {{{}}}\r\n", sb.len()).as_bytes()).await;
+                                                    let _ = wr.write_all(sb).await;
+                                                }
+                                            }
+                                            let _ = wr.write_all(b")\r\n").await;
+                                        }
+                                    }
+                                    let _ = wr.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} OK UID\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => {
+                                let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                break;
+                            }
+                            _ => {
+                                let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn alimail_nil_bodystructure_falls_back_across_all_three_sites_and_isolates_folders() {
+        let now_rfc = Utc::now().to_rfc2822();
+        let bad_raw = format!(
+            "From: sender@corp.test\r\nTo: a@qq.com\r\nMessage-ID: <nilbs@corp.test>\r\nSubject: Alimail NIL BS\r\nDate: {now_rfc}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello Body\r\n--b1\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\nContent-Disposition: attachment; filename=\"note.txt\"\r\n\r\nHi=20QP\r\n--b1--\r\n"
+        );
+        let inbox_raw = format!(
+            "From: boss@corp.test\r\nTo: a@qq.com\r\nMessage-ID: <inbox1@corp.test>\r\nSubject: Inbox First\r\nDate: {now_rfc}\r\n\r\nInbox unread\r\n"
+        );
+        let alimail_nil_bs = r#"(("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1 NIL NIL NIL)("application" "octet-stream" NIL NIL NIL NIL 7 NIL ("attachment" NIL) NIL) "mixed" ("boundary" "b1") NIL NIL)"#.to_string();
+
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![
+                ("01 Projects/MGS-III".into(), "\\HasNoChildren".into(), 10, vec![MockMsg { uid: 5352, seen: false, flagged: false, raw: bad_raw.into_bytes() }]),
+                ("02 DCC/Wood &- Docstore".into(), "\\HasNoChildren".into(), 11, vec![MockMsg { uid: 9, seen: false, flagged: false, raw: inbox_raw.clone().into_bytes() }]),
+                ("INBOX".into(), "\\HasNoChildren".into(), 12, vec![MockMsg { uid: 1, seen: false, flagged: false, raw: inbox_raw.into_bytes() }]),
+            ],
+            bad_bs_uids: HashMap::from([(("01 Projects/MGS-III".into(), 5352), alimail_nil_bs)]),
+            mime_hdrs: HashMap::from([(("01 Projects/MGS-III".into(), 5352, "2".into()), b"Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n".to_vec())]),
+            sections: HashMap::from([(("01 Projects/MGS-III".into(), 5352, "2".into()), b"Hi=20QP".to_vec())]),
+            fail_fetch_folders: HashSet::from(["02 DCC/Wood &- Docstore".into()]),
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_nil_bs_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_ali".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let mut pol = AccountSyncPolicy::default_for_account("acc_ali");
+        pol.time_window = SyncTimeWindow::Days7;
+        pol.download_scope = SyncDownloadScope::HeadersOnly;
+        store.upsert_account_sync_policy(&pol).unwrap();
+
+        let recon_count = Arc::new(Mutex::new(0usize));
+        let mut recon = MockTcpReconnector { addr, reconnect_count: recon_count.clone() };
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, mut caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
+
+        // Site 1: batch sync falls back to header-only on NIL BODYSTRUCTURE and still syncs INBOX first + refreshes unread.
+        let sum = sync_session_imap_with_reconnect(
+            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, Some(&mut recon),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sum.folders_synced, 2); // INBOX + MGS-III (Wood & Docstore failed)
+        assert_eq!(sum.messages_fetched, 2);
+        assert_eq!(state.lock().unwrap().selected_order[0], "INBOX");
+        let folders = store.list_folders("acc_ali").unwrap();
+        let wood = folders.iter().find(|f| f.imap_name == "02 DCC/Wood &- Docstore").unwrap();
+        assert_eq!(wood.display_name, "02 DCC/Wood & Docstore");
+        let inbox = folders.iter().find(|f| f.imap_name == "INBOX").unwrap();
+        assert_eq!(inbox.unread_count, 1);
+        let mgs = folders.iter().find(|f| f.imap_name == "01 Projects/MGS-III").unwrap();
+        assert_eq!(mgs.unread_count, 1);
+        assert!(*recon_count.lock().unwrap() >= 1);
+
+        let mgs_msgs = store.list_folder_messages(&mgs.id, 10, 0).unwrap();
+        assert_eq!(mgs_msgs[0].sync_state, MessageSyncState::HeadersOnly);
+        let det_hdr = store.get_message_detail(&mgs_msgs[0].id).unwrap().unwrap();
+
+        // Site 3: attachment section fallback parses .MIME Content-Transfer-Encoding (quoted-printable, not base64).
+        let att_bytes = fetch_imap_attachment_section_with_reconnect(
+            &mut s1, "01 Projects/MGS-III", 5352, "2", Some(&mut recon),
+        )
+        .await
+        .unwrap();
+        assert_eq!(att_bytes, b"Hi QP");
+
+        // Site 2: hydrate_message(download_full=false) falls back to full BODY.PEEK[] within cap.
+        let det_full = hydrate_message_with_reconnect(
+            &store, &eml_store, &acct, &mut s1, &det_hdr, mgs, &pol, false, Some(&mut recon),
+        )
+        .await
+        .unwrap();
+        let _ = s1.logout().await;
+        assert_eq!(det_full.header.sync_state, MessageSyncState::Full);
+        assert!(det_full.text_body.contains("Hello Body"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uidvalidity_reset_and_empty_fetch_under_time_window_preserve_local_messages() {
+        let now_rfc = Utc::now().to_rfc2822();
+        let make_msg = |uid: u32| MockMsg {
+            uid,
+            seen: false,
+            flagged: false,
+            raw: format!(
+                "From: s@qq.com\r\nTo: a@qq.com\r\nSubject: NoMsgId {uid}\r\nDate: {now_rfc}\r\n\r\nBody {uid}\r\n"
+            )
+            .into_bytes(),
+        };
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![("INBOX".into(), "\\HasNoChildren".into(), 100, vec![make_msg(1), make_msg(2), make_msg(3)])],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_p0_sync_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_p0".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Initial full sync fetches 3 messages.
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, caps) = login_and_prepare_session(c, "a@qq.com", "pw", false).await.unwrap();
+        sync_session_imap(&store, &eml_store, &acct, &mut s, &caps, 50).await.unwrap();
+        let inbox = store.find_folder_by_role("acc_p0", FolderRole::Inbox).unwrap().unwrap();
+        assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 3);
+
+        // P0-2: Under days7 window, empty UID FETCH on non-empty folder must error and preserve all 3 rows + .eml files.
+        let mut pol_d7 = AccountSyncPolicy::default_for_account("acc_p0");
+        pol_d7.time_window = SyncTimeWindow::Days7;
+        store.upsert_account_sync_policy(&pol_d7).unwrap();
+        state.lock().unwrap().return_empty_fetch_folders.insert("INBOX".into());
+        let res_empty = sync_session_imap_with_policy(&store, &eml_store, &acct, &mut s, &caps, 50, SyncMode::Full, &pol_d7).await;
+        assert!(res_empty.is_err());
+        assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 3);
+
+        // P0-1: UIDVALIDITY reset under days7 + max_per_folder=1 must NOT delete pre-reset local messages.
+        {
+            let mut st = state.lock().unwrap();
+            st.return_empty_fetch_folders.clear();
+            st.folders[0].2 = 200; // bump UIDVALIDITY
+            st.folders[0].3 = vec![make_msg(10)]; // only 1 message returned
+        }
+        sync_session_imap_with_policy(&store, &eml_store, &acct, &mut s, &caps, 1, SyncMode::Full, &pol_d7).await.unwrap();
+        assert!(store.count_folder_messages(&inbox.id).unwrap() >= 3);
+
+        // P0-1 + B2A-03: NewOnly on empty folder missing UIDNEXT sets sync_initialized=1 so UID 1 arriving later IS fetched.
+        let acct_new = Account { id: "acc_no_uidnext".into(), email: "n@qq.com".into(), ..acct.clone() };
+        store.upsert_account(&acct_new).unwrap();
+        let mut pol_new = AccountSyncPolicy::default_for_account("acc_no_uidnext");
+        pol_new.time_window = SyncTimeWindow::NewOnly;
+        store.upsert_account_sync_policy(&pol_new).unwrap();
+        {
+            let mut st = state.lock().unwrap();
+            st.omit_uidnext = true;
+            st.folders[0].3.clear();
+        }
+        sync_session_imap_with_policy(&store, &eml_store, &acct_new, &mut s, &caps, 50, SyncMode::Full, &pol_new).await.unwrap();
+        let inbox_new = store.find_folder_by_role("acc_no_uidnext", FolderRole::Inbox).unwrap().unwrap();
+        assert!(store.is_folder_sync_initialized(&inbox_new.id).unwrap());
+        assert_eq!(inbox_new.last_uid, 0);
+
+        state.lock().unwrap().folders[0].3 = vec![make_msg(1)];
+        let sum_after = sync_session_imap_with_policy(&store, &eml_store, &acct_new, &mut s, &caps, 50, SyncMode::Full, &pol_new).await.unwrap();
+        let _ = s.logout().await;
+        assert_eq!(sum_after.messages_fetched, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retention_policy_skips_failed_folders() {
+        let old_rfc = "Mon, 01 Jan 2024 00:00:00 +0000";
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![
+                ("INBOX".into(), "\\HasNoChildren".into(), 1, vec![MockMsg {
+                    uid: 1, seen: true, flagged: false,
+                    raw: format!("From: s@x.com\r\nTo: a@x.com\r\nMessage-ID: <old_in@x.com>\r\nSubject: OldIn\r\nDate: {old_rfc}\r\n\r\nold\r\n").into_bytes(),
+                }]),
+                ("Broken".into(), "\\HasNoChildren".into(), 2, vec![MockMsg {
+                    uid: 1, seen: true, flagged: false,
+                    raw: format!("From: s@x.com\r\nTo: a@x.com\r\nMessage-ID: <old_br@x.com>\r\nSubject: OldBr\r\nDate: {old_rfc}\r\n\r\nold\r\n").into_bytes(),
+                }]),
+            ],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+        let dir = std::env::temp_dir().join(format!("rustyfox_ret_skip_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_ret".into(),
+            kind: AccountKind::Imap,
+            email: "a@x.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@x.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, caps) = login_and_prepare_session(c, "a@x.com", "pw", false).await.unwrap();
+        sync_session_imap(&store, &eml_store, &acct, &mut s, &caps, 50).await.unwrap();
+
+        state.lock().unwrap().fail_fetch_folders.insert("Broken".into());
+        let mut pol = AccountSyncPolicy::default_for_account("acc_ret");
+        pol.time_window = SyncTimeWindow::Days7;
+        pol.retention_policy = RetentionPolicy::PruneLocal;
+        sync_session_imap_with_policy(&store, &eml_store, &acct, &mut s, &caps, 50, SyncMode::Full, &pol).await.unwrap();
+        let _ = s.logout().await;
+
+        let inbox = store.find_folder_by_role("acc_ret", FolderRole::Inbox).unwrap().unwrap();
+        let broken = store.list_folders("acc_ret").unwrap().into_iter().find(|f| f.imap_name == "Broken").unwrap();
+        assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 0);
+        assert_eq!(store.count_folder_messages(&broken.id).unwrap(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

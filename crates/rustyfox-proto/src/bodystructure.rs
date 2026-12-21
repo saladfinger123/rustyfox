@@ -1,5 +1,5 @@
 use async_imap::imap_proto::types::{
-    BodyParams, BodyStructure, ContentEncoding, SectionPath,
+    BodyParams, BodyStructure, ContentEncoding, MessageSection, SectionPath,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustyfox_core::mime::{decode_rfc2047_header, sanitize_windows_filename};
@@ -70,6 +70,13 @@ pub fn section_str_to_path(section: &str) -> Option<SectionPath> {
         None
     } else {
         Some(SectionPath::Part(vec, None))
+    }
+}
+
+pub fn section_str_to_mime_path(section: &str) -> Option<SectionPath> {
+    match section_str_to_path(section)? {
+        SectionPath::Part(vec, _) => Some(SectionPath::Part(vec, Some(MessageSection::Mime))),
+        _ => None,
     }
 }
 
