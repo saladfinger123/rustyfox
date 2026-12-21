@@ -312,7 +312,7 @@ where
     let capabilities: Vec<String> = caps.iter().map(format_capability).collect();
 
     if send_imap_id || has_cap(&capabilities, "ID") {
-        let _ = with_imap_timeout("IMAP ID", async {
+        let id_res = with_imap_timeout("IMAP ID", async {
             session
                 .id([
                     ("name", Some("RustyFox")),
@@ -322,7 +322,16 @@ where
                 .await
                 .map_err(|e| map_imap_err("RFC 2971 ID failed", e))
         })
-        .await?;
+        .await;
+        match id_res {
+            Ok(_) => {}
+            Err(err) if send_imap_id || matches!(err, ImapError::Io(_) | ImapError::Tls(_)) => {
+                return Err(err);
+            }
+            Err(err) => {
+                eprintln!("[imap] optional RFC 2971 ID rejected, continuing login: {err}");
+            }
+        }
     }
 
     Ok((session, capabilities))
@@ -530,6 +539,12 @@ where
         return Ok(());
     }
 
+    if !has_cap(caps, "UIDPLUS") {
+        return Err(ImapError::Protocol(
+            "Server supports neither MOVE nor UIDPLUS; refusing unsafe mailbox-wide EXPUNGE".into(),
+        ));
+    }
+
     with_imap_timeout("IMAP UID COPY", async {
         session
             .uid_copy(&uid_set, target_folder)
@@ -545,37 +560,20 @@ where
     })
     .await?;
 
-    if has_cap(caps, "UIDPLUS") {
-        let exp_stream = with_imap_timeout("IMAP UID EXPUNGE", async {
-            session
-                .uid_expunge(&uid_set)
-                .await
-                .map_err(|e| map_imap_err("UID EXPUNGE failed", e))
-        })
-        .await?;
-        let _: Vec<_> = collect_stream_with_idle_timeout(
-            "IMAP UID EXPUNGE stream",
-            exp_stream,
-            IMAP_STREAM_IDLE_TIMEOUT,
-            IMAP_STREAM_MAX_TOTAL,
-        )
-        .await?;
-    } else {
-        let exp_stream = with_imap_timeout("IMAP EXPUNGE", async {
-            session
-                .expunge()
-                .await
-                .map_err(|e| map_imap_err("EXPUNGE failed", e))
-        })
-        .await?;
-        let _: Vec<_> = collect_stream_with_idle_timeout(
-            "IMAP EXPUNGE stream",
-            exp_stream,
-            IMAP_STREAM_IDLE_TIMEOUT,
-            IMAP_STREAM_MAX_TOTAL,
-        )
-        .await?;
-    }
+    let exp_stream = with_imap_timeout("IMAP UID EXPUNGE", async {
+        session
+            .uid_expunge(&uid_set)
+            .await
+            .map_err(|e| map_imap_err("UID EXPUNGE failed", e))
+    })
+    .await?;
+    let _: Vec<_> = collect_stream_with_idle_timeout(
+        "IMAP UID EXPUNGE stream",
+        exp_stream,
+        IMAP_STREAM_IDLE_TIMEOUT,
+        IMAP_STREAM_MAX_TOTAL,
+    )
+    .await?;
     Ok(())
 }
 
@@ -590,6 +588,11 @@ where
 {
     if uids.is_empty() {
         return Ok(());
+    }
+    if !has_cap(caps, "UIDPLUS") {
+        return Err(ImapError::Protocol(
+            "Server lacks UIDPLUS; refusing unsafe mailbox-wide EXPUNGE".into(),
+        ));
     }
     with_imap_timeout("IMAP SELECT delete_permanent", async {
         session
@@ -608,37 +611,20 @@ where
     })
     .await?;
 
-    if has_cap(caps, "UIDPLUS") {
-        let exp_stream = with_imap_timeout("IMAP UID EXPUNGE", async {
-            session
-                .uid_expunge(&uid_set)
-                .await
-                .map_err(|e| map_imap_err("UID EXPUNGE failed", e))
-        })
-        .await?;
-        let _: Vec<_> = collect_stream_with_idle_timeout(
-            "IMAP UID EXPUNGE stream",
-            exp_stream,
-            IMAP_STREAM_IDLE_TIMEOUT,
-            IMAP_STREAM_MAX_TOTAL,
-        )
-        .await?;
-    } else {
-        let exp_stream = with_imap_timeout("IMAP EXPUNGE", async {
-            session
-                .expunge()
-                .await
-                .map_err(|e| map_imap_err("EXPUNGE failed", e))
-        })
-        .await?;
-        let _: Vec<_> = collect_stream_with_idle_timeout(
-            "IMAP EXPUNGE stream",
-            exp_stream,
-            IMAP_STREAM_IDLE_TIMEOUT,
-            IMAP_STREAM_MAX_TOTAL,
-        )
-        .await?;
-    }
+    let exp_stream = with_imap_timeout("IMAP UID EXPUNGE", async {
+        session
+            .uid_expunge(&uid_set)
+            .await
+            .map_err(|e| map_imap_err("UID EXPUNGE failed", e))
+    })
+    .await?;
+    let _: Vec<_> = collect_stream_with_idle_timeout(
+        "IMAP UID EXPUNGE stream",
+        exp_stream,
+        IMAP_STREAM_IDLE_TIMEOUT,
+        IMAP_STREAM_MAX_TOTAL,
+    )
+    .await?;
     Ok(())
 }
 
@@ -819,12 +805,23 @@ pub async fn flush_pending_imap_ops_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let ops = store
+    let mut ops = store
         .list_pending_imap_ops(account_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
     if ops.is_empty() {
         return Ok(0);
     }
+    // Always run `set_flags` before `move`/`delete_permanent` for the same `(folder, uid)`
+    // so flag updates queued after a local offline move land before the UID leaves its origin folder.
+    ops.sort_by_key(|op| {
+        let kind_rank = match op.op_kind.as_str() {
+            "set_flags" => 0u8,
+            "move" => 1u8,
+            "delete_permanent" => 2u8,
+            _ => 3u8,
+        };
+        (kind_rank, op.id)
+    });
     let stored_uid_validities: HashMap<String, Option<u32>> = store
         .list_folders(account_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?
@@ -833,11 +830,18 @@ where
         .collect();
     // Cache per-folder UIDVALIDITY verification so we check SELECT before any destructive op.
     let mut folder_uidvalidity_ok: HashMap<String, bool> = HashMap::new();
+    let mut failed_flag_uids: std::collections::HashSet<(String, u32)> =
+        std::collections::HashSet::new();
     let mut flushed = 0usize;
     for op in ops {
         if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
             // Keep dead-lettered ops in `imap_pending_ops` so `pending_uids_by_folder`
             // continues protecting local deletes/moves from sync resurrection.
+            continue;
+        }
+        if op.op_kind == "move"
+            && failed_flag_uids.contains(&(op.src_folder_imap.clone(), op.uid))
+        {
             continue;
         }
         let valid_folder = match folder_uidvalidity_ok.get(&op.src_folder_imap).copied() {
@@ -881,44 +885,36 @@ where
             continue;
         }
 
+        // Inner helpers enforce per-command timeouts; avoid wrapping multi-step ops in an outer 30s timeout.
         let res = match op.op_kind.as_str() {
             "set_flags" => {
                 let payload: serde_json::Value =
                     serde_json::from_str(&op.payload_json).unwrap_or_default();
                 let is_read = payload.get("is_read").and_then(serde_json::Value::as_bool);
                 let is_starred = payload.get("is_starred").and_then(serde_json::Value::as_bool);
-                with_imap_timeout("IMAP pending set_flags", async {
-                    imap_set_flags_on_session(
-                        session,
-                        &op.src_folder_imap,
-                        &[op.uid],
-                        is_read,
-                        is_starred,
-                    )
-                    .await
-                })
+                imap_set_flags_on_session(
+                    session,
+                    &op.src_folder_imap,
+                    &[op.uid],
+                    is_read,
+                    is_starred,
+                )
                 .await
             }
             "move" => {
                 let target = op.target_folder_imap.as_deref().unwrap_or("Archive");
-                with_imap_timeout("IMAP pending move", async {
-                    imap_move_messages_on_session(
-                        session,
-                        caps,
-                        &op.src_folder_imap,
-                        target,
-                        &[op.uid],
-                    )
-                    .await
-                })
+                imap_move_messages_on_session(
+                    session,
+                    caps,
+                    &op.src_folder_imap,
+                    target,
+                    &[op.uid],
+                )
                 .await
             }
             "delete_permanent" => {
-                with_imap_timeout("IMAP pending delete_permanent", async {
-                    imap_delete_permanently_on_session(session, caps, &op.src_folder_imap, &[op.uid])
-                        .await
-                })
-                .await
+                imap_delete_permanently_on_session(session, caps, &op.src_folder_imap, &[op.uid])
+                    .await
             }
             _ => Ok(()),
         };
@@ -929,6 +925,9 @@ where
             }
             Err(e) => {
                 let err_msg = e.to_string();
+                if op.op_kind == "set_flags" {
+                    failed_flag_uids.insert((op.src_folder_imap.clone(), op.uid));
+                }
                 let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
                 if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
                     eprintln!(
@@ -1236,9 +1235,9 @@ mod tests {
         assert!(log1.contains("UID MOVE 1:2 \"Archive\"") || log1.contains("UID MOVE 1:2 Archive"));
         assert!(log1.contains("APPEND \"Sent\" (\\Seen)") || log1.contains("APPEND Sent (\\Seen)"));
 
-        // 2. Server WITHOUT MOVE -> falls back to UID COPY + Deleted + EXPUNGE
+        // 2. Server WITHOUT MOVE but WITH UIDPLUS -> falls back to UID COPY + Deleted + UID EXPUNGE
         let cmds2 = Arc::new(Mutex::new(Vec::new()));
-        let addr2 = spawn_mock_imap_server(false, "IMAP4rev1 ID", cmds2.clone()).await;
+        let addr2 = spawn_mock_imap_server(false, "IMAP4rev1 ID UIDPLUS", cmds2.clone()).await;
         let mut client2 = Client::new(TcpStream::connect(addr2).await.unwrap());
         let _ = client2.read_response().await.unwrap();
         let (mut sess2, caps2) = login_and_prepare_session(client2, "u", "p", true).await.unwrap();
@@ -1253,7 +1252,28 @@ mod tests {
         let log2 = cmds2.lock().unwrap().join("\n");
         assert!(log2.contains("UID COPY 7 \"Trash\"") || log2.contains("UID COPY 7 Trash"));
         assert!(log2.contains("UID STORE 7 +FLAGS.SILENT (\\Deleted)"));
-        assert!(log2.contains("EXPUNGE"));
+        assert!(log2.contains("UID EXPUNGE 7"));
+
+        // 3. Server with NEITHER MOVE NOR UIDPLUS -> refuses mailbox-wide EXPUNGE and skips UID COPY.
+        let cmds3 = Arc::new(Mutex::new(Vec::new()));
+        let addr3 = spawn_mock_imap_server(false, "IMAP4rev1 ID", cmds3.clone()).await;
+        let mut client3 = Client::new(TcpStream::connect(addr3).await.unwrap());
+        let _ = client3.read_response().await.unwrap();
+        let (mut sess3, caps3) = login_and_prepare_session(client3, "u", "p", true).await.unwrap();
+        assert!(
+            imap_move_messages_on_session(&mut sess3, &caps3, "INBOX", "Trash", &[9])
+                .await
+                .is_err()
+        );
+        assert!(
+            imap_delete_permanently_on_session(&mut sess3, &caps3, "Trash", &[9])
+                .await
+                .is_err()
+        );
+        let _ = sess3.logout().await;
+        let log3 = cmds3.lock().unwrap().join("\n");
+        assert!(!log3.contains("EXPUNGE"));
+        assert!(!log3.contains("UID COPY"));
     }
 
     #[test]
