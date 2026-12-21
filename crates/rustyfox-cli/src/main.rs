@@ -373,11 +373,7 @@ async fn run_command(cli: Cli) -> Result<(Value, bool), CliErr> {
                     .get(&format!("account:{}", acct.id))
                     .unwrap_or_default(),
             };
-            let from_header = if acct.display_name.is_empty() || acct.display_name == acct.email {
-                acct.email.clone()
-            } else {
-                format!("{} <{}>", acct.display_name, acct.email)
-            };
+            let from_header = rustyfox_proto::smtp::format_from_header(&acct.display_name, &acct.email);
             let outgoing = OutgoingEmail {
                 from: from_header,
                 to,

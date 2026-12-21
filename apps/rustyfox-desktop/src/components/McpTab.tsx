@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Copy, Eye, EyeOff, RefreshCw, Shield } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -24,29 +24,87 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
   const [showToken, setShowToken] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [domainsDraft, setDomainsDraft] = useState("");
+  const [accountsDraft, setAccountsDraft] = useState("");
+  const [maxSendsDraft, setMaxSendsDraft] = useState("20");
+  const [maxRecipientsDraft, setMaxRecipientsDraft] = useState("20");
+  const [maxAttachMbDraft, setMaxAttachMbDraft] = useState("10");
+  const copyTimerRef = useRef<number | null>(null);
 
-  const loadAll = async () => {
+  const syncDraftsFromPolicy = useCallback((p: McpPolicy) => {
+    setDomainsDraft(p.limits.allowed_recipient_domains.join(", "));
+    setAccountsDraft(p.limits.allowed_accounts.join(", "));
+    setMaxSendsDraft(String(p.limits.max_sends_per_hour));
+    setMaxRecipientsDraft(String(p.limits.max_recipients_per_send));
+    setMaxAttachMbDraft(String(p.limits.max_attachment_read_mb));
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
     try {
       const [s, logs] = await Promise.all([api.getMcpSettings(), api.listMcpAuditLog(100)]);
       setSnapshot(s);
       setPolicy(s.policy);
+      syncDraftsFromPolicy(s.policy);
       setAudits(logs);
     } catch (err) {
-      toast.error(t("mcp.loadFailed", { err: String(err) }));
+      const msg = String(err);
+      setLoadError(msg);
+      toast.error(t("mcp.loadFailed", { err: msg }));
+    } finally {
+      setLoading(false);
     }
-  };
+  }, [syncDraftsFromPolicy, t]);
 
   useEffect(() => {
     void loadAll();
-  }, []);
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, [loadAll]);
 
   const copyText = (key: string, value: string) => {
-    void navigator.clipboard.writeText(value).then(() => {
-      setCopiedKey(key);
-      setTimeout(() => setCopiedKey(null), 1500);
-      toast.success(t("mcp.copied"));
-    });
+    void navigator.clipboard
+      .writeText(value)
+      .then(() => {
+        setCopiedKey(key);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => setCopiedKey(null), 1500);
+        toast.success(t("mcp.copied"));
+      })
+      .catch((err) => {
+        toast.error(t("mcp.copyFailed", { err: String(err) }));
+      });
   };
+
+  const clampInt = (raw: string, fallback: number, min: number, max: number) => {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.max(min, Math.min(max, parsed));
+  };
+
+  const splitList = (raw: string) =>
+    raw
+      .split(/[,，\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const buildNormalizedPolicy = (base: McpPolicy): McpPolicy => ({
+    ...base,
+    limits: {
+      ...base.limits,
+      max_sends_per_hour: clampInt(maxSendsDraft, base.limits.max_sends_per_hour, 1, 500),
+      max_recipients_per_send: clampInt(maxRecipientsDraft, base.limits.max_recipients_per_send, 1, 100),
+      max_attachment_read_mb: clampInt(maxAttachMbDraft, base.limits.max_attachment_read_mb, 1, 100),
+      allowed_accounts: splitList(accountsDraft),
+      allowed_recipient_domains: splitList(domainsDraft),
+    },
+  });
 
   const updatePerm = (field: keyof McpPolicy["permissions"], value: boolean) => {
     if (!policy) return;
@@ -58,9 +116,12 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
 
   const handleSave = async () => {
     if (!policy) return;
+    const nextPolicy = buildNormalizedPolicy(policy);
+    setPolicy(nextPolicy);
+    syncDraftsFromPolicy(nextPolicy);
     setSaving(true);
     try {
-      await api.saveMcpPolicy(policy);
+      await api.saveMcpPolicy(nextPolicy);
       toast.success(t("mcp.policySaved"));
       await loadAll();
       onPolicySaved();
@@ -96,14 +157,28 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
       </div>
 
       <div className="rf-page-scroll">
-        {snapshot && policy && (
+        {loading && !snapshot ? (
+          <div className="rf-empty-state" role="status" aria-live="polite">
+            <div>{t("mcp.loadingStatus")}</div>
+          </div>
+        ) : loadError && !snapshot ? (
+          <div className="rf-empty-state" role="alert">
+            <div style={{ color: "var(--status-danger)" }}>
+              {t("mcp.loadErrorEmpty", { err: loadError })}
+            </div>
+            <button type="button" className="rf-btn-secondary" onClick={() => void loadAll()}>
+              {t("common.retry")}
+            </button>
+          </div>
+        ) : snapshot && policy ? (
           <div className="rf-page-stack">
             <div className="rf-page-grid">
               <div className="rf-section-box">
                 <div className="rf-section-heading">
                   <span>{t("mcp.transportHeading")}</span>
                   <span className="mono" style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                    {snapshot.running ? t("mcp.running") : t("mcp.stopped")} · {snapshot.mode_badge}
+                    {snapshot.running && snapshot.mode_badge !== "OFF" ? t("mcp.running") : t("mcp.stopped")} ·{" "}
+                    {snapshot.mode_badge}
                   </span>
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
@@ -242,6 +317,14 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
+                  <span>{t("mcp.permAllowPermDelete")}</span>
+                  <input
+                    type="checkbox"
+                    checked={policy.permissions.allow_permanent_delete}
+                    onChange={(e) => updatePerm("allow_permanent_delete", e.target.checked)}
+                  />
+                </label>
+                <label className="rf-toggle-row">
                   <span>{t("mcp.permAllowSend")}</span>
                   <input
                     type="checkbox"
@@ -257,16 +340,15 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     max={500}
                     className="rf-input tabular mono"
                     style={{ width: 88, height: 26 }}
-                    value={policy.limits.max_sends_per_hour}
-                    onChange={(e) =>
-                      setPolicy({
-                        ...policy,
-                        limits: {
-                          ...policy.limits,
-                          max_sends_per_hour: Math.max(1, Math.min(500, Number(e.target.value) || 1)),
-                        },
-                      })
-                    }
+                    value={maxSendsDraft}
+                    onChange={(e) => setMaxSendsDraft(e.target.value)}
+                    onBlur={() => {
+                      const nextVal = clampInt(maxSendsDraft, policy.limits.max_sends_per_hour, 1, 500);
+                      setMaxSendsDraft(String(nextVal));
+                      setPolicy((prev) =>
+                        prev ? { ...prev, limits: { ...prev.limits, max_sends_per_hour: nextVal } } : prev,
+                      );
+                    }}
                   />
                 </div>
                 <div className="rf-toggle-row">
@@ -277,16 +359,59 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     max={100}
                     className="rf-input tabular mono"
                     style={{ width: 88, height: 26 }}
-                    value={policy.limits.max_recipients_per_send}
-                    onChange={(e) =>
-                      setPolicy({
-                        ...policy,
-                        limits: {
-                          ...policy.limits,
-                          max_recipients_per_send: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
-                        },
-                      })
-                    }
+                    value={maxRecipientsDraft}
+                    onChange={(e) => setMaxRecipientsDraft(e.target.value)}
+                    onBlur={() => {
+                      const nextVal = clampInt(
+                        maxRecipientsDraft,
+                        policy.limits.max_recipients_per_send,
+                        1,
+                        100,
+                      );
+                      setMaxRecipientsDraft(String(nextVal));
+                      setPolicy((prev) =>
+                        prev ? { ...prev, limits: { ...prev.limits, max_recipients_per_send: nextVal } } : prev,
+                      );
+                    }}
+                  />
+                </div>
+                <div className="rf-toggle-row">
+                  <span>{t("mcp.limitMaxAttachReadMb")}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    className="rf-input tabular mono"
+                    style={{ width: 88, height: 26 }}
+                    value={maxAttachMbDraft}
+                    onChange={(e) => setMaxAttachMbDraft(e.target.value)}
+                    onBlur={() => {
+                      const nextVal = clampInt(
+                        maxAttachMbDraft,
+                        policy.limits.max_attachment_read_mb,
+                        1,
+                        100,
+                      );
+                      setMaxAttachMbDraft(String(nextVal));
+                      setPolicy((prev) =>
+                        prev ? { ...prev, limits: { ...prev.limits, max_attachment_read_mb: nextVal } } : prev,
+                      );
+                    }}
+                  />
+                </div>
+                <div className="rf-field" style={{ marginTop: 8 }}>
+                  <label>{t("mcp.limitAccountsLabel")}</label>
+                  <input
+                    className="rf-input mono"
+                    placeholder={t("mcp.limitAccountsPlaceholder")}
+                    value={accountsDraft}
+                    onChange={(e) => setAccountsDraft(e.target.value)}
+                    onBlur={() => {
+                      const nextList = splitList(accountsDraft);
+                      setPolicy((prev) =>
+                        prev ? { ...prev, limits: { ...prev.limits, allowed_accounts: nextList } } : prev,
+                      );
+                    }}
                   />
                 </div>
                 <div className="rf-field" style={{ marginTop: 8 }}>
@@ -294,19 +419,16 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   <input
                     className="rf-input mono"
                     placeholder={t("mcp.limitDomainsPlaceholder")}
-                    value={policy.limits.allowed_recipient_domains.join(", ")}
-                    onChange={(e) =>
-                      setPolicy({
-                        ...policy,
-                        limits: {
-                          ...policy.limits,
-                          allowed_recipient_domains: e.target.value
-                            .split(/[,，]+/)
-                            .map((s) => s.trim())
-                            .filter(Boolean),
-                        },
-                      })
-                    }
+                    value={domainsDraft}
+                    onChange={(e) => setDomainsDraft(e.target.value)}
+                    onBlur={() => {
+                      const nextList = splitList(domainsDraft);
+                      setPolicy((prev) =>
+                        prev
+                          ? { ...prev, limits: { ...prev.limits, allowed_recipient_domains: nextList } }
+                          : prev,
+                      );
+                    }}
                   />
                 </div>
               </div>
@@ -335,36 +457,38 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
               {filteredAudits.length === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{t("mcp.auditEmpty")}</div>
               ) : (
-                <table className="rf-audit-table">
-                  <thead>
-                    <tr>
-                      <th>{t("mcp.colTime")}</th>
-                      <th>{t("mcp.colTransport")}</th>
-                      <th>{t("mcp.colTool")}</th>
-                      <th>{t("mcp.colArgs")}</th>
-                      <th>{t("mcp.colStatus")}</th>
-                      <th>{t("mcp.colDetail")}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredAudits.map((a) => (
-                      <tr key={a.id}>
-                        <td className="tabular">{fmtTs(a.ts)}</td>
-                        <td>{a.transport}</td>
-                        <td>{a.tool_name}</td>
-                        <td style={{ color: "var(--ink-secondary)" }}>{a.args_digest}</td>
-                        <td className={a.allowed ? "rf-audit-ok" : "rf-audit-deny"}>
-                          {a.allowed ? a.outcome : t("mcp.auditDenied")}
-                        </td>
-                        <td style={{ color: "var(--ink-secondary)" }}>{a.detail}</td>
+                <div className="rf-table-scroll">
+                  <table className="rf-audit-table">
+                    <thead>
+                      <tr>
+                        <th>{t("mcp.colTime")}</th>
+                        <th>{t("mcp.colTransport")}</th>
+                        <th>{t("mcp.colTool")}</th>
+                        <th>{t("mcp.colArgs")}</th>
+                        <th>{t("mcp.colStatus")}</th>
+                        <th>{t("mcp.colDetail")}</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {filteredAudits.map((a) => (
+                        <tr key={a.id}>
+                          <td className="tabular">{fmtTs(a.ts)}</td>
+                          <td>{a.transport}</td>
+                          <td>{a.tool_name}</td>
+                          <td style={{ color: "var(--ink-secondary)" }}>{a.args_digest}</td>
+                          <td className={a.allowed ? "rf-audit-ok" : "rf-audit-deny"}>
+                            {a.allowed ? a.outcome : t("mcp.auditDenied")}
+                          </td>
+                          <td style={{ color: "var(--ink-secondary)" }}>{a.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               )}
             </div>
           </div>
-        )}
+        ) : null}
       </div>
     </div>
   );

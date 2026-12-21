@@ -46,11 +46,29 @@ pub(crate) async fn check_for_update(
     Ok(result)
 }
 
+struct UpdateInFlightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for UpdateInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn install_pending_update(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    if state
+        .update_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(state
+            .tr("更新正在进行中，请勿重复操作", "An update installation is already in progress")
+            .to_string());
+    }
+    let _in_flight_guard = UpdateInFlightGuard(&state.update_in_flight);
     let pending = state
         .pending_update
         .lock()

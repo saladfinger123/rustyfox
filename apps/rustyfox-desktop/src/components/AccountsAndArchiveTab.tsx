@@ -1,10 +1,13 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { Database, FolderInput, FolderOpen, HardDriveDownload, MailPlus, Pencil, PlugZap, Server, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
+import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import { localizeFolderName, localizePreset, translate, useI18n } from "../i18n";
 import type { Account, Folder, ImapConnectionTestResult, ImportProgress, ImportStats, ProviderPreset } from "../types";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { isValidRecipientEntry } from "./RecipientInput";
 
 interface AccountsAndArchiveTabProps {
   section: "accounts" | "archive";
@@ -30,10 +33,10 @@ export function AccountsAndArchiveTab({
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [imapHost, setImapHost] = useState("");
-  const [imapPort, setImapPort] = useState(993);
+  const [imapPortDraft, setImapPortDraft] = useState("993");
   const [imapTls, setImapTls] = useState<"implicit_tls" | "start_tls">("implicit_tls");
   const [smtpHost, setSmtpHost] = useState("");
-  const [smtpPort, setSmtpPort] = useState(465);
+  const [smtpPortDraft, setSmtpPortDraft] = useState("465");
   const [smtpTls, setSmtpTls] = useState<"implicit_tls" | "start_tls">("implicit_tls");
   const [sendImapId, setSendImapId] = useState(false);
   const [autoAppendSent, setAutoAppendSent] = useState(true);
@@ -45,7 +48,15 @@ export function AccountsAndArchiveTab({
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null);
   const [deleteLocalEmls, setDeleteLocalEmls] = useState(false);
   const [deletingAcct, setDeletingAcct] = useState(false);
+  const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const presetSeqRef = useRef(0);
+  const deleteDialogRef = useRef<HTMLDivElement | null>(null);
+  const deletePrevFocusRef = useRef<HTMLElement | null>(null);
+  const lastDeleteTargetRef = useRef<Account | null>(null);
+  if (deleteTarget) lastDeleteTargetRef.current = deleteTarget;
+  const deleteSnap = deleteTarget ?? lastDeleteTargetRef.current;
+  const deletePresence = useAnimatedPresence(Boolean(deleteTarget));
 
   const [mboxSource, setMboxSource] = useState("");
   const [archiveName, setArchiveName] = useState(() => translate(lang, "acct.defaultArchiveName"));
@@ -88,22 +99,47 @@ export function AccountsAndArchiveTab({
   }, [accounts, signatures]);
 
   useEffect(() => {
-    if (!exportFolderId && folders.length > 0) {
+    if (folders.length === 0) {
+      if (exportFolderId) setExportFolderId("");
+      return;
+    }
+    if (!exportFolderId || !folders.some((f) => f.id === exportFolderId)) {
       setExportFolderId(folders[0].id);
     }
   }, [folders, exportFolderId]);
 
   useEffect(() => {
     if (!deleteTarget) return;
+    deletePrevFocusRef.current = document.activeElement as HTMLElement | null;
+    const releaseScroll = acquireScrollLock();
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !deletingAcct) {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
         e.preventDefault();
-        setDeleteTarget(null);
+        e.stopImmediatePropagation();
+        if (!deletingAcct) setDeleteTarget(null);
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    const raf = window.requestAnimationFrame(() => {
+      const cancelBtn = deleteDialogRef.current?.querySelector<HTMLElement>("button:not([disabled])");
+      cancelBtn?.focus();
+    });
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.cancelAnimationFrame(raf);
+      releaseScroll();
+      const prev = deletePrevFocusRef.current;
+      if (prev && prev.isConnected) prev.focus();
+    };
   }, [deleteTarget, deletingAcct]);
+
+  const parseStrictPort = (raw: string): number | null => {
+    if (!/^\d+$/.test(raw.trim())) return null;
+    const n = Number.parseInt(raw.trim(), 10);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+    return n;
+  };
 
   const resetAccountForm = () => {
     setEditingAccount(null);
@@ -111,10 +147,10 @@ export function AccountsAndArchiveTab({
     setDisplayName("");
     setPassword("");
     setImapHost("");
-    setImapPort(993);
+    setImapPortDraft("993");
     setImapTls("implicit_tls");
     setSmtpHost("");
-    setSmtpPort(465);
+    setSmtpPortDraft("465");
     setSmtpTls("implicit_tls");
     setSendImapId(false);
     setAutoAppendSent(true);
@@ -129,10 +165,10 @@ export function AccountsAndArchiveTab({
     setDisplayName(acct.display_name);
     setPassword("");
     setImapHost(acct.imap_host);
-    setImapPort(acct.imap_port || 993);
+    setImapPortDraft(String(acct.imap_port || 993));
     setImapTls(acct.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
     setSmtpHost(acct.smtp_host);
-    setSmtpPort(acct.smtp_port || 465);
+    setSmtpPortDraft(String(acct.smtp_port || 465));
     setSmtpTls(acct.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
     setSendImapId(acct.send_imap_id);
     setAutoAppendSent(acct.auto_append_sent);
@@ -145,15 +181,17 @@ export function AccountsAndArchiveTab({
     setEmail(val);
     setTestResult(null);
     setTestError(null);
+    const seq = ++presetSeqRef.current;
     if (val.includes("@")) {
       const preset = await api.lookupPreset(val);
+      if (presetSeqRef.current !== seq) return;
       setMatchedPreset(preset);
       if (preset) {
         setImapHost(preset.imap_host);
-        setImapPort(preset.imap_port);
+        setImapPortDraft(String(preset.imap_port));
         setImapTls(preset.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
         setSmtpHost(preset.smtp_host);
-        setSmtpPort(preset.smtp_port);
+        setSmtpPortDraft(String(preset.smtp_port));
         setSmtpTls(preset.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
         setSendImapId(preset.send_imap_id);
         setAutoAppendSent(preset.auto_append_sent);
@@ -164,8 +202,13 @@ export function AccountsAndArchiveTab({
   };
 
   const handleTestConnection = async () => {
-    if (!email.includes("@")) {
+    if (!isValidRecipientEntry(email.trim())) {
       toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    const parsedImapPort = parseStrictPort(imapPortDraft);
+    if (parsedImapPort === null) {
+      toast.error(t("acct.invalidPort"));
       return;
     }
     setTestingConn(true);
@@ -174,10 +217,10 @@ export function AccountsAndArchiveTab({
     try {
       const res = await api.testImapConnection({
         account_id: editingAccount?.id ?? null,
-        email,
+        email: email.trim(),
         password: password || undefined,
-        imap_host: imapHost || undefined,
-        imap_port: imapPort,
+        imap_host: imapHost.trim() || undefined,
+        imap_port: parsedImapPort,
         imap_tls: imapTls,
         send_imap_id: sendImapId,
       });
@@ -194,20 +237,27 @@ export function AccountsAndArchiveTab({
 
   const handleSaveAccount = async () => {
     if (editingAccount) {
+      const isImap = editingAccount.kind === "imap";
+      const parsedImapPort = isImap ? parseStrictPort(imapPortDraft) : undefined;
+      const parsedSmtpPort = isImap ? parseStrictPort(smtpPortDraft) : undefined;
+      if (isImap && (parsedImapPort === null || parsedSmtpPort === null)) {
+        toast.error(t("acct.invalidPort"));
+        return;
+      }
       setBusy(true);
       try {
         const updated = await api.updateImapAccount({
           id: editingAccount.id,
-          display_name: displayName || editingAccount.email.split("@")[0],
+          display_name: displayName.trim() || editingAccount.email.split("@")[0],
           password: password || undefined,
-          imap_host: editingAccount.kind === "imap" ? imapHost || undefined : undefined,
-          imap_port: editingAccount.kind === "imap" ? imapPort : undefined,
-          imap_tls: editingAccount.kind === "imap" ? imapTls : undefined,
-          smtp_host: editingAccount.kind === "imap" ? smtpHost || undefined : undefined,
-          smtp_port: editingAccount.kind === "imap" ? smtpPort : undefined,
-          smtp_tls: editingAccount.kind === "imap" ? smtpTls : undefined,
-          send_imap_id: editingAccount.kind === "imap" ? sendImapId : undefined,
-          auto_append_sent: editingAccount.kind === "imap" ? autoAppendSent : undefined,
+          imap_host: isImap ? imapHost.trim() || undefined : undefined,
+          imap_port: parsedImapPort ?? undefined,
+          imap_tls: isImap ? imapTls : undefined,
+          smtp_host: isImap ? smtpHost.trim() || undefined : undefined,
+          smtp_port: parsedSmtpPort ?? undefined,
+          smtp_tls: isImap ? smtpTls : undefined,
+          send_imap_id: isImap ? sendImapId : undefined,
+          auto_append_sent: isImap ? autoAppendSent : undefined,
         });
         toast.success(t("acct.updated", { email: updated.email }));
         resetAccountForm();
@@ -220,21 +270,32 @@ export function AccountsAndArchiveTab({
       return;
     }
 
-    if (!email.includes("@")) {
+    const cleanEmail = email.trim();
+    if (!isValidRecipientEntry(cleanEmail)) {
       toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    if (!password.trim()) {
+      toast.error(t("acct.needPassword"));
+      return;
+    }
+    const parsedImapPort = parseStrictPort(imapPortDraft);
+    const parsedSmtpPort = parseStrictPort(smtpPortDraft);
+    if (parsedImapPort === null || parsedSmtpPort === null) {
+      toast.error(t("acct.invalidPort"));
       return;
     }
     setBusy(true);
     try {
       const acct = await api.addImapAccount({
-        email,
-        display_name: displayName || email.split("@")[0],
+        email: cleanEmail,
+        display_name: displayName.trim() || cleanEmail.split("@")[0],
         password,
-        imap_host: imapHost || undefined,
-        imap_port: imapPort,
+        imap_host: imapHost.trim() || undefined,
+        imap_port: parsedImapPort,
         imap_tls: imapTls,
-        smtp_host: smtpHost || undefined,
-        smtp_port: smtpPort,
+        smtp_host: smtpHost.trim() || undefined,
+        smtp_port: parsedSmtpPort,
         smtp_tls: smtpTls,
         send_imap_id: sendImapId,
         auto_append_sent: autoAppendSent,
@@ -290,6 +351,7 @@ export function AccountsAndArchiveTab({
       );
       onDataChanged();
     } catch (err) {
+      setImportProgress(null);
       toast.error(t("acct.importMboxFailed", { err: String(err) }));
     } finally {
       setBusy(false);
@@ -309,6 +371,7 @@ export function AccountsAndArchiveTab({
       toast.success(t("acct.importEmlDone", { imported: stats.imported }));
       onDataChanged();
     } catch (err) {
+      setImportProgress(null);
       toast.error(t("acct.importEmlFailed", { err: String(err) }));
     } finally {
       setBusy(false);
@@ -437,14 +500,21 @@ export function AccountsAndArchiveTab({
                       placeholder={editingAccount ? t("acct.passwordKeepHint") : t("acct.passwordPlaceholder")}
                     />
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 116px", gap: 8 }}>
-                    <div className="rf-field">
+                  <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 78px 112px", gap: 8 }}>
+                    <div className="rf-field" style={{ minWidth: 0 }}>
                       <label>{t("acct.imapHost")}</label>
                       <input className="rf-input mono" value={imapHost} onChange={(e) => setImapHost(e.target.value)} placeholder="imap.qq.com" />
                     </div>
                     <div className="rf-field">
                       <label>{t("acct.port")}</label>
-                      <input type="number" className="rf-input mono tabular" value={imapPort} onChange={(e) => setImapPort(Number(e.target.value) || 993)} />
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        className="rf-input mono tabular"
+                        value={imapPortDraft}
+                        onChange={(e) => setImapPortDraft(e.target.value)}
+                      />
                     </div>
                     <div className="rf-field">
                       <label>{t("acct.tlsMode")}</label>
@@ -458,14 +528,21 @@ export function AccountsAndArchiveTab({
                       </select>
                     </div>
                   </div>
-                  <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 116px", gap: 8 }}>
-                    <div className="rf-field">
+                  <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 78px 112px", gap: 8 }}>
+                    <div className="rf-field" style={{ minWidth: 0 }}>
                       <label>{t("acct.smtpHost")}</label>
                       <input className="rf-input mono" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} placeholder="smtp.qq.com" />
                     </div>
                     <div className="rf-field">
                       <label>{t("acct.port")}</label>
-                      <input type="number" className="rf-input mono tabular" value={smtpPort} onChange={(e) => setSmtpPort(Number(e.target.value) || 465)} />
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        className="rf-input mono tabular"
+                        value={smtpPortDraft}
+                        onChange={(e) => setSmtpPortDraft(e.target.value)}
+                      />
                     </div>
                     <div className="rf-field">
                       <label>{t("acct.tlsMode")}</label>
@@ -562,14 +639,16 @@ export function AccountsAndArchiveTab({
               </div>
               {accounts.map((a) => (
                 <div key={a.id} className="rf-rule-row">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <strong>{a.display_name}</strong>
+                      <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {a.display_name}
+                      </strong>
                       <span className="rf-badge-tag">
                         {a.kind === "local_archive" ? t("reading.localArchiveTag") : "IMAP+SMTP"}
                       </span>
                     </div>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                       <button
                         type="button"
                         className="rf-btn-secondary"
@@ -605,6 +684,9 @@ export function AccountsAndArchiveTab({
                         <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
                           {t("acct.sendSigLabel")}
                         </label>
+                        <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          {t("acct.sigLegacyHint")}
+                        </div>
                         <textarea
                           className="rf-input"
                           rows={2}
@@ -778,10 +860,10 @@ export function AccountsAndArchiveTab({
               </div>
               <div className="rf-field">
                 <label>{t("acct.exportDestLabel")}</label>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <input
                     className="rf-input mono"
-                    style={{ flex: 1 }}
+                    style={{ flex: 1, minWidth: 160 }}
                     value={exportDestPath}
                     readOnly
                     placeholder={t("acct.exportDestPlaceholder")}
@@ -801,12 +883,12 @@ export function AccountsAndArchiveTab({
                   </button>
                 </div>
               </div>
-              <div style={{ display: "flex", gap: 8 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleExportMbox()}>
                   <HardDriveDownload size={13} />
                   <span>{t("acct.exportArchiveBtn")}</span>
                 </button>
-                <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleRebuildIndex()}>
+                <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => setConfirmRebuildOpen(true)}>
                   <Database size={13} />
                   <span>{t("acct.rebuildFtsBtn")}</span>
                 </button>
@@ -815,17 +897,62 @@ export function AccountsAndArchiveTab({
           </div>
         )}
       </div>
-      {deleteTarget && (
+
+      <ConfirmDialog
+        open={confirmRebuildOpen}
+        title={t("acct.rebuildTitle")}
+        description={t("acct.rebuildDesc")}
+        confirmLabel={busy ? t("common.processing") : t("acct.rebuildFtsBtn")}
+        busy={busy}
+        onCancel={() => !busy && setConfirmRebuildOpen(false)}
+        onConfirm={() => {
+          setConfirmRebuildOpen(false);
+          void handleRebuildIndex();
+        }}
+      />
+
+      {deletePresence.mounted && deleteSnap && (
         <div
           className="rf-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="rf-del-acct-title"
+          data-state={deletePresence.state}
+          onTransitionEnd={deletePresence.onTransitionEnd}
           onClick={() => !deletingAcct && setDeleteTarget(null)}
         >
-          <div className="rf-modal-box" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={deleteDialogRef}
+            className="rf-modal-box"
+            data-state={deletePresence.state}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rf-del-acct-title"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Tab") {
+                const box = deleteDialogRef.current;
+                if (!box) return;
+                const focusables = Array.from(
+                  box.querySelectorAll<HTMLElement>(
+                    'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+                  ),
+                );
+                if (focusables.length === 0) {
+                  e.preventDefault();
+                  return;
+                }
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey && document.activeElement === first) {
+                  e.preventDefault();
+                  last.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                  e.preventDefault();
+                  first.focus();
+                }
+              }
+            }}
+          >
             <strong id="rf-del-acct-title" style={{ fontSize: 14 }}>
-              {t("acct.deleteAccountModalTitle", { email: deleteTarget.email })}
+              {t("acct.deleteAccountModalTitle", { email: deleteSnap.email })}
             </strong>
             <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
               {t("acct.deleteAccountModalDesc")}

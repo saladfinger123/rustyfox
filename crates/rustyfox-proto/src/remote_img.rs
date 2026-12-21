@@ -70,6 +70,20 @@ fn has_ctl_or_space(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
+fn sniff_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
 fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || has_ctl_or_space(trimmed) {
@@ -210,11 +224,17 @@ fn resolve_redirect_url(base: &ParsedHttpUrl, location: &str) -> Result<String, 
         .as_bytes()
         .get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
-        || loc
-            .as_bytes()
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
     {
+        return Ok(loc.to_string());
+    }
+    if loc
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+    {
+        if base.is_https {
+            return Err("Refusing HTTPS to HTTP redirect downgrade".to_string());
+        }
         return Ok(loc.to_string());
     }
     if loc.starts_with("//") {
@@ -375,7 +395,17 @@ where
             }
         }
 
-        if !matches!(
+        let raw_body = &buf[sep + 4..];
+        let body = if is_chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+        if body.is_empty() || body.len() > MAX_REMOTE_IMAGE_BYTES {
+            return Err("Remote image empty or exceeds 5 MB limit".to_string());
+        }
+
+        let resolved_ct = if matches!(
             content_type.as_str(),
             "image/png"
                 | "image/jpeg"
@@ -387,21 +417,17 @@ where
                 | "image/x-icon"
                 | "image/vnd.microsoft.icon"
         ) {
-            return Err(format!("Rejected non-raster image Content-Type: {content_type}"));
-        }
-
-        let raw_body = &buf[sep + 4..];
-        let body = if is_chunked {
-            decode_chunked_body(raw_body)?
+            content_type.as_str()
+        } else if content_type == "application/octet-stream" || content_type == "binary/octet-stream" {
+            sniff_raster_image_mime(&body).ok_or_else(|| {
+                format!("Rejected non-raster image Content-Type: {content_type}")
+            })?
         } else {
-            raw_body.to_vec()
+            return Err(format!("Rejected non-raster image Content-Type: {content_type}"));
         };
-        if body.is_empty() || body.len() > MAX_REMOTE_IMAGE_BYTES {
-            return Err("Remote image empty or exceeds 5 MB limit".to_string());
-        }
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(&body);
-        return Ok(format!("data:{content_type};base64,{encoded}"));
+        return Ok(format!("data:{resolved_ct};base64,{encoded}"));
     }
 
     Err("Too many HTTP redirects".to_string())
@@ -425,7 +451,7 @@ where
     let unique_urls: Vec<String> = urls
         .into_iter()
         .filter(|u| seen.insert(u.clone()))
-        .take(30)
+        .take(80)
         .collect();
     let concurrency = max_concurrency.clamp(1, 8);
     stream::iter(unique_urls)
@@ -725,6 +751,13 @@ mod tests {
             .await
             .expect("chunked png should decode");
         assert!(chunked.starts_with("data:image/png;base64,"));
+
+        // Ensure octet-stream sniffing rejects HTML/non-raster payloads while sniffing real PNGs
+        assert_eq!(
+            sniff_raster_image_mime(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]),
+            Some("image/png")
+        );
+        assert_eq!(sniff_raster_image_mime(b"<svg></svg>"), None);
     }
 
     proptest::proptest! {

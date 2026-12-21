@@ -69,6 +69,17 @@ use crate::{
         let reserved = write_attachment_safely(&dir, "CON.txt", b"x").unwrap();
         assert_eq!(reserved.file_name().unwrap().to_str().unwrap(), "_CON.txt");
 
+        let long_name = format!("{}.exe", "A".repeat(240));
+        let long_saved = write_attachment_safely(&dir, &long_name, b"MZ").unwrap();
+        assert!(long_saved.file_name().unwrap().to_str().unwrap().ends_with(".exe"));
+        #[cfg(target_os = "windows")]
+        {
+            let mut z_long = long_saved.as_os_str().to_os_string();
+            z_long.push(":Zone.Identifier");
+            let motw_long = std::fs::read_to_string(PathBuf::from(z_long)).unwrap();
+            assert!(motw_long.contains("ZoneId=3"));
+        }
+
         let exact = write_bytes_with_motw(&dir.join("custom.txt"), b"hello").unwrap();
         assert_eq!(std::fs::read(&exact).unwrap(), b"hello");
 
@@ -371,6 +382,7 @@ use crate::{
             last_notified_message: Mutex::new(None),
             pending_mailto: Mutex::new(None),
             pending_update: Mutex::new(None),
+            update_in_flight: AtomicBool::new(false),
             approved_read_paths: Mutex::new(HashSet::new()),
             approved_write_paths: Mutex::new(HashSet::new()),
             sync_locks: Mutex::new(HashMap::new()),

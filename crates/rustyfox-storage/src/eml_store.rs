@@ -59,7 +59,22 @@ impl EmlStore {
 
     pub fn read_eml(&self, eml_rel_path: &str) -> Result<Vec<u8>, StorageError> {
         let full_path = self.resolve_mail_path(eml_rel_path)?;
-        Ok(std::fs::read(full_path)?)
+        let meta = std::fs::symlink_metadata(&full_path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to follow symlinked .eml: {eml_rel_path}"),
+            )));
+        }
+        let mail_root_canon = std::fs::canonicalize(self.mail_root())?;
+        let file_canon = std::fs::canonicalize(&full_path)?;
+        if !file_canon.starts_with(&mail_root_canon) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("eml canonical path escapes Mail directory: {eml_rel_path}"),
+            )));
+        }
+        Ok(std::fs::read(&file_canon)?)
     }
 
     /// Move an `.eml` file atomically to a target folder bucket under `Mail/`,
@@ -141,7 +156,8 @@ impl EmlStore {
     }
 
     pub fn delete_account_dir(&self, account_id: &str) -> Result<bool, StorageError> {
-        let rel = format!("Mail/{}", sanitize_path_segment(account_id));
+        let acct_seg = safe_id_dir_segment(account_id);
+        let rel = format!("Mail/{acct_seg}");
         let full = self.resolve_rel_path(&rel)?;
         let mail_root = self.mail_root();
         if full == mail_root || !full.starts_with(&mail_root) {
@@ -150,15 +166,28 @@ impl EmlStore {
                 format!("refusing to delete unsafe account dir: {rel}"),
             )));
         }
-        if !full.exists() {
-            return Ok(false);
+        let existed = if full.exists() {
+            std::fs::remove_dir_all(&full)?;
+            true
+        } else {
+            false
+        };
+        let legacy_seg = sanitize_path_segment(account_id);
+        if legacy_seg != acct_seg {
+            let legacy_rel = format!("Mail/{legacy_seg}");
+            if let Ok(legacy_full) = self.resolve_rel_path(&legacy_rel)
+                && legacy_full != mail_root
+                && legacy_full.starts_with(&mail_root)
+                && legacy_full.exists()
+            {
+                let _ = std::fs::remove_dir_all(&legacy_full);
+            }
         }
-        std::fs::remove_dir_all(&full)?;
-        Ok(true)
+        Ok(existed)
     }
 
     pub fn prune_empty_folder_dirs(&self, account_id: &str, folder_path: &str) {
-        let acct_seg = sanitize_path_segment(account_id);
+        let acct_seg = safe_id_dir_segment(account_id);
         let acct_dir = self.mail_root().join(&acct_seg);
         let folder_parts: Vec<String> = folder_path
             .split(['/', '\\'])
@@ -207,7 +236,7 @@ impl EmlStore {
         filename: &str,
         bytes: &[u8],
     ) -> Result<String, StorageError> {
-        let draft_seg = sanitize_path_segment(draft_id);
+        let draft_seg = safe_id_dir_segment(draft_id);
         let att_seg = sanitize_path_segment(att_id);
         let file_seg = sanitize_path_segment(filename);
         let rel = format!("DraftStaging/{draft_seg}/{att_seg}_{file_seg}");
@@ -255,7 +284,7 @@ impl EmlStore {
     }
 
     pub fn delete_draft_staging_dir(&self, draft_id: &str) -> Result<bool, StorageError> {
-        let draft_seg = sanitize_path_segment(draft_id);
+        let draft_seg = safe_id_dir_segment(draft_id);
         let rel = format!("DraftStaging/{draft_seg}");
         let full = self.resolve_rel_path(&rel)?;
         let root = self.draft_staging_root();
@@ -322,10 +351,23 @@ pub fn sanitize_path_segment(seg: &str) -> String {
     }
 }
 
+/// Collision-safe NTFS directory segment for account/draft IDs.
+/// Unmodified for normal safe IDs (`acc_<uuid>`, `local_archive`, `alice@qq.com`); appends an
+/// 8-hex SHA-256 suffix whenever sanitization alters the ID so distinct IDs never collide on disk.
+pub fn safe_id_dir_segment(id: &str) -> String {
+    let cleaned = sanitize_path_segment(id);
+    if cleaned == id && !id.contains(['/', '\\']) {
+        cleaned
+    } else {
+        let hash = hex_sha256(id.as_bytes());
+        format!("{cleaned}_{}", &hash[..8])
+    }
+}
+
 /// Build the canonical NTFS-safe relative path:
 /// `Mail/<account>/<folder>/<YYYY-MM>/<ts>_<id>.eml`
 pub fn build_eml_rel_path(account_id: &str, folder_path: &str, date_ts: i64, msg_id: &str) -> String {
-    let acct_seg = sanitize_path_segment(account_id);
+    let acct_seg = safe_id_dir_segment(account_id);
     let mut segs: Vec<String> = vec!["Mail".to_string(), acct_seg];
     let folder_parts: Vec<String> = folder_path
         .split(['/', '\\'])
@@ -387,6 +429,13 @@ mod tests {
         assert!(store.read_eml("Mail").is_err());
         assert!(db_file.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_id_dir_segment_prevents_collisions_across_sanitized_ids() {
+        assert_ne!(safe_id_dir_segment("team/alice"), safe_id_dir_segment("alice"));
+        assert_ne!(safe_id_dir_segment("CON"), safe_id_dir_segment("_CON"));
+        assert_eq!(safe_id_dir_segment("acc_1234abcd"), "acc_1234abcd");
     }
 
     proptest::proptest! {

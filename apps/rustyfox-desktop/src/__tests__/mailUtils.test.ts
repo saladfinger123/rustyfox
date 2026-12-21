@@ -9,9 +9,11 @@ import {
 
 describe("mail utility helpers", () => {
   it("parses comma/semicolon/Chinese-comma separated recipient lists cleanly", () => {
-    expect(parseEmailList("alice@example.com, bob@example.com; 张三 <zhang@cn.org>，li@test.io")).toEqual([
+    expect(
+      parseEmailList('"Doe, John" <john@example.com>, alice@example.com; 张三 <zhang@cn.org>，li@test.io'),
+    ).toEqual([
+      '"Doe, John" <john@example.com>',
       "alice@example.com",
-      "bob@example.com",
       "张三 <zhang@cn.org>",
       "li@test.io",
     ]);
@@ -26,6 +28,7 @@ describe("mail utility helpers", () => {
   it("builds idempotent reply/forward subjects across English and Chinese prefixes", () => {
     expect(buildReplySubject("季度预算", "reply")).toBe("回复：季度预算");
     expect(buildReplySubject("Re: 季度预算", "reply")).toBe("回复：季度预算");
+    expect(buildReplySubject("Re[2]: Aw: [External] 季度预算", "reply")).toBe("回复：季度预算");
     expect(buildReplySubject("回复：季度预算", "reply_all")).toBe("回复：季度预算");
     expect(buildReplySubject("季度预算", "forward")).toBe("转发：季度预算");
     expect(buildReplySubject("Fwd: 季度预算", "forward")).toBe("转发：季度预算");

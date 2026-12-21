@@ -416,11 +416,14 @@ pub(crate) async fn delete_account(
     let pool = state.db_pool.clone();
     let delete_emls = delete_local_emls.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        let _ = WindowsCredentialStore.delete(&format!("account:{account_id}"));
         let store = pool.get().map_err(|e| e.to_string())?;
-        store
+        let deleted = store
             .delete_account(&account_id, delete_emls)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if deleted && let Err(err) = WindowsCredentialStore.delete(&format!("account:{account_id}")) {
+            eprintln!("[secrets] warning: failed to remove credential for deleted account {account_id}: {err}");
+        }
+        Ok(deleted)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -674,6 +677,34 @@ pub(crate) async fn delete_folder(state: State<'_, AppState>, folder_id: String)
     .map_err(|e| e.to_string())?
 }
 
+type FolderWritebackPhaseA = (usize, Account, String, Vec<u32>, Vec<i64>);
+
+async fn finalize_folder_imap_writeback(
+    state: &AppState,
+    op_ids: &[i64],
+    outcome: Result<(), String>,
+) {
+    let pool = state.db_pool.clone();
+    let ids = op_ids.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(store) = pool.get() {
+            match outcome {
+                Ok(()) => {
+                    for id in ids {
+                        let _ = store.delete_pending_imap_op(id);
+                    }
+                }
+                Err(err_str) => {
+                    for id in ids {
+                        let _ = store.mark_pending_imap_op_failed(id, &err_str);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
 #[tauri::command]
 pub(crate) async fn mark_folder_all_read(
     state: State<'_, AppState>,
@@ -684,8 +715,8 @@ pub(crate) async fn mark_folder_all_read(
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
 
-    let (updated, acct, folder_imap, uids) = tokio::task::spawn_blocking(
-        move || -> Result<(usize, Account, String, Vec<u32>), String> {
+    let (updated, acct, folder_imap, uids, op_ids) = tokio::task::spawn_blocking(
+        move || -> Result<FolderWritebackPhaseA, String> {
             let store = pool.get().map_err(|e| e.to_string())?;
             let folder = store
                 .get_folder(&fid)
@@ -698,40 +729,43 @@ pub(crate) async fn mark_folder_all_read(
             let (updated, uids) = store
                 .mark_folder_all_read(&fid)
                 .map_err(|e| e.to_string())?;
-            Ok((updated, acct, folder.imap_name, uids))
+            let mut op_ids = Vec::new();
+            if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+                let payload = serde_json::json!({ "is_read": true, "is_starred": null }).to_string();
+                for &uid in &uids {
+                    if let Ok(op_id) = store.enqueue_imap_op(
+                        &acct.id,
+                        "set_flags",
+                        &folder.imap_name,
+                        None,
+                        uid,
+                        &payload,
+                        "",
+                    ) {
+                        op_ids.push(op_id);
+                    }
+                }
+            }
+            Ok((updated, acct, folder.imap_name, uids, op_ids))
         },
     )
     .await
     .map_err(|e| e.to_string())??;
 
     if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+        let sync_lock = state.account_sync_lock(&acct.id);
+        let _sync_guard = sync_lock.lock().await;
         let pw = WindowsCredentialStore
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
-        if !pw.is_empty()
-            && let Err(err) =
-                imap_set_flags(&acct, &pw, &folder_imap, &uids, Some(true), None).await
-        {
-            let pool = state.db_pool.clone();
-            let err_str = err.to_string();
-            let payload = serde_json::json!({ "is_read": true, "is_starred": null }).to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(store) = pool.get() {
-                    for uid in uids {
-                        let _ = store.enqueue_imap_op(
-                            &acct.id,
-                            "set_flags",
-                            &folder_imap,
-                            None,
-                            uid,
-                            &payload,
-                            &err_str,
-                        );
-                    }
-                }
-            })
-            .await;
-        }
+        let outcome = if pw.is_empty() {
+            Err("Missing account credential for IMAP mark_folder_all_read".to_string())
+        } else {
+            imap_set_flags(&acct, &pw, &folder_imap, &uids, Some(true), None)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
     }
 
     Ok(updated)
@@ -744,8 +778,8 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
 
-    let (deleted, acct, folder_imap, uids) = tokio::task::spawn_blocking(
-        move || -> Result<(usize, Account, String, Vec<u32>), String> {
+    let (deleted, acct, folder_imap, uids, op_ids) = tokio::task::spawn_blocking(
+        move || -> Result<FolderWritebackPhaseA, String> {
             let store = pool.get().map_err(|e| e.to_string())?;
             let folder = store
                 .get_folder(&fid)
@@ -758,38 +792,42 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
             let (deleted, uids) = store
                 .empty_trash_folder(&fid)
                 .map_err(|e| e.to_string())?;
-            Ok((deleted, acct, folder.imap_name, uids))
+            let mut op_ids = Vec::new();
+            if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+                for &uid in &uids {
+                    if let Ok(op_id) = store.enqueue_imap_op(
+                        &acct.id,
+                        "delete_permanent",
+                        &folder.imap_name,
+                        None,
+                        uid,
+                        "{}",
+                        "",
+                    ) {
+                        op_ids.push(op_id);
+                    }
+                }
+            }
+            Ok((deleted, acct, folder.imap_name, uids, op_ids))
         },
     )
     .await
     .map_err(|e| e.to_string())??;
 
     if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+        let sync_lock = state.account_sync_lock(&acct.id);
+        let _sync_guard = sync_lock.lock().await;
         let pw = WindowsCredentialStore
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
-        if !pw.is_empty()
-            && let Err(err) = imap_delete_permanently(&acct, &pw, &folder_imap, &uids).await
-        {
-            let pool = state.db_pool.clone();
-            let err_str = err.to_string();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(store) = pool.get() {
-                    for uid in uids {
-                        let _ = store.enqueue_imap_op(
-                            &acct.id,
-                            "delete_permanent",
-                            &folder_imap,
-                            None,
-                            uid,
-                            "{}",
-                            &err_str,
-                        );
-                    }
-                }
-            })
-            .await;
-        }
+        let outcome = if pw.is_empty() {
+            Err("Missing account credential for IMAP empty_trash".to_string())
+        } else {
+            imap_delete_permanently(&acct, &pw, &folder_imap, &uids)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
     }
 
     Ok(deleted)
@@ -805,7 +843,7 @@ pub(crate) async fn move_messages_to_folder(
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
-    type ImapMoveGroup = (Account, String, String, Vec<u32>);
+    type ImapMoveGroup = (Account, String, String, Vec<u32>, Vec<i64>);
     let (moved, groups) = tokio::task::spawn_blocking(
         move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
             let store = pool.get().map_err(|e| e.to_string())?;
@@ -838,17 +876,26 @@ pub(crate) async fn move_messages_to_folder(
                         .get_folder(&detail.header.folder_id)
                         .map_err(|e| e.to_string())?
                     && src_fld.imap_name != target.imap_name
+                    && let Ok(op_id) = store.enqueue_imap_op(
+                        &acct.id,
+                        "move",
+                        &src_fld.imap_name,
+                        Some(&target.imap_name),
+                        uid,
+                        "{}",
+                        "",
+                    )
                 {
                     let key = (
                         acct.id.clone(),
                         src_fld.imap_name.clone(),
                         target.imap_name.clone(),
                     );
-                    grouped
+                    let entry = grouped
                         .entry(key)
-                        .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new()))
-                        .3
-                        .push(uid);
+                        .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new(), Vec::new()));
+                    entry.3.push(uid);
+                    entry.4.push(op_id);
                 }
                 if store
                     .move_message_to_folder(id, &target.id)
@@ -863,33 +910,20 @@ pub(crate) async fn move_messages_to_folder(
         .map_err(|e| e.to_string())??;
 
     if !demo_mode {
-        for (acct, src_imap, dst_imap, uids) in groups {
+        for (acct, src_imap, dst_imap, uids, op_ids) in groups {
+            let sync_lock = state.account_sync_lock(&acct.id);
+            let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
-            if pw.is_empty() {
-                continue;
-            }
-            if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
-                let pool = state.db_pool.clone();
-                let err_str = err.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = pool.get() {
-                        for uid in uids {
-                            let _ = store.enqueue_imap_op(
-                                &acct.id,
-                                "move",
-                                &src_imap,
-                                Some(&dst_imap),
-                                uid,
-                                "{}",
-                                &err_str,
-                            );
-                        }
-                    }
-                })
-                .await;
-            }
+            let outcome = if pw.is_empty() {
+                Err("Missing account credential for IMAP move_folder".to_string())
+            } else {
+                imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
         }
     }
 

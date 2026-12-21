@@ -286,6 +286,18 @@ impl StorageStore {
     }
 
     pub fn upsert_filter(&self, rule: &FilterRule) -> Result<(), StorageError> {
+        if let Some(ref acct_id) = rule.account_id {
+            for action in &rule.actions {
+                if let FilterAction::MoveToFolder { folder_id } = action
+                    && let Some(folder) = self.get_folder(folder_id)?
+                    && &folder.account_id != acct_id
+                {
+                    return Err(StorageError::InvalidInput(format!(
+                        "filter MoveToFolder target '{folder_id}' belongs to another account"
+                    )));
+                }
+            }
+        }
         let cond_json = serde_json::to_string(&rule.conditions)?;
         let act_json = serde_json::to_string(&rule.actions)?;
         let mode = match rule.match_mode {
@@ -396,59 +408,80 @@ impl StorageStore {
             return Ok((plan, None));
         }
 
-        if plan.mark_read || plan.mark_unread || plan.star {
-            let read_opt = if plan.mark_read {
-                Some(true)
-            } else if plan.mark_unread {
-                Some(false)
+        let own_tx = self.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let res = (|| -> Result<(FilterEvalPlan, Option<rustyfox_core::model::Folder>), StorageError> {
+            if plan.mark_read || plan.mark_unread || plan.star {
+                let read_opt = if plan.mark_read {
+                    Some(true)
+                } else if plan.mark_unread {
+                    Some(false)
+                } else {
+                    None
+                };
+                if refresh_unread {
+                    let _ = self.set_message_flags(message_id, read_opt, plan.star.then_some(true))?;
+                } else {
+                    let _ = self.set_message_flags_quiet(message_id, read_opt, plan.star.then_some(true))?;
+                }
+            }
+            for label_name in &plan.add_labels {
+                self.add_label_to_message(message_id, label_name)?;
+            }
+
+            let target_folder = if let Some(ref target_fld) = plan.move_to_folder_id {
+                self.get_folder(target_fld)?
+                    .filter(|f| f.account_id == detail.header.account_id)
+            } else if plan.archive {
+                Some(self.resolve_or_create_role_folder(
+                    &detail.header.account_id,
+                    FolderRole::Archive,
+                    "Archive",
+                    "归档",
+                )?)
+            } else if plan.move_to_trash {
+                Some(self.resolve_or_create_role_folder(
+                    &detail.header.account_id,
+                    FolderRole::Trash,
+                    "Trash",
+                    "已删除",
+                )?)
+            } else if plan.move_to_junk {
+                Some(self.resolve_or_create_role_folder(
+                    &detail.header.account_id,
+                    FolderRole::Junk,
+                    "Junk",
+                    "垃圾邮件",
+                )?)
             } else {
                 None
             };
-            if refresh_unread {
-                let _ = self.set_message_flags(message_id, read_opt, plan.star.then_some(true))?;
-            } else {
-                let _ = self.set_message_flags_quiet(message_id, read_opt, plan.star.then_some(true))?;
-            }
-        }
-        for label_name in &plan.add_labels {
-            self.add_label_to_message(message_id, label_name)?;
-        }
 
-        let target_folder = if let Some(ref target_fld) = plan.move_to_folder_id {
-            self.get_folder(target_fld)?
-        } else if plan.archive {
-            Some(self.resolve_or_create_role_folder(
-                &detail.header.account_id,
-                FolderRole::Archive,
-                "Archive",
-                "归档",
-            )?)
-        } else if plan.move_to_trash {
-            Some(self.resolve_or_create_role_folder(
-                &detail.header.account_id,
-                FolderRole::Trash,
-                "Trash",
-                "已删除",
-            )?)
-        } else if plan.move_to_junk {
-            Some(self.resolve_or_create_role_folder(
-                &detail.header.account_id,
-                FolderRole::Junk,
-                "Junk",
-                "垃圾邮件",
-            )?)
+            if let Some(ref fld) = target_folder {
+                if refresh_unread {
+                    let _ = self.move_message_to_folder(message_id, &fld.id)?;
+                } else {
+                    let _ = self.move_message_to_folder_quiet(message_id, &fld.id)?;
+                }
+            }
+            Ok((plan, target_folder))
+        })();
+        if own_tx {
+            match res {
+                Ok(v) => {
+                    self.commit_tx()?;
+                    Ok(v)
+                }
+                Err(e) => {
+                    let _ = self.rollback_tx();
+                    Err(e)
+                }
+            }
         } else {
-            None
-        };
-
-        if let Some(ref fld) = target_folder {
-            if refresh_unread {
-                let _ = self.move_message_to_folder(message_id, &fld.id)?;
-            } else {
-                let _ = self.move_message_to_folder_quiet(message_id, &fld.id)?;
-            }
+            res
         }
-        Ok((plan, target_folder))
     }
 
     /// Run all enabled (or specified) filters across a folder, supporting dry-run hit preview.
@@ -464,12 +497,23 @@ impl StorageStore {
         {
             rules.retain(|r| ids.iter().any(|id| id == &r.id));
         }
-        // Snapshot all message IDs in the folder first so moves during iteration don't truncate or shift pagination.
+        let src_folder = self.get_folder(folder_id)?;
+        let src_account = match src_folder.as_ref() {
+            Some(f) => self.get_account(&f.account_id)?,
+            None => None,
+        };
+        let is_imap_acct = src_account
+            .as_ref()
+            .is_some_and(|a| a.kind == rustyfox_core::model::AccountKind::Imap);
+
+        // Snapshot all message IDs and IMAP UIDs in the folder first so moves during iteration don't truncate or shift pagination.
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, subject, from_addr FROM messages WHERE folder_id = ?1 ORDER BY date_ts DESC",
+            "SELECT id, subject, from_addr, imap_uid FROM messages WHERE folder_id = ?1 ORDER BY date_ts DESC",
         )?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        let rows: Vec<(String, String, String, Option<u32>)> = stmt
+            .query_map(params![folder_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut report = FilterRunReport {
@@ -478,9 +522,52 @@ impl StorageStore {
             dry_run,
             previews: Vec::new(),
         };
-        for (msg_id, subject, from_addr) in rows {
-            let (plan, _) = self.apply_given_filters_to_message(&rules, &msg_id, dry_run, false)?;
+        for (msg_id, subject, from_addr, orig_uid) in rows {
+            let (plan, target_fld) = self.apply_given_filters_to_message(&rules, &msg_id, dry_run, false)?;
             if plan.has_matches() {
+                if !dry_run
+                    && is_imap_acct
+                    && let Some(uid) = orig_uid
+                    && let Some(ref src) = src_folder
+                {
+                    let read_opt = if plan.mark_read {
+                        Some(true)
+                    } else if plan.mark_unread {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let star_opt = plan.star.then_some(true);
+                    if read_opt.is_some() || star_opt.is_some() {
+                        let payload = serde_json::json!({
+                            "is_read": read_opt,
+                            "is_starred": star_opt,
+                        })
+                        .to_string();
+                        let _ = self.enqueue_imap_op(
+                            &src.account_id,
+                            "set_flags",
+                            &src.imap_name,
+                            None,
+                            uid,
+                            &payload,
+                            "",
+                        );
+                    }
+                    if let Some(ref dst) = target_fld
+                        && dst.imap_name != src.imap_name
+                    {
+                        let _ = self.enqueue_imap_op(
+                            &src.account_id,
+                            "move",
+                            &src.imap_name,
+                            Some(&dst.imap_name),
+                            uid,
+                            "{}",
+                            "",
+                        );
+                    }
+                }
                 report.matched += 1;
                 if report.previews.len() < 50 {
                     let mut actions = Vec::new();

@@ -1,4 +1,4 @@
-use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders};
+use mail_parser::{Address, Encoding, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
 
 use crate::{
     mime::{decode_bytes_with_charset, decode_rfc2047_header, sanitize_windows_filename},
@@ -39,39 +39,93 @@ pub fn parse_x_mozilla_status(raw_eml: &[u8]) -> Option<MozillaStatus> {
 }
 
 fn find_header_end(raw: &[u8]) -> usize {
-    for i in 0..raw.len().saturating_sub(1) {
-        if raw[i] == b'\n' && raw[i + 1] == b'\n' {
+    let limit = raw.len().min(64 * 1024);
+    let slice = &raw[..limit];
+    for i in 0..slice.len().saturating_sub(1) {
+        if slice[i] == b'\n' && slice[i + 1] == b'\n' {
             return i + 1;
         }
-        if i + 3 < raw.len()
-            && raw[i] == b'\r'
-            && raw[i + 1] == b'\n'
-            && raw[i + 2] == b'\r'
-            && raw[i + 3] == b'\n'
+        if i + 3 < slice.len()
+            && slice[i] == b'\r'
+            && slice[i + 1] == b'\n'
+            && slice[i + 2] == b'\r'
+            && slice[i + 3] == b'\n'
         {
             return i + 2;
         }
     }
-    raw.len().min(64 * 1024)
+    limit
 }
 
-fn format_address_list(addr: Option<&Address<'_>>) -> String {
-    let Some(addr) = addr else {
-        return String::new();
-    };
+fn format_addresses<'a>(addrs: impl Iterator<Item = &'a Address<'a>>) -> String {
     let mut parts = Vec::new();
-    for item in addr.iter() {
-        let email = item.address().unwrap_or("").trim();
-        let name = item.name().map(decode_rfc2047_header).unwrap_or_default();
-        if !name.is_empty() && !email.is_empty() {
-            parts.push(format!("{name} <{email}>"));
-        } else if !email.is_empty() {
-            parts.push(email.to_string());
-        } else if !name.is_empty() {
-            parts.push(name);
+    for addr in addrs {
+        for item in addr.iter() {
+            let email = item.address().unwrap_or("").trim();
+            let name = item.name().map(decode_rfc2047_header).unwrap_or_default();
+            if !name.is_empty() && !email.is_empty() {
+                parts.push(format!("{name} <{email}>"));
+            } else if !email.is_empty() {
+                parts.push(email.to_string());
+            } else if !name.is_empty() {
+                parts.push(name);
+            }
         }
     }
     parts.join(", ")
+}
+
+fn format_address_list(addr: Option<&Address<'_>>) -> String {
+    format_addresses(addr.into_iter())
+}
+
+fn extract_html_meta_charset(raw: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(4096)]);
+    let lower = head.to_ascii_lowercase();
+    let idx = lower.find("charset=")?;
+    let rest = &head[idx + 8..].trim_start();
+    let token = if let Some(stripped) = rest.strip_prefix('"') {
+        stripped.split('"').next().unwrap_or("")
+    } else if let Some(stripped) = rest.strip_prefix('\'') {
+        stripped.split('\'').next().unwrap_or("")
+    } else {
+        rest.split(|c: char| c.is_ascii_whitespace() || c == ';' || c == '>' || c == '"')
+            .next()
+            .unwrap_or("")
+    };
+    let clean = token.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn recover_part_text(raw_eml: &[u8], part: &MessagePart<'_>, decoded: &str, is_html: bool) -> String {
+    if !decoded.contains('\u{FFFD}') || part.encoding != Encoding::None {
+        return decoded.to_string();
+    }
+    let start = part.offset_body as usize;
+    let end = part.offset_end as usize;
+    if let Some(raw_slice) = raw_eml.get(start..end) {
+        let charset = if is_html {
+            extract_html_meta_charset(raw_slice)
+        } else {
+            None
+        };
+        return decode_bytes_with_charset(raw_slice, charset.as_deref().unwrap_or("utf-8"));
+    }
+    decoded.to_string()
+}
+
+fn is_inline_cid_only(att_part: &MessagePart<'_>, content_id: Option<&str>, html_body: Option<&str>) -> bool {
+    let Some(cid) = content_id.filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    if matches!(att_part.body, PartType::InlineBinary(_)) {
+        return true;
+    }
+    let Some(html) = html_body else {
+        return false;
+    };
+    let needle = format!("cid:{}", cid.to_ascii_lowercase());
+    html.to_ascii_lowercase().contains(&needle)
 }
 
 fn extract_first_sender(addr: Option<&Address<'_>>) -> (Option<String>, String) {
@@ -138,33 +192,58 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             .map(decode_rfc2047_header)
             .unwrap_or_default();
         let (from_name, from_addr) = extract_first_sender(msg.from());
-        let to_addrs = format_address_list(msg.to());
-        let cc_addrs = format_address_list(msg.cc());
+        let to_addrs = format_addresses(msg.all_to());
+        let cc_addrs = format_addresses(msg.all_cc());
         let date_ts = msg.date().map(|d| d.to_timestamp()).unwrap_or(0);
-        let rfc_message_id = msg.message_id().map(|s| format!("<{}>", s.trim_matches(['<', '>'])));
+        let rfc_message_id = msg.message_id().and_then(normalize_msg_id_token);
         let in_reply_to = match msg.in_reply_to() {
-            HeaderValue::Text(s) => Some(format!("<{}>", s.trim().trim_matches(['<', '>']))),
-            HeaderValue::TextList(l) => l
-                .first()
-                .map(|s| format!("<{}>", s.trim().trim_matches(['<', '>']))),
+            HeaderValue::Text(s) => normalize_msg_id_token(s),
+            HeaderValue::TextList(l) => l.iter().find_map(|s| normalize_msg_id_token(s)),
             _ => None,
         };
         let references = extract_references(msg.references());
 
-        let html_body = msg.body_html(0).map(|cow| cow.into_owned());
-        let text_body = msg
-            .body_text(0)
-            .map(|cow| cow.into_owned())
-            .or_else(|| html_body.as_deref().map(strip_html_tags_for_text))
-            .unwrap_or_default();
+        let html_parts: Vec<String> = msg
+            .html_bodies()
+            .filter_map(|part| match &part.body {
+                PartType::Html(cow) => Some(recover_part_text(raw_eml, part, cow.as_ref(), true)),
+                _ => None,
+            })
+            .collect();
+        let html_body = (!html_parts.is_empty()).then(|| html_parts.join("\n"));
+
+        let text_parts: Vec<String> = msg
+            .text_bodies()
+            .filter_map(|part| match &part.body {
+                PartType::Text(cow) => Some(recover_part_text(raw_eml, part, cow.as_ref(), false)),
+                _ => None,
+            })
+            .collect();
+        let text_body = if !text_parts.is_empty() {
+            text_parts.join("\n")
+        } else {
+            html_body
+                .as_deref()
+                .map(strip_html_tags_for_text)
+                .unwrap_or_default()
+        };
         let snippet = build_snippet(&text_body);
 
         let mut attachments = Vec::new();
+        let mut has_regular_attachment = false;
         for (idx, att) in msg.attachments().enumerate() {
             let raw_name = att
                 .attachment_name()
                 .map(decode_rfc2047_header)
-                .unwrap_or_else(|| format!("attachment_{idx}"));
+                .unwrap_or_else(|| match &att.body {
+                    PartType::Message(nested) => nested
+                        .subject()
+                        .map(decode_rfc2047_header)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| format!("{s}.eml"))
+                        .unwrap_or_else(|| format!("message_{idx}.eml")),
+                    _ => format!("attachment_{idx}"),
+                });
             let filename = sanitize_windows_filename(&raw_name);
             let content_type = att
                 .content_type()
@@ -173,7 +252,13 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
                     None => ct.ctype().to_string(),
                 })
                 .unwrap_or_else(|| "application/octet-stream".to_string());
-            let content_id = att.content_id().map(|s| s.trim_matches(['<', '>']).to_string());
+            let content_id = att
+                .content_id()
+                .map(|s| s.trim().trim_matches(['<', '>']).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if !is_inline_cid_only(att, content_id.as_deref(), html_body.as_deref()) {
+                has_regular_attachment = true;
+            }
             attachments.push(AttachmentMeta {
                 id: format!("{}_att_{idx}", params.id),
                 message_id: params.id.clone(),
@@ -211,7 +296,7 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             snippet,
             is_read: params.is_read,
             is_starred: params.is_starred,
-            has_attachment: !attachments.is_empty(),
+            has_attachment: has_regular_attachment,
             size_bytes: raw_eml.len() as u64,
             eml_rel_path: params.eml_rel_path,
             content_sha256: params.content_sha256,
@@ -269,6 +354,27 @@ pub fn extract_attachment_bytes(raw_eml: &[u8], part_index: usize) -> Option<(St
     Some((sanitize_windows_filename(&name), att.contents().to_vec()))
 }
 
+/// Extract multiple attachments by `part_index` in a single `MessageParser::parse` pass.
+pub fn extract_attachments_by_indices(
+    raw_eml: &[u8],
+    indices: &[usize],
+) -> std::collections::HashMap<usize, Vec<u8>> {
+    let mut out = std::collections::HashMap::new();
+    if indices.is_empty() {
+        return out;
+    }
+    let Some(msg) = MessageParser::default().parse(raw_eml) else {
+        return out;
+    };
+    let wanted: std::collections::HashSet<usize> = indices.iter().copied().collect();
+    for (idx, att) in msg.attachments().enumerate() {
+        if wanted.contains(&idx) {
+            out.insert(idx, att.contents().to_vec());
+        }
+    }
+    out
+}
+
 /// Extract the formatted `Reply-To` address list from raw `.eml` headers, if present.
 pub fn extract_reply_to(raw_eml: &[u8]) -> Option<String> {
     let msg = MessageParser::default().parse(raw_eml)?;
@@ -281,9 +387,38 @@ pub fn extract_reply_to(raw_eml: &[u8]) -> Option<String> {
 }
 
 fn strip_html_tags_for_text(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
+    let lower = html.to_ascii_lowercase();
+    let mut cleaned = String::with_capacity(html.len());
+    let mut cursor = 0usize;
+    while cursor < html.len() {
+        let next_style = lower[cursor..].find("<style").map(|i| cursor + i);
+        let next_script = lower[cursor..].find("<script").map(|i| cursor + i);
+        let skip_start = match (next_style, next_script) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(start) = skip_start else {
+            cleaned.push_str(&html[cursor..]);
+            break;
+        };
+        cleaned.push_str(&html[cursor..start]);
+        let end_tag = if next_style == Some(start) {
+            "</style>"
+        } else {
+            "</script>"
+        };
+        if let Some(rel_end) = lower[start..].find(end_tag) {
+            cursor = start + rel_end + end_tag.len();
+        } else {
+            break;
+        }
+    }
+
+    let mut out = String::with_capacity(cleaned.len());
     let mut in_tag = false;
-    for ch in html.chars() {
+    for ch in cleaned.chars() {
         match ch {
             '<' => in_tag = true,
             '>' => {
@@ -294,7 +429,14 @@ fn strip_html_tags_for_text(html: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let decoded = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
@@ -395,6 +537,39 @@ mod tests {
             extract_reply_to(raw).as_deref(),
             Some("Support Team <support@qq.com>")
         );
+    }
+
+    #[test]
+    fn keeps_plaintext_html_body_none_ignores_style_text_and_handles_empty_msgid() {
+        let raw_plain = concat!(
+            "From: a@x.com\r\n",
+            "Message-ID: <>\r\n",
+            "Subject: Plain & Test\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "Check 1 < 2 & keep &lt;code&gt;\r\n"
+        )
+        .as_bytes();
+        let detail = parse_eml_bytes(
+            raw_plain,
+            ParseEmlParams {
+                id: "m_plain".into(),
+                account_id: "acc1",
+                folder_id: "fld1",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc1/INBOX/2026-12/1_m_plain.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        assert!(detail.html_body.is_none());
+        assert!(detail.header.rfc_message_id.is_none());
+        assert!(detail.text_body.contains("&lt;code&gt;"));
+
+        let stripped = strip_html_tags_for_text(
+            "<style>.hidden{color:red;}</style><p>Hello &amp; World</p><script>bad()</script>",
+        );
+        assert_eq!(stripped, "Hello & World");
     }
 
     proptest::proptest! {

@@ -1,4 +1,6 @@
 import { useEffect, useId, useRef } from "react";
+import type React from "react";
+import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import { useI18n } from "../i18n";
 
 interface ConfirmDialogProps {
@@ -39,24 +41,57 @@ export function ConfirmDialog({
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const snapshotRef = useRef({ title, description, resolvedCancelLabel, secondaryLabel, confirmLabel });
+  if (open) {
+    snapshotRef.current = { title, description, resolvedCancelLabel, secondaryLabel, confirmLabel };
+  }
+  const snap = open ? { title, description, resolvedCancelLabel, secondaryLabel, confirmLabel } : snapshotRef.current;
+
+  const { mounted, state, onTransitionEnd } = useAnimatedPresence(open);
 
   useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const releaseScroll = acquireScrollLock();
     const focusTimer = window.setTimeout(() => {
       const box = dialogRef.current;
       if (!box) return;
       const focusables = box.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-      const first = focusables[focusables.length - 1] ?? focusables[0];
-      first?.focus();
+      const initial = confirmDanger
+        ? focusables[0]
+        : (focusables[focusables.length - 1] ?? focusables[0]);
+      if (initial) {
+        initial.focus();
+      } else {
+        box.focus();
+      }
     }, 0);
     return () => {
       window.clearTimeout(focusTimer);
-      previousFocusRef.current?.focus();
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || dialogRef.current?.contains(active)) {
+        previousFocusRef.current?.focus();
+      }
     };
-  }, [open]);
+  }, [open, confirmDanger]);
 
-  if (!open) return null;
+  // Capture Escape at window level while open so disabled buttons during `busy`
+  // cannot leak Escape to global shortcut handlers and dismiss the modal mid-flight.
+  useEffect(() => {
+    if (!open) return;
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!busy) onCancel();
+      }
+    };
+    window.addEventListener("keydown", onWinKeyDown, true);
+    return () => window.removeEventListener("keydown", onWinKeyDown, true);
+  }, [open, busy, onCancel]);
+
+  if (!mounted) return null;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
@@ -64,11 +99,17 @@ export function ConfirmDialog({
       if (!busy) onCancel();
       return;
     }
-    if (e.key !== "Tab") return;
+    if (e.key !== "Tab") {
+      e.stopPropagation();
+      return;
+    }
     const box = dialogRef.current;
     if (!box) return;
     const focusables = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-    if (focusables.length === 0) return;
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
     if (e.shiftKey && document.activeElement === first) {
@@ -81,10 +122,17 @@ export function ConfirmDialog({
   };
 
   return (
-    <div className="rf-modal-backdrop" onClick={() => !busy && onCancel()}>
+    <div
+      className="rf-modal-backdrop"
+      data-state={state}
+      onTransitionEnd={onTransitionEnd}
+      onClick={() => !busy && onCancel()}
+    >
       <div
         ref={dialogRef}
         className="rf-modal-box"
+        tabIndex={-1}
+        data-state={state}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -93,10 +141,10 @@ export function ConfirmDialog({
         onKeyDown={handleKeyDown}
       >
         <strong id={titleId} style={{ fontSize: 14 }}>
-          {title}
+          {snap.title}
         </strong>
         <div id={descId} style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
-          {description}
+          {snap.description}
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
           <button
@@ -105,16 +153,16 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={onCancel}
           >
-            {resolvedCancelLabel}
+            {snap.resolvedCancelLabel}
           </button>
-          {secondaryLabel && onSecondary && (
+          {snap.secondaryLabel && onSecondary && (
             <button
               type="button"
               className={secondaryDanger ? "rf-btn-danger" : "rf-btn-secondary"}
               disabled={busy}
               onClick={onSecondary}
             >
-              {secondaryLabel}
+              {snap.secondaryLabel}
             </button>
           )}
           <button
@@ -123,7 +171,7 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={onConfirm}
           >
-            {confirmLabel}
+            {snap.confirmLabel}
           </button>
         </div>
       </div>

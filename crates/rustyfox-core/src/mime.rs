@@ -50,12 +50,16 @@ fn normalize_charset(raw: &str) -> String {
 
 pub fn decode_bytes_with_charset(bytes: &[u8], charset: &str) -> String {
     let norm = normalize_charset(charset);
-    if let Some(enc) = encoding_rs::Encoding::for_label(norm.as_bytes()) {
+    if (norm.is_empty() || norm == "utf-8")
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string();
+    }
+    if norm != "utf-8"
+        && let Some(enc) = encoding_rs::Encoding::for_label(norm.as_bytes())
+    {
         let (cow, _, _) = enc.decode(bytes);
         return cow.into_owned();
-    }
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.strip_prefix('\u{FEFF}').unwrap_or(s).to_string();
     }
     let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
     cow.into_owned()
@@ -91,7 +95,8 @@ fn decode_q_payload(payload: &str) -> Vec<u8> {
             }
             out.push(b'=');
         } else {
-            out.push((ch as u32 & 0xff) as u8);
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
         }
         i += 1;
     }
@@ -311,15 +316,39 @@ pub fn sanitize_windows_filename(name: &str) -> String {
     if trimmed.is_empty() {
         return "attachment".to_string();
     }
-    let stem = match trimmed.find('.') {
-        Some(idx) => &trimmed[..idx],
-        None => trimmed,
+
+    // Cap length so `<Downloads>/<file>:Zone.Identifier` stays safely under Win32 MAX_PATH
+    // and `DraftStaging/<draft>/<att>_<file>` stays under NTFS 255-char component limits.
+    const MAX_SAFE_FILENAME_CHARS: usize = 160;
+    let bounded_owned: String;
+    let bounded = if trimmed.chars().count() > MAX_SAFE_FILENAME_CHARS {
+        let (stem_raw, ext_raw) = match trimmed.rfind('.') {
+            Some(idx) if idx > 0 => (&trimmed[..idx], &trimmed[idx..]),
+            _ => (trimmed, ""),
+        };
+        let ext_chars = ext_raw.chars().count();
+        let ext_kept = if ext_chars <= 24 { ext_raw } else { "" };
+        let stem_budget = MAX_SAFE_FILENAME_CHARS.saturating_sub(ext_kept.chars().count());
+        let mut stem_part: String = stem_raw.chars().take(stem_budget).collect();
+        stem_part = stem_part.trim_end_matches(['.', ' ']).to_string();
+        if stem_part.is_empty() {
+            stem_part.push_str("attachment");
+        }
+        bounded_owned = format!("{stem_part}{ext_kept}");
+        bounded_owned.as_str()
+    } else {
+        trimmed
+    };
+
+    let stem = match bounded.find('.') {
+        Some(idx) => &bounded[..idx],
+        None => bounded,
     };
     let stem_upper = stem.to_uppercase();
     if RESERVED_WIN_NAMES.contains(&stem_upper.as_str()) {
-        format!("_{trimmed}")
+        format!("_{bounded}")
     } else {
-        trimmed.to_string()
+        bounded.to_string()
     }
 }
 
@@ -543,5 +572,27 @@ mod tests {
                 "reserved Windows device name leaked: {cleaned:?} from {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_windows_filename_caps_long_names_preserving_extension() {
+        let long_exe = format!("{}.exe", "A".repeat(240));
+        let cleaned = sanitize_windows_filename(&long_exe);
+        assert!(cleaned.chars().count() <= 160);
+        assert!(cleaned.ends_with(".exe"));
+
+        let long_cjk = format!("{}发票明细.pdf", "中".repeat(200));
+        let cleaned_cjk = sanitize_windows_filename(&long_cjk);
+        assert!(cleaned_cjk.chars().count() <= 160);
+        assert!(cleaned_cjk.ends_with(".pdf"));
+    }
+
+    #[test]
+    fn decode_bytes_falls_back_to_gb18030_when_utf8_fails_and_preserves_q_utf8() {
+        let (gb_bytes, _, _) = encoding_rs::GB18030.encode("发票通知2026");
+        assert_eq!(decode_bytes_with_charset(&gb_bytes, "utf-8"), "发票通知2026");
+        assert_eq!(decode_bytes_with_charset("\u{FEFF}你好".as_bytes(), "utf-8"), "你好");
+        let q_bytes = decode_q_payload("hello_=E4=B8=AD_中");
+        assert_eq!(std::str::from_utf8(&q_bytes).unwrap(), "hello 中 中");
     }
 }

@@ -1,7 +1,93 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::LazyLock,
 };
+
+fn sanitize_style_declaration_list(raw_style: &str) -> String {
+    let mut kept = Vec::new();
+    for decl in raw_style.split(';') {
+        let trimmed = decl.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("expression(")
+            || lower.contains("javascript:")
+            || lower.contains("-moz-binding")
+            || lower.contains("behavior:")
+        {
+            continue;
+        }
+        if lower.contains("url(") && !lower.contains("url(\"cid:") && !lower.contains("url('cid:") && !lower.contains("url(cid:") {
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    kept.join("; ")
+}
+
+fn is_safe_img_data_uri(src: &str) -> bool {
+    let lower = src.trim().to_ascii_lowercase();
+    lower.starts_with("data:image/png;")
+        || lower.starts_with("data:image/jpeg;")
+        || lower.starts_with("data:image/jpg;")
+        || lower.starts_with("data:image/gif;")
+        || lower.starts_with("data:image/webp;")
+        || lower.starts_with("data:image/bmp;")
+}
+
+fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
+    let lower = raw_html.to_ascii_lowercase();
+    if !lower.contains("<style") || !lower.contains("display") {
+        return Cow::Borrowed(raw_html);
+    }
+    let mut hidden_classes: Vec<String> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<style") {
+        let start = cursor + rel_start;
+        let Some(rel_gt) = lower[start..].find('>') else {
+            break;
+        };
+        let body_start = start + rel_gt + 1;
+        let Some(rel_end) = lower[body_start..].find("</style>") else {
+            break;
+        };
+        let css_block = &raw_html[body_start..body_start + rel_end];
+        for rule in css_block.split('}') {
+            let Some((sel, body)) = rule.split_once('{') else {
+                continue;
+            };
+            let body_lower = body.to_ascii_lowercase().replace(' ', "");
+            if !body_lower.contains("display:none") {
+                continue;
+            }
+            for part in sel.split(',') {
+                let s = part.trim();
+                if let Some(cls) = s.strip_prefix('.')
+                    && !cls.is_empty()
+                    && cls.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    hidden_classes.push(cls.to_string());
+                }
+            }
+        }
+        cursor = body_start + rel_end + "</style>".len();
+    }
+    if hidden_classes.is_empty() {
+        return Cow::Borrowed(raw_html);
+    }
+    let mut out = raw_html.to_string();
+    for cls in hidden_classes {
+        for quote in ['"', '\''] {
+            let exact = format!("class={quote}{cls}{quote}");
+            if out.contains(&exact) {
+                out = out.replace(&exact, &format!("{exact} style=\"display:none\""));
+            }
+        }
+    }
+    Cow::Owned(out)
+}
 
 static EMAIL_HTML_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
     let mut builder = ammonia::Builder::default();
@@ -12,12 +98,116 @@ static EMAIL_HTML_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new
     url_schemes.insert("cid");
     url_schemes.insert("data");
     builder.url_schemes(url_schemes);
-    builder.add_generic_attributes(["style", "class", "align", "valign", "width", "height"]);
-    builder.add_tags(["font", "center"]);
+    builder.add_generic_attributes([
+        "style", "class", "align", "valign", "width", "height", "dir", "lang", "id",
+    ]);
+    builder.add_tags([
+        "font",
+        "center",
+        "section",
+        "main",
+        "header",
+        "footer",
+        "article",
+        "aside",
+        "figure",
+        "figcaption",
+        "area",
+        "map",
+    ]);
     builder.add_tag_attributes("font", ["color", "size", "face"]);
-    builder.add_tag_attributes("td", ["bgcolor", "colspan", "rowspan"]);
-    builder.add_tag_attributes("th", ["bgcolor", "colspan", "rowspan"]);
-    builder.add_tag_attributes("table", ["bgcolor", "cellpadding", "cellspacing", "border"]);
+    builder.add_tag_attributes("tr", ["bgcolor"]);
+    builder.add_tag_attributes("td", ["bgcolor", "colspan", "rowspan", "nowrap", "border"]);
+    builder.add_tag_attributes("th", ["bgcolor", "colspan", "rowspan", "nowrap", "border"]);
+    builder.add_tag_attributes(
+        "table",
+        ["bgcolor", "cellpadding", "cellspacing", "border", "role", "frame", "rules"],
+    );
+    builder.add_tag_attributes("img", ["border", "hspace", "vspace", "usemap"]);
+    builder.add_tag_attributes("ul", ["type"]);
+    builder.add_tag_attributes("ol", ["type", "start"]);
+    builder.add_tag_attributes("li", ["type", "value"]);
+    builder.add_tag_attributes("area", ["href", "shape", "coords", "alt"]);
+    builder.filter_style_properties(HashSet::from([
+        "color",
+        "background",
+        "background-color",
+        "font",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "font-variant",
+        "line-height",
+        "letter-spacing",
+        "text-align",
+        "text-decoration",
+        "text-indent",
+        "text-transform",
+        "vertical-align",
+        "white-space",
+        "word-break",
+        "word-wrap",
+        "overflow-wrap",
+        "direction",
+        "unicode-bidi",
+        "margin",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "border",
+        "border-top",
+        "border-right",
+        "border-bottom",
+        "border-left",
+        "border-color",
+        "border-width",
+        "border-style",
+        "border-radius",
+        "border-collapse",
+        "border-spacing",
+        "width",
+        "min-width",
+        "max-width",
+        "height",
+        "min-height",
+        "max-height",
+        "display",
+        "list-style",
+        "list-style-type",
+        "table-layout",
+        "box-sizing",
+        "opacity",
+        "overflow",
+        "overflow-x",
+        "overflow-y",
+        "visibility",
+        "mso-hide",
+        "float",
+        "clear",
+    ]));
+    builder.attribute_filter(|element, attribute, value| {
+        if attribute == "style" {
+            let cleaned = sanitize_style_declaration_list(value);
+            return if cleaned.is_empty() {
+                None
+            } else {
+                Some(Cow::Owned(cleaned))
+            };
+        }
+        if value.trim().to_ascii_lowercase().starts_with("data:")
+            && !(element == "img" && attribute == "src" && is_safe_img_data_uri(value))
+        {
+            return None;
+        }
+        Some(Cow::Borrowed(value))
+    });
     builder.link_rel(Some("noopener noreferrer"));
     builder
 });
@@ -26,15 +216,88 @@ static EMAIL_HTML_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new
 /// the sandboxed WebView2 reading iframe. Strips scripts, event handlers, forms,
 /// and unsafe protocols while preserving email layout tables, inline styles, and `cid:` images.
 pub fn sanitize_email_html(raw_html: &str) -> String {
-    EMAIL_HTML_SANITIZER.clean(raw_html).to_string()
+    let pre = inline_hidden_preheader_classes(raw_html);
+    EMAIL_HTML_SANITIZER.clean(pre.as_ref()).to_string()
+}
+
+const MAX_CID_RESOLVED_HTML_BYTES: usize = 32 * 1024 * 1024;
+
+fn percent_decode_cid(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Replace `src="cid:<id>"` references with resolved `data:` URIs for inline images.
+/// Skips empty CIDs, matches case-insensitively and handles RFC 2392 `%xx` encodings
+/// on token boundaries while bounding total expansion to prevent memory amplification DoS.
 pub fn resolve_cid_images(html: &str, cid_map: &HashMap<String, String>) -> String {
-    let mut out = html.to_string();
+    let mut entries: Vec<(String, &str)> = Vec::new();
     for (cid, data_uri) in cid_map {
-        let clean_cid = cid.trim_matches(['<', '>']);
-        out = out.replace(&format!("cid:{clean_cid}"), data_uri);
+        let clean = cid.trim().trim_matches(['<', '>']).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        entries.push((clean.to_string(), data_uri.as_str()));
+        let decoded = percent_decode_cid(clean);
+        if decoded != clean {
+            entries.push((decoded, data_uri.as_str()));
+        }
+    }
+    if entries.is_empty() {
+        return html.to_string();
+    }
+    entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut out = html.to_string();
+    for (clean_cid, data_uri) in entries {
+        let needle_lower = format!("cid:{}", clean_cid.to_ascii_lowercase());
+        let mut out_lower = out.to_ascii_lowercase();
+        if !out_lower.contains(&needle_lower) {
+            continue;
+        }
+        let mut next = String::with_capacity(out.len().min(MAX_CID_RESOLVED_HTML_BYTES));
+        let mut cursor = 0usize;
+        while let Some(rel_idx) = out_lower[cursor..].find(&needle_lower) {
+            let match_start = cursor + rel_idx;
+            let match_end = match_start + needle_lower.len();
+            let boundary_ok = out[match_end..]
+                .bytes()
+                .next()
+                .is_none_or(|b| matches!(b, b'"' | b'\'' | b')' | b'>' | b' ' | b'\t' | b'\r' | b'\n'));
+            if !boundary_ok {
+                next.push_str(&out[cursor..match_end]);
+                cursor = match_end;
+                continue;
+            }
+            let added = (match_start - cursor) + data_uri.len();
+            if next.len().saturating_add(added) > MAX_CID_RESOLVED_HTML_BYTES {
+                break;
+            }
+            next.push_str(&out[cursor..match_start]);
+            next.push_str(data_uri);
+            cursor = match_end;
+        }
+        if cursor < out.len() {
+            next.push_str(&out[cursor..]);
+        }
+        out = next;
+        out_lower = out.to_ascii_lowercase();
+        let _ = out_lower;
     }
     out
 }
@@ -67,14 +330,15 @@ pub fn build_reply_quote(
         ("From", "Date", "To", "Subject")
     };
     format!(
-        "<br/><div class=\"rf-quote-divider\">{divider}</div>\
+        "<br/><div class=\"rf-quote-wrap\">\
+         <div class=\"rf-quote-divider\">{divider}</div>\
          <blockquote class=\"rf-quote\" style=\"margin:8px 0 0 0;padding-left:10px;border-left:2px solid #d6d3cd;\">\
-         <div class=\"rf-quote-meta\" style=\"font-size:12px;color:#57534e;margin-bottom:8px;\">\
+         <div class=\"rf-quote-meta\" style=\"font-size:12px;margin-bottom:8px;\">\
          <div><b>{l_from}:</b> {from}</div>\
          <div><b>{l_date}:</b> {date}</div>\
          <div><b>{l_to}:</b> {to}</div>\
          <div><b>{l_subj}:</b> {subj}</div>\
-         </div>{body}</blockquote>",
+         </div>{body}</blockquote></div>",
         from = escape_html(from),
         date = escape_html(date_display),
         to = escape_html(to),
@@ -142,6 +406,25 @@ mod tests {
     }
 
     #[test]
+    fn resolve_cid_images_skips_empty_respects_boundaries_and_caps_amplification() {
+        let mut map = HashMap::new();
+        map.insert("<>".to_string(), "data:image/png;base64,EMPTY".to_string());
+        map.insert("img1".to_string(), "data:image/png;base64,SHORT".to_string());
+        map.insert("img10".to_string(), "data:image/png;base64,LONG".to_string());
+        let html = r#"<p>cid:literal</p><img src="cid:img1"><img src="cid:img10">"#;
+        let resolved = resolve_cid_images(html, &map);
+        assert!(resolved.contains("<p>cid:literal</p>"));
+        assert!(resolved.contains(r#"<img src="data:image/png;base64,SHORT">"#));
+        assert!(resolved.contains(r#"<img src="data:image/png;base64,LONG">"#));
+
+        let mut big_map = HashMap::new();
+        big_map.insert("x".to_string(), format!("data:image/png;base64,{}", "A".repeat(1_000_000)));
+        let repeated = "<img src=\"cid:x\">".repeat(200);
+        let bounded = resolve_cid_images(&repeated, &big_map);
+        assert!(bounded.len() <= MAX_CID_RESOLVED_HTML_BYTES + repeated.len());
+    }
+
+    #[test]
     fn preserves_layout_table_attrs_and_adds_link_rel() {
         let html = r##"<table bgcolor="#fff" cellpadding="4"><tr><th colspan="2">H</th></tr><tr><td bgcolor="#eee" rowspan="1"><font color="red" size="3">X</font></td></tr></table><a href="https://example.com">go</a><iframe src="https://evil.com"></iframe><form action="/steal"></form>"##;
         let clean = sanitize_email_html(html);
@@ -150,6 +433,24 @@ mod tests {
         assert!(clean.contains("rel=\"noopener noreferrer\""));
         assert!(!clean.contains("<iframe"));
         assert!(!clean.contains("<form"));
+    }
+
+    #[test]
+    fn filters_dangerous_styles_and_svg_data_uris_while_inlining_preheader_and_case_insensitive_cid() {
+        let html = r#"<style>.preheader { display: none; }</style><span class="preheader">Hidden summary</span><p style="position:fixed; inset:0; color: #112233; padding: 8px; background-image: url(https://evil.test/x.png);">Body</p><img src="data:image/svg+xml;base64,PHN2Zz4="><img src="CID:Logo@RF"><a href="data:text/html,hi">bad</a>"#;
+        let clean = sanitize_email_html(html);
+        assert!(!clean.contains("position"));
+        assert!(!clean.contains("evil.test"));
+        assert!(clean.contains("color:#112233") || clean.contains("color: #112233"));
+        assert!(clean.contains("padding:8px") || clean.contains("padding: 8px"));
+        assert!(clean.contains("display:none"));
+        assert!(!clean.contains("image/svg+xml"));
+        assert!(!clean.contains("data:text/html"));
+
+        let mut map = HashMap::new();
+        map.insert(" <logo@rf> ".to_string(), "data:image/png;base64,XYZ".to_string());
+        let resolved = resolve_cid_images(&clean, &map);
+        assert!(resolved.contains("data:image/png;base64,XYZ"));
     }
 
     proptest::proptest! {

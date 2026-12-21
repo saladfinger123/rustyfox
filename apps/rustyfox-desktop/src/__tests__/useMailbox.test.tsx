@@ -201,5 +201,15 @@ describe("useMailbox refresh preservation & tabDetails eviction", () => {
     });
     expect(result.current.tabDetails["m_tab_1"]).toBeUndefined();
     expect(result.current.tabDetails["m_tab_2"]).toBeDefined();
+
+    // Switching folders/special views must clear checkedIds so bulk actions never hit hidden emails.
+    act(() => {
+      result.current.toggleCheck("m_10");
+    });
+    expect(result.current.checkedIds.has("m_10")).toBe(true);
+    act(() => {
+      result.current.setSpecialView("unread");
+    });
+    await waitFor(() => expect(result.current.checkedIds.size).toBe(0));
   });
 });

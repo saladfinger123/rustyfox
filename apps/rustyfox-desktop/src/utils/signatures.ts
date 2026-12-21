@@ -80,6 +80,50 @@ export function applySignatureToHtml(rawHtml: string, sig: Signature | null): st
   return doc.body.innerHTML;
 }
 
+export function extractSignatureIdFromHtml(rawHtml: string): string | null {
+  if (!rawHtml || typeof DOMParser === "undefined") return null;
+  const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+  const sigEl = doc.body.querySelector('[data-rf-signature="1"]');
+  const id = sigEl?.getAttribute("data-rf-sig-id")?.trim();
+  return id || null;
+}
+
+export function splitQuotedHtmlFromDraft(rawHtml: string): { bodyHtml: string; quotedHtml: string } {
+  if (!rawHtml || typeof DOMParser === "undefined") {
+    return { bodyHtml: rawHtml, quotedHtml: "" };
+  }
+  const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+  const wrap = doc.body.querySelector(".rf-quote-wrap");
+  if (wrap) {
+    const quotedHtml = wrap.outerHTML;
+    wrap.remove();
+    return { bodyHtml: doc.body.innerHTML || "<p></p>", quotedHtml };
+  }
+  const divider = doc.body.querySelector(".rf-quote-divider");
+  const quote = doc.body.querySelector("blockquote.rf-quote");
+  if (divider && quote) {
+    const quotedHtml = `${divider.outerHTML}${quote.outerHTML}`;
+    divider.remove();
+    quote.remove();
+    return { bodyHtml: doc.body.innerHTML || "<p></p>", quotedHtml };
+  }
+  return { bodyHtml: rawHtml, quotedHtml: "" };
+}
+
+export function collectPresentCids(html: string): Set<string> {
+  const present = new Set<string>();
+  if (!html || typeof DOMParser === "undefined") return present;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  doc.querySelectorAll("img").forEach((img) => {
+    const cidAttr = img.getAttribute("data-cid")?.trim();
+    const src = img.getAttribute("src")?.trim() ?? "";
+    const cidFromSrc = src.toLowerCase().startsWith("cid:") ? src.slice(4).trim() : "";
+    const cid = cidAttr || cidFromSrc;
+    if (cid) present.add(cid.replace(/^<|>$/g, "").trim());
+  });
+  return present;
+}
+
 /**
  * Convert inline pasted `<img data-cid="...">` elements from `data:` preview URIs
  * to `cid:<id>` right before MIME/SMTP sending.

@@ -42,6 +42,10 @@ try {
 
     Invoke-Step 'cargo-deny (advisories, bans, licenses, sources)' {
         & $cargoArm64 deny check
+        if ($LASTEXITCODE -ne 0) { return }
+        if (-not $SkipTauri) {
+            & $cargoArm64 deny --manifest-path apps/rustyfox-desktop/src-tauri/Cargo.toml check
+        }
     }
 
     Invoke-Step 'cargo-machete (unused dependencies)' {

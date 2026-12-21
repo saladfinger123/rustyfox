@@ -37,7 +37,7 @@ See [`docs/FEATURE_MAPPING.md`](docs/FEATURE_MAPPING.md) and [`skills/rustyfox/S
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check-all.ps1
 
 # 2. Standardized ARM64 release build (unified NSIS installer bundling Desktop + CLI + MCP), PE 0xAA64 check, app-replay gates, and updater staging
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-arm64.ps1 -Version 0.0.4 -DryRun
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-arm64.ps1 -Version 0.1.0 -DryRun
 ```
 
 ## License

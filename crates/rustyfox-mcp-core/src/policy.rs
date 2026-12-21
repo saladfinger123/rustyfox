@@ -11,6 +11,8 @@ pub enum PolicyError {
     Parse(#[from] toml::de::Error),
     #[error("toml serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
+    #[error("policy validation error: {0}")]
+    Validation(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -228,7 +230,9 @@ pub fn load_or_default_policy(path: &Path) -> Result<McpPolicy, PolicyError> {
             "mcp_policy.toml is empty",
         )));
     }
-    Ok(toml::from_str(&text)?)
+    let policy: McpPolicy = toml::from_str(&text)?;
+    policy.validate().map_err(PolicyError::Validation)?;
+    Ok(policy)
 }
 
 pub fn save_policy(path: &Path, policy: &McpPolicy) -> Result<(), PolicyError> {
@@ -382,6 +386,17 @@ mod tests {
         let fc = McpPolicy::fail_closed();
         assert!(!fc.server.http_enabled);
         assert!(!fc.permissions.allow_read);
+
+        // Regression: out-of-range limits must be rejected by load_or_default_policy
+        std::fs::write(
+            &path,
+            "[server]\nhttp_enabled = true\nhttp_bind = \"127.0.0.1:47291\"\nrequire_bearer_token = true\n\
+             [permissions]\nallow_read = true\n\
+             [limits]\nmax_sends_per_hour = 999\nmax_attachment_read_mb = 10\nmax_recipients_per_send = 5\n",
+        )
+        .unwrap();
+        assert!(load_or_default_policy(&path).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

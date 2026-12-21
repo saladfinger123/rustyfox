@@ -24,7 +24,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import type { RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { BrandMark } from "./BrandMark";
 import { useI18n } from "../i18n";
 import type {
@@ -129,6 +129,13 @@ export function TitleBar({
   onCloseWindow,
 }: TitleBarProps) {
   const { t } = useI18n();
+  const tabsContainerRef = useRef<HTMLDivElement | null>(null);
+  const tabItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    const activeEl = tabItemRefs.current[activeTabId];
+    activeEl?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [activeTabId, tabs.length]);
   const themeLabel =
     themePref === "system"
       ? t("theme.system")
@@ -152,11 +159,31 @@ export function TitleBar({
       </button>
 
       <div className="rf-tabstrip-wrap">
-        <div className="rf-tabs" role="tablist" aria-label={t("titlebar.tablistAria")}>
+        <div
+          ref={tabsContainerRef}
+          className="rf-tabs"
+          role="tablist"
+          aria-label={t("titlebar.tablistAria")}
+          onWheel={(e) => {
+            const el = tabsContainerRef.current;
+            if (!el) return;
+            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+              el.scrollLeft += e.deltaY;
+            }
+          }}
+        >
           {tabs.map((tab) => (
             <div
               key={tab.id}
+              ref={(el) => {
+                tabItemRefs.current[tab.id] = el;
+              }}
               className={`rf-tab${activeTabId === tab.id ? " active" : ""}`}
+              onMouseDown={(e) => {
+                if (e.button === 1 && tab.closable) {
+                  e.preventDefault();
+                }
+              }}
               onAuxClick={(e) => {
                 if (e.button === 1 && tab.closable) {
                   e.preventDefault();
@@ -223,26 +250,35 @@ export function TitleBar({
                 style={{ position: "absolute", top: 32, left: 0 }}
                 onClick={(e) => e.stopPropagation()}
               >
-                {tabs.map((tItem, idx) => (
-                  <button
-                    key={tItem.id}
-                    type="button"
-                    role="menuitem"
-                    className="rf-popover-item"
-                    onClick={() => {
-                      onSelectTab(tItem.id);
-                      onCloseOverflowMenu();
-                    }}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, overflow: "hidden" }}>
-                      {tabIcon(tItem, strokeW)}
-                      <span className="rf-tab-title">{tItem.title}</span>
-                    </span>
-                    <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>
-                      Ctrl+{Math.min(idx + 1, 9)}
-                    </span>
-                  </button>
-                ))}
+                {tabs.map((tItem, idx) => {
+                  const shortcutHint =
+                    idx < 8 ? `Ctrl+${idx + 1}` : idx === tabs.length - 1 ? "Ctrl+9" : "";
+                  return (
+                    <button
+                      key={tItem.id}
+                      type="button"
+                      role="menuitem"
+                      className={`rf-popover-item${activeTabId === tItem.id ? " active" : ""}`}
+                      onClick={() => {
+                        onSelectTab(tItem.id);
+                        onCloseOverflowMenu();
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, overflow: "hidden" }}>
+                        {tabIcon(tItem, strokeW)}
+                        <span className="rf-tab-title">{tItem.title}</span>
+                        {tItem.kind === "compose" && tItem.compose.dirty && (
+                          <span className="rf-tab-dirty" aria-label={t("titlebar.dirtyLabel")} />
+                        )}
+                      </span>
+                      {shortcutHint && (
+                        <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>
+                          {shortcutHint}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -263,6 +299,17 @@ export function TitleBar({
             if (activeTabId !== "mail") onSelectTab("mail");
           }}
           onChange={(e) => onSearchInputChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              if (searchInput) {
+                onSearchInputChange("");
+              } else {
+                searchInputRef.current?.blur();
+              }
+            }
+          }}
           placeholder={t("titlebar.searchPlaceholder")}
         />
         {searchInput && (

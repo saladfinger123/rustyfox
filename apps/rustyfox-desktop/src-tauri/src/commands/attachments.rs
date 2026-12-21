@@ -15,6 +15,25 @@ use tauri_plugin_dialog::DialogExt;
 
 use crate::state::{AppState, AttachmentPreviewPayload};
 
+#[cfg(target_os = "windows")]
+fn write_motw_ads(dest: &Path) {
+    let mut ads = dest.as_os_str().to_os_string();
+    ads.push(":Zone.Identifier");
+    let content = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+    if std::fs::write(PathBuf::from(&ads), content).is_ok() {
+        return;
+    }
+    if let (Some(parent), Some(file_name)) = (dest.parent(), dest.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        let mut ext_ads = canon_parent.join(file_name).as_os_str().to_os_string();
+        ext_ads.push(":Zone.Identifier");
+        if let Err(err) = std::fs::write(PathBuf::from(ext_ads), content) {
+            eprintln!("[motw] warning: failed to write Zone.Identifier for {:?}: {err}", dest);
+        }
+    }
+}
+
 pub(crate) fn write_attachment_safely(dir: &Path, raw_filename: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let safe_name = sanitize_windows_filename(raw_filename);
@@ -34,11 +53,7 @@ pub(crate) fn write_attachment_safely(dir: &Path, raw_filename: &str, bytes: &[u
             Ok(mut file) => {
                 file.write_all(bytes).map_err(|e| e.to_string())?;
                 #[cfg(target_os = "windows")]
-                {
-                    let mut ads = dest.as_os_str().to_os_string();
-                    ads.push(":Zone.Identifier");
-                    let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
-                }
+                write_motw_ads(&dest);
                 return Ok(dest);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -56,11 +71,7 @@ pub(crate) fn write_bytes_with_motw(dest: &Path, bytes: &[u8]) -> Result<PathBuf
     }
     std::fs::write(dest, bytes).map_err(|e| e.to_string())?;
     #[cfg(target_os = "windows")]
-    {
-        let mut ads = dest.as_os_str().to_os_string();
-        ads.push(":Zone.Identifier");
-        let _ = std::fs::write(PathBuf::from(ads), b"[ZoneTransfer]\r\nZoneId=3\r\n");
-    }
+    write_motw_ads(dest);
     Ok(dest.to_path_buf())
 }
 

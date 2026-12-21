@@ -121,6 +121,9 @@ export function useSettings() {
   const [collapseQuotesDefault, setCollapseQuotesDefault] = useState<boolean>(() =>
     readBooleanStored("rf.collapseQuotesDefault", true),
   );
+  const [darkSafePaper, setDarkSafePaper] = useState<boolean>(() =>
+    readBooleanStored("rf.darkSafePaper", false),
+  );
   const [markReadOnSelect, setMarkReadOnSelect] = useState<MarkReadOnSelectMode>(() =>
     readStored("rf.markReadOnSelect", ["immediate", "delay_1s", "manual"] as const, "immediate"),
   );
@@ -163,7 +166,7 @@ export function useSettings() {
     };
   }, []);
 
-  // Apply root attributes + persist all rf.* localStorage keys + sync native window theme & locale
+  // Apply root attributes + persist localStorage preferences (without triggering irrelevant IPCs)
   useEffect(() => {
     document.documentElement.lang = resolvedLanguage;
     document.documentElement.setAttribute("data-theme", resolvedTheme);
@@ -178,6 +181,7 @@ export function useSettings() {
       localStorage.setItem("rf.shortcutScheme", shortcutScheme);
       localStorage.setItem("rf.fontSize", String(fontSize));
       localStorage.setItem("rf.collapseQuotesDefault", String(collapseQuotesDefault));
+      localStorage.setItem("rf.darkSafePaper", String(darkSafePaper));
       localStorage.setItem("rf.markReadOnSelect", markReadOnSelect);
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
@@ -195,9 +199,6 @@ export function useSettings() {
     } catch {
       // ignore storage quota errors
     }
-    void api.setWindowTheme(resolvedTheme === "dark").catch(() => {});
-    void api.setAppBehaviorPrefs(closeToTray, desktopNotifications).catch(() => {});
-    void api.setAppLanguage(resolvedLanguage).catch(() => {});
   }, [
     resolvedLanguage,
     languagePref,
@@ -209,6 +210,7 @@ export function useSettings() {
     shortcutScheme,
     fontSize,
     collapseQuotesDefault,
+    darkSafePaper,
     markReadOnSelect,
     confirmShortcutSend,
     composeAutoSaveSecs,
@@ -220,6 +222,19 @@ export function useSettings() {
     autoCheckUpdates,
     defaultSendAccountId,
   ]);
+
+  // Targeted Tauri IPC syncs so sorting/zooming/density toggles never re-apply Mica or rebuild tray
+  useEffect(() => {
+    void api.setWindowTheme(resolvedTheme === "dark").catch(() => {});
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    void api.setAppBehaviorPrefs(closeToTray, desktopNotifications).catch(() => {});
+  }, [closeToTray, desktopNotifications]);
+
+  useEffect(() => {
+    void api.setAppLanguage(resolvedLanguage).catch(() => {});
+  }, [resolvedLanguage]);
 
   const setFontSize = useCallback((size: number) => {
     setFontSizeState(Math.max(12, Math.min(20, Math.round(size))));
@@ -266,6 +281,7 @@ export function useSettings() {
     setShortcutScheme("default");
     setFontSizeState(14);
     setCollapseQuotesDefault(true);
+    setDarkSafePaper(false);
     setMarkReadOnSelect("immediate");
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
@@ -290,6 +306,7 @@ export function useSettings() {
     shortcutScheme,
     fontSize,
     collapseQuotesDefault,
+    darkSafePaper,
     markReadOnSelect,
     confirmShortcutSend,
     composeAutoSaveSecs,
@@ -308,6 +325,7 @@ export function useSettings() {
     setShortcutScheme,
     setFontSize,
     setCollapseQuotesDefault,
+    setDarkSafePaper,
     setMarkReadOnSelect,
     setConfirmShortcutSend,
     setComposeAutoSaveSecs,

@@ -14,12 +14,13 @@ interface RecipientInputProps {
   value: string;
   placeholder?: string;
   ariaLabel: string;
+  disabled?: boolean;
   onChange: (nextValue: string) => void;
 }
 
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function isValidRecipientEntry(entry: string): boolean {
+export function isValidRecipientEntry(entry: string): boolean {
   const bare = extractBareEmail(entry);
   return SIMPLE_EMAIL_RE.test(bare);
 }
@@ -33,7 +34,7 @@ function formatSuggestionEntry(item: ContactSuggestion): string {
 }
 
 export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputProps>(function RecipientInput(
-  { value, placeholder, ariaLabel, onChange },
+  { value, placeholder, ariaLabel, disabled = false, onChange },
   ref,
 ) {
   const { t } = useI18n();
@@ -60,7 +61,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
   };
 
   useEffect(() => {
-    if (!focused) {
+    if (!focused || disabled) {
       setSuggestions([]);
       return;
     }
@@ -68,10 +69,12 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
     const seq = ++reqSeqRef.current;
     const timer = window.setTimeout(() => {
       void api
-        .suggestContacts(q, 8)
+        .suggestContacts(q, 8 + existingEmails.size)
         .then((items) => {
           if (reqSeqRef.current !== seq) return;
-          const filtered = items.filter((item) => !existingEmails.has(item.email.toLowerCase()));
+          const filtered = items
+            .filter((item) => !existingEmails.has(item.email.toLowerCase()))
+            .slice(0, 8);
           setSuggestions(filtered);
           setHighlightIdx(0);
         })
@@ -80,7 +83,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
         });
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [draftText, focused, existingEmails]);
+  }, [draftText, focused, disabled, existingEmails]);
 
   const mergeEntries = (base: string[], raw: string): string[] => {
     const incoming = parseEmailList(raw);
@@ -143,7 +146,9 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
     <div
       ref={wrapperRef}
       className="rf-recipient-wrap"
-      onClick={() => inputRef.current?.focus()}
+      onClick={() => {
+        if (!disabled) inputRef.current?.focus();
+      }}
     >
       {pills.map((entry, idx) => {
         const valid = isValidRecipientEntry(entry);
@@ -152,11 +157,19 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
             key={`${entry}_${idx}`}
             className={`rf-recipient-pill${valid ? "" : " invalid"}`}
             title={valid ? entry : t("recipient.invalidTitle", { entry })}
+            onDoubleClick={(e) => {
+              if (disabled) return;
+              e.stopPropagation();
+              removePillAt(idx);
+              updateDraftText(entry);
+              inputRef.current?.focus();
+            }}
           >
             <span className="rf-recipient-pill-text">{entry}</span>
             <button
               type="button"
               className="rf-recipient-pill-x"
+              disabled={disabled}
               aria-label={t("recipient.removeAria", { entry })}
               onClick={(e) => {
                 e.stopPropagation();
@@ -172,6 +185,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
         ref={inputRef}
         className="rf-recipient-input"
         aria-label={ariaLabel}
+        disabled={disabled}
         value={draftText}
         placeholder={pills.length === 0 ? placeholder : ""}
         onFocus={() => setFocused(true)}
@@ -201,11 +215,13 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
           const pasted = e.clipboardData.getData("text");
           if (/[,;，；\n]/.test(pasted)) {
             e.preventDefault();
-            commitRawEntries(`${draftTextRef.current} ${pasted}`);
+            const pending = draftTextRef.current.trim();
+            commitRawEntries(pending ? `${pending}, ${pasted}` : pasted);
             updateDraftText("");
           }
         }}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "ArrowDown" && suggestions.length > 0) {
             e.preventDefault();
             setHighlightIdx((i) => (i + 1) % suggestions.length);
@@ -218,10 +234,12 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
           }
           if (e.key === "Escape" && suggestions.length > 0) {
             e.preventDefault();
+            e.stopPropagation();
+            e.nativeEvent.stopImmediatePropagation?.();
             setSuggestions([]);
             return;
           }
-          if ((e.key === "Enter" || e.key === "Tab") && !e.ctrlKey && !e.metaKey) {
+          if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
             if (suggestions.length > 0 && draftTextRef.current.trim().length > 0) {
               e.preventDefault();
               pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
@@ -234,6 +252,20 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
               return;
             }
           }
+          if (e.key === "Tab" && !e.ctrlKey && !e.metaKey) {
+            if (suggestions.length > 0 && draftTextRef.current.trim().length > 0) {
+              e.preventDefault();
+              pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
+              return;
+            }
+            if (draftTextRef.current.trim().length > 0) {
+              // Commit pending entry while letting Tab move focus naturally
+              commitRawEntries(draftTextRef.current);
+              updateDraftText("");
+              setSuggestions([]);
+              return;
+            }
+          }
           if (e.key === "Backspace" && draftTextRef.current.length === 0 && pills.length > 0) {
             e.preventDefault();
             removePillAt(pills.length - 1);
@@ -241,7 +273,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
         }}
       />
 
-      {focused && suggestions.length > 0 && (
+      {focused && !disabled && suggestions.length > 0 && (
         <div className="rf-recipient-dropdown" role="listbox" aria-label={t("recipient.suggestionsAria")}>
           {suggestions.map((item, idx) => (
             <button
@@ -250,6 +282,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
               role="option"
               aria-selected={idx === highlightIdx}
               className={`rf-recipient-option${idx === highlightIdx ? " active" : ""}`}
+              onMouseEnter={() => setHighlightIdx(idx)}
               onMouseDown={(e) => {
                 e.preventDefault();
                 pickSuggestion(item);

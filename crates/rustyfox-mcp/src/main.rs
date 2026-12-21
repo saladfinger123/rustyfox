@@ -40,7 +40,15 @@ fn resolve_stdio_bearer_token(env_tok: Option<&str>, cred_tok: Option<String>) -
             }
         }
     }
-    cred_tok.filter(|t| !t.trim().is_empty())
+    cred_tok
+        .filter(|t| !t.trim().is_empty())
+        .filter(|t| match validate_bearer_token(t) {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("[rustyfox-mcp] ignoring invalid stored bearer token: {err}");
+                false
+            }
+        })
 }
 
 fn load_bearer_token() -> Option<String> {
@@ -231,9 +239,15 @@ async fn forward_to_desktop_http(
         return ProxyOutcome::IoOrTimeoutAfterSend(e.to_string());
     }
 
+    const MAX_PROXY_HTTP_RESP_BYTES: u64 = 64 * 1024 * 1024;
     let mut resp = Vec::new();
-    match timeout(read_timeout, stream.read_to_end(&mut resp)).await {
-        Ok(Ok(_)) => {}
+    let mut limited = stream.take(MAX_PROXY_HTTP_RESP_BYTES + 1);
+    match timeout(read_timeout, limited.read_to_end(&mut resp)).await {
+        Ok(Ok(_)) => {
+            if resp.len() as u64 > MAX_PROXY_HTTP_RESP_BYTES {
+                return ProxyOutcome::IoOrTimeoutAfterSend("upstream response exceeded 64 MiB limit".to_string());
+            }
+        }
         Ok(Err(e)) => return ProxyOutcome::IoOrTimeoutAfterSend(e.to_string()),
         Err(_) => return ProxyOutcome::IoOrTimeoutAfterSend("upstream response timeout".to_string()),
     }
@@ -316,7 +330,7 @@ async fn read_http_body_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     is_chunked: bool,
     chunk_rem: &mut usize,
-    chunk_buf: &mut String,
+    chunk_buf: &mut Vec<u8>,
 ) -> Option<String> {
     if !is_chunked {
         let mut line = String::new();
@@ -328,9 +342,9 @@ async fn read_http_body_line<R: AsyncBufReadExt + Unpin>(
     }
 
     loop {
-        if let Some(pos) = chunk_buf.find('\n') {
-            let line: String = chunk_buf.drain(..=pos).collect();
-            return Some(line);
+        if let Some(pos) = chunk_buf.iter().position(|b| *b == b'\n') {
+            let raw_line: Vec<u8> = chunk_buf.drain(..=pos).collect();
+            return Some(String::from_utf8_lossy(&raw_line).into_owned());
         }
         if *chunk_rem == 0 {
             let mut size_line = String::new();
@@ -349,6 +363,10 @@ async fn read_http_body_line<R: AsyncBufReadExt + Unpin>(
             }
             let sz = usize::from_str_radix(hex, 16).ok()?;
             if sz == 0 {
+                if !chunk_buf.is_empty() {
+                    let rem = std::mem::take(chunk_buf);
+                    return Some(String::from_utf8_lossy(&rem).into_owned());
+                }
                 return None;
             }
             *chunk_rem = sz;
@@ -357,7 +375,7 @@ async fn read_http_body_line<R: AsyncBufReadExt + Unpin>(
         let mut bytes = vec![0u8; to_read];
         reader.read_exact(&mut bytes).await.ok()?;
         *chunk_rem -= to_read;
-        chunk_buf.push_str(&String::from_utf8_lossy(&bytes));
+        chunk_buf.extend_from_slice(&bytes);
         if *chunk_rem == 0 {
             let mut crlf = [0u8; 2];
             reader.read_exact(&mut crlf).await.ok()?;
@@ -428,7 +446,7 @@ fn spawn_sse_forwarder(
         }
 
         let mut chunk_rem = 0usize;
-        let mut chunk_buf = String::new();
+        let mut chunk_buf = Vec::new();
         loop {
             let line = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -751,16 +769,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
-        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "proxy-tok-123".into())
+        let tok = "proxy-tok-1234567890123456789012";
+        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", tok.into())
             .await
             .unwrap();
         let addr = handle.bind_addr.to_string();
 
-        assert!(probe_desktop_http(&addr, Some("proxy-tok-123"), true).await);
+        assert!(probe_desktop_http(&addr, Some(tok), true).await);
         let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
         let outcome = forward_to_desktop_http(
             &addr,
-            Some("proxy-tok-123"),
+            Some(tok),
             None,
             req,
             Duration::from_secs(5),
@@ -945,7 +964,8 @@ mod tests {
         let ctx = McpContext::new(dir.clone(), policy_path, "stdio")
             .with_test_password(Some("pw".into()));
 
-        let handle = spawn_embedded_http_server(ctx.clone(), "127.0.0.1:0", "real-tok".into())
+        let real_tok = "real-tok-123456789012345678901234";
+        let handle = spawn_embedded_http_server(ctx.clone(), "127.0.0.1:0", real_tok.into())
             .await
             .unwrap();
         let addr = handle.bind_addr.to_string();
@@ -954,7 +974,7 @@ mod tests {
             &ctx,
             true,
             &addr,
-            Some("wrong-tok"),
+            Some("wrong-tok-12345678901234567890123"),
             true,
             &mut session,
             None,
@@ -971,7 +991,7 @@ mod tests {
             &ctx,
             true,
             &addr,
-            Some("real-tok"),
+            Some(real_tok),
             true,
             &mut session,
             None,

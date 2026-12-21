@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Command } from "cmdk";
+import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import { useI18n } from "../i18n";
 import type {
   AccentMode,
@@ -73,16 +74,43 @@ export function CommandPalette({
 }: CommandPaletteProps) {
   const { lang, t } = useI18n();
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const { mounted, state, onTransitionEnd } = useAnimatedPresence(open);
 
   useEffect(() => {
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
-    return () => {
-      previousFocusRef.current?.focus();
+    const releaseScroll = acquireScrollLock();
+    const focusTimer = window.setTimeout(() => {
+      dialogRef.current?.querySelector<HTMLInputElement>("input")?.focus();
+    }, 0);
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        onClose();
+      }
     };
-  }, [open]);
+    window.addEventListener("keydown", onWinKeyDown, true);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onWinKeyDown, true);
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || dialogRef.current?.contains(active)) {
+        previousFocusRef.current?.focus();
+      }
+    };
+  }, [open, onClose]);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   const run = (fn: () => void) => {
     fn();
@@ -103,13 +131,50 @@ export function CommandPalette({
         : t("lang.enUS");
 
   return (
-    <div className="rf-cmdk-backdrop" onClick={onClose}>
+    <div
+      className="rf-cmdk-backdrop"
+      data-state={state}
+      onTransitionEnd={onTransitionEnd}
+      onClick={onClose}
+    >
       <div
+        ref={dialogRef}
         className="rf-cmdk-dialog"
+        tabIndex={-1}
+        data-state={state}
         role="dialog"
         aria-modal="true"
         aria-label={t("cmdk.dialogAria")}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation();
+            onClose();
+            return;
+          }
+          if (e.key === "Tab") {
+            const box = dialogRef.current;
+            if (!box) return;
+            const focusables = Array.from(
+              box.querySelectorAll<HTMLElement>(
+                'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+              ),
+            );
+            if (focusables.length === 0) {
+              e.preventDefault();
+              return;
+            }
+            const first = focusables[0];
+            const last = focusables[focusables.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+              e.preventDefault();
+              first.focus();
+            }
+          }
+        }}
       >
         <Command label={t("cmdk.label")}>
           <Command.Input autoFocus placeholder={t("cmdk.placeholder")} />

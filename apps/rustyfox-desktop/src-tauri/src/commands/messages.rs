@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use rustyfox_core::{
-    eml::{extract_attachment_bytes, extract_reply_to},
+    eml::{extract_attachments_by_indices, extract_reply_to},
     html::{build_reply_quote, resolve_cid_images, sanitize_email_html},
     model::{
         Account, AccountKind, AttachmentCenterPage, FolderRole, MessageDetail, MessageHeader,
@@ -166,6 +166,49 @@ pub(crate) async fn list_attachments_center(
     .map_err(|e| e.to_string())?
 }
 
+fn infer_safe_inline_image_mime(att_ct: &str, filename: &str, bytes: &[u8]) -> &'static str {
+    let ct_lower = att_ct.to_ascii_lowercase();
+    if ct_lower == "image/png" {
+        return "image/png";
+    }
+    if ct_lower == "image/jpeg" || ct_lower == "image/jpg" {
+        return "image/jpeg";
+    }
+    if ct_lower == "image/gif" {
+        return "image/gif";
+    }
+    if ct_lower == "image/webp" {
+        return "image/webp";
+    }
+    if ct_lower == "image/bmp" {
+        return "image/bmp";
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    let lower_name = filename.to_ascii_lowercase();
+    if lower_name.ends_with(".png") {
+        "image/png"
+    } else if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower_name.ends_with(".gif") {
+        "image/gif"
+    } else if lower_name.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 fn render_html_with_cids(
     eml_store: Option<&EmlStore>,
     detail: &MessageDetail,
@@ -192,28 +235,40 @@ fn render_html_with_cids(
 
     const MAX_CID_PART_BYTES: usize = 5 * 1024 * 1024;
     const MAX_CID_TOTAL_BYTES: usize = 15 * 1024 * 1024;
+    let candidate_indices: Vec<usize> = detail
+        .attachments
+        .iter()
+        .filter(|att| {
+            att.content_id
+                .as_deref()
+                .is_some_and(|c| !c.trim().trim_matches(['<', '>']).trim().is_empty())
+                && (att.size_bytes as usize) <= MAX_CID_PART_BYTES
+        })
+        .map(|att| att.part_index)
+        .collect();
+    let extracted = extract_attachments_by_indices(raw_bytes, &candidate_indices);
+
     let mut total_bytes = 0usize;
     let mut cid_map = HashMap::new();
     for att in &detail.attachments {
         let Some(ref cid) = att.content_id else {
             continue;
         };
+        if cid.trim().trim_matches(['<', '>']).trim().is_empty() {
+            continue;
+        }
         if att.size_bytes as usize > MAX_CID_PART_BYTES {
             continue;
         }
-        if let Some((_, bytes)) = extract_attachment_bytes(raw_bytes, att.part_index) {
+        if let Some(bytes) = extracted.get(&att.part_index) {
             if bytes.len() > MAX_CID_PART_BYTES
                 || total_bytes.saturating_add(bytes.len()) > MAX_CID_TOTAL_BYTES
             {
                 continue;
             }
             total_bytes += bytes.len();
-            let ct = if att.content_type.starts_with("image/") {
-                att.content_type.as_str()
-            } else {
-                "application/octet-stream"
-            };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let ct = infer_safe_inline_image_mime(&att.content_type, &att.filename, bytes);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             cid_map.insert(cid.clone(), format!("data:{ct};base64,{b64}"));
         }
     }
@@ -367,6 +422,32 @@ pub(crate) async fn get_message_raw_source(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
+async fn finalize_imap_writeback(
+    state: &AppState,
+    op_ids: &[i64],
+    outcome: Result<(), String>,
+) {
+    let pool = state.db_pool.clone();
+    let ids = op_ids.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(store) = pool.get() {
+            match outcome {
+                Ok(()) => {
+                    for id in ids {
+                        let _ = store.delete_pending_imap_op(id);
+                    }
+                }
+                Err(err_str) => {
+                    for id in ids {
+                        let _ = store.mark_pending_imap_op_failed(id, &err_str);
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
 #[tauri::command]
 pub(crate) async fn set_message_flags(
     state: State<'_, AppState>,
@@ -377,12 +458,14 @@ pub(crate) async fn set_message_flags(
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
-    // Phase A: capture IMAP UIDs & folder names, then update SQLite synchronously.
-    type ImapFlagGroup = (Account, String, Vec<u32>);
+    // Phase A: capture IMAP UIDs, pre-enqueue pending ops before releasing SQLite, and update local state.
+    type ImapFlagGroup = (Account, String, Vec<u32>, Vec<i64>);
+    let payload = serde_json::json!({ "is_read": is_read, "is_starred": is_starred }).to_string();
+    let payload_for_phase_a = payload.clone();
     let (updated, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapFlagGroup>), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let mut updated = 0usize;
-        let mut grouped: HashMap<(String, String), (Account, String, Vec<u32>)> = HashMap::new();
+        let mut grouped: HashMap<(String, String), ImapFlagGroup> = HashMap::new();
 
         for id in &message_ids {
             if !demo_mode
@@ -391,13 +474,22 @@ pub(crate) async fn set_message_flags(
                 && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
                 && acct.kind == AccountKind::Imap
                 && let Some(folder) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
+                && let Ok(op_id) = store.enqueue_imap_op(
+                    &acct.id,
+                    "set_flags",
+                    &folder.imap_name,
+                    None,
+                    uid,
+                    &payload_for_phase_a,
+                    "",
+                )
             {
                 let key = (acct.id.clone(), folder.imap_name.clone());
-                grouped
+                let entry = grouped
                     .entry(key)
-                    .or_insert_with(|| (acct, folder.imap_name, Vec::new()))
-                    .2
-                    .push(uid);
+                    .or_insert_with(|| (acct, folder.imap_name, Vec::new(), Vec::new()));
+                entry.2.push(uid);
+                entry.3.push(op_id);
             }
             if store
                 .set_message_flags(id, is_read, is_starred)
@@ -411,36 +503,22 @@ pub(crate) async fn set_message_flags(
     .await
     .map_err(|e| e.to_string())??;
 
-    // Phase B: write back to IMAP without holding SQLite, queuing failed ops for next sync.
+    // Phase B: serialize against concurrent account sync via account_sync_lock and finalize op rows.
     if !demo_mode {
-        for (acct, folder_imap, uids) in groups {
+        for (acct, folder_imap, uids, op_ids) in groups {
+            let sync_lock = state.account_sync_lock(&acct.id);
+            let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
-            if pw.is_empty() {
-                continue;
-            }
-            if let Err(err) = imap_set_flags(&acct, &pw, &folder_imap, &uids, is_read, is_starred).await {
-                let pool = state.db_pool.clone();
-                let err_str = err.to_string();
-                let payload = serde_json::json!({ "is_read": is_read, "is_starred": is_starred }).to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = pool.get() {
-                        for uid in uids {
-                            let _ = store.enqueue_imap_op(
-                                &acct.id,
-                                "set_flags",
-                                &folder_imap,
-                                None,
-                                uid,
-                                &payload,
-                                &err_str,
-                            );
-                        }
-                    }
-                })
-                .await;
-            }
+            let outcome = if pw.is_empty() {
+                Err("Missing account credential for IMAP writeback".to_string())
+            } else {
+                imap_set_flags(&acct, &pw, &folder_imap, &uids, is_read, is_starred)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            finalize_imap_writeback(&state, &op_ids, outcome).await;
         }
     }
 
@@ -469,7 +547,7 @@ pub(crate) async fn move_messages_to_role(
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
-    type ImapMoveGroup = (Account, String, String, Vec<u32>);
+    type ImapMoveGroup = (Account, String, String, Vec<u32>, Vec<i64>);
     let (moved, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let mut moved = 0usize;
@@ -498,13 +576,22 @@ pub(crate) async fn move_messages_to_role(
                 && acct.kind == AccountKind::Imap
                 && let Some(src_fld) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
                 && src_fld.imap_name != target.imap_name
+                && let Ok(op_id) = store.enqueue_imap_op(
+                    &acct.id,
+                    "move",
+                    &src_fld.imap_name,
+                    Some(&target.imap_name),
+                    uid,
+                    "{}",
+                    "",
+                )
             {
                 let key = (acct.id.clone(), src_fld.imap_name.clone(), target.imap_name.clone());
-                grouped
+                let entry = grouped
                     .entry(key)
-                    .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new()))
-                    .3
-                    .push(uid);
+                    .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new(), Vec::new()));
+                entry.3.push(uid);
+                entry.4.push(op_id);
             }
             if store
                 .move_message_to_folder(id, &target.id)
@@ -519,33 +606,20 @@ pub(crate) async fn move_messages_to_role(
     .map_err(|e| e.to_string())??;
 
     if !demo_mode {
-        for (acct, src_imap, dst_imap, uids) in groups {
+        for (acct, src_imap, dst_imap, uids, op_ids) in groups {
+            let sync_lock = state.account_sync_lock(&acct.id);
+            let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
-            if pw.is_empty() {
-                continue;
-            }
-            if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
-                let pool = state.db_pool.clone();
-                let err_str = err.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = pool.get() {
-                        for uid in uids {
-                            let _ = store.enqueue_imap_op(
-                                &acct.id,
-                                "move",
-                                &src_imap,
-                                Some(&dst_imap),
-                                uid,
-                                "{}",
-                                &err_str,
-                            );
-                        }
-                    }
-                })
-                .await;
-            }
+            let outcome = if pw.is_empty() {
+                Err("Missing account credential for IMAP move".to_string())
+            } else {
+                imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            finalize_imap_writeback(&state, &op_ids, outcome).await;
         }
     }
 
@@ -559,7 +633,7 @@ pub(crate) async fn restore_messages_to_folders(
 ) -> Result<usize, String> {
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
-    type ImapMoveGroup = (Account, String, String, Vec<u32>);
+    type ImapMoveGroup = (Account, String, String, Vec<u32>, Vec<i64>);
 
     let (restored, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
@@ -585,13 +659,22 @@ pub(crate) async fn restore_messages_to_folders(
                 && acct.kind == AccountKind::Imap
                 && let Some(src_fld) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
                 && src_fld.imap_name != target.imap_name
+                && let Ok(op_id) = store.enqueue_imap_op(
+                    &acct.id,
+                    "move",
+                    &src_fld.imap_name,
+                    Some(&target.imap_name),
+                    uid,
+                    "{}",
+                    "",
+                )
             {
                 let key = (acct.id.clone(), src_fld.imap_name.clone(), target.imap_name.clone());
-                grouped
+                let entry = grouped
                     .entry(key)
-                    .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new()))
-                    .3
-                    .push(uid);
+                    .or_insert_with(|| (acct, src_fld.imap_name, target.imap_name.clone(), Vec::new(), Vec::new()));
+                entry.3.push(uid);
+                entry.4.push(op_id);
             }
             if store
                 .move_message_to_folder(&item.message_id, &item.folder_id)
@@ -606,33 +689,20 @@ pub(crate) async fn restore_messages_to_folders(
     .map_err(|e| e.to_string())??;
 
     if !demo_mode {
-        for (acct, src_imap, dst_imap, uids) in groups {
+        for (acct, src_imap, dst_imap, uids, op_ids) in groups {
+            let sync_lock = state.account_sync_lock(&acct.id);
+            let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
-            if pw.is_empty() {
-                continue;
-            }
-            if let Err(err) = imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids).await {
-                let pool = state.db_pool.clone();
-                let err_str = err.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = pool.get() {
-                        for uid in uids {
-                            let _ = store.enqueue_imap_op(
-                                &acct.id,
-                                "move",
-                                &src_imap,
-                                Some(&dst_imap),
-                                uid,
-                                "{}",
-                                &err_str,
-                            );
-                        }
-                    }
-                })
-                .await;
-            }
+            let outcome = if pw.is_empty() {
+                Err("Missing account credential for IMAP restore".to_string())
+            } else {
+                imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            finalize_imap_writeback(&state, &op_ids, outcome).await;
         }
     }
 
@@ -646,7 +716,7 @@ pub(crate) async fn delete_messages_permanently(
 ) -> Result<usize, String> {
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
-    type ImapDelGroup = (Account, String, Vec<u32>);
+    type ImapDelGroup = (Account, String, Vec<u32>, Vec<i64>);
     let (deleted, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapDelGroup>), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let mut deleted = 0usize;
@@ -659,13 +729,22 @@ pub(crate) async fn delete_messages_permanently(
                 && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
                 && acct.kind == AccountKind::Imap
                 && let Some(fld) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
+                && let Ok(op_id) = store.enqueue_imap_op(
+                    &acct.id,
+                    "delete_permanent",
+                    &fld.imap_name,
+                    None,
+                    uid,
+                    "{}",
+                    "",
+                )
             {
                 let key = (acct.id.clone(), fld.imap_name.clone());
-                grouped
+                let entry = grouped
                     .entry(key)
-                    .or_insert_with(|| (acct, fld.imap_name, Vec::new()))
-                    .2
-                    .push(uid);
+                    .or_insert_with(|| (acct, fld.imap_name, Vec::new(), Vec::new()));
+                entry.2.push(uid);
+                entry.3.push(op_id);
             }
             if store
                 .delete_message_permanently(id)
@@ -680,33 +759,20 @@ pub(crate) async fn delete_messages_permanently(
     .map_err(|e| e.to_string())??;
 
     if !demo_mode {
-        for (acct, folder_imap, uids) in groups {
+        for (acct, folder_imap, uids, op_ids) in groups {
+            let sync_lock = state.account_sync_lock(&acct.id);
+            let _sync_guard = sync_lock.lock().await;
             let pw = WindowsCredentialStore
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
-            if pw.is_empty() {
-                continue;
-            }
-            if let Err(err) = imap_delete_permanently(&acct, &pw, &folder_imap, &uids).await {
-                let pool = state.db_pool.clone();
-                let err_str = err.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = pool.get() {
-                        for uid in uids {
-                            let _ = store.enqueue_imap_op(
-                                &acct.id,
-                                "delete_permanent",
-                                &folder_imap,
-                                None,
-                                uid,
-                                "{}",
-                                &err_str,
-                            );
-                        }
-                    }
-                })
-                .await;
-            }
+            let outcome = if pw.is_empty() {
+                Err("Missing account credential for IMAP delete".to_string())
+            } else {
+                imap_delete_permanently(&acct, &pw, &folder_imap, &uids)
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            finalize_imap_writeback(&state, &op_ids, outcome).await;
         }
     }
 

@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { WorkspaceContextMenus } from "../components/WorkspaceContextMenus";
 import { WorkspaceModals } from "../components/WorkspaceModals";
 import type { Account, Folder, LabelWithCounts, MessageHeader, WorkspaceTab } from "../types";
@@ -184,13 +185,47 @@ describe("WorkspaceContextMenus", () => {
     );
 
     fireEvent.click(screen.getByRole("menuitem", { name: "贴标「重要」" }));
-    expect(onToggleLabel).toHaveBeenCalledWith(["msg1"], "重要", true);
+    expect(onToggleLabel).toHaveBeenCalledWith(["msg1", "msg2"], "重要", true);
 
     fireEvent.click(screen.getByRole("menuitem", { name: "归档整个会话 (2)" }));
     expect(onMoveRole).toHaveBeenCalledWith(["msg1", "msg2"], "archive");
 
     fireEvent.click(screen.getByRole("menuitem", { name: "彻底删除" }));
-    expect(onRequestPermDelete).toHaveBeenCalledWith({ ids: ["msg1"], subject: "2026 预算审核" });
+    expect(onRequestPermDelete).toHaveBeenCalledWith({ ids: ["msg1", "msg2"], subject: "2026 预算审核" });
+
+    // Multi-selection checkedIds targets all checked messages when the clicked row is checked
+    const onMoveMulti = vi.fn(async () => {});
+    rerender(
+      <WorkspaceContextMenus
+        tabContextMenu={null}
+        mailContextMenu={{ msg: MSG, x: 40, y: 40 }}
+        folderContextMenu={null}
+        checkedIds={new Set(["msg1", "msg3"])}
+        labels={LABELS}
+        labelsByMsg={{ msg1: [] }}
+        activeFolderRole="inbox"
+        onDismissTabMenu={vi.fn()}
+        onDismissMailMenu={vi.fn()}
+        onDismissFolderMenu={vi.fn()}
+        onRequestCloseTab={vi.fn()}
+        onCloseOtherTabs={vi.fn()}
+        onCloseTabsToRight={vi.fn()}
+        onOpenMessageTab={vi.fn()}
+        onViewRawSource={vi.fn()}
+        onToggleRead={vi.fn(async () => {})}
+        onToggleStar={vi.fn(async () => {})}
+        onToggleLabel={onToggleLabel}
+        onMoveRole={onMoveMulti}
+        onRejectSender={vi.fn(async () => {})}
+        onRequestPermDelete={onRequestPermDelete}
+        onOpenFolderNameModal={onOpenFolderNameModal}
+        onMarkFolderAllRead={vi.fn(async () => {})}
+        onRequestDeleteFolder={vi.fn()}
+        onRequestEmptyTrash={onRequestEmptyTrash}
+      />,
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "归档整个会话 (2)" }));
+    expect(onMoveMulti).toHaveBeenCalledWith(["msg1", "msg3"], "archive");
 
     rerender(
       <WorkspaceContextMenus
@@ -468,5 +503,29 @@ describe("WorkspaceModals", () => {
     await waitFor(() => expect(quitCalled).toBe(true));
     expect(allowWindowCloseRef.current).toBe(true);
     expect(setWindowCloseConfirmOpen).toHaveBeenCalledWith(false);
+  });
+
+  it("blocks window-level Escape from cancelling ConfirmDialog while busy", () => {
+    const onCancel = vi.fn();
+    const onWindowEscape = vi.fn();
+    window.addEventListener("keydown", onWindowEscape);
+    try {
+      render(
+        <ConfirmDialog
+          open
+          title="Delete"
+          description="Deleting..."
+          confirmLabel="Confirm"
+          busy
+          onCancel={onCancel}
+          onConfirm={vi.fn()}
+        />,
+      );
+      fireEvent.keyDown(document.body, { key: "Escape" });
+      expect(onCancel).not.toHaveBeenCalled();
+      expect(onWindowEscape).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("keydown", onWindowEscape);
+    }
   });
 });

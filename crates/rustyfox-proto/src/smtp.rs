@@ -48,6 +48,20 @@ fn parse_mailbox(raw: &str) -> Result<Mailbox, SmtpError> {
         .map_err(|e: lettre::address::AddressError| SmtpError::InvalidMailbox(raw.to_string(), e.to_string()))
 }
 
+/// Format a safe `From` mailbox string, quoting `display_name` if it contains RFC 2822 specials.
+pub fn format_from_header(display_name: &str, email: &str) -> String {
+    let name: String = display_name.trim().chars().filter(|c| !c.is_control()).collect();
+    let addr = email.trim();
+    if name.is_empty() || name == addr {
+        addr.to_string()
+    } else if name.chars().any(|c| matches!(c, '<' | '>' | '"' | '\\' | ',' | ';' | ':' | '(' | ')')) {
+        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\" <{addr}>")
+    } else {
+        format!("{name} <{addr}>")
+    }
+}
+
 /// Extract the RFC 2822 destination domain using the exact `lettre` mailbox parser
 /// used for SMTP delivery, preventing quoted local-part parser differentials.
 pub fn extract_mailbox_domain(raw: &str) -> Result<String, SmtpError> {

@@ -14,6 +14,7 @@ import { api, isTauriRuntime } from "../api";
 import { useI18n } from "../i18n";
 import type { Contact } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { isValidRecipientEntry } from "./RecipientInput";
 
 interface ContactsTabProps {
   onComposeTo: (to: string) => void;
@@ -33,6 +34,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Contact | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -89,9 +91,16 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
   };
 
   const handleSave = async () => {
-    const cleanEmail = email.trim();
-    if (!cleanEmail.includes("@")) {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!cleanEmail || !isValidRecipientEntry(cleanEmail)) {
       toast.error(t("contacts.invalidEmail"));
+      return;
+    }
+    const collision = contacts.find(
+      (c) => c.email.trim().toLowerCase() === cleanEmail && c.id !== editingId,
+    );
+    if (collision) {
+      toast.error(t("contacts.duplicateEmail", { email: cleanEmail, name: collision.display_name }));
       return;
     }
     setSaving(true);
@@ -134,6 +143,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
   };
 
   const handleExportVcf = async () => {
+    if (exporting) return;
     let path: string | null = null;
     if (isTauriRuntime()) {
       path = await api.pickPath("save-vcf");
@@ -141,20 +151,23 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
     } else {
       path = "rustyfox-contacts.vcf";
     }
+    setExporting(true);
     try {
       const count = await api.exportContactsVcf(path);
       toast.success(t("contacts.exported", { count, path }));
     } catch (err) {
       toast.error(t("contacts.exportFailed", { err: String(err) }));
+    } finally {
+      setExporting(false);
     }
   };
 
   return (
-    <div className="rf-page-shell">
+    <div className="rf-page-tab">
       <div className="rf-page-header">
-        <div>
-          <h2>{t("contacts.title")}</h2>
-          <p>{t("contacts.subtitle")}</p>
+        <div className="rf-page-title">
+          <Users size={15} strokeWidth={1.75} />
+          <span>{t("contacts.title")}</span>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button
@@ -169,7 +182,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
           <button
             type="button"
             className="rf-btn-secondary"
-            disabled={contacts.length === 0}
+            disabled={contacts.length === 0 || exporting}
             onClick={() => void handleExportVcf()}
           >
             <Download size={13} />
@@ -178,10 +191,17 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
         </div>
       </div>
 
-      <div className="rf-page-body">
+      <div className="rf-page-scroll">
+        <p className="rf-page-subtitle">{t("contacts.subtitle")}</p>
         <div className="rf-page-grid">
           {/* Left: Add/Edit Form */}
-          <div className="rf-section-box">
+          <form
+            className="rf-section-box"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleSave();
+            }}
+          >
             <div className="rf-section-heading">
               <span>{editingId ? t("contacts.editHeading") : t("contacts.addHeading")}</span>
               {editingId && (
@@ -229,10 +249,9 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
               />
             </div>
             <button
-              type="button"
+              type="submit"
               className="rf-btn-primary"
               disabled={saving}
-              onClick={() => void handleSave()}
             >
               <Plus size={13} />
               <span>
@@ -243,7 +262,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
                     : t("contacts.addBtn")}
               </span>
             </button>
-          </div>
+          </form>
 
           {/* Right: Group Filter + List */}
           <div className="rf-section-box">
@@ -255,8 +274,8 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
                 </span>
               </span>
             </div>
-            <div className="rf-search-wrap" style={{ maxWidth: "100%" }}>
-              <Search size={13} className="rf-search-icon" />
+            <div className="rf-search-bar" style={{ width: "100%" }}>
+              <Search size={13} />
               <input
                 className="rf-search-input"
                 value={search}
@@ -267,7 +286,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <button
                 type="button"
-                className={`rf-chip-btn${activeGroup === "__all__" ? " active" : ""}`}
+                className={`rf-chip${activeGroup === "__all__" ? " active" : ""}`}
                 onClick={() => setActiveGroup("__all__")}
               >
                 {t("contacts.allGroupCount", { count: contacts.length })}
@@ -276,7 +295,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
                 <button
                   key={grp}
                   type="button"
-                  className={`rf-chip-btn${activeGroup === grp ? " active" : ""}`}
+                  className={`rf-chip${activeGroup === grp ? " active" : ""}`}
                   onClick={() => setActiveGroup(grp)}
                 >
                   {grp === "__ungrouped__" ? t("contacts.ungrouped") : grp} ({count})
@@ -296,8 +315,8 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {filteredContacts.map((c) => (
                   <div key={c.id} className="rf-rule-row">
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
                         <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {c.display_name}
                         </strong>
@@ -308,7 +327,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
                           </span>
                         )}
                       </div>
-                      <div style={{ display: "inline-flex", gap: 4 }}>
+                      <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
                         <button
                           type="button"
                           className="rf-btn-secondary"
@@ -348,7 +367,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
                         </button>
                       </div>
                     </div>
-                    <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
                       {c.email}
                     </div>
                     {c.notes && (
@@ -380,13 +399,21 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
         onCancel={() => setDeleteTarget(null)}
         onConfirm={() => {
           if (!deleteTarget) return;
+          const targetId = deleteTarget.id;
+          setDeleteTarget(null);
           setDeleting(true);
           void api
-            .deleteContact(deleteTarget.id)
+            .deleteContact(targetId)
             .then(async () => {
-              if (editingId === deleteTarget.id) resetForm();
-              setDeleteTarget(null);
-              await loadContacts();
+              if (editingId === targetId) resetForm();
+              const remaining = await api.listContacts();
+              setContacts(remaining);
+              if (activeGroup !== "__all__") {
+                const stillHasGroup = remaining.some(
+                  (c) => (c.group_name.trim() || "__ungrouped__") === activeGroup,
+                );
+                if (!stillHasGroup) setActiveGroup("__all__");
+              }
               toast.success(t("contacts.deleted"));
             })
             .catch((err) => toast.error(t("contacts.deleteFailed", { err: String(err) })))

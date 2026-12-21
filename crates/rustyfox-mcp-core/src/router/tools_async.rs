@@ -174,6 +174,12 @@ pub(super) async fn handle_send_family(
                 )
             }
             "reply_email" => {
+                if !policy.permissions.allow_read {
+                    super::audit(&store, &ctx_a, &tool_a, None, &args_a, false, "denied", "allow_read=false")?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: allow_read is false; enable allow_read before replying to existing messages.",
+                    )));
+                }
                 let input: ReplyEmailInput = match serde_json::from_value(args_a.clone()) {
                     Ok(v) => v,
                     Err(e) => return Err((-32602, format!("invalid reply_email params: {e}"))),
@@ -189,13 +195,19 @@ pub(super) async fn handle_send_family(
                     }
                     Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
                 };
-                let subj = if orig.header.subject.to_lowercase().starts_with("re:")
-                    || orig.header.subject.starts_with("回复:")
-                    || orig.header.subject.starts_with("回复：")
+                let clean_orig_subj: String = orig
+                    .header
+                    .subject
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
+                let subj = if clean_orig_subj.to_lowercase().starts_with("re:")
+                    || clean_orig_subj.starts_with("回复:")
+                    || clean_orig_subj.starts_with("回复：")
                 {
-                    orig.header.subject.clone()
+                    clean_orig_subj
                 } else {
-                    format!("Re: {}", orig.header.subject)
+                    format!("Re: {clean_orig_subj}")
                 };
                 let mut refs = orig.header.references.clone();
                 if let Some(ref rfc_id) = orig.header.rfc_message_id
@@ -215,6 +227,12 @@ pub(super) async fn handle_send_family(
                 )
             }
             _ => {
+                if !policy.permissions.allow_read {
+                    super::audit(&store, &ctx_a, &tool_a, None, &args_a, false, "denied", "allow_read=false")?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: allow_read is false; enable allow_read before forwarding existing messages.",
+                    )));
+                }
                 let input: ForwardEmailInput = match serde_json::from_value(args_a.clone()) {
                     Ok(v) => v,
                     Err(e) => return Err((-32602, format!("invalid forward_email params: {e}"))),
@@ -230,16 +248,22 @@ pub(super) async fn handle_send_family(
                     }
                     Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
                 };
+                let clean_orig_subj: String = orig
+                    .header
+                    .subject
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .collect();
                 let note = input.note.unwrap_or_default();
                 let body = format!(
                     "{note}\n\n------------------ Original ------------------\nFrom: {}\nSubject: {}\n\n{}",
-                    orig.header.from_addr, orig.header.subject, orig.text_body
+                    orig.header.from_addr, clean_orig_subj, orig.text_body
                 );
                 (
                     orig.header.account_id,
                     input.to,
                     vec![],
-                    format!("Fwd: {}", orig.header.subject),
+                    format!("Fwd: {clean_orig_subj}"),
                     body,
                     None,
                     None,
@@ -285,11 +309,7 @@ pub(super) async fn handle_send_family(
             return Ok(Err(super::tool_err(format!("Account not found: {account_id}"))));
         };
 
-        let from_header = if acct.display_name.is_empty() || acct.display_name == acct.email {
-            acct.email.clone()
-        } else {
-            format!("{} <{}>", acct.display_name, acct.email)
-        };
+        let from_header = rustyfox_proto::smtp::format_from_header(&acct.display_name, &acct.email);
         let outgoing = OutgoingEmail {
             from: from_header,
             to,

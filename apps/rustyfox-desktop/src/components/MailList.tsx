@@ -28,8 +28,17 @@ import type {
   ThreadSummary,
 } from "../types";
 import { formatShortDate } from "../utils/mail";
+import { ConfirmDialog } from "./ConfirmDialog";
+
+function hasOperatorChip(input: string, chip: string): boolean {
+  const escaped = chip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`).test(input);
+}
 
 interface MailListProps {
+  viewKey?: string;
+  hasActiveFilter?: boolean;
+  onClearFilters?: () => void;
   activeFolderLabel: string;
   isDraftsView: boolean;
   density: DensityMode;
@@ -43,6 +52,7 @@ interface MailListProps {
   loadingMessages: boolean;
   messagesError: string | null;
   loadingMore: boolean;
+  loadMoreFailed?: boolean;
   drafts: Draft[];
   labels: LabelWithCounts[];
   labelsByMsg: Record<string, Label[]>;
@@ -99,6 +109,9 @@ function dateGroupInfo(ts: number, t: TranslateFn): { key: string; label: string
 }
 
 export function MailList({
+  viewKey,
+  hasActiveFilter = false,
+  onClearFilters,
   activeFolderLabel,
   isDraftsView,
   density,
@@ -112,6 +125,7 @@ export function MailList({
   loadingMessages,
   messagesError,
   loadingMore,
+  loadMoreFailed = false,
   drafts,
   labels,
   labelsByMsg,
@@ -146,14 +160,23 @@ export function MailList({
   const { t } = useI18n();
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const lastAnchorIndexRef = useRef<number | null>(null);
+  const threadExpandSeqRef = useRef<Record<string, number>>({});
   const [expandedThreads, setExpandedThreads] = useState<Record<string, MessageHeader[]>>({});
-  const [loadingThreadId, setLoadingThreadId] = useState<string | null>(null);
+  const [loadingThreadIds, setLoadingThreadIds] = useState<Set<string>>(() => new Set());
+  const [deleteDraftTarget, setDeleteDraftTarget] = useState<Draft | null>(null);
 
-  // Reset expanded thread sub-lists when switching folder/mode/sort
+  // Reset expanded thread sub-lists and invalidate in-flight expand requests when switching context
   useEffect(() => {
+    for (const k of Object.keys(threadExpandSeqRef.current)) {
+      threadExpandSeqRef.current[k] = (threadExpandSeqRef.current[k] ?? 0) + 1;
+    }
     setExpandedThreads({});
+    setLoadingThreadIds(new Set());
     lastAnchorIndexRef.current = null;
-  }, [activeFolderLabel, conversationMode, mailSort, isDraftsView]);
+    if (listScrollRef.current) {
+      listScrollRef.current.scrollTop = 0;
+    }
+  }, [viewKey ?? activeFolderLabel, conversationMode, mailSort, isDraftsView]);
 
   const showDateGroups = !isDraftsView && (mailSort === "date_desc" || mailSort === "date_asc");
 
@@ -206,11 +229,12 @@ export function MailList({
   const virtualizer = useVirtualizer({
     count: displayRows.length,
     getScrollElement: () => listScrollRef.current,
+    getItemKey: (index) => displayRows[index]?.id ?? index,
     estimateSize: (index) => {
       const row = displayRows[index];
       if (!row) return rowEstimate;
       if (row.kind === "group") return 26;
-      if (row.kind === "thread_child") return density === "compact" ? 38 : 48;
+      if (row.kind === "thread_child") return density === "compact" ? 38 : 54;
       return rowEstimate;
     },
     overscan: 8,
@@ -218,7 +242,7 @@ export function MailList({
 
   useEffect(() => {
     virtualizer.measure();
-  }, [density, displayRows.length, virtualizer]);
+  }, [density, displayRows, virtualizer]);
 
   useEffect(() => {
     scrollToIndexRef.current = (itemIdx: number) => {
@@ -242,38 +266,71 @@ export function MailList({
       !isDraftsView &&
       hasMoreMessages &&
       !loadingMore &&
+      !loadMoreFailed &&
       lastVirtualIndex >= 0 &&
       lastVirtualIndex >= displayRows.length - 15
     ) {
       void onLoadMore();
     }
-  }, [isDraftsView, hasMoreMessages, loadingMore, lastVirtualIndex, displayRows.length, onLoadMore]);
+  }, [isDraftsView, hasMoreMessages, loadingMore, loadMoreFailed, lastVirtualIndex, displayRows.length, onLoadMore]);
 
   const handleToggleThreadExpand = useCallback(async (threadId: string) => {
-    if (expandedThreads[threadId]) {
+    if (expandedThreads[threadId] || loadingThreadIds.has(threadId)) {
+      threadExpandSeqRef.current[threadId] = (threadExpandSeqRef.current[threadId] ?? 0) + 1;
+      setLoadingThreadIds((prev) => {
+        if (!prev.has(threadId)) return prev;
+        const next = new Set(prev);
+        next.delete(threadId);
+        return next;
+      });
       setExpandedThreads((prev) => {
+        if (!prev[threadId]) return prev;
         const next = { ...prev };
         delete next[threadId];
         return next;
       });
       return;
     }
-    setLoadingThreadId(threadId);
+    const seq = (threadExpandSeqRef.current[threadId] ?? 0) + 1;
+    threadExpandSeqRef.current[threadId] = seq;
+    setLoadingThreadIds((prev) => new Set(prev).add(threadId));
     try {
       const children = await api.listThreadHeaders(threadId);
-      setExpandedThreads((prev) => ({ ...prev, [threadId]: children }));
+      if (threadExpandSeqRef.current[threadId] === seq) {
+        setExpandedThreads((prev) => ({ ...prev, [threadId]: children }));
+      }
     } catch (err) {
-      toast.error(t("list.expandThreadFailed", { err: String(err) }));
+      if (threadExpandSeqRef.current[threadId] === seq) {
+        toast.error(t("list.expandThreadFailed", { err: String(err) }));
+      }
     } finally {
-      setLoadingThreadId((cur) => (cur === threadId ? null : cur));
+      if (threadExpandSeqRef.current[threadId] === seq) {
+        setLoadingThreadIds((prev) => {
+          if (!prev.has(threadId)) return prev;
+          const next = new Set(prev);
+          next.delete(threadId);
+          return next;
+        });
+      }
     }
-  }, [expandedThreads, t]);
+  }, [expandedThreads, loadingThreadIds, t]);
 
   const handleCheckboxRangeClick = useCallback(
     (itemIndex: number, idsForRow: string[], shiftKey: boolean) => {
-      if (shiftKey && lastAnchorIndexRef.current !== null) {
-        const start = Math.min(lastAnchorIndexRef.current, itemIndex);
-        const end = Math.max(lastAnchorIndexRef.current, itemIndex);
+      const fallbackAnchor = selectedId
+        ? conversationMode
+          ? threads.findIndex((thr) => thr.message_ids.includes(selectedId))
+          : messages.findIndex((msg) => msg.id === selectedId)
+        : -1;
+      const anchorIndex =
+        lastAnchorIndexRef.current !== null
+          ? lastAnchorIndexRef.current
+          : fallbackAnchor >= 0
+            ? fallbackAnchor
+            : null;
+      if (shiftKey && anchorIndex !== null) {
+        const start = Math.min(anchorIndex, itemIndex);
+        const end = Math.max(anchorIndex, itemIndex);
         const next = new Set(checkedIds);
         if (conversationMode) {
           for (let i = start; i <= end; i += 1) {
@@ -300,7 +357,7 @@ export function MailList({
         }
       }
     },
-    [checkedIds, conversationMode, threads, messages, onSetCheckedIds, onToggleCheck],
+    [checkedIds, conversationMode, threads, messages, selectedId, onSetCheckedIds, onToggleCheck],
   );
 
   const handleSelectAllInList = useCallback(() => {
@@ -380,24 +437,24 @@ export function MailList({
         <div className="rf-filter-chips">
           <button
             type="button"
-            className={`rf-chip${searchInput.includes("is:unread") ? " active" : ""}`}
-            aria-pressed={searchInput.includes("is:unread")}
+            className={`rf-chip${hasOperatorChip(searchInput, "is:unread") ? " active" : ""}`}
+            aria-pressed={hasOperatorChip(searchInput, "is:unread")}
             onClick={() => onToggleOperatorChip("is:unread")}
           >
             {t("list.chipUnread")}
           </button>
           <button
             type="button"
-            className={`rf-chip${searchInput.includes("has:attachment") ? " active" : ""}`}
-            aria-pressed={searchInput.includes("has:attachment")}
+            className={`rf-chip${hasOperatorChip(searchInput, "has:attachment") ? " active" : ""}`}
+            aria-pressed={hasOperatorChip(searchInput, "has:attachment")}
             onClick={() => onToggleOperatorChip("has:attachment")}
           >
             {t("list.chipHasAttach")}
           </button>
           <button
             type="button"
-            className={`rf-chip${searchInput.includes("is:starred") ? " active" : ""}`}
-            aria-pressed={searchInput.includes("is:starred")}
+            className={`rf-chip${hasOperatorChip(searchInput, "is:starred") ? " active" : ""}`}
+            aria-pressed={hasOperatorChip(searchInput, "is:starred")}
             onClick={() => onToggleOperatorChip("is:starred")}
           >
             {t("list.chipStarred")}
@@ -441,45 +498,47 @@ export function MailList({
               <Star size={11} />
               <span>{t("list.bulkStarBtn")}</span>
             </button>
-            <button
-              type="button"
-              className="rf-btn-secondary"
-              style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-              aria-expanded={bulkLabelMenuOpen}
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleBulkLabelMenu();
-              }}
-            >
-              <Tag size={11} />
-              <span>{t("list.bulkLabelBtn")}</span>
-            </button>
-            {bulkLabelMenuOpen && (
-              <div
-                className="rf-popover-menu"
-                role="menu"
-                style={{ position: "absolute", top: 26, left: 0 }}
-                onClick={(e) => e.stopPropagation()}
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                aria-expanded={bulkLabelMenuOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleBulkLabelMenu();
+                }}
               >
-                {labels.map((l) => (
-                  <button
-                    key={l.id}
-                    type="button"
-                    role="menuitem"
-                    className="rf-popover-item"
-                    onClick={() => {
-                      void onToggleLabel(Array.from(checkedIds), l.name, true);
-                      onCloseBulkLabelMenu();
-                    }}
-                  >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <span className="rf-label-dot" style={{ background: l.color }} />
-                      <span>{l.name}</span>
-                    </span>
-                  </button>
-                ))}
-              </div>
-            )}
+                <Tag size={11} />
+                <span>{t("list.bulkLabelBtn")}</span>
+              </button>
+              {bulkLabelMenuOpen && (
+                <div
+                  className="rf-popover-menu"
+                  role="menu"
+                  style={{ position: "absolute", top: 26, left: 0 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {labels.map((l) => (
+                    <button
+                      key={l.id}
+                      type="button"
+                      role="menuitem"
+                      className="rf-popover-item"
+                      onClick={() => {
+                        void onToggleLabel(Array.from(checkedIds), l.name, true);
+                        onCloseBulkLabelMenu();
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="rf-label-dot" style={{ background: l.color }} />
+                        <span>{l.name}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <button
               type="button"
               className="rf-btn-secondary"
@@ -533,23 +592,37 @@ export function MailList({
         </div>
       ) : rawItemCount === 0 ? (
         <div className="rf-empty-state">
-          <div>{isDraftsView ? t("list.draftsEmpty") : t("list.emptyView")}</div>
+          <div>
+            {isDraftsView
+              ? t("list.draftsEmpty")
+              : hasActiveFilter
+                ? t("list.emptySearchView")
+                : t("list.emptyView")}
+          </div>
           <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="rf-btn-primary"
-              onClick={() => (isDraftsView ? onOpenCompose() : onOpenSingletonTab("accounts_archive", "accounts"))}
-            >
-              {isDraftsView ? t("list.newMail") : t("list.addAccount")}
-            </button>
-            {!isDraftsView && (
-              <button
-                type="button"
-                className="rf-btn-secondary"
-                onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
-              >
-                {t("list.importArchive")}
+            {hasActiveFilter && !isDraftsView && onClearFilters ? (
+              <button type="button" className="rf-btn-secondary" onClick={onClearFilters}>
+                {t("list.clearFiltersBtn")}
               </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="rf-btn-primary"
+                  onClick={() => (isDraftsView ? onOpenCompose() : onOpenSingletonTab("accounts_archive", "accounts"))}
+                >
+                  {isDraftsView ? t("list.newMail") : t("list.addAccount")}
+                </button>
+                {!isDraftsView && (
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
+                  >
+                    {t("list.importArchive")}
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -625,7 +698,7 @@ export function MailList({
                             type="button"
                             className="rf-icon-btn"
                             style={{ width: 22, height: 22 }}
-                            onClick={() => void onDeleteDraft(d.id)}
+                            onClick={() => setDeleteDraftTarget(d)}
                             aria-label={t("list.deleteDraft")}
                             title={t("list.deleteDraft")}
                           >
@@ -653,9 +726,28 @@ export function MailList({
                     style={{ height: `${vRow.size}px`, transform: `translateY(${vRow.start}px)` }}
                     onClick={() => onSelectMessage(m)}
                     onDoubleClick={() => onOpenMessageTab(m.id, m.subject)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) e.preventDefault();
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        onOpenMessageTab(m.id, m.subject);
+                      }
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       onOpenMailContextMenu(m, e.clientX, e.clientY);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        onOpenMessageTab(m.id, m.subject);
+                      } else if (e.key === " ") {
+                        e.preventDefault();
+                        onSelectMessage(m);
+                      }
                     }}
                   >
                     <div className="rf-mail-top">
@@ -697,16 +789,35 @@ export function MailList({
                     className={`rf-mail-row${isSelected ? " selected" : ""}${thr.unread_count > 0 ? " unread" : ""}`}
                     style={{ height: `${vRow.size}px`, transform: `translateY(${vRow.start}px)` }}
                     onDragStart={(e) => {
-                      const ids =
+                      const matchedThreads =
                         isChecked && checkedIds.size > 0
-                          ? Array.from(checkedIds)
+                          ? threads.filter(
+                              (item) =>
+                                item.latest_message.account_id === m.account_id &&
+                                item.message_ids.some((id) => checkedIds.has(id)),
+                            )
+                          : [thr];
+                      const dragIds =
+                        isChecked && checkedIds.size > 0
+                          ? Array.from(
+                              new Set(
+                                matchedThreads.flatMap((item) =>
+                                  item.message_ids.filter((id) => checkedIds.has(id)),
+                                ),
+                              ),
+                            )
                           : thr.message_ids;
+                      const finalIds = dragIds.length > 0 ? dragIds : thr.message_ids;
+                      const folderIds = Array.from(
+                        new Set(matchedThreads.map((item) => item.latest_message.folder_id)),
+                      );
                       e.dataTransfer.effectAllowed = "move";
-                      e.dataTransfer.setData("text/plain", ids.join(","));
+                      e.dataTransfer.setData("text/plain", finalIds.join(","));
                       onDragStartMessages?.({
                         accountId: m.account_id,
                         folderId: m.folder_id,
-                        ids,
+                        folderIds: folderIds.length > 0 ? folderIds : [m.folder_id],
+                        ids: finalIds,
                       });
                     }}
                     onDragEnd={() => onDragEndMessages?.()}
@@ -720,9 +831,28 @@ export function MailList({
                       onSelectMessage(m);
                     }}
                     onDoubleClick={() => onOpenMessageTab(m.id, m.subject)}
+                    onMouseDown={(e) => {
+                      if (e.button === 1) e.preventDefault();
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        onOpenMessageTab(m.id, m.subject);
+                      }
+                    }}
                     onContextMenu={(e) => {
                       e.preventDefault();
                       onOpenMailContextMenu(m, e.clientX, e.clientY, thr.message_ids);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        onOpenMessageTab(m.id, m.subject);
+                      } else if (e.key === " ") {
+                        e.preventDefault();
+                        onSelectMessage(m);
+                      }
                     }}
                   >
                     <div className="rf-mail-top">
@@ -756,7 +886,7 @@ export function MailList({
                         <span className="rf-mail-sender">{participantsText}</span>
                         {thr.thread_count > 1 && (
                           <span className="rf-thread-count-badge mono tabular" title={t("list.threadCountTitle", { count: thr.thread_count })}>
-                            {loadingThreadId === thr.thread_id ? "…" : thr.thread_count}
+                            {loadingThreadIds.has(thr.thread_id) ? "…" : thr.thread_count}
                           </span>
                         )}
                       </div>
@@ -835,18 +965,22 @@ export function MailList({
                   className={`rf-mail-row${isSelected ? " selected" : ""}${m.is_read ? "" : " unread"}`}
                   style={{ height: `${vRow.size}px`, transform: `translateY(${vRow.start}px)` }}
                   onDragStart={(e) => {
-                    const ids =
+                    const matched =
                       checkedIds.has(m.id) && checkedIds.size > 0
-                        ? messages
-                            .filter((item) => checkedIds.has(item.id) && item.account_id === m.account_id)
-                            .map((item) => item.id)
-                        : [m.id];
-                    const dragIds = ids.length > 0 ? ids : [m.id];
+                        ? messages.filter(
+                            (item) => checkedIds.has(item.id) && item.account_id === m.account_id,
+                          )
+                        : [m];
+                    const dragIds = matched.length > 0 ? matched.map((item) => item.id) : [m.id];
+                    const folderIds = Array.from(
+                      new Set((matched.length > 0 ? matched : [m]).map((item) => item.folder_id)),
+                    );
                     e.dataTransfer.effectAllowed = "move";
                     e.dataTransfer.setData("text/plain", dragIds.join(","));
                     onDragStartMessages?.({
                       accountId: m.account_id,
                       folderId: m.folder_id,
+                      folderIds,
                       ids: dragIds,
                     });
                   }}
@@ -861,6 +995,9 @@ export function MailList({
                     onSelectMessage(m);
                   }}
                   onDoubleClick={() => onOpenMessageTab(m.id, m.subject)}
+                  onMouseDown={(e) => {
+                    if (e.button === 1) e.preventDefault();
+                  }}
                   onAuxClick={(e) => {
                     if (e.button === 1) {
                       e.preventDefault();
@@ -972,6 +1109,23 @@ export function MailList({
           )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(deleteDraftTarget)}
+        title={t("list.deleteDraftTitle")}
+        description={t("list.deleteDraftDesc", {
+          subject: deleteDraftTarget?.subject || t("common.unnamedDraft"),
+        })}
+        confirmLabel={t("common.delete")}
+        confirmDanger
+        onCancel={() => setDeleteDraftTarget(null)}
+        onConfirm={async () => {
+          if (!deleteDraftTarget) return;
+          const targetId = deleteDraftTarget.id;
+          setDeleteDraftTarget(null);
+          await onDeleteDraft(targetId);
+        }}
+      />
     </section>
   );
 }

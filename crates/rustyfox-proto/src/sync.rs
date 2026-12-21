@@ -6,15 +6,15 @@ use rustyfox_core::{
     mime::{decode_mutf7_folder, infer_folder_role},
     model::{Account, AccountKind, Folder, FolderRole},
 };
-use rustyfox_storage::{EmlStore, StorageStore};
+use rustyfox_storage::{EmlStore, StorageStore, eml_store::hex_sha256};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use crate::imap::{
     IMAP_BODY_IDLE_TIMEOUT, IMAP_STREAM_IDLE_TIMEOUT, IMAP_STREAM_MAX_TOTAL, ImapError,
-    MAX_PENDING_IMAP_OP_ATTEMPTS, collect_stream_with_idle_timeout, connect_imap_tls,
-    flush_pending_imap_ops_on_session, format_uid_set, login_and_prepare_session, map_imap_err,
+    collect_stream_with_idle_timeout, connect_imap_tls, flush_pending_imap_ops_on_session,
+    format_uid_set, login_and_prepare_session, logout_with_timeout, map_imap_err,
     name_attributes_to_rfc_strings, with_imap_timeout,
 };
 
@@ -101,7 +101,7 @@ pub async fn sync_account_imap_with_mode(
         mode,
     )
     .await?;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     Ok(summary)
 }
 
@@ -155,7 +155,6 @@ where
         .list_pending_imap_ops(&account.id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?
         .into_iter()
-        .filter(|op| op.attempts < MAX_PENDING_IMAP_OP_ATTEMPTS)
         .fold(HashMap::new(), |mut acc, op| {
             acc.entry(op.src_folder_imap).or_default().insert(op.uid);
             acc
@@ -246,8 +245,14 @@ where
             }
         };
 
+        let mut pre_reset_ids: Option<Vec<String>> = None;
         if let Some(remote_uv) = mailbox.uid_validity {
             if folder.uid_validity.is_some_and(|local_uv| local_uv != remote_uv) {
+                pre_reset_ids = Some(
+                    store
+                        .list_folder_message_ids(&folder.id)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?,
+                );
                 store
                     .clear_folder_imap_uids(&folder.id, Some(remote_uv))
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -501,11 +506,13 @@ where
                         },
                     );
 
+                    let raw_sha256 = hex_sha256(raw_eml);
                     // Rebind existing message after UIDVALIDITY reset instead of creating duplicates
                     if store
                         .rebind_imap_uid_if_duplicate(
                             &folder.id,
                             detail.header.rfc_message_id.as_deref(),
+                            Some(&raw_sha256),
                             uid,
                             is_read,
                             is_starred,
@@ -614,6 +621,45 @@ where
                         "",
                     );
                     filter_writebacks_enqueued = true;
+                }
+            }
+        }
+
+        if !truncated_incremental
+            && let Some(candidate_ids) = pre_reset_ids
+        {
+            let mut ghost_emls: Vec<String> = Vec::new();
+            store
+                .begin_tx()
+                .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            let prune_res = (|| -> Result<(), ImapError> {
+                for id in candidate_ids {
+                    if store
+                        .is_message_imap_uid_null(&id)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?
+                        && let Some((_, rel)) = store
+                            .delete_message_db_only(&id)
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?
+                        && !rel.is_empty()
+                    {
+                        ghost_emls.push(rel);
+                    }
+                }
+                Ok(())
+            })();
+            match prune_res.and_then(|()| {
+                store
+                    .commit_tx()
+                    .map_err(|e| ImapError::Protocol(e.to_string()))
+            }) {
+                Ok(()) => {
+                    for rel in ghost_emls {
+                        let _ = eml_store.delete_eml(&rel);
+                    }
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err(e);
                 }
             }
         }
@@ -1113,15 +1159,17 @@ mod tests {
         let sum2 = sync_session_imap(&store, &eml_store, &acct, &mut s2, &caps2, 50).await.unwrap();
         let _ = s2.logout().await;
 
-        // Dead op (attempts=5) pruned; UID 1 op flushed despite BadFolder failing ahead of it;
-        // BadFolder, UID 2, UID 3 remain with incremented attempts.
+        // Dead op (attempts=5) is retained as dead-letter without retrying IMAP so its UID remains protected;
+        // UID 1 op flushed despite BadFolder failing ahead of it; BadFolder, UID 2, UID 3 remain with incremented attempts.
         let remaining = store.list_pending_imap_ops("acc1").unwrap();
-        assert!(remaining.iter().all(|op| op.id != dead_id));
+        let dead_op = remaining.iter().find(|op| op.id == dead_id).expect("dead-letter op retained");
+        assert_eq!(dead_op.attempts, 5);
         assert!(remaining.iter().all(|op| op.uid != 1));
-        assert_eq!(remaining.len(), 3);
+        assert_eq!(remaining.len(), 4);
 
         let recorded = state.lock().unwrap().recorded_store_cmds.join("\n");
         assert!(recorded.contains("UID STORE 1 +FLAGS.SILENT (\\Flagged)"));
+        assert!(!state.lock().unwrap().recorded_cmds.iter().any(|c| c.contains("DeadFolder")));
 
         // UID 2 local is_read=true must NOT be overwritten by remote seen=false while pending
         let msg2_after = &store.search_messages("PendingTwo", 5).unwrap()[0];
@@ -1302,6 +1350,70 @@ mod tests {
                 .sum()
         }
         assert_eq!(count_eml_files(&eml_store.mail_root()), 0, "orphan .eml files must be deleted on rollback");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uidvalidity_reset_rebinds_without_message_id_and_prunes_expunged_ghosts() {
+        let raw_no_mid_1 = b"From: s@qq.com\r\nTo: a@qq.com\r\nSubject: NoMidKeep\r\nDate: Fri, 20 Dec 2026 01:00:00 +0000\r\n\r\nKeep\r\n".to_vec();
+        let raw_no_mid_2 = b"From: s@qq.com\r\nTo: a@qq.com\r\nSubject: NoMidGone\r\nDate: Fri, 20 Dec 2026 02:00:00 +0000\r\n\r\nGone\r\n".to_vec();
+        let state = Arc::new(Mutex::new(MockInboxState {
+            uid_validity: 300,
+            msgs: vec![
+                MockMsg { uid: 1, seen: false, flagged: false, raw: raw_no_mid_1.clone() },
+                MockMsg { uid: 2, seen: false, flagged: false, raw: raw_no_mid_2 },
+            ],
+            ..Default::default()
+        }));
+        let addr = spawn_stateful_sync_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_sync_uv_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
+        sync_session_imap(&store, &eml_store, &acct, &mut s1, &caps1, 50).await.unwrap();
+        let _ = s1.logout().await;
+
+        // Server resets UIDVALIDITY to 301, renumbers Kept message to UID 10, and expunges Gone message.
+        {
+            let mut st = state.lock().unwrap();
+            st.uid_validity = 301;
+            st.msgs = vec![MockMsg { uid: 10, seen: true, flagged: false, raw: raw_no_mid_1 }];
+        }
+        let mut c2 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c2.read_response().await.unwrap();
+        let (mut s2, caps2) = login_and_prepare_session(c2, "a@qq.com", "pw", false).await.unwrap();
+        sync_session_imap(&store, &eml_store, &acct, &mut s2, &caps2, 50).await.unwrap();
+        let _ = s2.logout().await;
+
+        let inbox = store.find_folder_by_role("acc1", FolderRole::Inbox).unwrap().unwrap();
+        let rows = store.list_folder_messages(&inbox.id, 20, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].subject, "NoMidKeep");
+        assert_eq!(rows[0].imap_uid, Some(10));
+        assert!(rows[0].is_read);
+        assert!(store.search_messages("NoMidGone", 5).unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

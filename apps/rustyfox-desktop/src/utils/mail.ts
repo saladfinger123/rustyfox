@@ -44,10 +44,40 @@ export function formatSize(bytes: number): string {
 }
 
 export function parseEmailList(raw: string): string[] {
-  return raw
-    .split(/[,;，；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const out: string[] = [];
+  let buf = "";
+  let inQuotes = false;
+  let angleDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '"' && raw[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      buf += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "<") {
+        angleDepth += 1;
+        buf += ch;
+        continue;
+      }
+      if (ch === ">") {
+        if (angleDepth > 0) angleDepth -= 1;
+        buf += ch;
+        continue;
+      }
+      if (angleDepth === 0 && (ch === "," || ch === ";" || ch === "，" || ch === "；")) {
+        const trimmed = buf.trim();
+        if (trimmed) out.push(trimmed);
+        buf = "";
+        continue;
+      }
+    }
+    buf += ch;
+  }
+  const tail = buf.trim();
+  if (tail) out.push(tail);
+  return out;
 }
 
 export function extractBareEmail(entry: string): string {
@@ -75,7 +105,7 @@ export function buildReplySubject(
 ): string {
   const stripped = subject
     .trim()
-    .replace(/^(?:(?:re|fw|fwd|回复|答复|转发)\s*[:：]\s*)+/i, "")
+    .replace(/^(?:\[(?:external|ext|外部|外部邮件)\]\s*|(?:re|fw|fwd|aw|sv|rv|tr|wg|回复|答复|转发)(?:\[\d+\])?\s*[:：]\s*)+/i, "")
     .trim();
   const base = stripped || translate(lang, "common.noSubject");
   const prefix =

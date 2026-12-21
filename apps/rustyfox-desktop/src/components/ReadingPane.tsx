@@ -42,6 +42,12 @@ import { buildReplySubject, formatSize } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
 
+interface MailtoExtra {
+  cc?: string;
+  bcc?: string;
+  body?: string;
+}
+
 interface ReadingPaneProps {
   detail: RenderedMessage | null;
   loading?: boolean;
@@ -49,6 +55,8 @@ interface ReadingPaneProps {
   allLabels: LabelWithCounts[];
   trustedSenders: string[];
   resolvedTheme: ResolvedTheme;
+  darkSafePaper?: boolean;
+  onToggleDarkSafePaper?: () => void;
   fontSize: number;
   collapseQuotesDefault?: boolean;
   confirmShortcutSend?: boolean;
@@ -57,11 +65,11 @@ interface ReadingPaneProps {
   isStandaloneTab?: boolean;
   labelMenuTrigger?: number;
   onZoom: (delta: number) => void;
-  onSelectMessage: (id: string) => void;
+  onSelectMessage: (id: string, isReadHint?: boolean) => void;
   onOpenInTab?: (id: string, subject: string) => void;
   onViewSource?: (detail: RenderedMessage) => void;
   onReply: (mode: "reply" | "reply_all" | "forward", detail: RenderedMessage) => void;
-  onMailto: (to: string, subject?: string) => void;
+  onMailto: (to: string, subject?: string, extra?: MailtoExtra) => void;
   onQuickSend: (detail: RenderedMessage, text: string) => Promise<void>;
   onPopOutQuickReply?: (detail: RenderedMessage, text: string) => void;
   onTrustSender: (senderAddr: string) => Promise<void>;
@@ -140,6 +148,213 @@ export function applyTextNodeHighlights(html: string, terms: string[]): string {
   }
 }
 
+const NAMED_COLORS: Record<string, [number, number, number]> = {
+  black: [0, 0, 0],
+  white: [255, 255, 255],
+  gray: [128, 128, 128],
+  grey: [128, 128, 128],
+  darkgray: [169, 169, 169],
+  darkgrey: [169, 169, 169],
+  dimgray: [105, 105, 105],
+  dimgrey: [105, 105, 105],
+  silver: [192, 192, 192],
+  lightgray: [211, 211, 211],
+  lightgrey: [211, 211, 211],
+  gainsboro: [220, 220, 220],
+  whitesmoke: [245, 245, 245],
+  snow: [255, 250, 250],
+  ivory: [255, 255, 240],
+  beige: [245, 245, 220],
+  cornsilk: [255, 248, 220],
+  linen: [250, 240, 230],
+  aliceblue: [240, 248, 255],
+  ghostwhite: [248, 248, 255],
+  floralwhite: [255, 250, 240],
+  seashell: [255, 245, 238],
+  navy: [0, 0, 128],
+  darkblue: [0, 0, 139],
+  midnightblue: [25, 25, 112],
+  darkslategray: [47, 79, 79],
+  darkslategrey: [47, 79, 79],
+  maroon: [128, 0, 0],
+  darkred: [139, 0, 0],
+};
+
+function parseCssColor(raw: string): { r: number; g: number; b: number; a: number } | null {
+  const val = raw.trim().toLowerCase().replace(/\s*!important\s*$/, "");
+  if (!val || val === "transparent" || val === "inherit" || val === "initial" || val === "none") {
+    return null;
+  }
+  const named = NAMED_COLORS[val];
+  if (named) return { r: named[0], g: named[1], b: named[2], a: 1 };
+  const hex = val.match(/^#([0-9a-f]{3,8})$/);
+  if (hex) {
+    const h = hex[1];
+    if (h.length === 3 || h.length === 4) {
+      return {
+        r: parseInt(h[0] + h[0], 16),
+        g: parseInt(h[1] + h[1], 16),
+        b: parseInt(h[2] + h[2], 16),
+        a: h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1,
+      };
+    }
+    if (h.length === 6 || h.length === 8) {
+      return {
+        r: parseInt(h.slice(0, 2), 16),
+        g: parseInt(h.slice(2, 4), 16),
+        b: parseInt(h.slice(4, 6), 16),
+        a: h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1,
+      };
+    }
+  }
+  const rgb = val.match(/^rgba?\(\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)\s*[,\s]\s*([0-9.]+)(?:\s*[,/]\s*([0-9.]+%?))?\s*\)$/);
+  if (rgb) {
+    let a = 1;
+    if (rgb[4]) {
+      a = rgb[4].endsWith("%") ? parseFloat(rgb[4]) / 100 : parseFloat(rgb[4]);
+    }
+    return {
+      r: Math.min(255, Math.max(0, Number(rgb[1]))),
+      g: Math.min(255, Math.max(0, Number(rgb[2]))),
+      b: Math.min(255, Math.max(0, Number(rgb[3]))),
+      a,
+    };
+  }
+  return null;
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  const lin = (c: number) => {
+    const v = c / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+}
+
+function colorSaturation(r: number, g: number, b: number): number {
+  const max = Math.max(r, g, b) / 255;
+  const min = Math.min(r, g, b) / 255;
+  if (max === 0 || max === min) return 0;
+  // Use HSV saturation so near-white tinted surfaces (#f8fafc, #f1f5f9) stay neutral rather than inflating HSL saturation.
+  return (max - min) / max;
+}
+
+export function adaptHtmlForDarkPaper(doc: Document): void {
+  const adjustNode = (el: HTMLElement, insidePreservedSurface: boolean) => {
+    const rawBg = el.style.backgroundColor || el.getAttribute("bgcolor") || "";
+    const parsedBg = parseCssColor(rawBg);
+    let childPreserved = insidePreservedSurface;
+
+    if (parsedBg && parsedBg.a > 0.15) {
+      const lum = relativeLuminance(parsedBg.r, parsedBg.g, parsedBg.b);
+      const sat = colorSaturation(parsedBg.r, parsedBg.g, parsedBg.b);
+      const chroma = (Math.max(parsedBg.r, parsedBg.g, parsedBg.b) - Math.min(parsedBg.r, parsedBg.g, parsedBg.b)) / 255;
+      if (lum > 0.72 && (sat < 0.25 || chroma < 0.12)) {
+        // Remap bright white/light neutral container surfaces to dark paper
+        el.style.backgroundColor = lum > 0.9 ? "#191919" : "#222222";
+        if (el.hasAttribute("bgcolor")) el.removeAttribute("bgcolor");
+        childPreserved = false;
+      } else if (lum > 0.55 || sat >= 0.25) {
+        // Keep brand CTA button / colored alert background and its original contrasting ink
+        childPreserved = true;
+      } else if (lum < 0.12 && sat < 0.2) {
+        el.style.backgroundColor = "#1f1f1f";
+        if (el.hasAttribute("bgcolor")) el.removeAttribute("bgcolor");
+        childPreserved = false;
+      }
+    }
+
+    if (!childPreserved) {
+      const rawColor =
+        el.style.color || (el.tagName === "FONT" ? el.getAttribute("color") ?? "" : "");
+      const parsedColor = parseCssColor(rawColor);
+      if (parsedColor) {
+        const lum = relativeLuminance(parsedColor.r, parsedColor.g, parsedColor.b);
+        const sat = colorSaturation(parsedColor.r, parsedColor.g, parsedColor.b);
+        if (lum < 0.28) {
+          if (sat < 0.25) {
+            el.style.color = lum < 0.08 ? "#eaeaea" : "#b8b8b8";
+          } else {
+            // Brighten dark saturated brand links/accents on dark paper
+            el.style.color = `rgb(${Math.min(255, Math.round(parsedColor.r * 0.55 + 115))}, ${Math.min(255, Math.round(parsedColor.g * 0.55 + 115))}, ${Math.min(255, Math.round(parsedColor.b * 0.55 + 115))})`;
+          }
+          if (el.tagName === "FONT" && el.hasAttribute("color")) {
+            el.removeAttribute("color");
+          }
+        }
+      }
+
+      if (el.style.borderColor) {
+        const bc = parseCssColor(el.style.borderColor);
+        if (bc && relativeLuminance(bc.r, bc.g, bc.b) > 0.72) {
+          el.style.borderColor = "#2e2e2e";
+        }
+      }
+    }
+
+    for (const child of Array.from(el.children)) {
+      if (child instanceof HTMLElement) {
+        adjustNode(child, childPreserved);
+      }
+    }
+  };
+
+  if (doc.body) {
+    adjustNode(doc.body, false);
+  }
+}
+
+function escapeHtmlPlain(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function linkifyPlainLine(escapedLine: string): string {
+  return escapedLine.replace(
+    /((?:https?:\/\/|mailto:)[^\s<>"'\u3002\uff0c\uff1b\uff1a\uff1f\uff01\u3001\uff09\u3011\u300b]+)/gi,
+    (match) => {
+      const stripped = match.replace(/[.,);:!?]+$/, "");
+      const suffix = match.slice(stripped.length);
+      return `<a href="${stripped}">${stripped}</a>${suffix}`;
+    },
+  );
+}
+
+export function formatPlaintextToSafeHtml(textBody: string): string {
+  const lines = textBody.replace(/\r\n/g, "\n").split("\n");
+  const blocks: string[] = [];
+  let quoteBuf: string[] = [];
+  let textBuf: string[] = [];
+
+  const flushText = () => {
+    if (textBuf.length === 0) return;
+    blocks.push(`<div class="rf-plain-seg">${textBuf.join("\n")}</div>`);
+    textBuf = [];
+  };
+  const flushQuote = () => {
+    if (quoteBuf.length === 0) return;
+    blocks.push(`<blockquote class="rf-quote rf-plain-quote">${quoteBuf.join("\n")}</blockquote>`);
+    quoteBuf = [];
+  };
+
+  for (const line of lines) {
+    const trimmedStart = line.trimStart();
+    if (trimmedStart.startsWith("&gt;") || trimmedStart.startsWith(">")) {
+      flushText();
+      quoteBuf.push(linkifyPlainLine(escapeHtmlPlain(line)));
+    } else {
+      flushQuote();
+      textBuf.push(linkifyPlainLine(escapeHtmlPlain(line)));
+    }
+  }
+  flushText();
+  flushQuote();
+  return `<div class="rf-plain-body">${blocks.join("")}</div>`;
+}
+
 export function buildSandboxedSrcDoc(
   bodyHtml: string,
   fontSize: number,
@@ -153,6 +368,15 @@ export function buildSandboxedSrcDoc(
     FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
     FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
   });
+  if (darkPaper) {
+    try {
+      const darkDoc = new DOMParser().parseFromString(clean, "text/html");
+      adaptHtmlForDarkPaper(darkDoc);
+      clean = darkDoc.body.innerHTML;
+    } catch {
+      // Fallback to CSS base colors
+    }
+  }
   if (highlightTerms.length > 0) {
     clean = applyTextNodeHighlights(clean, highlightTerms);
   }
@@ -163,12 +387,16 @@ export function buildSandboxedSrcDoc(
   const linkColor = darkPaper ? "#78a6f2" : "#2e64c5";
   const markBg = darkPaper ? "#664d03" : "#fef08a";
   const markFg = darkPaper ? "#fff8dc" : "#161616";
-  const quoteDisplay = collapseQuotes ? "display: none;" : "";
-  const darkTableFix = darkPaper
+  const quoteCollapseCss = collapseQuotes
+    ? `.rf-quote-wrap, .rf-quote, .rf-quote-divider, .gmail_quote, .yahoo_quoted, blockquote[type="cite"], #divRplyFwdMsg { display: none; }`
+    : "";
+  const darkBaseCss = darkPaper
     ? `html { color-scheme: dark; }
-  table, tr, td, th, thead, tbody { background-color: transparent !important; color: ${fg} !important; border-color: ${border} !important; }
-  th { background-color: #242424 !important; font-weight: 600; }`
-    : `html { color-scheme: light; }`;
+  th { background-color: #242424; font-weight: 600; }
+  .rf-quote-meta, .rf-quote-divider { color: ${muted} !important; }
+  blockquote.rf-quote { border-left-color: ${border} !important; }`
+    : `html { color-scheme: light; }
+  .rf-quote-meta { color: #57534e; }`;
 
   return `<!doctype html>
 <html lang="${lang}">
@@ -176,13 +404,19 @@ export function buildSandboxedSrcDoc(
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" />
 <style>
-  ${darkTableFix}
+  *, *::before, *::after { box-sizing: border-box; }
+  ${darkBaseCss}
   html, body { margin: 0; padding: 0; background: ${bg}; color: ${fg}; }
-  body { padding: 16px 20px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.65; word-break: break-word; }
+  body { padding: 16px 20px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.65; word-break: break-word; overflow-wrap: anywhere; }
   a { color: ${linkColor}; text-decoration: underline; }
   img { max-width: 100%; height: auto; }
-  table { border-color: ${border}; }
-  blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${border}; color: ${muted}; ${quoteDisplay} }
+  img[data-rf-blocked="1"] { display: inline-block; padding: 2px 6px; border: 1px dashed ${border}; border-radius: 4px; font-size: 11px; color: ${muted}; }
+  table { max-width: 100%; border-color: ${border}; border-collapse: collapse; }
+  pre { overflow-x: auto; max-width: 100%; white-space: pre-wrap; padding: 10px 12px; border-radius: 4px; background: ${darkPaper ? "#242424" : "#f5f5f5"}; border: 1px solid ${border}; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.9em; }
+  hr { border: 0; border-top: 1px solid ${border}; margin: 14px 0; }
+  .rf-plain-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${border}; color: ${muted}; }
+  ${quoteCollapseCss}
   mark.rf-hl { background: ${markBg}; color: ${markFg}; padding: 0 2px; border-radius: 2px; }
   code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.92em; padding: 1px 4px; border-radius: 3px; background: ${darkPaper ? "#242424" : "#f2f2f2"}; }
 </style>
@@ -197,14 +431,12 @@ export function prepareBodyHtmlWithRemoteImages(
   shouldLoadRemote: boolean,
   resolvedImages: Record<string, string>,
   blockedImageAlt = translate("zh-CN", "reading.blockedImageAlt"),
+  remoteFetchState: "idle" | "loading" | "done" = "done",
+  loadingImageAlt = translate("zh-CN", "reading.loadingImageAlt"),
+  failedImageAlt = translate("zh-CN", "reading.failedImageAlt"),
 ): { html: string; isPlainText: boolean } {
   if (!sanitizedHtml) {
-    const escaped = textBody
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/\n/g, "<br/>");
-    return { html: `<p>${escaped}</p>`, isPlainText: true };
+    return { html: formatPlaintextToSafeHtml(textBody), isPlainText: true };
   }
   try {
     const doc = new DOMParser().parseFromString(sanitizedHtml, "text/html");
@@ -214,10 +446,25 @@ export function prepareBodyHtmlWithRemoteImages(
       const resolved = shouldLoadRemote ? resolvedImages[origSrc] : undefined;
       if (resolved) {
         img.setAttribute("src", resolved);
+        img.removeAttribute("data-rf-blocked");
       } else {
+        const w = Number(img.getAttribute("width") ?? "");
+        const h = Number(img.getAttribute("height") ?? "");
+        const isTrackingPixel = (w > 0 && w <= 2) || (h > 0 && h <= 2);
         img.removeAttribute("src");
+        if (isTrackingPixel) {
+          (img as HTMLElement).style.display = "none";
+          return;
+        }
+        img.setAttribute("data-rf-blocked", "1");
         if (!img.getAttribute("alt")) {
-          img.setAttribute("alt", blockedImageAlt);
+          if (!shouldLoadRemote) {
+            img.setAttribute("alt", blockedImageAlt);
+          } else if (remoteFetchState === "loading") {
+            img.setAttribute("alt", loadingImageAlt);
+          } else {
+            img.setAttribute("alt", failedImageAlt);
+          }
         }
       }
     });
@@ -232,16 +479,31 @@ export function safeEmlFilename(subject: string, id: string): string {
   return `${clean || id}.eml`;
 }
 
+function filterVisibleAttachments(attachments: AttachmentMeta[], htmlBody: string | null | undefined): AttachmentMeta[] {
+  if (!attachments.length) return attachments;
+  const htmlLower = (htmlBody ?? "").toLowerCase();
+  return attachments.filter((att) => {
+    const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim().toLowerCase();
+    if (!cid) return true;
+    return !htmlLower.includes(`cid:${cid}`);
+  });
+}
+
 interface AttachmentStripProps {
   messageId: string;
   attachments: AttachmentMeta[];
+  htmlBody?: string | null;
   strokeW: number;
   onPreview: (messageId: string, att: AttachmentMeta) => void;
 }
 
-function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: AttachmentStripProps) {
+function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview }: AttachmentStripProps) {
   const { t } = useI18n();
-  if (attachments.length === 0) return null;
+  const visibleAttachments = useMemo(
+    () => filterVisibleAttachments(attachments, htmlBody),
+    [attachments, htmlBody],
+  );
+  if (visibleAttachments.length === 0) return null;
 
   const handleSaveAs = async (att: AttachmentMeta) => {
     try {
@@ -267,7 +529,7 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
 
   return (
     <div className="rf-attachments">
-      {attachments.map((att) => (
+      {visibleAttachments.map((att) => (
         <div key={att.id} className="rf-attach-chip-group">
           <button
             type="button"
@@ -317,10 +579,10 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
           </button>
         </div>
       ))}
-      {attachments.length > 1 && (
+      {visibleAttachments.length > 1 && (
         <button type="button" className="rf-btn-secondary" style={{ height: 26, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
           <FolderDown size={12} />
-          <span>{t("reading.saveAllBtn", { count: attachments.length })}</span>
+          <span>{t("reading.saveAllBtn", { count: visibleAttachments.length })}</span>
         </button>
       )}
     </div>
@@ -338,8 +600,10 @@ interface StackedThreadCardProps {
   highlightTerms: string[];
   strokeW: number;
   shouldLoadRemote: boolean;
+  loadingRemote: boolean;
   resolvedImages: Record<string, string>;
   onToggleExpand: () => void;
+  onRetryLoad: (item: ThreadItem) => void;
   onReplyItem: (mode: "reply" | "reply_all" | "forward", item: ThreadItem) => void;
   onViewSourceItem?: (item: ThreadItem) => void;
   onExportEml: (messageId: string, subject: string) => void;
@@ -358,8 +622,10 @@ function StackedThreadCard({
   highlightTerms,
   strokeW,
   shouldLoadRemote,
+  loadingRemote,
   resolvedImages,
   onToggleExpand,
+  onRetryLoad,
   onReplyItem,
   onViewSourceItem,
   onExportEml,
@@ -376,9 +642,12 @@ function StackedThreadCard({
       shouldLoadRemote,
       resolvedImages,
       t("reading.blockedImageAlt"),
+      loadingRemote ? "loading" : "done",
+      t("reading.loadingImageAlt"),
+      t("reading.failedImageAlt"),
     );
     return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang);
-  }, [expanded, item.body_loaded, item.sanitized_html, item.text_body, shouldLoadRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms, t, lang]);
+  }, [expanded, item.body_loaded, item.sanitized_html, item.text_body, shouldLoadRemote, loadingRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms, t, lang]);
 
   return (
     <article className={`rf-conv-card${expanded ? " expanded" : ""}${isCurrent ? " current" : ""}`}>
@@ -461,11 +730,12 @@ function StackedThreadCard({
             </div>
           </div>
 
-          {item.attachments.length > 0 && (
+          {filterVisibleAttachments(item.attachments, item.sanitized_html).length > 0 && (
             <div style={{ padding: "6px 14px", borderBottom: "1px solid var(--edge)" }}>
               <AttachmentStrip
                 messageId={item.header.id}
                 attachments={item.attachments}
+                htmlBody={item.sanitized_html}
                 strokeW={strokeW}
                 onPreview={onPreviewAttachment}
               />
@@ -473,8 +743,17 @@ function StackedThreadCard({
           )}
 
           {!item.body_loaded ? (
-            <div className="rf-empty-state" role="status" aria-live="polite" style={{ padding: "16px", minHeight: 56 }}>
-              <div>{loadingBody ? t("reading.loading") : t("reading.loading")}</div>
+            <div className="rf-empty-state" role="status" aria-live="polite" style={{ padding: "16px", minHeight: 56, gap: 8 }}>
+              {loadingBody ? (
+                <div>{t("reading.loading")}</div>
+              ) : (
+                <>
+                  <div style={{ color: "var(--status-danger)" }}>{t("reading.loadItemFailed")}</div>
+                  <button type="button" className="rf-btn-secondary" onClick={() => onRetryLoad(item)}>
+                    {t("reading.retryLoad")}
+                  </button>
+                </>
+              )}
             </div>
           ) : (
             <iframe
@@ -502,6 +781,8 @@ export function ReadingPane({
   allLabels,
   trustedSenders,
   resolvedTheme,
+  darkSafePaper: darkSafePaperProp,
+  onToggleDarkSafePaper,
   fontSize,
   collapseQuotesDefault = true,
   confirmShortcutSend = false,
@@ -525,7 +806,9 @@ export function ReadingPane({
   onMoveRole,
 }: ReadingPaneProps) {
   const { t, lang } = useI18n();
-  const [darkSafePaper, setDarkSafePaper] = useState(false);
+  const [localDarkSafePaper, setLocalDarkSafePaper] = useState(false);
+  const darkSafePaper = darkSafePaperProp ?? localDarkSafePaper;
+  const toggleDarkSafePaper = onToggleDarkSafePaper ?? (() => setLocalDarkSafePaper((v) => !v));
   const [collapseQuotes, setCollapseQuotes] = useState(collapseQuotesDefault);
   const [showThreadList, setShowThreadList] = useState(true);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
@@ -544,14 +827,42 @@ export function ReadingPane({
   const hadQuickDraftRef = useRef(false);
   const quickEditedRef = useRef(false);
   const quickLabelInputRef = useRef<HTMLInputElement | null>(null);
+  const labelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const iframeCleanupRef = useRef<WeakMap<HTMLIFrameElement, () => void>>(new WeakMap());
   const onMailtoRef = useRef(onMailto);
   onMailtoRef.current = onMailto;
+  const tRef = useRef(t);
+  tRef.current = t;
+  const resolvedImagesRef = useRef<Record<string, string>>({});
+  resolvedImagesRef.current = resolvedImages;
   const loadedItemsRef = useRef<Record<string, ThreadItem>>({});
   loadedItemsRef.current = loadedItems;
   const inFlightItemRef = useRef<Record<string, Promise<ThreadItem | null>>>({});
   const activeThreadIdRef = useRef<string | null>(null);
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  useEffect(() => {
+    if (!labelMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (labelPopoverWrapRef.current && !labelPopoverWrapRef.current.contains(e.target as Node)) {
+        setLabelMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setLabelMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [labelMenuOpen]);
 
   const isStackedConv = Boolean(conversationMode && detail && detail.thread.length > 1);
   const highlightTerms = useMemo(() => extractHighlightTerms(highlightQuery), [highlightQuery]);
@@ -708,10 +1019,20 @@ export function ReadingPane({
 
   const hasQuote = useMemo(() => {
     if (!detail) return false;
+    const matchQuote = (html: string | null | undefined, text?: string) => {
+      if (html) {
+        return /(?:<blockquote|class=["'][^"']*(?:rf-quote|gmail_quote|yahoo_quoted)|id=["']divRplyFwdMsg["'])/i.test(
+          html,
+        );
+      }
+      return Boolean(text && /(?:^|\n)\s*>/.test(text));
+    };
     if (isStackedConv) {
-      return effectiveThread.some((item) => item.body_loaded && item.sanitized_html?.includes("<blockquote"));
+      return effectiveThread.some(
+        (item) => item.body_loaded && matchQuote(item.sanitized_html, item.text_body),
+      );
     }
-    return Boolean(detail.sanitized_html?.includes("<blockquote"));
+    return matchQuote(detail.sanitized_html, detail.text_body);
   }, [detail, isStackedConv, effectiveThread]);
 
   const trustedSet = useMemo(
@@ -775,22 +1096,30 @@ export function ReadingPane({
   }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted]);
 
   const senderTrusted = isSenderTrusted(detail?.header.from_addr);
-  const shouldLoadRemote = remoteImageAnalysis.allowedUrls.length > 0;
+  const allowedUrlsKey = useMemo(
+    () => [...remoteImageAnalysis.allowedUrls].sort().join("\n"),
+    [remoteImageAnalysis.allowedUrls],
+  );
+  const shouldLoadRemote = allowedUrlsKey.length > 0;
   const shouldLoadSingleRemote = Boolean(
-    detail && (allowRemoteForMsg || senderTrusted) && remoteImageAnalysis.allowedUrls.length > 0,
+    detail && (allowRemoteForMsg || senderTrusted) && shouldLoadRemote,
   );
 
   useEffect(() => {
     if (!shouldLoadRemote) return;
+    const urlsToFetch = allowedUrlsKey
+      .split("\n")
+      .filter((u) => u && !(u in resolvedImagesRef.current));
+    if (urlsToFetch.length === 0) return;
     let cancelled = false;
     setLoadingRemote(true);
     void api
-      .fetchRemoteImages(remoteImageAnalysis.allowedUrls)
+      .fetchRemoteImages(urlsToFetch)
       .then((map) => {
-        if (!cancelled) setResolvedImages(map);
+        if (!cancelled) setResolvedImages((prev) => ({ ...prev, ...map }));
       })
       .catch((err) => {
-        if (!cancelled) toast.error(t("reading.loadRemoteFailed", { err: String(err) }));
+        if (!cancelled) toast.error(tRef.current("reading.loadRemoteFailed", { err: String(err) }));
       })
       .finally(() => {
         if (!cancelled) setLoadingRemote(false);
@@ -798,7 +1127,7 @@ export function ReadingPane({
     return () => {
       cancelled = true;
     };
-  }, [shouldLoadRemote, remoteImageAnalysis.allowedUrls, t]);
+  }, [shouldLoadRemote, allowedUrlsKey]);
 
   const srcDoc = useMemo(() => {
     if (!detail || isStackedConv) return "";
@@ -808,64 +1137,130 @@ export function ReadingPane({
       shouldLoadSingleRemote,
       resolvedImages,
       t("reading.blockedImageAlt"),
+      loadingRemote ? "loading" : "done",
+      t("reading.loadingImageAlt"),
+      t("reading.failedImageAlt"),
     );
     return buildSandboxedSrcDoc(html, fontSize, effectiveDarkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang);
-  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, resolvedImages, highlightTerms, t, lang]);
+  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, loadingRemote, resolvedImages, highlightTerms, t, lang]);
 
   const bindIframeEvents = useCallback((iframe: HTMLIFrameElement | null, autoResize: boolean) => {
     try {
-      const doc = iframe?.contentDocument;
+      if (!iframe) return;
+      iframeCleanupRef.current.get(iframe)?.();
+      const doc = iframe.contentDocument;
       if (!doc) return;
-      if (autoResize && iframe) {
+      const cleanups: Array<() => void> = [];
+
+      if (autoResize) {
         const updateHeight = () => {
-          const h = Math.max(doc.documentElement.scrollHeight, doc.body?.scrollHeight ?? 0, 90);
-          iframe.style.height = `${Math.min(h + 8, 3000)}px`;
+          iframe.style.height = "0px";
+          const h = Math.max(doc.documentElement?.scrollHeight ?? 0, doc.body?.scrollHeight ?? 0, 90);
+          iframe.style.height = `${Math.min(h + 12, 20000)}px`;
         };
         updateHeight();
-        window.setTimeout(updateHeight, 120);
+        const t1 = window.setTimeout(updateHeight, 120);
+        cleanups.push(() => window.clearTimeout(t1));
+
+        if (typeof ResizeObserver !== "undefined" && doc.body) {
+          const ro = new ResizeObserver(() => updateHeight());
+          ro.observe(doc.body);
+          cleanups.push(() => ro.disconnect());
+        }
+        const onImgLoad = () => updateHeight();
+        doc.querySelectorAll("img").forEach((img) => {
+          img.addEventListener("load", onImgLoad);
+          cleanups.push(() => img.removeEventListener("load", onImgLoad));
+        });
       }
+
+      // Add destination URL tooltips on links missing explicit titles
+      doc.querySelectorAll("a[href], area[href]").forEach((el) => {
+        const h = (el.getAttribute("href") ?? "").trim();
+        if (h && !el.getAttribute("title") && !h.startsWith("#")) {
+          el.setAttribute("title", h);
+        }
+      });
 
       const handleAnchorEvent = (evt: MouseEvent) => {
         if (evt.type === "auxclick" && evt.button === 2) return;
         const target = evt.target as HTMLElement | null;
-        const anchor = target?.closest("a") as HTMLAnchorElement | null;
+        const anchor = target?.closest("a, area") as HTMLAnchorElement | HTMLAreaElement | null;
         if (!anchor) return;
         const href = (anchor.getAttribute("href") ?? anchor.href ?? "").trim();
         if (!href) return;
         evt.preventDefault();
         evt.stopPropagation();
 
+        if (href.startsWith("#")) {
+          const targetId = decodeURIComponent(href.slice(1));
+          if (!targetId) {
+            doc.documentElement?.scrollTo({ top: 0, behavior: "smooth" });
+            return;
+          }
+          const byId = doc.getElementById(targetId) ?? doc.querySelector(`[name="${CSS.escape(targetId)}"]`);
+          if (byId) {
+            byId.scrollIntoView({ behavior: "smooth", block: "start" });
+          } else {
+            toast.info(tRef.current("reading.anchorNotFound", { id: targetId }));
+          }
+          return;
+        }
+
         if (href.toLowerCase().startsWith("mailto:")) {
           try {
             const parsed = new URL(href);
-            onMailtoRef.current(
-              decodeURIComponent(parsed.pathname),
-              parsed.searchParams.get("subject") ?? undefined,
-            );
+            const cleanTo = decodeURIComponent(parsed.pathname).replace(/[\x00-\x1f\x7f]/g, "");
+            const rawSubject = parsed.searchParams.get("subject");
+            const cleanSubject = rawSubject ? rawSubject.replace(/[\x00-\x1f\x7f]/g, "") : undefined;
+            const rawCc = parsed.searchParams.get("cc");
+            const rawBcc = parsed.searchParams.get("bcc");
+            const rawBody = parsed.searchParams.get("body");
+            if (rawCc || rawBcc || rawBody) {
+              onMailtoRef.current(cleanTo, cleanSubject, {
+                cc: rawCc?.replace(/[\x00-\x1f\x7f]/g, "") || undefined,
+                bcc: rawBcc?.replace(/[\x00-\x1f\x7f]/g, "") || undefined,
+                body: rawBody || undefined,
+              });
+            } else {
+              onMailtoRef.current(cleanTo, cleanSubject);
+            }
           } catch {
-            toast.error(t("reading.invalidMailto"));
+            toast.error(tRef.current("reading.invalidMailto"));
           }
           return;
         }
         try {
           const parsed = new URL(href);
           if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-            toast.error(t("reading.blockedProtocol", { protocol: parsed.protocol }));
+            toast.error(tRef.current("reading.blockedProtocol", { protocol: parsed.protocol }));
             return;
           }
           void api.openExternalUrl(parsed.toString()).catch((err) => {
-            toast.error(t("reading.blockedLink", { err: String(err) }));
+            toast.error(tRef.current("reading.blockedLink", { err: String(err) }));
           });
         } catch {
-          toast.error(t("reading.invalidExternalLink"));
+          toast.error(tRef.current("reading.invalidExternalLink"));
         }
       };
       doc.addEventListener("click", handleAnchorEvent, true);
       doc.addEventListener("auxclick", handleAnchorEvent, true);
+      cleanups.push(() => {
+        doc.removeEventListener("click", handleAnchorEvent, true);
+        doc.removeEventListener("auxclick", handleAnchorEvent, true);
+      });
+
+      const handleIframeMouseDown = () => {
+        window.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+        window.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      };
+      doc.addEventListener("mousedown", handleIframeMouseDown, true);
+      cleanups.push(() => doc.removeEventListener("mousedown", handleIframeMouseDown, true));
 
       const handleIframeKeyDown = (evt: KeyboardEvent) => {
-        const t = evt.target as HTMLElement | null;
-        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+        if (evt.isComposing || evt.keyCode === 229) return;
+        const targetEl = evt.target as HTMLElement | null;
+        if (targetEl && (targetEl.tagName === "INPUT" || targetEl.tagName === "TEXTAREA" || targetEl.isContentEditable)) {
           return;
         }
         const ctrl = evt.ctrlKey || evt.metaKey;
@@ -900,6 +1295,11 @@ export function ReadingPane({
         }
       };
       doc.addEventListener("keydown", handleIframeKeyDown);
+      cleanups.push(() => doc.removeEventListener("keydown", handleIframeKeyDown));
+
+      iframeCleanupRef.current.set(iframe, () => {
+        for (const fn of cleanups) fn();
+      });
     } catch {
       // Sandboxed iframe blocks cross-origin navigation by default.
     }
@@ -918,22 +1318,86 @@ export function ReadingPane({
 
   const handlePrint = useCallback(() => {
     if (!detail) return;
-    try {
-      if (!isStackedConv && iframeRef.current?.contentWindow) {
-        iframeRef.current.contentWindow.focus();
-        iframeRef.current.contentWindow.print();
-        return;
-      }
-    } catch {
-      // fall back to window.print()
-    }
-    window.print();
-  }, [detail, isStackedConv]);
+    const esc = escapeHtmlPlain;
+    const itemsToPrint = isStackedConv
+      ? effectiveThread.filter((it) => it.body_loaded)
+      : [
+          {
+            header: detail.header,
+            text_body: detail.text_body,
+            sanitized_html: detail.sanitized_html,
+            attachments: detail.attachments,
+            body_loaded: true,
+          },
+        ];
 
-  // Ctrl+P prints the currently displayed message
+    const sectionsHtml = itemsToPrint
+      .map((item) => {
+        const { html } = prepareBodyHtmlWithRemoteImages(
+          item.sanitized_html,
+          item.text_body,
+          allowRemoteForMsg || isSenderTrusted(item.header.from_addr),
+          resolvedImages,
+          t("reading.blockedImageAlt"),
+        );
+        const cleanBody = DOMPurify.sanitize(html, {
+          USE_PROFILES: { html: true },
+          FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+          FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+        });
+        const fromStr = item.header.from_name
+          ? `${item.header.from_name} <${item.header.from_addr}>`
+          : item.header.from_addr;
+        return `<article class="rf-print-msg">
+          <div class="rf-print-meta">
+            <div><strong>${esc(t("reading.fromColon"))}</strong>${esc(fromStr)}</div>
+            <div><strong>${esc(t("reading.toColon"))}</strong>${esc(item.header.to_addrs)}</div>
+            ${item.header.cc_addrs ? `<div><strong>${esc(t("reading.ccColon"))}</strong>${esc(item.header.cc_addrs)}</div>` : ""}
+            <div><strong>${esc(formatDateTime(item.header.date_ts))}</strong></div>
+          </div>
+          <div class="rf-print-body">${cleanBody}</div>
+        </article>`;
+      })
+      .join("<hr/>");
+
+    const printDoc = `<!doctype html><html><head><meta charset="utf-8" /><title>${esc(detail.header.subject)}</title>
+      <style>
+        body { font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; color: #161616; background: #fff; margin: 24px; font-size: 13px; line-height: 1.6; }
+        h1 { font-size: 18px; margin: 0 0 12px; }
+        .rf-print-meta { font-size: 12px; color: #444; background: #f6f6f6; padding: 10px 12px; border: 1px solid #e2e2e2; border-radius: 4px; margin-bottom: 14px; }
+        .rf-print-body img { max-width: 100%; height: auto; }
+        .rf-print-body table { max-width: 100%; border-collapse: collapse; }
+        hr { border: 0; border-top: 1px solid #ddd; margin: 20px 0; }
+      </style></head><body><h1>${esc(detail.header.subject)}</h1>${sectionsHtml}</body></html>`;
+
+    try {
+      const printFrame = document.createElement("iframe");
+      printFrame.style.position = "fixed";
+      printFrame.style.width = "0";
+      printFrame.style.height = "0";
+      printFrame.style.border = "0";
+      printFrame.setAttribute("sandbox", "allow-same-origin allow-modals");
+      printFrame.srcdoc = printDoc;
+      printFrame.onload = () => {
+        try {
+          printFrame.contentWindow?.focus();
+          printFrame.contentWindow?.print();
+        } finally {
+          window.setTimeout(() => printFrame.remove(), 1000);
+        }
+      };
+      document.body.appendChild(printFrame);
+    } catch {
+      window.print();
+    }
+  }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted, resolvedImages, t]);
+
+  // Ctrl+P prints the currently displayed message (only when no modal is open)
   useEffect(() => {
     if (!detail) return;
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         handlePrint();
@@ -1025,6 +1489,7 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onToggleStar(detail.header.id, !detail.header.is_starred)}
+            aria-label={t("reading.toggleStarTip")}
             title={t("reading.toggleStarTip")}
           >
             <Star
@@ -1038,18 +1503,22 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onToggleRead(detail.header.id, !detail.header.is_read)}
+            aria-label={detail.header.is_read ? t("ctx.markUnread") : t("ctx.markRead")}
             title={detail.header.is_read ? t("ctx.markUnread") : t("ctx.markRead")}
           >
             <MailOpen size={14} strokeWidth={strokeW} />
           </button>
 
           {/* Label Picker Trigger */}
-          <div style={{ position: "relative" }}>
+          <div ref={labelPopoverWrapRef} style={{ position: "relative" }}>
             <button
               type="button"
               className={`rf-btn-secondary${labelMenuOpen ? " active" : ""}`}
               aria-expanded={labelMenuOpen}
-              onClick={() => setLabelMenuOpen((v) => !v)}
+              onClick={(e) => {
+                e.stopPropagation();
+                setLabelMenuOpen((v) => !v);
+              }}
               title={t("reading.labelKeyTip")}
             >
               <Tag size={12} strokeWidth={strokeW} />
@@ -1224,20 +1693,33 @@ export function ReadingPane({
             <button
               type="button"
               className={`rf-btn-secondary${darkSafePaper ? " active" : ""}`}
-              onClick={() => setDarkSafePaper((v) => !v)}
+              aria-pressed={darkSafePaper}
+              onClick={toggleDarkSafePaper}
               title={t("reading.paperToggleTip")}
             >
               <Sun size={12} />
-              <span>{darkSafePaper ? t("reading.paperLight") : t("reading.paperDark")}</span>
+              <span>{t("reading.paperLight")}</span>
             </button>
           )}
-          <button type="button" className="rf-icon-btn" onClick={() => onZoom(-1)} title={t("reading.zoomOutTip")}>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => onZoom(-1)}
+            aria-label={t("reading.zoomOutTip")}
+            title={t("reading.zoomOutTip")}
+          >
             <ZoomOut size={13} />
           </button>
           <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 28, textAlign: "center" }}>
             {fontSize}px
           </span>
-          <button type="button" className="rf-icon-btn" onClick={() => onZoom(1)} title={t("reading.zoomInTip")}>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            onClick={() => onZoom(1)}
+            aria-label={t("reading.zoomInTip")}
+            title={t("reading.zoomInTip")}
+          >
             <ZoomIn size={13} />
           </button>
         </div>
@@ -1304,6 +1786,7 @@ export function ReadingPane({
             <AttachmentStrip
               messageId={detail.header.id}
               attachments={detail.attachments}
+              htmlBody={detail.sanitized_html}
               strokeW={strokeW}
               onPreview={(mid, att) => setPreviewTarget({ messageId: mid, att })}
             />
@@ -1331,7 +1814,7 @@ export function ReadingPane({
                 type="button"
                 className={`rf-thread-card${item.header.id === detail.header.id ? " current" : ""}`}
                 aria-current={item.header.id === detail.header.id ? "true" : undefined}
-                onClick={() => onSelectMessage(item.header.id)}
+                onClick={() => onSelectMessage(item.header.id, item.header.is_read)}
               >
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                   <strong>{item.header.from_name || item.header.from_addr}</strong>
@@ -1356,7 +1839,7 @@ export function ReadingPane({
             gap: 8,
             padding: "6px 16px",
             background: "var(--surface-1)",
-            borderBottom: "1px solid var(--border)",
+            borderBottom: "1px solid var(--border-hairline)",
             fontSize: 12,
             color: "var(--ink-secondary)",
             flexWrap: "wrap",
@@ -1378,7 +1861,7 @@ export function ReadingPane({
             >
               {t("reading.showOnce")}
             </button>
-            {remoteImageAnalysis.blockedSenders.length === 1 && (
+            {remoteImageAnalysis.blockedSenders.length === 1 ? (
               <button
                 type="button"
                 className="rf-btn-secondary"
@@ -1386,7 +1869,19 @@ export function ReadingPane({
               >
                 {t("reading.alwaysTrustSender")}
               </button>
-            )}
+            ) : remoteImageAnalysis.blockedSenders.length > 1 ? (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => {
+                  for (const s of remoteImageAnalysis.blockedSenders) {
+                    void onTrustSender(s);
+                  }
+                }}
+              >
+                {t("reading.alwaysTrustAllSenders")}
+              </button>
+            ) : null}
           </div>
         </div>
       )}
@@ -1396,7 +1891,7 @@ export function ReadingPane({
           style={{
             padding: "4px 16px",
             background: "var(--surface-1)",
-            borderBottom: "1px solid var(--border)",
+            borderBottom: "1px solid var(--border-hairline)",
             fontSize: 11,
             color: "var(--ink-tertiary)",
           }}
@@ -1420,6 +1915,7 @@ export function ReadingPane({
               highlightTerms={highlightTerms}
               strokeW={strokeW}
               shouldLoadRemote={allowRemoteForMsg || isSenderTrusted(item.header.from_addr)}
+              loadingRemote={loadingRemote}
               resolvedImages={resolvedImages}
               onToggleExpand={() => {
                 const nextOpen = !expandedCards[item.header.id];
@@ -1431,6 +1927,7 @@ export function ReadingPane({
                   void ensureItemLoaded(item);
                 }
               }}
+              onRetryLoad={(it) => void ensureItemLoaded(it)}
               onReplyItem={(mode, it) => {
                 void ensureItemLoaded(it).then((loaded) => onReply(mode, toRenderedFromItem(loaded)));
               }}

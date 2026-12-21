@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub const DEFAULT_MAX_MBOX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_EML_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
@@ -552,6 +553,11 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
     let mut last_folder = String::new();
 
     for (idx, (eml_path, folder_path)) in files.into_iter().enumerate() {
+        let meta = std::fs::symlink_metadata(&eml_path)?;
+        if meta.file_type().is_symlink() || meta.len() > MAX_EML_FILE_BYTES {
+            stats.errors += 1;
+            continue;
+        }
         let raw_eml = std::fs::read(&eml_path)?;
         let role = infer_folder_role(&folder_path, &[]);
         let folder = store.get_or_create_folder(&account_id, &folder_path, role)?;
@@ -624,13 +630,20 @@ fn collect_eml_files(
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_eml_files(root, &path, out)?;
-        } else if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
         {
             let rel_parent = path
                 .parent()
@@ -659,108 +672,195 @@ fn collect_eml_files(
 pub fn rebuild_index(
     store: &StorageStore,
     eml_store: &EmlStore,
-    batch_size: usize,
+    _batch_size: usize,
 ) -> Result<ImportStats, StorageError> {
-    store.clear_message_index()?;
     let mail_root = eml_store.mail_root();
-    let mut stats = ImportStats::default();
-    if !mail_root.exists() {
-        return Ok(stats);
-    }
-
     let mut all_emls: Vec<PathBuf> = Vec::new();
-    walk_all_emls(&mail_root, &mut all_emls)?;
+    if mail_root.exists() {
+        walk_all_emls(&mail_root, &mut all_emls)?;
+    }
 
-    let batch_size = batch_size.clamp(1, 5_000);
-    let mut tx_guard = BatchTxGuard::new(store, None);
-    let mut seen_folders = std::collections::HashSet::new();
-
-    for full_path in all_emls {
-        let rel_under_mail = match full_path.strip_prefix(&mail_root) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let parts: Vec<String> = rel_under_mail
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect();
-        // Expected layout: <account>/<folder...>/<YYYY-MM>/<ts>_<id>.eml
-        if parts.len() < 3 {
-            continue;
+    let (prev_folders, prev_labels) = store.snapshot_rebuild_metadata()?;
+    let mut folder_hints: std::collections::HashMap<(String, String), rustyfox_core::model::Folder> =
+        std::collections::HashMap::new();
+    for f in prev_folders {
+        let disp_seg = f
+            .display_name
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        if !disp_seg.is_empty() {
+            folder_hints
+                .entry((f.account_id.clone(), disp_seg))
+                .or_insert_with(|| f.clone());
         }
-        let account_id = &parts[0];
-        if store.get_account(account_id)?.is_none() {
-            let acct = Account::new_local_archive(account_id, account_id);
-            store.upsert_account(&acct)?;
-        }
-
-        // Strip trailing filename and optional YYYY-MM bucket segment to recover logical folder path
-        let dir_parts = &parts[1..parts.len() - 1];
-        let folder_slice = if dir_parts.len() >= 2 && is_yyyy_mm(dir_parts[dir_parts.len() - 1].as_str()) {
-            &dir_parts[..dir_parts.len() - 1]
-        } else {
-            dir_parts
-        };
-        let folder_path = if folder_slice.is_empty() {
-            "INBOX".to_string()
-        } else {
-            folder_slice.join("/")
-        };
-
-        let role = infer_folder_role(&folder_path, &[]);
-        let folder = store.get_or_create_folder(account_id, &folder_path, role)?;
-        if seen_folders.insert(folder.id.clone()) {
-            stats.folders_touched += 1;
-        }
-
-        let raw_eml = std::fs::read(&full_path)?;
-        let content_sha256 = hex_sha256(&raw_eml);
-        let eml_rel_path = format!("Mail/{}", parts.join("/"));
-        let msg_id = extract_id_from_eml_filename(&parts[parts.len() - 1])
-            .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple()));
-        let moz = parse_x_mozilla_status(&raw_eml);
-        let is_read = moz.map(|m| m.is_read).unwrap_or(true);
-        let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
-
-        let detail = parse_eml_bytes(
-            &raw_eml,
-            ParseEmlParams {
-                id: msg_id,
-                account_id,
-                folder_id: &folder.id,
-                imap_uid: None,
-                eml_rel_path,
-                content_sha256,
-                is_read,
-                is_starred,
-            },
-        );
-
-        tx_guard.ensure_tx()?;
-        store.insert_message(&detail)?;
-        stats.imported += 1;
-        tx_guard.pending += 1;
-        if tx_guard.pending >= batch_size {
-            tx_guard.commit()?;
+        let imap_seg = f
+            .imap_name
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_path_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        if !imap_seg.is_empty() {
+            folder_hints
+                .entry((f.account_id.clone(), imap_seg))
+                .or_insert(f);
         }
     }
 
-    tx_guard.commit()?;
-    store.refresh_folder_unread_counts()?;
-    Ok(stats)
+    let mut labels_by_path: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut labels_by_sha: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for (rel_path, sha, lbl) in prev_labels {
+        if !rel_path.is_empty() {
+            labels_by_path.entry(rel_path).or_default().push(lbl.clone());
+        }
+        if !sha.is_empty() {
+            labels_by_sha.entry(sha).or_default().push(lbl);
+        }
+    }
+
+    let mut stats = ImportStats::default();
+    let mut seen_folders = std::collections::HashSet::new();
+    let mut seen_msg_ids = std::collections::HashSet::new();
+
+    store.begin_tx()?;
+    let res = (|| -> Result<(), StorageError> {
+        store.clear_message_index()?;
+
+        for full_path in all_emls {
+            let meta = std::fs::symlink_metadata(&full_path)?;
+            if meta.file_type().is_symlink() || meta.len() > MAX_EML_FILE_BYTES {
+                stats.errors += 1;
+                continue;
+            }
+            let rel_under_mail = match full_path.strip_prefix(&mail_root) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let parts: Vec<String> = rel_under_mail
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_string())
+                .collect();
+            // Expected layout: <account>/<folder...>/<YYYY-MM>/<ts>_<id>.eml
+            if parts.len() < 3 {
+                continue;
+            }
+            let account_id = &parts[0];
+            if store.get_account(account_id)?.is_none() {
+                let acct = Account::new_local_archive(account_id, account_id);
+                store.upsert_account(&acct)?;
+            }
+
+            // Strip trailing filename and optional YYYY-MM bucket segment to recover logical folder path
+            let dir_parts = &parts[1..parts.len() - 1];
+            let folder_slice =
+                if dir_parts.len() >= 2 && is_yyyy_mm(dir_parts[dir_parts.len() - 1].as_str()) {
+                    &dir_parts[..dir_parts.len() - 1]
+                } else {
+                    dir_parts
+                };
+            let disk_folder_path = if folder_slice.is_empty() {
+                "INBOX".to_string()
+            } else {
+                folder_slice.join("/")
+            };
+
+            let folder = if let Some(hint) =
+                folder_hints.get(&(account_id.clone(), disk_folder_path.clone()))
+            {
+                let mut f = store.get_or_create_folder(account_id, &hint.imap_name, hint.role)?;
+                if f.display_name != hint.display_name {
+                    f.display_name = hint.display_name.clone();
+                    store.upsert_folder(&f)?;
+                }
+                f
+            } else {
+                let role = infer_folder_role(&disk_folder_path, &[]);
+                store.get_or_create_folder(account_id, &disk_folder_path, role)?
+            };
+            if seen_folders.insert(folder.id.clone()) {
+                stats.folders_touched += 1;
+            }
+
+            let raw_eml = std::fs::read(&full_path)?;
+            let content_sha256 = hex_sha256(&raw_eml);
+            let eml_rel_path = format!("Mail/{}", parts.join("/"));
+            let mut msg_id = extract_id_from_eml_filename(&parts[parts.len() - 1])
+                .unwrap_or_else(|| format!("msg_{}", Uuid::new_v4().simple()));
+            if !seen_msg_ids.insert(msg_id.clone()) {
+                msg_id = format!("msg_{}", Uuid::new_v4().simple());
+                seen_msg_ids.insert(msg_id.clone());
+            }
+
+            let moz = parse_x_mozilla_status(&raw_eml);
+            let is_read = moz.map(|m| m.is_read).unwrap_or(true);
+            let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
+
+            let detail = parse_eml_bytes(
+                &raw_eml,
+                ParseEmlParams {
+                    id: msg_id.clone(),
+                    account_id,
+                    folder_id: &folder.id,
+                    imap_uid: None,
+                    eml_rel_path: eml_rel_path.clone(),
+                    content_sha256: content_sha256.clone(),
+                    is_read,
+                    is_starred,
+                },
+            );
+
+            store.insert_message(&detail)?;
+            if let Some(lbls) = labels_by_path
+                .get(&eml_rel_path)
+                .or_else(|| labels_by_sha.get(&content_sha256))
+            {
+                for lbl in lbls {
+                    store.add_label_to_message(&msg_id, lbl)?;
+                }
+            }
+            stats.imported += 1;
+        }
+
+        store.refresh_folder_unread_counts()?;
+        Ok(())
+    })();
+
+    match res {
+        Ok(()) => {
+            store.commit_tx()?;
+            Ok(stats)
+        }
+        Err(e) => {
+            let _ = store.rollback_tx();
+            Err(e)
+        }
+    }
 }
 
 fn walk_all_emls(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), StorageError> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let p = entry.path();
-        if p.is_dir() {
+        if ft.is_dir() {
             walk_all_emls(&p, out)?;
-        } else if p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
         {
             out.push(p);
         }
@@ -777,7 +877,11 @@ fn is_yyyy_mm(s: &str) -> bool {
 }
 
 fn extract_id_from_eml_filename(fname: &str) -> Option<String> {
-    let stem = fname.strip_suffix(".eml")?;
+    let stem = fname
+        .len()
+        .checked_sub(4)
+        .filter(|&n| fname[n..].eq_ignore_ascii_case(".eml"))
+        .map(|n| &fname[..n])?;
     let (_, id_part) = stem.split_once('_')?;
     if id_part.is_empty() {
         None
@@ -814,10 +918,15 @@ pub fn export_mbox_folder(
                 continue;
             }
             let raw_eml = eml_store.read_eml(&msg.eml_rel_path)?;
-            let sender = if msg.from_addr.is_empty() {
+            let sender_clean: String = msg
+                .from_addr
+                .chars()
+                .filter(|c| !c.is_whitespace() && !c.is_control())
+                .collect();
+            let sender = if sender_clean.is_empty() {
                 "MAILER-DAEMON"
             } else {
-                msg.from_addr.as_str()
+                sender_clean.as_str()
             };
             let dt = DateTime::<Utc>::from_timestamp(msg.date_ts, 0)
                 .unwrap_or_else(Utc::now)
@@ -1191,6 +1300,78 @@ mod tests {
         assert_eq!(stats.imported, 3, "Msg1, Msg2, and Msg4 should all import");
         assert_eq!(stats.errors, 1, "Huge single-line message should be skipped cleanly");
         assert!(store.is_autocommit());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rebuild_index_preserves_labels_localized_imap_names_and_handles_id_collisions() {
+        let root = make_temp_dir("rebuild_preserves");
+        let store = StorageStore::open_file(&root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&root).unwrap();
+
+        let acct = Account {
+            id: "acc_rb".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "u@qq.com".into(),
+            display_name: "U".into(),
+            imap_host: "imap.qq.com".into(),
+            imap_port: 993,
+            imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            smtp_host: "smtp.qq.com".into(),
+            smtp_port: 465,
+            smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            username: "u@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let mut inbox = store
+            .get_or_create_folder("acc_rb", "INBOX", rustyfox_core::model::FolderRole::Inbox)
+            .unwrap();
+        inbox.display_name = "收件箱".into();
+        store.upsert_folder(&inbox).unwrap();
+        let mut arch = store
+            .get_or_create_folder("acc_rb", "Archive", rustyfox_core::model::FolderRole::Archive)
+            .unwrap();
+        arch.display_name = "归档".into();
+        store.upsert_folder(&arch).unwrap();
+
+        let raw1 = b"From: a@x.com\r\nSubject: First\r\n\r\nBody1";
+        let raw2 = b"From: b@x.com\r\nSubject: Second\r\n\r\nBody2";
+        let (rel1, sha1) = eml_store.write_eml("acc_rb", "收件箱", 1_766_320_000, "dup", raw1).unwrap();
+        // Uppercase .EML file with colliding `_dup` suffix in another folder
+        let arch_dir = eml_store.mail_root().join("acc_rb").join("归档").join("2025-12");
+        std::fs::create_dir_all(&arch_dir).unwrap();
+        std::fs::write(arch_dir.join("1766320001_dup.EML"), raw2).unwrap();
+
+        let d1 = parse_eml_bytes(
+            raw1,
+            ParseEmlParams {
+                id: "dup".into(),
+                account_id: "acc_rb",
+                folder_id: &inbox.id,
+                imap_uid: None,
+                eml_rel_path: rel1,
+                content_sha256: sha1,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d1).unwrap();
+        store.add_label_to_message("dup", "Important").unwrap();
+
+        let stats = rebuild_index(&store, &eml_store, 100).unwrap();
+        assert_eq!(stats.imported, 2, "both colliding IDs must survive rebuild");
+
+        let folders = store.list_folders("acc_rb").unwrap();
+        assert!(folders.iter().any(|f| f.imap_name == "INBOX" && f.display_name == "收件箱"));
+        assert!(folders.iter().any(|f| f.imap_name == "Archive" && f.display_name == "归档"));
+        let labels = store.list_labels_with_counts().unwrap();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].name, "Important");
+        assert_eq!(labels[0].total_count, 1);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 

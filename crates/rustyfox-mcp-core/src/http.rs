@@ -127,6 +127,14 @@ pub async fn spawn_embedded_http_server(
             format!("MCP HTTP server must bind to loopback only, got {addr}"),
         ));
     }
+    if ctx.load_policy().server.require_bearer_token
+        && let Err(err) = validate_bearer_token(&bearer_token)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid MCP bearer token: {err}"),
+        ));
+    }
 
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
@@ -482,7 +490,7 @@ mod tests {
             .expect("0.0.0.0 must be rejected");
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
-        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "top-secret-token".into())
+        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "top-secret-token-1234567890123456".into())
             .await
             .unwrap();
         let addr = handle.bind_addr;
@@ -512,7 +520,7 @@ mod tests {
         let ok = http_raw(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer top-secret-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer top-secret-token-1234567890123456\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -704,7 +712,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_http_sec_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
-        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "secret-token-xyz".into())
+        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", "secret-token-xyz-1234567890123456".into())
             .await
             .unwrap();
         let addr = handle.bind_addr;
@@ -722,7 +730,7 @@ mod tests {
         let with_origin = http_raw(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer secret-token-xyz\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.com\r\nAuthorization: Bearer secret-token-xyz-1234567890123456\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
             ),
         )
         .await;
@@ -732,7 +740,7 @@ mod tests {
         let same_len_bad = http_raw(
             addr,
             &format!(
-                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer secret-token-abc\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer secret-token-abc-1234567890123456\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             ),
         )
@@ -752,7 +760,7 @@ mod tests {
         let sep = health.find("\r\n\r\n").unwrap();
         let json_body: Value = serde_json::from_str(&health[sep + 4..]).unwrap();
         let hmac = json_body["nonce_hmac"].as_str().expect("nonce_hmac");
-        assert!(verify_health_hmac("secret-token-xyz", nonce, hmac));
+        assert!(verify_health_hmac("secret-token-xyz-1234567890123456", nonce, hmac));
 
         let exact_128 = "n".repeat(128);
         let h_128 = http_raw(

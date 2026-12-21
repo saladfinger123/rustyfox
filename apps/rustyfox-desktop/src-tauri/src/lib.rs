@@ -9,7 +9,7 @@ use rustyfox_core::model::AccountKind;
 use rustyfox_mcp_core::{
     McpContext, McpEventBus,
     http::spawn_embedded_http_server,
-    policy::{default_policy_path, load_or_default_policy},
+    policy::{McpPolicy, default_policy_path, load_or_default_policy},
 };
 use rustyfox_storage::{StoragePool, StorageStore};
 use tauri::{
@@ -18,6 +18,7 @@ use tauri::{
 };
 use tauri_plugin_deep_link::DeepLinkExt;
 use tauri_plugin_window_state::StateFlags;
+use uuid::Uuid;
 
 mod commands;
 mod demo;
@@ -154,8 +155,15 @@ pub fn run() {
         let _ = StorageStore::open_file(&data_dir.join("rustyfox.db"));
     }
 
-    let (bearer_token, token_warning) = load_or_create_bearer_token();
-    let policy = load_or_default_policy(&policy_path).unwrap_or_default();
+    let (bearer_token, token_warning) = if demo_mode {
+        (
+            format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            None,
+        )
+    } else {
+        load_or_create_bearer_token()
+    };
+    let policy = load_or_default_policy(&policy_path).unwrap_or_else(|_| McpPolicy::fail_closed());
     let initial_bind = policy.server.http_bind.clone();
     let launch_args: Vec<String> = std::env::args().collect();
     let initial_mailto = extract_mailto_from_args(&launch_args);
@@ -246,6 +254,7 @@ pub fn run() {
                 last_notified_message: Mutex::new(None),
                 pending_mailto: Mutex::new(cold_mailto),
                 pending_update: Mutex::new(None),
+                update_in_flight: AtomicBool::new(false),
                 approved_read_paths: Mutex::new(HashSet::new()),
                 approved_write_paths: Mutex::new(HashSet::new()),
                 sync_locks: Mutex::new(HashMap::new()),

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.1.0] - 2026-12-21
+
+### Added
+- **Brand Identity & Desktop Icons (`bc3fc8a`)**:
+  - Added `.eml` Fold Mark brand icon (`assets/brand/rustyfox-*.svg`), multi-resolution Windows `.ico`/`.png` app icons, SVG favicon, titlebar `BrandMark`, and light/dark README lockups.
+- **Daily-Driver Rich-Text Reading & Authoring**:
+  - Expanded `ReadingPane.tsx` with HSV-calibrated luminance-aware dark paper adaptation (`adaptHtmlForDarkPaper`) paired with an explicit `"原色白底"` / `"Light Paper"` toggle (`rf.darkSafePaper`), safe plaintext rendering, reply-quote-only collapsing, 1x1/2x2 tracking pixel hiding, `ResizeObserver` iframe auto-sizing, `#anchor` and `mailto:` cc/bcc/body forwarding, clean printable temp-iframe `Ctrl+P`, and multi-sender remote image trust.
+  - Upgraded `ComposeTab.tsx`, `RecipientInput.tsx`, and `SignatureManager.tsx` with full TipTap formatting (Underline, Strike, H2, inline Link popover, HR, Insert Image, Clear Formatting, Undo/Redo), collapsible preserved quote card, serialized draft saves, send-countdown lock/close guard, IME-safe recipient pills (paste/Tab/double-click editing), and account-scoped/global signature assignment.
+  - Enhanced `rustyfox-core` & `rustyfox-proto`: GB18030 decode fallback and non-ASCII Q-encoding preservation (`mime.rs`), `all_to()`/`all_cc()`, empty `<>` Message-ID normalization, plaintext-only `.eml` fidelity, nested `.eml` attachment naming, CID exclusion from `has_attachment` (`eml.rs`), allowlisted inline CSS `style` filtering and preheader `.class { display: none }` inlining (`html.rs`), international reply/forward prefixes (`threading.rs`), 64-term search cap (`search.rs`), raster image sniffing for `application/octet-stream` with 80-image cap (`remote_img.rs`), and RFC 2822 `format_from_header` quoting (`smtp.rs`).
+- **Workspace Interactions, Motion & Secondary Management Tabs**:
+  - Added `useAnimatedPresence` modal/popover transitions, tactile button press feedback, and resolved Contacts tab freeze/layout regressions.
+  - Hardened `ConfirmDialog`, `CommandPalette` (`Ctrl+K` toggle), `RawSourceModal`, `AttachmentPreviewModal`, and `WorkspaceContextMenus` (`offsetWidth`/`offsetHeight` viewport clamping, unified `mailTargetIds`, focus traps, scroll lock, capture `Escape`).
+  - Improved `Sidebar` (collapsible `/` folder tree, collapsed rail unread dots), `MailList` (virtualizer key sync, Shift anchor fallback, draft delete confirmation), `useMailbox` (head-merge background refresh preservation, `viewKey` stale-row reset, closed tab eviction), and all secondary tabs (`McpTab`, `ContactsTab`, `AttachmentsTab`, `FiltersAndLabelsTab`, `AccountsAndArchiveTab`, `SettingsTab`) with `zh-CN`/`en-US` parity and `check_ui_hygiene.py` compliance.
+
+### Security, Protocol, Storage & CI Hardening
+- **Storage & `.eml` SSOT**: Collision-safe `safe_id_dir_segment`, cross-account thread and filter isolation, `rebuild_index` preserving labels/localized IMAP folders and handling ID collisions, account-scoped `set_default_signature`, and Windows `:Zone.Identifier` (Mark of the Web) ADS on saved attachments.
+- **IMAP/Sync Reliability**: Two-phase IMAP writeback (`finalize_imap_writeback` / `finalize_folder_imap_writeback`), dead-letter pending-op retention against sync resurrection, `logout_with_timeout`, and `UIDVALIDITY` reset rebinding without Message-ID.
+- **MCP & Updater Hardening**: Policy limit bounds validation, `reply`/`forward` `allow_read` enforcement, nonce-bounded resource headers, HTTP `Origin`/Bearer checks, stdio proxy hardening, and `updater.rs` Drop cleanup.
+- **CI & NSIS Installer**: SHA-pinned GitHub Actions in `.github/workflows/ci.yml`, dual-workspace `cargo-deny` (`unknown-git = "deny"`), and explicit `$SYSDIR\WindowsPowerShell\v1.0\powershell.exe` path in `nsis/hooks.nsh`.
+
 ## [0.0.4] - 2026-12-21
 
 ### Added

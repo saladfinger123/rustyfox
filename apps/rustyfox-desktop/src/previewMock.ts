@@ -426,6 +426,80 @@ const previewDetails: Record<string, RenderedMessage> = {
     thread: [],
     reply_to: null,
   },
+  demo_m6: {
+    header: {
+      id: "demo_m6",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 105,
+      rfc_message_id: "<newsletter@design.example>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_6",
+      subject: "Week 51 Engineering Digest · Dark-Safe Rich HTML & CTA",
+      from_name: "Design Ops",
+      from_addr: "digest@design.example",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "",
+      date_ts: 1797650000,
+      snippet: "Highlights: High-contrast dark paper adaptation, button preservation, and collapsible HTML quotes.",
+      is_read: true,
+      is_starred: false,
+      has_attachment: true,
+      size_bytes: 9800,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797650000_demo_m6.eml",
+      content_sha256: "sha_demo_6",
+    },
+    text_body: "Week 51 Engineering Digest: Review Q4 release readiness and open portal https://example.com/portal.",
+    sanitized_html:
+      `<div style="background-color:#f8fafc;color:#1e293b;padding:18px;border:1px solid #cbd5e1;border-radius:8px;max-width:600px;">` +
+      `<h2 style="margin:0 0 8px 0;color:#0f172a;font-size:18px;">Week 51 Engineering Digest</h2>` +
+      `<p style="margin:0 0 12px 0;color:#334155;">Light-surface newsletters adapt smoothly in Dark Safe Paper while preserving colored CTA surfaces:</p>` +
+      `<p style="margin:14px 0;"><a href="https://example.com/release-checklist" style="display:inline-block;padding:9px 16px;background-color:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">Open Release Checklist</a></p>` +
+      `<div class="rf-quote-wrap"><div class="rf-quote-divider">------------------ Original ------------------</div>` +
+      `<blockquote class="rf-quote" style="border-left:2px solid #94a3b8;padding-left:10px;color:#475569;">Previous weekly summary archived cleanly.</blockquote></div>` +
+      `</div>`,
+    attachments: [
+      { id: "att_6", message_id: "demo_m6", filename: "architecture-diagram.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0 },
+    ],
+    labels: [],
+    thread: [],
+    reply_to: null,
+  },
+  demo_m7: {
+    header: {
+      id: "demo_m7",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 106,
+      rfc_message_id: "<plain7@ops.example>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_7",
+      subject: "纯文本链接与多级引用展示测试（Plaintext Quotes & CJK URL）",
+      from_name: "运维通知",
+      from_addr: "ops@ops.example",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "",
+      date_ts: 1797640000,
+      snippet: "纯文本正文测试：发布文档见 https://example.com/docs/arm64，详情请查看引用。",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 1450,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797640000_demo_m7.eml",
+      content_sha256: "sha_demo_7",
+    },
+    text_body:
+      "运维状态正常。\n\n详见发布文档：https://example.com/docs/arm64。\n" +
+      "状态看板：https://example.com/status（已验证 PE 0xAA64）。\n\n" +
+      "> 上一封说明：\n> > 请确认 ARM64 构建签名与发布说明已就绪。",
+    sanitized_html: null,
+    attachments: [],
+    labels: [],
+    thread: [],
+    reply_to: null,
+  },
 };
 
 let previewTrustedSenders: string[] = [];
@@ -441,16 +515,25 @@ function previewLabelsFor(mid: string): Label[] {
   return previewLabels.filter((l) => ids.includes(l.id));
 }
 
+function computePreviewMcpMode(): "OFF" | "RO" | "RW" {
+  if (!previewPolicy.server.http_enabled) return "OFF";
+  const p = previewPolicy.permissions;
+  return p.allow_draft ||
+    p.allow_attachment_write ||
+    p.allow_mark_read_flag ||
+    p.allow_move_archive_label ||
+    p.allow_delete ||
+    p.allow_permanent_delete ||
+    p.allow_send
+    ? "RW"
+    : "RO";
+}
+
 export const previewApi = {
   async getShellStatus(): Promise<ShellStatus> {
-    const mode = !previewPolicy.server.http_enabled
-      ? "OFF"
-      : previewPolicy.permissions.allow_send || previewPolicy.permissions.allow_delete
-        ? "RW"
-        : "RO";
     return {
       app_name: "RustyFox",
-      app_version: "0.0.3",
+      app_version: "0.1.0",
       arch: "aarch64",
       demo_mode: true,
       data_dir: "%LOCALAPPDATA%\\RustyFox",
@@ -459,7 +542,7 @@ export const previewApi = {
       decorum_status: "Snap Layouts ready",
       mcp_endpoint: previewPolicy.server.http_bind,
       mcp_running: previewPolicy.server.http_enabled,
-      mcp_mode: mode,
+      mcp_mode: computePreviewMcpMode(),
       policy_path: "%APPDATA%\\RustyFox\\mcp_policy.toml",
     };
   },
@@ -531,6 +614,14 @@ export const previewApi = {
       auto_append_sent: input.auto_append_sent ?? true,
     };
     previewAccounts.push(acct);
+    const baseId = acct.id;
+    previewFolders.push(
+      { id: `${baseId}_inbox`, account_id: acct.id, imap_name: "INBOX", display_name: "收件箱", role: "inbox", uid_validity: 1, last_uid: 0, unread_count: 0 },
+      { id: `${baseId}_sent`, account_id: acct.id, imap_name: "Sent", display_name: "已发送", role: "sent", uid_validity: 1, last_uid: 0, unread_count: 0 },
+      { id: `${baseId}_drafts`, account_id: acct.id, imap_name: "Drafts", display_name: "草稿箱", role: "drafts", uid_validity: 1, last_uid: 0, unread_count: 0 },
+      { id: `${baseId}_archive`, account_id: acct.id, imap_name: "Archive", display_name: "归档", role: "archive", uid_validity: 1, last_uid: 0, unread_count: 0 },
+      { id: `${baseId}_trash`, account_id: acct.id, imap_name: "Trash", display_name: "已删除", role: "trash", uid_validity: 1, last_uid: 0, unread_count: 0 },
+    );
     return acct;
   },
 
@@ -771,6 +862,17 @@ export const previewApi = {
   }): Promise<AttachmentCenterPage> {
     const limit = params.limit ?? 100;
     const offset = params.offset ?? 0;
+    const kind = params.kind ?? "all";
+    const sortBy = params.sortBy ?? "date_desc";
+    const matchKind = (filename: string, contentType: string): AttachmentKindFilter => {
+      const lower = `${filename} ${contentType}`.toLowerCase();
+      if (/\.pdf$/i.test(filename) || lower.includes("pdf")) return "pdf";
+      if (lower.includes("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(filename)) return "image";
+      if (/\.(xlsx?|csv|ods)$/i.test(filename) || lower.includes("spreadsheet") || lower.includes("excel") || lower.includes("text/csv")) return "sheet";
+      if (/\.(docx?|txt|md|pptx?|rtf)$/i.test(filename) || lower.includes("wordprocessing")) return "doc";
+      if (/\.(zip|rar|7z|tar|gz|tgz)$/i.test(filename) || lower.includes("zip")) return "archive";
+      return "other";
+    };
     const items = Object.values(previewDetails)
       .flatMap((d) =>
         d.attachments.map((a) => ({
@@ -791,11 +893,26 @@ export const previewApi = {
       )
       .filter((x) => {
         if (params.accountId && x.account_id !== params.accountId) return false;
+        if (kind !== "all" && matchKind(x.filename, x.content_type) !== kind) return false;
         const q = (params.query ?? "").trim().toLowerCase();
         if (q && !`${x.filename} ${x.subject} ${x.from_name ?? ""} ${x.from_addr}`.toLowerCase().includes(q)) {
           return false;
         }
         return true;
+      })
+      .sort((a, b) => {
+        switch (sortBy) {
+          case "date_asc":
+            return a.date_ts - b.date_ts;
+          case "size_desc":
+            return b.size_bytes - a.size_bytes;
+          case "size_asc":
+            return a.size_bytes - b.size_bytes;
+          case "name_asc":
+            return a.filename.localeCompare(b.filename);
+          default:
+            return b.date_ts - a.date_ts;
+        }
       });
     return {
       items: items.slice(offset, offset + limit),
@@ -1012,6 +1129,7 @@ export const previewApi = {
       const matchedNames: string[] = [];
       const actionsSummary: string[] = [];
       for (const r of rules) {
+        if (r.account_id && r.account_id !== d.header.account_id) continue;
         const hit =
           r.match_mode === "all"
             ? r.conditions.every((c) => evalPreviewCond(c, d))
@@ -1022,6 +1140,9 @@ export const previewApi = {
           if (a.type === "mark_read") {
             actionsSummary.push("标为已读");
             if (!dryRun) d.header.is_read = true;
+          } else if (a.type === "mark_unread") {
+            actionsSummary.push("标为未读");
+            if (!dryRun) d.header.is_read = false;
           } else if (a.type === "star") {
             actionsSummary.push("加星标");
             if (!dryRun) d.header.is_starred = true;
@@ -1034,6 +1155,9 @@ export const previewApi = {
           } else if (a.type === "move_to_trash") {
             actionsSummary.push("移至已删除");
             if (!dryRun) d.header.folder_id = "demo_trash";
+          } else if (a.type === "move_to_junk") {
+            actionsSummary.push("移至垃圾邮件");
+            if (!dryRun) d.header.folder_id = "demo_junk";
           } else if (a.type === "move_to_folder") {
             actionsSummary.push(`移动:${a.folder_id}`);
             if (!dryRun) d.header.folder_id = a.folder_id;
@@ -1247,17 +1371,7 @@ export const previewApi = {
   },
 
   async getMcpSettings(): Promise<McpSettingsSnapshot> {
-    const modeBadge = !previewPolicy.server.http_enabled
-      ? "OFF"
-      : previewPolicy.permissions.allow_draft ||
-          previewPolicy.permissions.allow_attachment_write ||
-          previewPolicy.permissions.allow_send ||
-          previewPolicy.permissions.allow_delete ||
-          previewPolicy.permissions.allow_permanent_delete ||
-          previewPolicy.permissions.allow_move_archive_label ||
-          previewPolicy.permissions.allow_mark_read_flag
-        ? "RW"
-        : "RO";
+    const modeBadge = computePreviewMcpMode();
     return {
       policy: previewPolicy,
       bearer_token: "rfx_9b4f21c8e7a04d1f8c3a9e6b2d4f1a0c9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
@@ -1357,8 +1471,9 @@ export const previewApi = {
     kind: "new" | "reply",
     signatureId: string | null,
   ): Promise<void> {
+    const scope = accountId ?? null;
     previewNamedSignatures.forEach((s) => {
-      if (s.account_id === accountId) {
+      if ((s.account_id ?? null) === scope) {
         if (kind === "new") s.is_default_new = s.id === signatureId;
         else s.is_default_reply = s.id === signatureId;
       }
@@ -1454,10 +1569,14 @@ export const previewApi = {
     const divider = input.chinese_locale
       ? "------------------ 原始邮件 ------------------"
       : "------------------ Original ------------------";
+    const lblFrom = input.chinese_locale ? "发件人:" : "From:";
+    const lblDate = input.chinese_locale ? "发送时间:" : "Date:";
+    const lblTo = input.chinese_locale ? "收件人:" : "To:";
+    const lblSubj = input.chinese_locale ? "主题:" : "Subject:";
     const body = input.original_html?.trim()
       ? input.original_html
       : `<p>${esc(input.original_text).replace(/\r\n/g, "\n").replace(/\n/g, "<br/>")}</p>`;
-    return `<br/><div class="rf-quote-divider">${divider}</div><blockquote class="rf-quote" style="margin:8px 0 0 0;padding-left:10px;border-left:2px solid #d6d3cd;"><div class="rf-quote-meta" style="font-size:12px;color:#57534e;margin-bottom:8px;"><div><b>发件人:</b> ${esc(input.from)}</div><div><b>发送时间:</b> ${esc(input.date_display)}</div><div><b>收件人:</b> ${esc(input.to)}</div><div><b>主题:</b> ${esc(input.subject)}</div></div>${body}</blockquote>`;
+    return `<div class="rf-quote-wrap"><br/><div class="rf-quote-divider">${divider}</div><blockquote class="rf-quote" style="margin:8px 0 0 0;padding-left:10px;border-left:2px solid #d6d3cd;"><div class="rf-quote-meta" style="font-size:12px;color:#57534e;margin-bottom:8px;"><div><b>${lblFrom}</b> ${esc(input.from)}</div><div><b>${lblDate}</b> ${esc(input.date_display)}</div><div><b>${lblTo}</b> ${esc(input.to)}</div><div><b>${lblSubj}</b> ${esc(input.subject)}</div></div>${body}</blockquote></div>`;
   },
 
   async setAppBehaviorPrefs(closeToTray: boolean, desktopNotifications: boolean): Promise<void> {
@@ -1481,7 +1600,7 @@ export const previewApi = {
 
   async checkForUpdate(): Promise<UpdateCheckResult> {
     return {
-      current_version: "0.0.3",
+      current_version: "0.1.0",
       available: false,
       version: null,
       date: null,
@@ -1497,6 +1616,14 @@ function evalPreviewCond(c: FilterCondition, d: RenderedMessage): boolean {
   const val = c.value.trim().toLowerCase();
   if (c.field === "has_attachment") {
     return c.op === "is_false" ? !d.header.has_attachment : d.header.has_attachment;
+  }
+  if (c.field === "size_kb") {
+    const threshold = Number.parseInt(val, 10);
+    if (!Number.isFinite(threshold)) return false;
+    const kb = Math.round(d.header.size_bytes / 1024);
+    if (c.op === "greater_than") return kb > threshold;
+    if (c.op === "less_than") return kb < threshold;
+    return kb === threshold;
   }
   const text =
     c.field === "from"

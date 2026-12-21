@@ -332,7 +332,8 @@ pub fn export_vcard(contacts: &[Contact]) -> String {
             c.display_name.trim()
         };
         out.push_str(&format!("FN:{}\r\n", escape_vcard_text(name)));
-        out.push_str(&format!("EMAIL;TYPE=INTERNET:{}\r\n", c.email.trim()));
+        let clean_email: String = c.email.trim().chars().filter(|ch| !ch.is_control()).collect();
+        out.push_str(&format!("EMAIL;TYPE=INTERNET:{clean_email}\r\n"));
         if !c.group_name.trim().is_empty() {
             out.push_str(&format!(
                 "CATEGORIES:{}\r\n",

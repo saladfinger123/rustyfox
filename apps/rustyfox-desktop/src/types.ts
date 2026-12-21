@@ -122,6 +122,7 @@ export type UndoSendSecs = 0 | 5 | 10;
 export interface DragMessagesPayload {
   accountId: string;
   folderId: string;
+  folderIds?: string[];
   ids: string[];
 }
 
@@ -153,6 +154,8 @@ export interface ComposeData {
   subject: string;
   htmlBody: string;
   textBody: string;
+  quotedHtml?: string;
+  sendingPending?: boolean;
   inReplyTo?: string | null;
   references: string[];
   attachments: ComposeAttachment[];

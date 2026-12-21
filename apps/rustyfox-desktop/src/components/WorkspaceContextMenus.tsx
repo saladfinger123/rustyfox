@@ -1,3 +1,5 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type React from "react";
 import { useI18n } from "../i18n";
 import type { Account, Folder, FolderRole, LabelWithCounts, MessageHeader } from "../types";
 import type { FolderNameModalState } from "./WorkspaceModals";
@@ -26,6 +28,7 @@ export interface WorkspaceContextMenusProps {
   tabContextMenu: TabContextMenuState | null;
   mailContextMenu: MailContextMenuState | null;
   folderContextMenu: FolderContextMenuState | null;
+  checkedIds?: Set<string>;
   labels: LabelWithCounts[];
   labelsByMsg: Record<string, { id: string; name: string; color: string }[]>;
   activeFolderRole?: FolderRole;
@@ -49,10 +52,86 @@ export interface WorkspaceContextMenusProps {
   onRequestEmptyTrash: (folder: Folder) => void;
 }
 
+function useClampedMenuPosition(
+  anchorX: number | undefined,
+  anchorY: number | undefined,
+  menuRef: React.RefObject<HTMLDivElement | null>,
+  onDismiss: () => void,
+) {
+  const [pos, setPos] = useState<{ left: number; top: number }>({
+    left: anchorX ?? 0,
+    top: anchorY ?? 0,
+  });
+
+  useLayoutEffect(() => {
+    if (anchorX === undefined || anchorY === undefined) return;
+    const el = menuRef.current;
+    if (!el) {
+      setPos({ left: anchorX, top: anchorY });
+      return;
+    }
+    const pad = 8;
+    const rect = el.getBoundingClientRect();
+    const menuWidth = el.offsetWidth || rect.width;
+    const menuHeight = el.offsetHeight || rect.height;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = anchorX;
+    let top = anchorY;
+    if (left + menuWidth > vw - pad) {
+      left = Math.max(pad, vw - menuWidth - pad);
+    }
+    if (top + menuHeight > vh - pad) {
+      const flippedTop = anchorY - menuHeight;
+      top = flippedTop >= pad ? flippedTop : Math.max(pad, vh - menuHeight - pad);
+    }
+    setPos({ left: Math.max(pad, left), top: Math.max(pad, top) });
+  }, [anchorX, anchorY, menuRef]);
+
+  useEffect(() => {
+    if (anchorX === undefined || anchorY === undefined) return;
+    const focusTimer = window.setTimeout(() => {
+      const firstEnabled = menuRef.current?.querySelector<HTMLButtonElement>("button:not([disabled])");
+      firstEnabled?.focus();
+    }, 0);
+    return () => window.clearTimeout(focusTimer);
+  }, [anchorX, anchorY, menuRef]);
+
+  const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onDismiss();
+      return;
+    }
+    const items = Array.from(
+      menuRef.current?.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not([disabled])') ?? [],
+    );
+    if (items.length === 0) return;
+    const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      items[(curIdx + 1) % items.length].focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      items[(curIdx - 1 + items.length) % items.length].focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      items[0].focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      items[items.length - 1].focus();
+    }
+  };
+
+  return { pos, handleMenuKeyDown };
+}
+
 export function WorkspaceContextMenus({
   tabContextMenu,
   mailContextMenu,
   folderContextMenu,
+  checkedIds,
   labels,
   labelsByMsg,
   activeFolderRole,
@@ -76,15 +155,37 @@ export function WorkspaceContextMenus({
   onRequestEmptyTrash,
 }: WorkspaceContextMenusProps) {
   const { t } = useI18n();
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
+  const mailMenuRef = useRef<HTMLDivElement | null>(null);
+  const folderMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const tabMenuPos = useClampedMenuPosition(tabContextMenu?.x, tabContextMenu?.y, tabMenuRef, onDismissTabMenu);
+  const mailMenuPos = useClampedMenuPosition(mailContextMenu?.x, mailContextMenu?.y, mailMenuRef, onDismissMailMenu);
+  const folderMenuPos = useClampedMenuPosition(folderContextMenu?.x, folderContextMenu?.y, folderMenuRef, onDismissFolderMenu);
+
+  const mailTargetIds = (() => {
+    if (!mailContextMenu) return [];
+    if (checkedIds && checkedIds.size > 0 && checkedIds.has(mailContextMenu.msg.id)) {
+      return Array.from(checkedIds);
+    }
+    if (mailContextMenu.threadIds && mailContextMenu.threadIds.length > 0) {
+      return mailContextMenu.threadIds;
+    }
+    return [mailContextMenu.msg.id];
+  })();
+
   return (
     <>
       {/* Tab Right-Click Context Menu */}
       {tabContextMenu && (
         <div
+          ref={tabMenuRef}
           className="rf-popover-menu"
           role="menu"
-          style={{ left: tabContextMenu.x, top: tabContextMenu.y }}
+          style={{ left: tabMenuPos.pos.left, top: tabMenuPos.pos.top }}
           onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onKeyDown={tabMenuPos.handleMenuKeyDown}
         >
           <button
             type="button"
@@ -127,10 +228,18 @@ export function WorkspaceContextMenus({
       {/* Mail List Row Right-Click Context Menu */}
       {mailContextMenu && (
         <div
+          ref={mailMenuRef}
           className="rf-popover-menu"
           role="menu"
-          style={{ left: mailContextMenu.x, top: mailContextMenu.y }}
+          style={{
+            left: mailMenuPos.pos.left,
+            top: mailMenuPos.pos.top,
+            maxHeight: "calc(100vh - 16px)",
+            overflowY: "auto",
+          }}
           onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onKeyDown={mailMenuPos.handleMenuKeyDown}
         >
           <button
             type="button"
@@ -160,7 +269,8 @@ export function WorkspaceContextMenus({
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              void onToggleRead(mailContextMenu.msg.id, !mailContextMenu.msg.is_read);
+              const nextRead = !mailContextMenu.msg.is_read;
+              void Promise.all(mailTargetIds.map((id) => onToggleRead(id, nextRead)));
               onDismissMailMenu();
             }}
           >
@@ -171,51 +281,57 @@ export function WorkspaceContextMenus({
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              void onToggleStar(mailContextMenu.msg.id, !mailContextMenu.msg.is_starred);
+              const nextStar = !mailContextMenu.msg.is_starred;
+              void Promise.all(mailTargetIds.map((id) => onToggleStar(id, nextStar)));
               onDismissMailMenu();
             }}
           >
             <span>{mailContextMenu.msg.is_starred ? t("ctx.unstar") : t("ctx.star")}</span>
           </button>
-          <div className="rf-popover-sep" />
-          {labels.slice(0, 5).map((lbl) => {
-            const has = (labelsByMsg[mailContextMenu.msg.id] ?? []).some((x) => x.id === lbl.id);
-            return (
-              <button
-                key={lbl.id}
-                type="button"
-                role="menuitem"
-                className="rf-popover-item"
-                onClick={() => {
-                  void onToggleLabel([mailContextMenu.msg.id], lbl.name, !has);
-                  onDismissMailMenu();
-                }}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  <span className="rf-label-dot" style={{ background: lbl.color }} />
-                  <span>
-                    {has
-                      ? t("ctx.removeLabel", { name: lbl.name })
-                      : t("ctx.addLabel", { name: lbl.name })}
-                  </span>
-                </span>
-              </button>
-            );
-          })}
+          {labels.length > 0 && (
+            <>
+              <div className="rf-popover-sep" />
+              <div style={{ maxHeight: 160, overflowY: "auto", display: "flex", flexDirection: "column", gap: 1 }}>
+                {labels.map((lbl) => {
+                  const has = (labelsByMsg[mailContextMenu.msg.id] ?? []).some((x) => x.id === lbl.id);
+                  return (
+                    <button
+                      key={lbl.id}
+                      type="button"
+                      role="menuitem"
+                      className="rf-popover-item"
+                      onClick={() => {
+                        void onToggleLabel(mailTargetIds, lbl.name, !has);
+                        onDismissMailMenu();
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="rf-label-dot" style={{ background: lbl.color }} />
+                        <span>
+                          {has
+                            ? t("ctx.removeLabel", { name: lbl.name })
+                            : t("ctx.addLabel", { name: lbl.name })}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
           <div className="rf-popover-sep" />
           <button
             type="button"
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
-              void onMoveRole(ids, "archive");
+              void onMoveRole(mailTargetIds, "archive");
               onDismissMailMenu();
             }}
           >
             <span>
-              {mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1
-                ? t("ctx.archiveThread", { count: mailContextMenu.threadIds.length })
+              {mailTargetIds.length > 1
+                ? t("ctx.archiveThread", { count: mailTargetIds.length })
                 : t("ctx.archive")}
             </span>
           </button>
@@ -224,8 +340,7 @@ export function WorkspaceContextMenus({
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
-              void onMoveRole(ids, "junk");
+              void onMoveRole(mailTargetIds, "junk");
               onDismissMailMenu();
             }}
           >
@@ -248,14 +363,13 @@ export function WorkspaceContextMenus({
             role="menuitem"
             className="rf-popover-item"
             onClick={() => {
-              const ids = mailContextMenu.threadIds?.length ? mailContextMenu.threadIds : [mailContextMenu.msg.id];
-              void onMoveRole(ids, "trash");
+              void onMoveRole(mailTargetIds, "trash");
               onDismissMailMenu();
             }}
           >
             <span>
-              {mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1
-                ? t("ctx.deleteThread", { count: mailContextMenu.threadIds.length })
+              {mailTargetIds.length > 1
+                ? t("ctx.deleteThread", { count: mailTargetIds.length })
                 : t("ctx.moveToTrash")}
             </span>
           </button>
@@ -266,7 +380,7 @@ export function WorkspaceContextMenus({
               className="rf-popover-item"
               onClick={() => {
                 onRequestPermDelete({
-                  ids: [mailContextMenu.msg.id],
+                  ids: mailTargetIds,
                   subject: mailContextMenu.msg.subject,
                 });
                 onDismissMailMenu();
@@ -281,10 +395,13 @@ export function WorkspaceContextMenus({
       {/* Folder Right-Click Context Menu */}
       {folderContextMenu && (
         <div
+          ref={folderMenuRef}
           className="rf-popover-menu"
           role="menu"
-          style={{ left: folderContextMenu.x, top: folderContextMenu.y }}
+          style={{ left: folderMenuPos.pos.left, top: folderMenuPos.pos.top }}
           onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onKeyDown={folderMenuPos.handleMenuKeyDown}
         >
           <button
             type="button"

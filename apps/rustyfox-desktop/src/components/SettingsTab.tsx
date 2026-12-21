@@ -367,7 +367,7 @@ export function SettingsTab({
     return trustedSenders.filter((s) => s.toLowerCase().includes(f));
   }, [trustedSenders, senderFilter]);
 
-  const effectiveShortcutQuery = (shortcutFilter || searchQuery).trim().toLowerCase();
+  const effectiveShortcutQuery = (isSearching ? searchQuery : shortcutFilter).trim().toLowerCase();
   const filteredShortcuts = useMemo(() => {
     if (!effectiveShortcutQuery) return SHORTCUT_ITEMS;
     return SHORTCUT_ITEMS.filter(
@@ -455,7 +455,7 @@ export function SettingsTab({
       ? defaultSendAccountId
       : "";
 
-  const currentVersion = status?.app_version ?? "0.0.2";
+  const currentVersion = status?.app_version ?? "0.1.0";
 
   const buildDiagnosticsPayload = () =>
     JSON.stringify(
@@ -642,7 +642,7 @@ export function SettingsTab({
                           onClick={() => onSetAccent("blue")}
                         >
                           <span className="rf-label-dot" style={{ background: "#3b6ec8" }} />
-                          <span>Macro Blue</span>
+                          <span>{t("accent.blue")}</span>
                         </button>
                         <button
                           type="button"
@@ -652,7 +652,7 @@ export function SettingsTab({
                           onClick={() => onSetAccent("copper")}
                         >
                           <span className="rf-label-dot" style={{ background: "#c2410c" }} />
-                          <span>Rust-Fox Copper</span>
+                          <span>{t("accent.copper")}</span>
                         </button>
                       </div>
                     </div>

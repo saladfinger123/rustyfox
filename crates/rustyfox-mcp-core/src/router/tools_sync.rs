@@ -486,15 +486,26 @@ pub(super) fn dispatch_sync_tool(
                 super::audit(&store, ctx, name, None, args, false, "denied", "allow_read=false")?;
                 return Ok(super::tool_err("Policy denied: allow_read is disabled"));
             }
+            let restricted = !policy.limits.allowed_accounts.is_empty();
             let filters: Vec<_> = store
                 .list_filters()
                 .map_err(|e| (-32000, e.to_string()))?
                 .into_iter()
                 .filter(|f| {
-                    f.account_id
-                        .as_deref()
-                        .map(|aid| policy.is_account_allowed(aid))
-                        .unwrap_or(true)
+                    if let Some(ref aid) = f.account_id {
+                        return policy.is_account_allowed(aid);
+                    }
+                    if !restricted {
+                        return true;
+                    }
+                    f.actions.iter().all(|act| match act {
+                        rustyfox_core::filters::FilterAction::MoveToFolder { folder_id } => store
+                            .get_folder(folder_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|fld| policy.is_account_allowed(&fld.account_id)),
+                        _ => true,
+                    })
                 })
                 .collect();
             super::audit(&store, ctx, name, None, args, true, "ok", "")?;

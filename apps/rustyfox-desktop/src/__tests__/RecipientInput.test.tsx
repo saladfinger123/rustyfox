@@ -1,9 +1,16 @@
 import { createRef, useState } from "react";
 import { describe, expect, it } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import { RecipientInput, type RecipientInputHandle } from "../components/RecipientInput";
+import { isValidRecipientEntry, RecipientInput, type RecipientInputHandle } from "../components/RecipientInput";
 
 describe("RecipientInput", () => {
+  it("validates recipient entries accurately", () => {
+    expect(isValidRecipientEntry("alice@example.com")).toBe(true);
+    expect(isValidRecipientEntry('"Doe, John" <j.doe@sub.domain.org>')).toBe(true);
+    expect(isValidRecipientEntry("not-an-email")).toBe(false);
+    expect(isValidRecipientEntry("missing@tld")).toBe(false);
+  });
+
   it("commits typed recipients synchronously on blur and flush without dropping entries", () => {
     const ref = createRef<RecipientInputHandle>();
     let latestValue = "alice@example.com";

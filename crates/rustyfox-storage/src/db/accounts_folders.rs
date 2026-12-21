@@ -72,6 +72,13 @@ impl StorageStore {
         account_id: &str,
         delete_local_emls: bool,
     ) -> Result<bool, StorageError> {
+        let draft_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM drafts WHERE account_id = ?1")?;
+            let rows = stmt.query_map(params![account_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
         self.begin_tx()?;
         let op = (|| -> Result<bool, StorageError> {
             self.conn.execute(
@@ -88,11 +95,13 @@ impl StorageStore {
         match op {
             Ok(deleted) => {
                 self.commit_tx()?;
-                if deleted
-                    && delete_local_emls
-                    && let Some(eml_store) = self.eml_store()
-                {
-                    eml_store.delete_account_dir(account_id)?;
+                if deleted && let Some(eml_store) = self.eml_store() {
+                    for did in draft_ids {
+                        let _ = eml_store.delete_draft_staging_dir(&did);
+                    }
+                    if delete_local_emls {
+                        eml_store.delete_account_dir(account_id)?;
+                    }
                 }
                 Ok(deleted)
             }
@@ -228,17 +237,16 @@ impl StorageStore {
         } else {
             folder.imap_name.clone()
         };
-        let eml_paths: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT eml_rel_path FROM messages WHERE folder_id = ?1")?;
-            let rows = stmt.query_map(params![folder_id], |r| r.get(0))?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-        let removed_count = eml_paths.len();
 
         self.begin_tx()?;
-        let op = (|| -> Result<(), StorageError> {
+        let op = (|| -> Result<Vec<String>, StorageError> {
+            let eml_paths: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT eml_rel_path FROM messages WHERE folder_id = ?1")?;
+                let rows = stmt.query_map(params![folder_id], |r| r.get(0))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
             self.conn.execute(
                 "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE folder_id = ?1)",
                 params![folder_id],
@@ -249,15 +257,19 @@ impl StorageStore {
             )?;
             self.conn
                 .execute("DELETE FROM folders WHERE id = ?1", params![folder_id])?;
-            Ok(())
+            Ok(eml_paths)
         })();
-        match op {
-            Ok(()) => self.commit_tx()?,
+        let eml_paths = match op {
+            Ok(paths) => {
+                self.commit_tx()?;
+                paths
+            }
             Err(e) => {
                 let _ = self.rollback_tx();
                 return Err(e);
             }
-        }
+        };
+        let removed_count = eml_paths.len();
 
         if let Some(eml_store) = self.eml_store() {
             for rel in eml_paths {
@@ -308,33 +320,36 @@ impl StorageStore {
         } else {
             folder.imap_name.clone()
         };
-        let rows: Vec<(Option<u32>, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT imap_uid, eml_rel_path FROM messages WHERE folder_id = ?1")?;
-            let mapped = stmt.query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-        let deleted_count = rows.len();
-        let uids: Vec<u32> = rows.iter().filter_map(|(uid, _)| *uid).collect();
 
         self.begin_tx()?;
-        let op = (|| -> Result<(), StorageError> {
+        let op = (|| -> Result<Vec<(Option<u32>, String)>, StorageError> {
+            let rows: Vec<(Option<u32>, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT imap_uid, eml_rel_path FROM messages WHERE folder_id = ?1")?;
+                let mapped = stmt.query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                mapped.collect::<Result<Vec<_>, _>>()?
+            };
             self.conn.execute(
                 "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE folder_id = ?1)",
                 params![folder_id],
             )?;
             self.conn
                 .execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
-            Ok(())
+            Ok(rows)
         })();
-        match op {
-            Ok(()) => self.commit_tx()?,
+        let rows = match op {
+            Ok(rows) => {
+                self.commit_tx()?;
+                rows
+            }
             Err(e) => {
                 let _ = self.rollback_tx();
                 return Err(e);
             }
-        }
+        };
+        let deleted_count = rows.len();
+        let uids: Vec<u32> = rows.iter().filter_map(|(uid, _)| *uid).collect();
 
         if let Some(eml_store) = self.eml_store() {
             for (_, rel) in rows {
@@ -441,6 +456,61 @@ impl StorageStore {
         .map_err(Into::into)
     }
 
+    pub fn list_folder_message_ids(&self, folder_id: &str) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM messages WHERE folder_id = ?1")?;
+        let rows = stmt.query_map(params![folder_id], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn is_message_imap_uid_null(&self, id: &str) -> Result<bool, StorageError> {
+        let res: Option<Option<u32>> = self
+            .conn
+            .query_row(
+                "SELECT imap_uid FROM messages WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(res, Some(None)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub fn snapshot_rebuild_metadata(
+        &self,
+    ) -> Result<(Vec<Folder>, Vec<(String, String, String)>), StorageError> {
+        let mut f_stmt = self.conn.prepare(
+            "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
+             FROM folders",
+        )?;
+        let folders = f_stmt
+            .query_map([], |r| {
+                Ok(Folder {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    imap_name: r.get(2)?,
+                    display_name: r.get(3)?,
+                    role: str_to_role(&r.get::<_, String>(4)?),
+                    uid_validity: r.get(5)?,
+                    last_uid: r.get(6)?,
+                    unread_count: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut l_stmt = self.conn.prepare(
+            "SELECT m.eml_rel_path, m.content_sha256, l.name
+             FROM message_labels ml
+             JOIN messages m ON m.id = ml.message_id
+             JOIN labels l ON l.id = ml.label_id",
+        )?;
+        let labels = l_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((folders, labels))
+    }
+
     pub fn list_folder_uid_states(
         &self,
         folder_id: &str,
@@ -481,23 +551,42 @@ impl StorageStore {
         &self,
         folder_id: &str,
         rfc_message_id: Option<&str>,
+        content_sha256: Option<&str>,
         new_uid: u32,
         is_read: bool,
         is_starred: bool,
     ) -> Result<bool, StorageError> {
-        let Some(mid) = rfc_message_id.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(false);
+        let existing_id: Option<String> = if let Some(mid) = rfc_message_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.conn
+                .query_row(
+                    "SELECT id FROM messages
+                     WHERE folder_id = ?1 AND rfc_message_id = ?2 AND imap_uid IS NULL
+                     LIMIT 1",
+                    params![folder_id, mid],
+                    |r| r.get(0),
+                )
+                .optional()?
+        } else {
+            None
         };
-        let existing_id: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM messages
-                 WHERE folder_id = ?1 AND rfc_message_id = ?2 AND imap_uid IS NULL
-                 LIMIT 1",
-                params![folder_id, mid],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let existing_id = match existing_id {
+            Some(id) => Some(id),
+            None => {
+                if let Some(sha) = content_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+                    self.conn
+                        .query_row(
+                            "SELECT id FROM messages
+                             WHERE folder_id = ?1 AND content_sha256 = ?2 AND imap_uid IS NULL
+                             LIMIT 1",
+                            params![folder_id, sha],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                } else {
+                    None
+                }
+            }
+        };
         let Some(id) = existing_id else {
             return Ok(false);
         };

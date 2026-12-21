@@ -25,6 +25,7 @@ import type {
   LabelWithCounts,
   ResolvedLanguage,
 } from "../types";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 interface FiltersAndLabelsTabProps {
   accounts: Account[];
@@ -131,6 +132,8 @@ export function FiltersAndLabelsTab({
   const [targetFolderId, setTargetFolderId] = useState<string>(() => folders[0]?.id ?? "");
   const [runReport, setRunReport] = useState<FilterRunReport | null>(null);
   const [busy, setBusy] = useState(false);
+  const [deleteLabelTarget, setDeleteLabelTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deleteRuleTarget, setDeleteRuleTarget] = useState<FilterRule | null>(null);
 
   const loadFilters = async () => {
     try {
@@ -179,9 +182,14 @@ export function FiltersAndLabelsTab({
       toast.error(t("filters.needLabelName"));
       return;
     }
+    const cleanHex = labelColor.trim();
+    if (!/^#[0-9a-fA-F]{6}$/.test(cleanHex)) {
+      toast.error(t("filters.invalidColorHex"));
+      return;
+    }
     setBusy(true);
     try {
-      await api.upsertLabel(editLabelId, labelName.trim(), labelColor);
+      await api.upsertLabel(editLabelId, labelName.trim(), cleanHex);
       toast.success(editLabelId ? t("filters.labelUpdated") : t("filters.labelCreated"));
       setEditLabelId(null);
       setLabelName("");
@@ -197,6 +205,10 @@ export function FiltersAndLabelsTab({
     setBusy(true);
     try {
       await api.deleteLabel(id);
+      if (editLabelId === id) {
+        setEditLabelId(null);
+        setLabelName("");
+      }
       toast.success(t("filters.labelDeleted", { name }));
       onDataChanged();
     } catch (err) {
@@ -211,6 +223,30 @@ export function FiltersAndLabelsTab({
       toast.error(t("filters.needRuleName"));
       return;
     }
+    for (const cond of conditions) {
+      if (cond.field === "has_attachment") continue;
+      if (cond.field === "size_kb") {
+        if (!/^\d+$/.test(cond.value.trim())) {
+          toast.error(t("filters.invalidSizeKb"));
+          return;
+        }
+        continue;
+      }
+      if (!cond.value.trim()) {
+        toast.error(t("filters.emptyConditionValue"));
+        return;
+      }
+    }
+    for (const act of actions) {
+      if (act.type === "add_label" && !act.label_name.trim()) {
+        toast.error(t("filters.emptyActionParam"));
+        return;
+      }
+      if (act.type === "move_to_folder" && !act.folder_id.trim()) {
+        toast.error(t("filters.emptyActionParam"));
+        return;
+      }
+    }
     setBusy(true);
     try {
       await api.upsertFilter({
@@ -219,8 +255,10 @@ export function FiltersAndLabelsTab({
         enabled: ruleEnabled,
         match_mode: matchMode,
         account_id: ruleAccountId || null,
-        conditions,
-        actions,
+        conditions: conditions.map((c) => ({ ...c, value: c.value.trim() })),
+        actions: actions.map((a) =>
+          a.type === "add_label" ? { type: "add_label", label_name: a.label_name.trim() } : a,
+        ),
         stop_processing: stopProcessing,
       });
       toast.success(editingRuleId ? t("filters.ruleUpdated") : t("filters.ruleCreated"));
@@ -234,11 +272,14 @@ export function FiltersAndLabelsTab({
   };
 
   const handleToggleRule = async (r: FilterRule) => {
+    setBusy(true);
     try {
       await api.upsertFilter({ ...r, enabled: !r.enabled });
       await loadFilters();
     } catch (err) {
       toast.error(t("filters.toggleRuleFailed", { err: String(err) }));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -248,15 +289,19 @@ export function FiltersAndLabelsTab({
     const copy = [...filters];
     const [item] = copy.splice(index, 1);
     copy.splice(nextIdx, 0, item);
+    setBusy(true);
     try {
       await api.reorderFilters(copy.map((f) => f.id));
       await loadFilters();
     } catch (err) {
       toast.error(t("filters.reorderFailed", { err: String(err) }));
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleDeleteRule = async (id: string) => {
+    setBusy(true);
     try {
       await api.deleteFilter(id);
       if (editingRuleId === id) resetRuleEditor();
@@ -264,6 +309,8 @@ export function FiltersAndLabelsTab({
       await loadFilters();
     } catch (err) {
       toast.error(t("filters.deleteRuleFailed", { err: String(err) }));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -416,7 +463,8 @@ export function FiltersAndLabelsTab({
                       <button
                         type="button"
                         className="rf-btn-danger"
-                        onClick={() => void handleDeleteLabel(l.id, l.name)}
+                        disabled={busy}
+                        onClick={() => setDeleteLabelTarget({ id: l.id, name: l.name })}
                       >
                         {t("common.delete")}
                       </button>
@@ -468,26 +516,28 @@ export function FiltersAndLabelsTab({
                     })}
                   </div>
                   {runReport.previews.length > 0 && (
-                    <table className="rf-audit-table">
-                      <thead>
-                        <tr>
-                          <th>{t("filters.colSubject")}</th>
-                          <th>{t("filters.colFrom")}</th>
-                          <th>{t("filters.colMatchedRules")}</th>
-                          <th>{t("filters.colActions")}</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {runReport.previews.map((p) => (
-                          <tr key={p.message_id}>
-                            <td>{p.subject}</td>
-                            <td>{p.from_addr}</td>
-                            <td>{p.matched_rules.join(", ")}</td>
-                            <td>{p.actions_summary.join(" · ")}</td>
+                    <div className="rf-table-scroll">
+                      <table className="rf-audit-table">
+                        <thead>
+                          <tr>
+                            <th>{t("filters.colSubject")}</th>
+                            <th>{t("filters.colFrom")}</th>
+                            <th>{t("filters.colMatchedRules")}</th>
+                            <th>{t("filters.colActions")}</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                        </thead>
+                        <tbody>
+                          {runReport.previews.map((p) => (
+                            <tr key={p.message_id}>
+                              <td>{p.subject}</td>
+                              <td>{p.from_addr}</td>
+                              <td>{p.matched_rules.join(", ")}</td>
+                              <td>{p.actions_summary.join(" · ")}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
               )}
@@ -514,16 +564,16 @@ export function FiltersAndLabelsTab({
                           <span>{r.name}</span>
                         </label>
                         <div style={{ display: "flex", gap: 2 }}>
-                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, -1)} title={t("filters.moveUpTip")} disabled={idx === 0}>
+                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, -1)} title={t("filters.moveUpTip")} disabled={busy || idx === 0}>
                             <ArrowUp size={12} />
                           </button>
-                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, 1)} title={t("filters.moveDownTip")} disabled={idx === filters.length - 1}>
+                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, 1)} title={t("filters.moveDownTip")} disabled={busy || idx === filters.length - 1}>
                             <ArrowDown size={12} />
                           </button>
-                          <button type="button" className="rf-btn-secondary" onClick={() => loadRuleIntoEditor(r)}>
+                          <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => loadRuleIntoEditor(r)}>
                             {t("common.edit")}
                           </button>
-                          <button type="button" className="rf-icon-btn" onClick={() => void handleDeleteRule(r.id)} title={t("filters.deleteRuleTip")}>
+                          <button type="button" className="rf-icon-btn" disabled={busy} onClick={() => setDeleteRuleTarget(r)} title={t("filters.deleteRuleTip")}>
                             <Trash2 size={12} />
                           </button>
                         </div>
@@ -548,6 +598,11 @@ export function FiltersAndLabelsTab({
               <div className="rf-section-box">
                 <div className="rf-section-heading">
                   <span>{editingRuleId ? t("filters.editRuleHeading") : t("filters.newRuleHeading")}</span>
+                  {editingRuleId && (
+                    <button type="button" className="rf-btn-secondary" disabled={busy} onClick={resetRuleEditor}>
+                      {t("contacts.cancelEdit")}
+                    </button>
+                  )}
                 </div>
                 <div className="rf-field">
                   <label>{t("filters.ruleNameLabel")}</label>
@@ -610,12 +665,22 @@ export function FiltersAndLabelsTab({
                                         ? "is_true"
                                         : nextField === "size_kb"
                                           ? "greater_than"
-                                          : c.op === "is_true" ||
-                                              c.op === "is_false" ||
-                                              c.op === "greater_than" ||
-                                              c.op === "less_than"
-                                            ? "contains"
-                                            : c.op,
+                                          : nextField === "account"
+                                            ? "equals"
+                                            : c.op === "is_true" ||
+                                                c.op === "is_false" ||
+                                                c.op === "greater_than" ||
+                                                c.op === "less_than"
+                                              ? "contains"
+                                              : c.op,
+                                    value:
+                                      nextField === "has_attachment" ||
+                                      nextField === "account" ||
+                                      nextField === "size_kb" ||
+                                      c.field === "account" ||
+                                      c.field === "size_kb"
+                                        ? ""
+                                        : c.value,
                                   }
                                 : c,
                             ),
@@ -648,6 +713,8 @@ export function FiltersAndLabelsTab({
                             <option value="less_than">{t("filters.opLessThan")}</option>
                             <option value="equals">{t("filters.opEquals")}</option>
                           </>
+                        ) : cond.field === "account" ? (
+                          <option value="equals">{t("filters.opEquals")}</option>
                         ) : (
                           <>
                             <option value="contains">{t("filters.opContains")}</option>
@@ -658,25 +725,44 @@ export function FiltersAndLabelsTab({
                           </>
                         )}
                       </select>
-                      <input
-                        className="rf-input"
-                        type={cond.field === "size_kb" ? "number" : "text"}
-                        min={cond.field === "size_kb" ? 0 : undefined}
-                        disabled={cond.field === "has_attachment"}
-                        value={cond.value}
-                        placeholder={
-                          cond.field === "has_attachment"
-                            ? t("filters.noValueNeeded")
-                            : cond.field === "size_kb"
-                              ? t("filters.sizeThresholdPlaceholder")
-                              : t("filters.keywordOrEmailPlaceholder")
-                        }
-                        onChange={(e) =>
-                          setConditions((prev) =>
-                            prev.map((c, i) => (i === idx ? { ...c, value: e.target.value } : c)),
-                          )
-                        }
-                      />
+                      {cond.field === "account" ? (
+                        <select
+                          className="rf-input"
+                          value={cond.value}
+                          onChange={(e) =>
+                            setConditions((prev) =>
+                              prev.map((c, i) => (i === idx ? { ...c, value: e.target.value } : c)),
+                            )
+                          }
+                        >
+                          <option value="">{t("filters.chooseAccountOption")}</option>
+                          {accounts.map((a) => (
+                            <option key={a.id} value={a.id}>
+                              {a.display_name} ({a.email})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          className="rf-input"
+                          type={cond.field === "size_kb" ? "number" : "text"}
+                          min={cond.field === "size_kb" ? 0 : undefined}
+                          disabled={cond.field === "has_attachment"}
+                          value={cond.value}
+                          placeholder={
+                            cond.field === "has_attachment"
+                              ? t("filters.noValueNeeded")
+                              : cond.field === "size_kb"
+                                ? t("filters.sizeThresholdPlaceholder")
+                                : t("filters.keywordOrEmailPlaceholder")
+                          }
+                          onChange={(e) =>
+                            setConditions((prev) =>
+                              prev.map((c, i) => (i === idx ? { ...c, value: e.target.value } : c)),
+                            )
+                          }
+                        />
+                      )}
                       <button
                         type="button"
                         className="rf-icon-btn"
@@ -790,6 +876,40 @@ export function FiltersAndLabelsTab({
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteLabelTarget)}
+        title={t("filters.deleteLabelTitle")}
+        description={t("filters.deleteLabelDesc", { name: deleteLabelTarget?.name ?? "" })}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={busy ? t("common.deleting") : t("modal.confirmDelete")}
+        confirmDanger
+        busy={busy}
+        onCancel={() => !busy && setDeleteLabelTarget(null)}
+        onConfirm={() => {
+          if (!deleteLabelTarget) return;
+          const target = deleteLabelTarget;
+          setDeleteLabelTarget(null);
+          void handleDeleteLabel(target.id, target.name);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(deleteRuleTarget)}
+        title={t("filters.deleteRuleTitle")}
+        description={t("filters.deleteRuleDesc", { name: deleteRuleTarget?.name ?? "" })}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={busy ? t("common.deleting") : t("modal.confirmDelete")}
+        confirmDanger
+        busy={busy}
+        onCancel={() => !busy && setDeleteRuleTarget(null)}
+        onConfirm={() => {
+          if (!deleteRuleTarget) return;
+          const targetId = deleteRuleTarget.id;
+          setDeleteRuleTarget(null);
+          void handleDeleteRule(targetId);
+        }}
+      />
     </div>
   );
 }

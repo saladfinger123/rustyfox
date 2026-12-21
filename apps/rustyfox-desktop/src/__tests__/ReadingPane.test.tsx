@@ -3,9 +3,11 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ReadingPane,
+  adaptHtmlForDarkPaper,
   applyTextNodeHighlights,
   buildSandboxedSrcDoc,
   extractHighlightTerms,
+  formatPlaintextToSafeHtml,
   prepareBodyHtmlWithRemoteImages,
   safeEmlFilename,
 } from "../components/ReadingPane";
@@ -350,6 +352,114 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     await waitFor(() => {
       const cardIframe = screen.getAllByTitle(/邮件/)[0] as HTMLIFrameElement;
       expect(cardIframe.getAttribute("srcdoc")).toContain("懒加载历史正文内容");
+    });
+  });
+
+  it("remaps light containers and dark text in dark paper mode while preserving CTA button contrast", () => {
+    const html =
+      '<div id="card" style="background-color: #ffffff; color: #111111;">' +
+      '<p id="body" style="color: rgb(30, 30, 30);">正文</p>' +
+      '<p id="muted" style="color: #666666;">次要说明</p>' +
+      '<a id="cta" style="background-color: #1a73e8; color: #ffffff;" href="https://example.com">立即查看</a>' +
+      "</div>";
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    adaptHtmlForDarkPaper(doc);
+
+    expect(doc.getElementById("card")!.style.backgroundColor).toBe("rgb(25, 25, 25)");
+    expect(doc.getElementById("body")!.style.color).toBe("rgb(234, 234, 234)");
+    expect(doc.getElementById("muted")!.style.color).toBe("rgb(184, 184, 184)");
+    expect(doc.getElementById("cta")!.style.backgroundColor).toBe("rgb(26, 115, 232)");
+    expect(doc.getElementById("cta")!.style.color).toBe("rgb(255, 255, 255)");
+
+    // Pale slate surface (#f8fafc) with dark ink (#0f172a) must also adapt cleanly
+    const slateDoc = new DOMParser().parseFromString(
+      '<div style="background-color:#f8fafc;color:#0f172a"><h2 style="color:#0f172a">Digest</h2></div>',
+      "text/html",
+    );
+    adaptHtmlForDarkPaper(slateDoc);
+    expect(slateDoc.querySelector("div")!.style.backgroundColor).toBe("rgb(25, 25, 25)");
+    expect(slateDoc.querySelector("h2")!.style.color).not.toBe("rgb(15, 23, 42)");
+  });
+
+  it("formats plaintext links and quote blocks and hides blocked 1x1 tracking pixels", () => {
+    const plain = formatPlaintextToSafeHtml("请访问 https://example.com/a?b=1。\n> 第一行引用\n> 第二行引用");
+    expect(plain).toContain('<a href="https://example.com/a?b=1">https://example.com/a?b=1</a>。');
+    expect(plain).toContain('<blockquote class="rf-quote rf-plain-quote">');
+
+    const masked = prepareBodyHtmlWithRemoteImages(
+      '<p><img src="https://tracker.example.com/pixel.gif" width="1" height="1" /><img src="https://cdn.example.com/banner.png" /></p>',
+      "",
+      false,
+      {},
+    );
+    expect(masked.html).toContain("display: none");
+    expect(masked.html).toContain('data-rf-blocked="1"');
+  });
+
+  it("filters CID-referenced inline images from AttachmentStrip and forwards mailto cc/body", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+    const onMailto = vi.fn();
+    const detailWithInline = sampleDetail({
+      sanitized_html: '<p>Hi <img src="cid:sig@rf" /></p>',
+      attachments: [
+        {
+          id: "att_inline",
+          message_id: "msg_rp_1",
+          filename: "sig.png",
+          content_type: "image/png",
+          size_bytes: 512,
+          content_id: "<sig@rf>",
+          part_index: 0,
+        },
+        {
+          id: "att_pdf",
+          message_id: "msg_rp_1",
+          filename: "contract.pdf",
+          content_type: "application/pdf",
+          size_bytes: 2048,
+          content_id: null,
+          part_index: 1,
+        },
+      ],
+    });
+    render(
+      <ReadingPane
+        detail={detailWithInline}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={onMailto}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("contract.pdf")).toBeTruthy();
+    expect(screen.queryByText("sig.png")).toBeNull();
+
+    const iframe = screen.getByTitle("邮件正文") as HTMLIFrameElement;
+    const doc = iframe.contentDocument!;
+    doc.open();
+    doc.write('<html><body><a id="m2" href="mailto:bob@example.com?cc=c@example.com&body=Hello">m2</a></body></html>');
+    doc.close();
+    fireEvent.load(iframe);
+    doc.getElementById("m2")!.click();
+    expect(onMailto).toHaveBeenCalledWith("bob@example.com", undefined, {
+      cc: "c@example.com",
+      bcc: undefined,
+      body: "Hello",
     });
   });
 });

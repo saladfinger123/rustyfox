@@ -1,17 +1,21 @@
-import { useEffect, useState } from "react";
-import { EditorContent, useEditor } from "@tiptap/react";
+import { useEffect, useRef, useState } from "react";
+import { Node as TiptapNode, mergeAttributes } from "@tiptap/core";
+import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import {
   Bold,
   Code,
   Copy,
+  Image as ImageIcon,
   Italic,
+  Link2,
   List,
   ListOrdered,
   Minus,
   Plus,
   Save,
   Trash2,
+  Underline as UnderlineIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -25,6 +29,25 @@ interface SignatureManagerProps {
   onChanged: () => Promise<void>;
 }
 
+const SigInlineImage = TiptapNode.create({
+  name: "inlineImage",
+  inline: true,
+  group: "inline",
+  draggable: true,
+  addAttributes() {
+    return {
+      src: { default: null },
+      alt: { default: "" },
+    };
+  },
+  parseHTML() {
+    return [{ tag: "img[src]" }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ["img", mergeAttributes(HTMLAttributes, { class: "rf-inline-img" })];
+  },
+});
+
 export function SignatureManager({
   accounts,
   signatures,
@@ -37,53 +60,105 @@ export function SignatureManager({
   const [accountId, setAccountId] = useState<string>("");
   const [isDefaultNew, setIsDefaultNew] = useState(false);
   const [isDefaultReply, setIsDefaultReply] = useState(false);
+  const [formDirty, setFormDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Signature | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkUrl, setLinkUrl] = useState("");
+  const loadedSigKeyRef = useRef<string | null>(null);
+  const imgInputRef = useRef<HTMLInputElement | null>(null);
 
   const editor = useEditor({
-    extensions: [StarterKit],
+    extensions: [
+      StarterKit.configure({
+        link: { openOnClick: false },
+      }),
+      SigInlineImage,
+    ],
     content: "<p></p>",
+    onUpdate: () => {
+      setFormDirty(true);
+    },
+  });
+
+  const editorState = useEditorState({
+    editor,
+    selector: ({ editor: ed }) => ({
+      bold: ed?.isActive("bold") ?? false,
+      italic: ed?.isActive("italic") ?? false,
+      underline: ed?.isActive("underline") ?? false,
+      link: ed?.isActive("link") ?? false,
+      bulletList: ed?.isActive("bulletList") ?? false,
+      orderedList: ed?.isActive("orderedList") ?? false,
+      code: ed?.isActive("code") ?? false,
+    }),
   });
 
   const loadIntoForm = (sig: Signature | null) => {
+    setFormDirty(false);
     if (!sig) {
+      loadedSigKeyRef.current = "__new__";
       setSelectedId(null);
       setName(t("sig.defaultName"));
       setAccountId("");
       setIsDefaultNew(false);
       setIsDefaultReply(false);
-      editor?.commands.setContent(t("sig.defaultHtml"));
+      editor?.commands.setContent(t("sig.defaultHtml"), { emitUpdate: false });
       return;
     }
+    loadedSigKeyRef.current = `${sig.id}:${sig.updated_at}`;
     setSelectedId(sig.id);
     setName(sig.name);
     setAccountId(sig.account_id ?? "");
     setIsDefaultNew(sig.is_default_new);
     setIsDefaultReply(sig.is_default_reply);
-    editor?.commands.setContent(sig.html_body || "<p></p>");
+    editor?.commands.setContent(sig.html_body || "<p></p>", { emitUpdate: false });
   };
 
   useEffect(() => {
     if (!editor) return;
+    if (formDirty) return;
     if (selectedId) {
       const found = signatures.find((s) => s.id === selectedId);
       if (found) {
-        setName(found.name);
-        setAccountId(found.account_id ?? "");
-        setIsDefaultNew(found.is_default_new);
-        setIsDefaultReply(found.is_default_reply);
-        if (editor.getHTML() !== found.html_body) {
-          editor.commands.setContent(found.html_body || "<p></p>");
+        const key = `${found.id}:${found.updated_at}`;
+        if (loadedSigKeyRef.current !== key) {
+          loadedSigKeyRef.current = key;
+          setName(found.name);
+          setAccountId(found.account_id ?? "");
+          setIsDefaultNew(found.is_default_new);
+          setIsDefaultReply(found.is_default_reply);
+          editor.commands.setContent(found.html_body || "<p></p>", { emitUpdate: false });
         }
         return;
       }
     }
-    if (signatures.length > 0 && selectedId === null && name === "") {
+    if (signatures.length > 0 && selectedId === null && loadedSigKeyRef.current === null) {
       loadIntoForm(signatures[0]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, signatures]);
+  }, [editor, signatures, selectedId, formDirty]);
+
+  const handleInsertImageFile = (file: File) => {
+    if (!editor) return;
+    if (file.size > 2 * 1024 * 1024) {
+      toast.error(t("compose.imageTooLarge"));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const src = typeof reader.result === "string" ? reader.result : "";
+      if (!src.startsWith("data:image/") || src.includes("image/svg")) return;
+      editor
+        .chain()
+        .focus()
+        .insertContent({ type: "inlineImage", attrs: { src, alt: file.name || "signature-logo" } })
+        .run();
+      setFormDirty(true);
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleSave = async () => {
     if (!editor) return;
@@ -103,7 +178,9 @@ export function SignatureManager({
         is_default_new: isDefaultNew,
         is_default_reply: isDefaultReply,
       });
+      loadedSigKeyRef.current = `${saved.id}:${saved.updated_at}`;
       setSelectedId(saved.id);
+      setFormDirty(false);
       await onChanged();
       toast.success(t("sig.saved", { name: saved.name }));
     } catch (err) {
@@ -132,8 +209,8 @@ export function SignatureManager({
     }
   };
 
-  const handleAccountDefaultChange = async (
-    acctId: string,
+  const handleDefaultChange = async (
+    acctId: string | null,
     kind: "new" | "reply",
     sigId: string,
   ) => {
@@ -146,86 +223,129 @@ export function SignatureManager({
     }
   };
 
+  const globalSigs = signatures.filter((s) => s.account_id === null);
+  const globalDefNew = globalSigs.find((s) => s.is_default_new)?.id ?? "";
+  const globalDefReply = globalSigs.find((s) => s.is_default_reply)?.id ?? "";
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      {/* Per-account default signature matrix */}
-      {sendableAccounts.length > 0 && (
-        <div className="rf-setting-row vertical">
-          <div className="rf-setting-info">
-            <span className="rf-setting-title">{t("sig.perAccountTitle")}</span>
-            <span className="rf-setting-desc">
-              {t("sig.perAccountDesc")}
-            </span>
+      {/* Global + Per-account default signature matrix */}
+      <div className="rf-setting-row vertical">
+        <div className="rf-setting-info">
+          <span className="rf-setting-title">{t("sig.perAccountTitle")}</span>
+          <span className="rf-setting-desc">{t("sig.perAccountDesc")}</span>
+        </div>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div
+            style={{
+              display: "grid",
+              gridTemplateColumns: "minmax(140px, 1fr) 1fr 1fr",
+              gap: 8,
+              alignItems: "center",
+              padding: "8px 10px",
+              border: "1px solid var(--border-strong)",
+              borderRadius: 6,
+              background: "var(--surface-2)",
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("sig.globalDefaultRowTitle")}</div>
+              <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>{t("sig.globalDefaultRowDesc")}</div>
+            </div>
+            <div className="rf-field">
+              <label>{t("sig.newMailDefaultLabel")}</label>
+              <select
+                className="rf-input"
+                value={globalDefNew}
+                onChange={(e) => void handleDefaultChange(null, "new", e.target.value)}
+              >
+                <option value="">{t("compose.noSig")}</option>
+                {globalSigs.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="rf-field">
+              <label>{t("sig.replyDefaultLabel")}</label>
+              <select
+                className="rf-input"
+                value={globalDefReply}
+                onChange={(e) => void handleDefaultChange(null, "reply", e.target.value)}
+              >
+                <option value="">{t("compose.noSig")}</option>
+                {globalSigs.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {sendableAccounts.map((acct) => {
-              const eligible = signatures.filter(
-                (s) => s.account_id === acct.id || s.account_id === null,
-              );
-              const defNew =
-                signatures.find((s) => s.account_id === acct.id && s.is_default_new)?.id ?? "";
-              const defReply =
-                signatures.find((s) => s.account_id === acct.id && s.is_default_reply)?.id ?? "";
-              return (
-                <div
-                  key={acct.id}
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "minmax(140px, 1fr) 1fr 1fr",
-                    gap: 8,
-                    alignItems: "center",
-                    padding: "8px 10px",
-                    border: "1px solid var(--edge)",
-                    borderRadius: 6,
-                    background: "var(--surface-2)",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {acct.display_name}
-                    </div>
-                    <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {acct.email}
-                    </div>
+
+          {sendableAccounts.map((acct) => {
+            const acctScoped = signatures.filter((s) => s.account_id === acct.id);
+            const defNew = acctScoped.find((s) => s.is_default_new)?.id ?? "";
+            const defReply = acctScoped.find((s) => s.is_default_reply)?.id ?? "";
+            return (
+              <div
+                key={acct.id}
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "minmax(140px, 1fr) 1fr 1fr",
+                  gap: 8,
+                  alignItems: "center",
+                  padding: "8px 10px",
+                  border: "1px solid var(--edge)",
+                  borderRadius: 6,
+                  background: "var(--surface-2)",
+                }}
+                title={acctScoped.length === 0 ? t("sig.onlyAccountScopedNote") : undefined}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {acct.display_name}
                   </div>
-                  <div className="rf-field">
-                    <label>{t("sig.newMailDefaultLabel")}</label>
-                    <select
-                      className="rf-input"
-                      value={defNew}
-                      onChange={(e) => void handleAccountDefaultChange(acct.id, "new", e.target.value)}
-                    >
-                      <option value="">{t("sig.followGlobalOption")}</option>
-                      {eligible.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                          {s.account_id === null ? t("sig.globalParen") : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div className="rf-field">
-                    <label>{t("sig.replyDefaultLabel")}</label>
-                    <select
-                      className="rf-input"
-                      value={defReply}
-                      onChange={(e) => void handleAccountDefaultChange(acct.id, "reply", e.target.value)}
-                    >
-                      <option value="">{t("sig.followGlobalOption")}</option>
-                      {eligible.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                          {s.account_id === null ? t("sig.globalParen") : ""}
-                        </option>
-                      ))}
-                    </select>
+                  <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {acct.email}
                   </div>
                 </div>
-              );
-            })}
-          </div>
+                <div className="rf-field">
+                  <label>{t("sig.newMailDefaultLabel")}</label>
+                  <select
+                    className="rf-input"
+                    value={defNew}
+                    onChange={(e) => void handleDefaultChange(acct.id, "new", e.target.value)}
+                  >
+                    <option value="">{t("sig.followGlobalOption")}</option>
+                    {acctScoped.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="rf-field">
+                  <label>{t("sig.replyDefaultLabel")}</label>
+                  <select
+                    className="rf-input"
+                    value={defReply}
+                    onChange={(e) => void handleDefaultChange(acct.id, "reply", e.target.value)}
+                  >
+                    <option value="">{t("sig.followGlobalOption")}</option>
+                    {acctScoped.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            );
+          })}
         </div>
-      )}
+      </div>
 
       {/* Signature list + rich editor */}
       <div className="rf-sig-grid">
@@ -254,19 +374,28 @@ export function SignatureManager({
               return (
                 <div
                   key={sig.id}
+                  role="button"
+                  tabIndex={0}
                   className={`rf-sig-item${isSelected ? " active" : ""}`}
                   onClick={() => loadIntoForm(sig)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      loadIntoForm(sig);
+                    }
+                  }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                     <strong style={{ fontSize: 12.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                       {sig.name}
                     </strong>
-                    <div style={{ display: "inline-flex", gap: 2 }}>
+                    <div style={{ display: "inline-flex", gap: 2, flexShrink: 0 }}>
                       <button
                         type="button"
                         className="rf-icon-btn"
                         style={{ width: 22, height: 22 }}
                         title={t("sig.duplicateTip")}
+                        aria-label={t("sig.duplicateTip")}
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleDuplicate(sig);
@@ -279,6 +408,7 @@ export function SignatureManager({
                         className="rf-icon-btn"
                         style={{ width: 22, height: 22 }}
                         title={t("sig.deleteTip")}
+                        aria-label={t("sig.deleteTip")}
                         onClick={(e) => {
                           e.stopPropagation();
                           setDeleteTarget(sig);
@@ -289,7 +419,13 @@ export function SignatureManager({
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                    <span className="rf-badge-tag">{acct ? acct.email : t("sig.globalBadge")}</span>
+                    <span
+                      className="rf-badge-tag"
+                      style={{ maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      title={acct ? acct.email : t("sig.globalBadge")}
+                    >
+                      {acct ? acct.email : t("sig.globalBadge")}
+                    </span>
                     {sig.is_default_new && <span className="rf-badge-tag">{t("sig.newBadge")}</span>}
                     {sig.is_default_reply && <span className="rf-badge-tag">{t("sig.replyBadge")}</span>}
                   </div>
@@ -300,13 +436,27 @@ export function SignatureManager({
         </div>
 
         <div className="rf-sig-editor-pane">
+          <input
+            ref={imgInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) handleInsertImageFile(f);
+              e.target.value = "";
+            }}
+          />
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <div className="rf-field">
               <label>{t("sig.nameLabel")}</label>
               <input
                 className="rf-input"
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setFormDirty(true);
+                }}
                 placeholder={t("sig.namePlaceholder")}
               />
             </div>
@@ -315,7 +465,10 @@ export function SignatureManager({
               <select
                 className="rf-input"
                 value={accountId}
-                onChange={(e) => setAccountId(e.target.value)}
+                onChange={(e) => {
+                  setAccountId(e.target.value);
+                  setFormDirty(true);
+                }}
               >
                 <option value="">{t("sig.scopeGlobalOption")}</option>
                 {sendableAccounts.map((a) => (
@@ -328,63 +481,107 @@ export function SignatureManager({
           </div>
 
           <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
-            <label className="rf-toggle-row" style={{ gap: 6 }}>
+            <label className="rf-inline-check">
               <input
                 type="checkbox"
                 checked={isDefaultNew}
-                onChange={(e) => setIsDefaultNew(e.target.checked)}
+                onChange={(e) => {
+                  setIsDefaultNew(e.target.checked);
+                  setFormDirty(true);
+                }}
               />
               <span>{t("sig.setDefaultNewCheck")}</span>
             </label>
-            <label className="rf-toggle-row" style={{ gap: 6 }}>
+            <label className="rf-inline-check">
               <input
                 type="checkbox"
                 checked={isDefaultReply}
-                onChange={(e) => setIsDefaultReply(e.target.checked)}
+                onChange={(e) => {
+                  setIsDefaultReply(e.target.checked);
+                  setFormDirty(true);
+                }}
               />
               <span>{t("sig.setDefaultReplyCheck")}</span>
             </label>
           </div>
 
-          <div className="rf-sig-editor-box">
+          <div
+            className="rf-sig-editor-box"
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
+              const file = imgItem?.getAsFile();
+              if (file) {
+                e.preventDefault();
+                handleInsertImageFile(file);
+              }
+            }}
+          >
             <div className="rf-editor-toolbar">
               <button
                 type="button"
-                className={`rf-icon-btn${editor?.isActive("bold") ? " active" : ""}`}
+                className={`rf-icon-btn${editorState?.bold ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleBold().run()}
                 title={t("compose.fmtBold")}
+                aria-label={t("compose.fmtBold")}
               >
                 <Bold size={13} />
               </button>
               <button
                 type="button"
-                className={`rf-icon-btn${editor?.isActive("italic") ? " active" : ""}`}
+                className={`rf-icon-btn${editorState?.italic ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleItalic().run()}
                 title={t("compose.fmtItalic")}
+                aria-label={t("compose.fmtItalic")}
               >
                 <Italic size={13} />
               </button>
               <button
                 type="button"
-                className={`rf-icon-btn${editor?.isActive("bulletList") ? " active" : ""}`}
+                className={`rf-icon-btn${editorState?.underline ? " active" : ""}`}
+                onClick={() => editor?.chain().focus().toggleUnderline().run()}
+                title={t("sig.fmtUnderline")}
+                aria-label={t("sig.fmtUnderline")}
+              >
+                <UnderlineIcon size={13} />
+              </button>
+              <button
+                type="button"
+                className={`rf-icon-btn${editorState?.link || linkOpen ? " active" : ""}`}
+                onClick={() => {
+                  const href = (editor?.getAttributes("link").href as string | undefined) ?? "";
+                  setLinkUrl(href);
+                  setLinkOpen((v) => !v);
+                }}
+                title={t("compose.fmtLink")}
+                aria-label={t("compose.fmtLink")}
+              >
+                <Link2 size={13} />
+              </button>
+              <button
+                type="button"
+                className={`rf-icon-btn${editorState?.bulletList ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleBulletList().run()}
                 title={t("compose.fmtBulletList")}
+                aria-label={t("compose.fmtBulletList")}
               >
                 <List size={13} />
               </button>
               <button
                 type="button"
-                className={`rf-icon-btn${editor?.isActive("orderedList") ? " active" : ""}`}
+                className={`rf-icon-btn${editorState?.orderedList ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleOrderedList().run()}
                 title={t("compose.fmtOrderedList")}
+                aria-label={t("compose.fmtOrderedList")}
               >
                 <ListOrdered size={13} />
               </button>
               <button
                 type="button"
-                className={`rf-icon-btn${editor?.isActive("code") ? " active" : ""}`}
+                className={`rf-icon-btn${editorState?.code ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleCode().run()}
                 title={t("sig.monoCodeTip")}
+                aria-label={t("sig.monoCodeTip")}
               >
                 <Code size={13} />
               </button>
@@ -393,11 +590,62 @@ export function SignatureManager({
                 className="rf-icon-btn"
                 onClick={() => editor?.chain().focus().setHorizontalRule().run()}
                 title={t("sig.hrTip")}
+                aria-label={t("sig.hrTip")}
               >
                 <Minus size={13} />
               </button>
+              <button
+                type="button"
+                className="rf-icon-btn"
+                onClick={() => imgInputRef.current?.click()}
+                title={t("sig.fmtImage")}
+                aria-label={t("sig.fmtImage")}
+              >
+                <ImageIcon size={13} />
+              </button>
+              {linkOpen && (
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, marginLeft: 6 }}>
+                  <input
+                    className="rf-input"
+                    style={{ height: 22, width: 180, fontSize: 11.5 }}
+                    value={linkUrl}
+                    onChange={(e) => setLinkUrl(e.target.value)}
+                    placeholder={t("compose.fmtLinkPlaceholder")}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        const href = linkUrl.trim();
+                        if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+                          editor?.chain().focus().extendMarkRange("link").setLink({ href }).run();
+                        } else if (!href) {
+                          editor?.chain().focus().extendMarkRange("link").unsetLink().run();
+                        }
+                        setLinkOpen(false);
+                      } else if (e.key === "Escape") {
+                        setLinkOpen(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    style={{ height: 22, fontSize: 11 }}
+                    onClick={() => {
+                      const href = linkUrl.trim();
+                      if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+                        editor?.chain().focus().extendMarkRange("link").setLink({ href }).run();
+                      } else if (!href) {
+                        editor?.chain().focus().extendMarkRange("link").unsetLink().run();
+                      }
+                      setLinkOpen(false);
+                    }}
+                  >
+                    {t("compose.fmtLinkApply")}
+                  </button>
+                </div>
+              )}
             </div>
-            <EditorContent editor={editor} className="rf-tiptap-wrap rf-sig-tiptap" />
+            <EditorContent editor={editor} className="rf-sig-tiptap" />
           </div>
 
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

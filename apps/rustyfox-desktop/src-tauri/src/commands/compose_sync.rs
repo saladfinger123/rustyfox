@@ -348,13 +348,7 @@ pub(crate) async fn send_email_ui(
         .filter(|d| !d.trim().is_empty())
         .unwrap_or("rustyfox.local");
     let rfc_id = format!("<{msg_id}@{domain}>");
-    let from_header = if account.display_name.trim().is_empty()
-        || account.display_name == account.email
-    {
-        account.email.clone()
-    } else {
-        format!("{} <{}>", account.display_name, account.email)
-    };
+    let from_header = rustyfox_proto::smtp::format_from_header(&account.display_name, &account.email);
     let outgoing = OutgoingEmail {
         from: from_header,
         to: input.to.clone(),

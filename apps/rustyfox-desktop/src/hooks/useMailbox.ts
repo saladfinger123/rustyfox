@@ -36,6 +36,12 @@ interface UseMailboxOptions {
   conversationMode: boolean;
   mailSort: MailSortBy;
   lang?: ResolvedLanguage;
+  onMessagesRemoved?: (ids: string[]) => void;
+  onDraftDeleted?: (draftId: string) => void;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 export function useMailbox({
@@ -43,7 +49,13 @@ export function useMailbox({
   conversationMode,
   mailSort,
   lang = "zh-CN",
+  onMessagesRemoved,
+  onDraftDeleted,
 }: UseMailboxOptions) {
+  const onMessagesRemovedRef = useRef(onMessagesRemoved);
+  onMessagesRemovedRef.current = onMessagesRemoved;
+  const onDraftDeletedRef = useRef(onDraftDeleted);
+  onDraftDeletedRef.current = onDraftDeleted;
   const langRef = useRef<ResolvedLanguage>(lang);
   langRef.current = lang;
   const t = useCallback(
@@ -68,6 +80,7 @@ export function useMailbox({
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [messagesError, setMessagesError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreFailed, setLoadMoreFailed] = useState(false);
 
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [labelsByMsg, setLabelsByMsg] = useState<Record<string, Label[]>>({});
@@ -76,6 +89,8 @@ export function useMailbox({
   const [signatures, setSignatures] = useState<Signature[]>([]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
   const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
   const [detail, setDetail] = useState<RenderedMessage | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -85,9 +100,14 @@ export function useMailbox({
 
   const shellReqSeqRef = useRef(0);
   const messagesReqSeqRef = useRef(0);
+  const bgRefreshSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
   const tabDetailSeqRef = useRef<Record<string, number>>({});
   const loadingMoreRef = useRef(false);
+  const syncingRef = useRef(false);
+  const pendingSelectIdRef = useRef<string | null>(null);
+  const searchInputRefVal = useRef("");
+  searchInputRefVal.current = searchInput;
   const messagesRef = useRef<MessageHeader[]>([]);
   messagesRef.current = messages;
   const threadsRef = useRef<ThreadSummary[]>([]);
@@ -106,23 +126,28 @@ export function useMailbox({
   }, [searchInput]);
 
   const setSearchInput = useCallback((value: string) => {
+    searchInputRefVal.current = value;
     setSearchInputState(value);
   }, []);
 
   const toggleOperatorChip = useCallback((chip: string) => {
-    setSearchInputState((prev) => {
-      const next = prev.includes(chip)
-        ? prev.replace(chip, "").replace(/\s+/g, " ").trim()
-        : prev
-          ? `${prev} ${chip}`
-          : chip;
-      setDebouncedQuery(next);
-      return next;
-    });
+    const prev = searchInputRefVal.current;
+    const chipRe = new RegExp(`(?:^|\\s)${escapeRegExp(chip)}(?=\\s|$)`, "g");
+    const hasChip = chipRe.test(prev);
+    const next = hasChip
+      ? prev.replace(chipRe, " ").replace(/\s+/g, " ").trim()
+      : prev.trim()
+        ? `${prev.trim()} ${chip}`
+        : chip;
+    searchInputRefVal.current = next;
+    setSearchInputState(next);
+    setDebouncedQuery(next);
   }, []);
 
   const activeAccountIdRef = useRef(activeAccountId);
   activeAccountIdRef.current = activeAccountId;
+  const activeFolderIdRef = useRef(activeFolderId);
+  activeFolderIdRef.current = activeFolderId;
   const specialViewRef = useRef(specialView);
   specialViewRef.current = specialView;
 
@@ -154,11 +179,23 @@ export function useMailbox({
       setSignatures(namedSigs);
       setFoldersByAccount(map);
 
-      if (!activeAccountIdRef.current && !specialViewRef.current && accts.length > 0) {
+      const curAcctId = activeAccountIdRef.current;
+      const curFolderId = activeFolderIdRef.current;
+      const acctExists = curAcctId ? accts.some((a) => a.id === curAcctId) : false;
+      if (accts.length === 0) {
+        if (curAcctId !== null) setActiveAccountId(null);
+        if (curFolderId !== null) setActiveFolderId(null);
+      } else if ((!curAcctId && !specialViewRef.current) || (curAcctId && !acctExists)) {
         const firstAcct = accts[0];
         setActiveAccountId(firstAcct.id);
         const inbox = map[firstAcct.id]?.find((f) => f.role === "inbox") ?? map[firstAcct.id]?.[0] ?? null;
         setActiveFolderId(inbox?.id ?? null);
+      } else if (curAcctId && curFolderId) {
+        const acctFolders = map[curAcctId] ?? [];
+        if (!acctFolders.some((f) => f.id === curFolderId)) {
+          const inbox = acctFolders.find((f) => f.role === "inbox") ?? acctFolders[0] ?? null;
+          setActiveFolderId(inbox?.id ?? null);
+        }
       }
     } catch (err) {
       if (shellReqSeqRef.current === seq) {
@@ -168,21 +205,27 @@ export function useMailbox({
   }, [t]);
 
   const refreshAccountFolders = useCallback(async (accountId: string) => {
+    const seq = ++shellReqSeqRef.current;
     try {
       const [list, lbls] = await Promise.all([api.listFolders(accountId), api.listLabels()]);
+      if (shellReqSeqRef.current !== seq) return;
       setFoldersByAccount((prev) => ({ ...prev, [accountId]: list }));
       setLabels(lbls);
     } catch (err) {
-      toast.error(t("mailbox.refreshFoldersFailed", { err: String(err) }));
+      if (shellReqSeqRef.current === seq) {
+        toast.error(t("mailbox.refreshFoldersFailed", { err: String(err) }));
+      }
     }
   }, [t]);
 
   const refreshFoldersAndLabelsOnly = useCallback(async () => {
+    const seq = ++shellReqSeqRef.current;
     try {
       const [accts, lbls] = await Promise.all([api.listAccounts(), api.listLabels()]);
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
       );
+      if (shellReqSeqRef.current !== seq) return;
       const map: Record<string, Folder[]> = {};
       for (const [id, list] of folderPairs) {
         map[id] = list;
@@ -205,32 +248,49 @@ export function useMailbox({
     [allFolders, activeFolderId],
   );
   const isDraftsView = !specialView && !debouncedQuery.trim() && activeFolder?.role === "drafts";
+  const viewKey = `${activeAccountId ?? ""}|${activeFolderId ?? ""}|${specialView ?? ""}|${debouncedQuery}|${conversationMode ? "1" : "0"}|${mailSort}|${isDraftsView ? "1" : "0"}`;
+  const [loadedViewKey, setLoadedViewKey] = useState(viewKey);
+  const loadedViewKeyRef = useRef(loadedViewKey);
+  loadedViewKeyRef.current = loadedViewKey;
+
+  useEffect(() => {
+    setCheckedIds(new Set());
+  }, [activeAccountId, activeFolderId, specialView, isDraftsView]);
 
   const refreshMessages = useCallback(
     async (options?: { background?: boolean }) => {
       const background = Boolean(options?.background);
-      const seq = ++messagesReqSeqRef.current;
+      const fgSeq = background ? messagesReqSeqRef.current : ++messagesReqSeqRef.current;
+      const bgSeq = background ? ++bgRefreshSeqRef.current : bgRefreshSeqRef.current;
       if (!background) {
+        if (loadedViewKeyRef.current !== viewKey) {
+          // Clear previous view's rows immediately on view switch so failed loads show error UI, never stale rows.
+          setMessages([]);
+          setThreads([]);
+          setDrafts([]);
+          setTotalMessages(0);
+          setHasMoreMessages(false);
+        }
         setLoadingMessages(true);
         setMessagesError(null);
+        setLoadMoreFailed(false);
       }
       try {
         if (isDraftsView) {
           const drfs = await api.listDrafts(activeAccountId);
-          if (messagesReqSeqRef.current !== seq) return;
+          if (messagesReqSeqRef.current !== fgSeq) return;
+          if (background && bgRefreshSeqRef.current !== bgSeq) return;
           setDrafts(drfs);
           setMessages([]);
           setThreads([]);
           setTotalMessages(drfs.length);
           setHasMoreMessages(false);
           setLabelsByMsg({});
+          setLoadedViewKey(viewKey);
           return;
         }
         const loadedCount = conversationMode ? threadsRef.current.length : messagesRef.current.length;
-        const limit =
-          background && mailSort !== "date_desc"
-            ? Math.min(Math.max(loadedCount, PAGE_SIZE), 500)
-            : PAGE_SIZE;
+        const limit = PAGE_SIZE;
         const page = await api.searchMessages({
           query: debouncedQuery,
           accountId: activeAccountId,
@@ -241,11 +301,13 @@ export function useMailbox({
           limit,
           offset: 0,
         });
-        if (messagesReqSeqRef.current !== seq) return;
+        if (messagesReqSeqRef.current !== fgSeq) return;
+        if (background && bgRefreshSeqRef.current !== bgSeq) return;
         const rows = page.items;
         const incomingThreads = page.threads ?? [];
+        const useHeadMerge = background && mailSort === "date_desc" && loadedCount > PAGE_SIZE;
 
-        if (background && mailSort === "date_desc") {
+        if (useHeadMerge) {
           const prevKnownIds = new Set(
             conversationMode
               ? threadsRef.current.map((th) => th.thread_id)
@@ -254,7 +316,12 @@ export function useMailbox({
           const addedCount = conversationMode
             ? incomingThreads.filter((th) => !prevKnownIds.has(th.thread_id)).length
             : rows.filter((m) => !prevKnownIds.has(m.id)).length;
-          const totalLoaded = prevKnownIds.size === 0 ? (conversationMode ? incomingThreads.length : rows.length) : prevKnownIds.size + addedCount;
+          const totalLoaded =
+            prevKnownIds.size === 0
+              ? conversationMode
+                ? incomingThreads.length
+                : rows.length
+              : prevKnownIds.size + addedCount;
 
           setMessages((prev) => mergeHeadMessages(prev, rows));
           setThreads((prev) => mergeHeadThreads(prev, incomingThreads));
@@ -268,16 +335,29 @@ export function useMailbox({
           setTotalMessages(page.total);
           setHasMoreMessages(page.has_more);
           setDrafts([]);
-          if (background) {
+          setLoadedViewKey(viewKey);
+          const pendingTarget = pendingSelectIdRef.current;
+          pendingSelectIdRef.current = null;
+          if (pendingTarget) {
+            setSelectedId(pendingTarget);
+          } else if (background) {
             setSelectedId((prev) => prev ?? (rows[0]?.id ?? null));
           } else {
-            setSelectedId((prev) => (prev && rows.some((r) => r.id === prev) ? prev : rows[0]?.id ?? null));
+            setSelectedId((prev) => {
+              if (!prev) return rows[0]?.id ?? null;
+              if (rows.some((r) => r.id === prev)) return prev;
+              if (conversationMode && incomingThreads.some((th) => th.message_ids.includes(prev))) {
+                return prev;
+              }
+              return rows[0]?.id ?? null;
+            });
           }
         }
 
         if (rows.length > 0) {
           const lmap = await api.getLabelsForMessages(rows.map((r) => r.id));
-          if (messagesReqSeqRef.current !== seq) return;
+          if (messagesReqSeqRef.current !== fgSeq) return;
+          if (background && bgRefreshSeqRef.current !== bgSeq) return;
           if (background) {
             setLabelsByMsg((prev) => ({ ...prev, ...lmap }));
           } else {
@@ -287,18 +367,18 @@ export function useMailbox({
           setLabelsByMsg({});
         }
       } catch (err) {
-        if (!background && messagesReqSeqRef.current === seq) {
+        if (!background && messagesReqSeqRef.current === fgSeq) {
           const msg = String(err);
           setMessagesError(msg);
           toast.error(t("mailbox.loadListFailed", { err: msg }));
         }
       } finally {
-        if (!background && messagesReqSeqRef.current === seq) {
+        if (!background && messagesReqSeqRef.current === fgSeq) {
           setLoadingMessages(false);
         }
       }
     },
-    [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView, mailSort, conversationMode, t],
+    [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView, mailSort, conversationMode, viewKey, t],
   );
 
   const loadMoreMessages = useCallback(async () => {
@@ -338,11 +418,19 @@ export function useMailbox({
       }
       setTotalMessages(page.total);
       setHasMoreMessages(page.has_more);
+      setLoadMoreFailed(false);
     } catch (err) {
-      toast.error(t("mailbox.loadMoreFailed", { err: String(err) }));
+      if (messagesReqSeqRef.current === baseSeq) {
+        setLoadMoreFailed(true);
+        toast.error(t("mailbox.loadMoreFailed", { err: String(err) }));
+      }
     } finally {
-      loadingMoreRef.current = false;
-      setLoadingMore(false);
+      if (messagesReqSeqRef.current === baseSeq) {
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+      } else {
+        loadingMoreRef.current = false;
+      }
     }
   }, [
     isDraftsView,
@@ -355,6 +443,7 @@ export function useMailbox({
     conversationMode,
     messages.length,
     threads.length,
+    t,
   ]);
 
   useEffect(() => {
@@ -418,6 +507,8 @@ export function useMailbox({
   refreshFoldersAndLabelsRef.current = refreshFoldersAndLabelsOnly;
   const refreshMessagesRef = useRef(refreshMessages);
   refreshMessagesRef.current = refreshMessages;
+  const refreshShellAndAccountsRef = useRef(refreshShellAndAccounts);
+  refreshShellAndAccountsRef.current = refreshShellAndAccounts;
 
   // Listen for background IMAP IDLE push updates
   useEffect(() => {
@@ -449,11 +540,12 @@ export function useMailbox({
 
   const refreshDetailIfVisible = useCallback(
     async (ids: string[]) => {
-      if (selectedId && ids.includes(selectedId)) {
+      const targetSelectedId = selectedIdRef.current;
+      if (targetSelectedId && ids.includes(targetSelectedId)) {
         const seq = ++detailReqSeqRef.current;
         try {
-          const d = await api.getMessageDetail(selectedId);
-          if (detailReqSeqRef.current === seq) {
+          const d = await api.getMessageDetail(targetSelectedId);
+          if (detailReqSeqRef.current === seq && selectedIdRef.current === targetSelectedId) {
             setDetail(d);
           }
         } catch (err) {
@@ -475,12 +567,26 @@ export function useMailbox({
         }
       }
     },
-    [selectedId, tabDetails],
+    [tabDetails, t],
   );
 
   const handleToggleStar = useCallback(
     async (id: string, starred: boolean) => {
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, is_starred: starred } : m)));
+      setThreads((prev) =>
+        prev.map((thr) =>
+          thr.message_ids.includes(id)
+            ? {
+                ...thr,
+                any_starred: starred ? true : thr.latest_message.id === id ? false : thr.any_starred,
+                latest_message:
+                  thr.latest_message.id === id
+                    ? { ...thr.latest_message, is_starred: starred }
+                    : thr.latest_message,
+              }
+            : thr,
+        ),
+      );
       setDetail((prev) =>
         prev && prev.header.id === id ? { ...prev, header: { ...prev.header, is_starred: starred } } : prev,
       );
@@ -504,13 +610,48 @@ export function useMailbox({
     async (id: string, read: boolean) => {
       const targetMsg =
         messages.find((m) => m.id === id) ??
-        (detail?.header.id === id ? detail.header : tabDetails[id]?.header) ??
+        (detail?.header.id === id
+          ? detail.header
+          : detail?.thread.find((it) => it.header.id === id)?.header ?? tabDetails[id]?.header) ??
         null;
       const delta = targetMsg && targetMsg.is_read !== read ? (read ? -1 : 1) : 0;
 
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, is_read: read } : m)));
+      if (delta !== 0) {
+        setThreads((prev) =>
+          prev.map((thr) =>
+            thr.message_ids.includes(id)
+              ? {
+                  ...thr,
+                  unread_count: Math.max(0, thr.unread_count + delta),
+                  latest_message:
+                    thr.latest_message.id === id
+                      ? { ...thr.latest_message, is_read: read }
+                      : thr.latest_message,
+                }
+              : thr,
+          ),
+        );
+        const msgLabels = labelsByMsg[id] ?? [];
+        if (msgLabels.length > 0) {
+          const attachedIds = new Set(msgLabels.map((l) => l.id));
+          setLabels((prev) =>
+            prev.map((l) =>
+              attachedIds.has(l.id) ? { ...l, unread_count: Math.max(0, l.unread_count + delta) } : l,
+            ),
+          );
+        }
+      }
       setDetail((prev) =>
-        prev && prev.header.id === id ? { ...prev, header: { ...prev.header, is_read: read } } : prev,
+        prev
+          ? {
+              ...prev,
+              header: prev.header.id === id ? { ...prev.header, is_read: read } : prev.header,
+              thread: prev.thread.map((it) =>
+                it.header.id === id ? { ...it, header: { ...it.header, is_read: read } } : it,
+              ),
+            }
+          : prev,
       );
       setTabDetails((prev) =>
         prev[id]
@@ -543,7 +684,7 @@ export function useMailbox({
         await refreshDetailIfVisible([id]);
       }
     },
-    [messages, detail, tabDetails, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
+    [messages, detail, tabDetails, labelsByMsg, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
   );
 
   const handleToggleLabel = useCallback(
@@ -598,7 +739,7 @@ export function useMailbox({
                   ? api.restoreMessagesToFolders(originals)
                   : api.moveMessagesToRole(ids, "inbox");
               void restoreOp
-                .then(() => Promise.all([refreshMessages(), refreshShellAndAccounts()]))
+                .then(() => Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]))
                 .catch((err) => toast.error(t("mailbox.undoMoveFailed", { err: String(err) })));
             },
           },
@@ -697,7 +838,7 @@ export function useMailbox({
                   onClick: () => {
                     void api
                       .restoreMessagesToFolders(originals)
-                      .then(() => Promise.all([refreshMessages(), refreshShellAndAccounts()]))
+                      .then(() => Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]))
                       .catch((err) => toast.error(t("mailbox.undoMoveFailed", { err: String(err) })));
                   },
                 }
@@ -783,6 +924,7 @@ export function useMailbox({
           for (const id of ids) next.delete(id);
           return next;
         });
+        onMessagesRemovedRef.current?.(ids);
         toast.success(t("mailbox.permDeleted", { count: ids.length }));
         await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
       } catch (err) {
@@ -846,11 +988,14 @@ export function useMailbox({
   );
 
   const handleSyncActive = useCallback(async () => {
-    const targetId = activeAccountId ?? accounts.find((a) => a.kind === "imap")?.id ?? null;
+    if (syncingRef.current) return;
+    const activeAcct = accounts.find((a) => a.id === activeAccountId && a.kind === "imap");
+    const targetId = activeAcct?.id ?? accounts.find((a) => a.kind === "imap")?.id ?? null;
     if (!targetId) {
       toast.info(t("mailbox.noOnlineImap"));
       return;
     }
+    syncingRef.current = true;
     setSyncing(true);
     try {
       const res = await api.syncAccount(targetId);
@@ -869,6 +1014,7 @@ export function useMailbox({
     } catch (err) {
       toast.error(t("mailbox.syncFailed", { err: String(err) }));
     } finally {
+      syncingRef.current = false;
       setSyncing(false);
     }
   }, [activeAccountId, accounts, refreshMessages, refreshShellAndAccounts, t]);
@@ -877,6 +1023,7 @@ export function useMailbox({
     async (draftId: string) => {
       try {
         await api.deleteDraft(draftId);
+        onDraftDeletedRef.current?.(draftId);
         toast.success(t("mailbox.draftDeleted"));
         await refreshMessages();
       } catch (err) {
@@ -950,6 +1097,7 @@ export function useMailbox({
     setSearchInput,
     toggleOperatorChip,
     isDraftsView,
+    viewKey,
     messages,
     threads,
     totalMessages,
@@ -957,6 +1105,7 @@ export function useMailbox({
     loadingMessages,
     messagesError,
     loadingMore,
+    loadMoreFailed,
     drafts,
     labelsByMsg,
     trustedSenders,
@@ -965,6 +1114,7 @@ export function useMailbox({
     refreshSignatures,
     selectedId,
     setSelectedId,
+    pendingSelectIdRef,
     checkedIds,
     setCheckedIds,
     toggleCheck,

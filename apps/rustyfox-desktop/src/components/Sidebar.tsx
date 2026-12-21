@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Archive,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   FileText,
@@ -14,6 +15,7 @@ import {
   Plus,
   Send,
   Settings,
+  ShieldAlert,
   Star,
   Trash2,
   Users,
@@ -26,6 +28,7 @@ import type {
   LabelWithCounts,
   SettingsSection,
   ShortcutScheme,
+  WorkspaceTab,
 } from "../types";
 import { getSchemeLabel } from "../utils/mail";
 
@@ -33,6 +36,8 @@ interface SidebarProps {
   railCollapsed: boolean;
   specialView: string | null;
   activeFolderId: string | null;
+  activeTabKind?: WorkspaceTab["kind"];
+  activeAccountsSection?: "accounts" | "archive";
   settingsActive?: boolean;
   accounts: Account[];
   foldersByAccount: Record<string, Folder[]>;
@@ -54,6 +59,13 @@ interface SidebarProps {
   onDropMessagesToFolder: (ids: string[], targetFolderId: string) => void;
 }
 
+interface FolderRowNode {
+  folder: Folder;
+  depth: number;
+  leafLabel: string;
+  hasChildren: boolean;
+}
+
 function roleIcon(role: Folder["role"], strokeW: number) {
   switch (role) {
     case "inbox":
@@ -62,6 +74,8 @@ function roleIcon(role: Folder["role"], strokeW: number) {
       return <Send size={15} strokeWidth={strokeW} />;
     case "drafts":
       return <FileText size={15} strokeWidth={strokeW} />;
+    case "junk":
+      return <ShieldAlert size={15} strokeWidth={strokeW} />;
     case "archive":
       return <Archive size={15} strokeWidth={strokeW} />;
     case "trash":
@@ -71,10 +85,56 @@ function roleIcon(role: Folder["role"], strokeW: number) {
   }
 }
 
+function buildFolderTreeRows(
+  folders: Folder[],
+  collapsedParents: Record<string, boolean>,
+  lang: "zh-CN" | "en-US",
+): FolderRowNode[] {
+  const displaySet = new Set(folders.map((f) => f.display_name));
+  const childCountByPrefix = new Map<string, number>();
+  for (const fld of folders) {
+    const idx = fld.display_name.lastIndexOf("/");
+    if (idx > 0) {
+      const parentPath = fld.display_name.slice(0, idx);
+      childCountByPrefix.set(parentPath, (childCountByPrefix.get(parentPath) ?? 0) + 1);
+    }
+  }
+
+  const rows: FolderRowNode[] = [];
+  for (const fld of folders) {
+    const parts = fld.display_name.split("/");
+    let hiddenByParent = false;
+    for (let i = 1; i < parts.length; i++) {
+      const ancestor = parts.slice(0, i).join("/");
+      if (displaySet.has(ancestor) && collapsedParents[`${fld.account_id}:${ancestor}`]) {
+        hiddenByParent = true;
+        break;
+      }
+    }
+    if (hiddenByParent) continue;
+
+    const localized = localizeFolderName(fld.role, fld.display_name, lang);
+    const leafLabel =
+      fld.role === "custom" && localized.includes("/")
+        ? (localized.split("/").pop() ?? localized)
+        : localized;
+
+    rows.push({
+      folder: fld,
+      depth: fld.role === "custom" ? Math.max(0, parts.length - 1) : 0,
+      leafLabel,
+      hasChildren: (childCountByPrefix.get(fld.display_name) ?? 0) > 0,
+    });
+  }
+  return rows;
+}
+
 export function Sidebar({
   railCollapsed,
   specialView,
   activeFolderId,
+  activeTabKind,
+  activeAccountsSection,
   settingsActive = false,
   accounts,
   foldersByAccount,
@@ -93,7 +153,32 @@ export function Sidebar({
   onDropMessagesToFolder,
 }: SidebarProps) {
   const [dropFolderId, setDropFolderId] = useState<string | null>(null);
+  const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>({});
+  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>({});
   const { lang, t } = useI18n();
+
+  // Clear stale drag highlight whenever drag ends anywhere in the window
+  useEffect(() => {
+    const clearDrop = () => setDropFolderId(null);
+    window.addEventListener("dragend", clearDrop);
+    window.addEventListener("drop", clearDrop);
+    return () => {
+      window.removeEventListener("dragend", clearDrop);
+      window.removeEventListener("drop", clearDrop);
+    };
+  }, []);
+
+  const totalUnread = useMemo(() => {
+    let sum = 0;
+    for (const list of Object.values(foldersByAccount)) {
+      for (const f of list) {
+        if (f.role === "trash" || f.role === "junk" || f.role === "drafts") continue;
+        sum += f.unread_count || 0;
+      }
+    }
+    return sum;
+  }, [foldersByAccount]);
+
   return (
     <aside className={`rf-rail${railCollapsed ? " collapsed" : ""}`} aria-label={t("sidebar.navAria")}>
       <div>
@@ -128,12 +213,14 @@ export function Sidebar({
           className={`rf-nav-item${specialView === "unread" ? " active" : ""}`}
           aria-current={specialView === "unread" ? "page" : undefined}
           onClick={() => onSelectSpecialView("unread")}
-          title={t("sidebar.unreadMail")}
+          title={totalUnread > 0 ? `${t("sidebar.unreadMail")} (${totalUnread})` : t("sidebar.unreadMail")}
         >
           <span className="rf-nav-left">
             <MailOpen size={15} strokeWidth={strokeW} />
             {!railCollapsed && <span className="rf-nav-label">{t("sidebar.unreadMail")}</span>}
           </span>
+          {!railCollapsed && totalUnread > 0 && <span className="rf-badge-count">{totalUnread}</span>}
+          {railCollapsed && totalUnread > 0 && <span className="rf-collapsed-dot" />}
         </button>
         <button
           type="button"
@@ -149,15 +236,29 @@ export function Sidebar({
         </button>
 
         {/* Accounts + Folders */}
-        {accounts.map((acct) => {
+        {accounts.map((acct, acctIdx) => {
           const folders = foldersByAccount[acct.id] ?? [];
+          const treeRows = buildFolderTreeRows(folders, collapsedParents, lang);
+          const acctCollapsed = !railCollapsed && Boolean(collapsedAccounts[acct.id]);
           return (
             <div key={acct.id} style={{ marginTop: 6 }}>
-              {!railCollapsed && (
+              {railCollapsed ? (
+                acctIdx > 0 && <div className="rf-rail-sep" title={acct.display_name || acct.email} />
+              ) : (
                 <div className="rf-rail-section-title">
-                  <span className="rf-nav-label" title={acct.email}>
-                    {acct.kind === "local_archive" ? acct.display_name : acct.email}
-                  </span>
+                  <button
+                    type="button"
+                    className="rf-rail-acct-toggle"
+                    onClick={() =>
+                      setCollapsedAccounts((prev) => ({ ...prev, [acct.id]: !prev[acct.id] }))
+                    }
+                    title={acct.email}
+                  >
+                    {acctCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                    <span className="rf-nav-label">
+                      {acct.kind === "local_archive" ? acct.display_name : acct.email}
+                    </span>
+                  </button>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <span className="rf-badge-tag">
                       {acct.kind === "local_archive" ? t("sidebar.archiveBadge") : "IMAP"}
@@ -175,57 +276,85 @@ export function Sidebar({
                   </div>
                 </div>
               )}
-              {folders.map((fld) => {
-                const isCurrent = !specialView && activeFolderId === fld.id;
-                const folderDisplay = localizeFolderName(fld.role, fld.display_name, lang);
-                const canDrop = Boolean(
-                  draggingPayload &&
-                    draggingPayload.accountId === acct.id &&
-                    draggingPayload.folderId !== fld.id &&
-                    fld.role !== "drafts",
-                );
-                const isDropTarget = canDrop && dropFolderId === fld.id;
-                return (
-                  <button
-                    key={fld.id}
-                    type="button"
-                    className={`rf-nav-item${isCurrent ? " active" : ""}${isDropTarget ? " drop-target" : ""}`}
-                    aria-current={isCurrent ? "page" : undefined}
-                    onClick={() => onSelectFolder(acct.id, fld.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onOpenFolderContextMenu(acct, fld, e.clientX, e.clientY);
-                    }}
-                    onDragOver={(e) => {
-                      if (!canDrop) return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      if (dropFolderId !== fld.id) setDropFolderId(fld.id);
-                    }}
-                    onDragLeave={(e) => {
-                      if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropFolderId === fld.id) {
+              {!acctCollapsed &&
+                treeRows.map(({ folder: fld, depth, leafLabel, hasChildren }) => {
+                  const isCurrent = !specialView && activeFolderId === fld.id;
+                  const dragFolderIds = draggingPayload?.folderIds;
+                  const sameOnlyFolder = dragFolderIds
+                    ? dragFolderIds.length === 1 && dragFolderIds[0] === fld.id
+                    : draggingPayload?.folderId === fld.id;
+                  const canDrop = Boolean(
+                    draggingPayload &&
+                      draggingPayload.accountId === acct.id &&
+                      !sameOnlyFolder &&
+                      fld.role !== "drafts",
+                  );
+                  const isDropTarget = canDrop && dropFolderId === fld.id;
+                  const collapseKey = `${acct.id}:${fld.display_name}`;
+                  const isParentCollapsed = Boolean(collapsedParents[collapseKey]);
+
+                  return (
+                    <button
+                      key={fld.id}
+                      type="button"
+                      className={`rf-nav-item${isCurrent ? " active" : ""}${isDropTarget ? " drop-target" : ""}`}
+                      style={!railCollapsed && depth > 0 ? { paddingLeft: 10 + depth * 12 } : undefined}
+                      aria-current={isCurrent ? "page" : undefined}
+                      onClick={() => onSelectFolder(acct.id, fld.id)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onOpenFolderContextMenu(acct, fld, e.clientX, e.clientY);
+                      }}
+                      onDragOver={(e) => {
+                        if (!canDrop) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (dropFolderId !== fld.id) setDropFolderId(fld.id);
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropFolderId === fld.id) {
+                          setDropFolderId(null);
+                        }
+                      }}
+                      onDrop={(e) => {
+                        if (!canDrop || !draggingPayload) return;
+                        e.preventDefault();
                         setDropFolderId(null);
+                        onDropMessagesToFolder(draggingPayload.ids, fld.id);
+                      }}
+                      title={
+                        fld.unread_count > 0
+                          ? `${acct.display_name} / ${leafLabel} (${fld.unread_count})`
+                          : `${acct.display_name} / ${leafLabel}`
                       }
-                    }}
-                    onDrop={(e) => {
-                      if (!canDrop || !draggingPayload) return;
-                      e.preventDefault();
-                      setDropFolderId(null);
-                      onDropMessagesToFolder(draggingPayload.ids, fld.id);
-                    }}
-                    title={`${acct.display_name} / ${folderDisplay}`}
-                  >
-                    <span className="rf-nav-left">
-                      {roleIcon(fld.role, strokeW)}
-                      {!railCollapsed && <span className="rf-nav-label">{folderDisplay}</span>}
-                    </span>
-                    {!railCollapsed && fld.unread_count > 0 && (
-                      <span className="rf-badge-count">{fld.unread_count}</span>
-                    )}
-                  </button>
-                );
-              })}
+                    >
+                      <span className="rf-nav-left">
+                        {!railCollapsed && hasChildren && (
+                          <span
+                            role="presentation"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setCollapsedParents((prev) => ({
+                                ...prev,
+                                [collapseKey]: !prev[collapseKey],
+                              }));
+                            }}
+                            style={{ display: "inline-flex", alignItems: "center" }}
+                          >
+                            {isParentCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                          </span>
+                        )}
+                        {roleIcon(fld.role, strokeW)}
+                        {!railCollapsed && <span className="rf-nav-label">{leafLabel}</span>}
+                      </span>
+                      {!railCollapsed && fld.unread_count > 0 && (
+                        <span className="rf-badge-count">{fld.unread_count}</span>
+                      )}
+                      {railCollapsed && fld.unread_count > 0 && <span className="rf-collapsed-dot" />}
+                    </button>
+                  );
+                })}
             </div>
           );
         })}
@@ -271,7 +400,7 @@ export function Sidebar({
       <div className="rf-rail-footer">
         <button
           type="button"
-          className="rf-nav-item"
+          className={`rf-nav-item${activeTabKind === "attachments" ? " active" : ""}`}
           onClick={() => onOpenSingletonTab("attachments")}
           title={t("sidebar.attachmentsTip")}
         >
@@ -282,7 +411,7 @@ export function Sidebar({
         </button>
         <button
           type="button"
-          className="rf-nav-item"
+          className={`rf-nav-item${activeTabKind === "contacts" ? " active" : ""}`}
           onClick={() => onOpenSingletonTab("contacts")}
           title={t("sidebar.contactsTip")}
         >
@@ -293,7 +422,7 @@ export function Sidebar({
         </button>
         <button
           type="button"
-          className="rf-nav-item"
+          className={`rf-nav-item${activeTabKind === "filters_labels" ? " active" : ""}`}
           onClick={() => onOpenSingletonTab("filters_labels")}
           title={t("sidebar.filtersLabelsTip")}
         >
@@ -304,7 +433,7 @@ export function Sidebar({
         </button>
         <button
           type="button"
-          className="rf-nav-item"
+          className={`rf-nav-item${activeTabKind === "accounts_archive" && activeAccountsSection === "accounts" ? " active" : ""}`}
           onClick={() => onOpenSingletonTab("accounts_archive", "accounts")}
           title={t("sidebar.accountsTip")}
         >
@@ -315,7 +444,7 @@ export function Sidebar({
         </button>
         <button
           type="button"
-          className="rf-nav-item"
+          className={`rf-nav-item${activeTabKind === "accounts_archive" && activeAccountsSection === "archive" ? " active" : ""}`}
           onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
           title={t("sidebar.importArchiveTip")}
         >

@@ -1,20 +1,30 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Node as TiptapNode, mergeAttributes } from "@tiptap/core";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
+import DOMPurify from "dompurify";
 import {
   Bold,
+  ChevronDown,
+  ChevronRight,
   Code,
+  Heading2,
   Image as ImageIcon,
   Italic,
+  Link2,
   List,
   ListOrdered,
+  Minus,
   Paperclip,
   PenLine,
   Quote,
   Redo2,
+  RemoveFormatting,
   Save,
   Send,
+  Strikethrough,
+  Trash2,
+  Underline as UnderlineIcon,
   Undo2,
   X,
 } from "lucide-react";
@@ -31,11 +41,12 @@ import type {
 } from "../types";
 import {
   applySignatureToHtml,
+  collectPresentCids,
   prepareHtmlForCidSend,
   resolveDefaultSignature,
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { RecipientInput, type RecipientInputHandle } from "./RecipientInput";
+import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
 import { formatSize, parseEmailList } from "../utils/mail";
 
 interface ComposeTabProps {
@@ -131,6 +142,52 @@ function toDraftAttachmentPayload(attachments: ComposeAttachment[]) {
   }));
 }
 
+function convertRawDataImagesAndPrune(
+  html: string,
+  attachments: ComposeAttachment[],
+): { html: string; attachments: ComposeAttachment[] } {
+  if (typeof DOMParser === "undefined") {
+    return { html, attachments };
+  }
+  const doc = new DOMParser().parseFromString(html || "<p></p>", "text/html");
+  const nextAttachments = [...attachments];
+
+  doc.querySelectorAll("img[src]").forEach((img) => {
+    const src = (img.getAttribute("src") ?? "").trim();
+    const existingCid = img.getAttribute("data-cid")?.trim();
+    if (!existingCid && /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,/i.test(src)) {
+      const match = src.match(/^data:(image\/[a-z0-9]+);base64,(.+)$/i);
+      if (match) {
+        const mime = match[1].toLowerCase();
+        const b64 = match[2];
+        const ext = mime.split("/")[1] === "jpeg" ? "jpg" : mime.split("/")[1] || "png";
+        const cid = `inline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}@rustyfox.local`;
+        img.setAttribute("data-cid", cid);
+        nextAttachments.push({
+          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          filename: (img.getAttribute("alt")?.trim() || `image.${ext}`),
+          content_type: mime,
+          size_bytes: Math.floor((b64.length * 3) / 4),
+          base64: b64,
+          content_id: cid,
+          is_inline: true,
+          data_uri: src,
+        });
+      }
+    }
+  });
+
+  const normalizedHtml = doc.body.innerHTML;
+  const presentCids = collectPresentCids(normalizedHtml);
+  const prunedAttachments = nextAttachments.filter((att) => {
+    if (!att.is_inline) return true;
+    const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim();
+    return Boolean(cid && presentCids.has(cid));
+  });
+
+  return { html: normalizedHtml, attachments: prunedAttachments };
+}
+
 export function ComposeTab({
   tabId,
   data,
@@ -148,7 +205,11 @@ export function ComposeTab({
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
+  const [quoteExpanded, setQuoteExpanded] = useState(false);
+  const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
+  const [linkUrlInput, setLinkUrlInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inlineImageInputRef = useRef<HTMLInputElement | null>(null);
   const toInputRef = useRef<RecipientInputHandle | null>(null);
   const ccInputRef = useRef<RecipientInputHandle | null>(null);
   const bccInputRef = useRef<RecipientInputHandle | null>(null);
@@ -156,6 +217,8 @@ export function ComposeTab({
   const undoTimerRef = useRef<number | null>(null);
   const undoIntervalRef = useRef<number | null>(null);
   const undoToastIdRef = useRef<string | number | null>(null);
+  const saveInFlightRef = useRef<Promise<string | null> | null>(null);
+  const sentFlagRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const dataRef = useRef(data);
@@ -166,6 +229,7 @@ export function ComposeTab({
   const availableSignatures = signatures.filter(
     (s) => s.account_id === null || s.account_id === data.accountId,
   );
+  const isLocked = sending || undoCountdown !== null;
 
   const emitDirtyChange = useCallback(
     (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => {
@@ -179,7 +243,13 @@ export function ComposeTab({
     data.htmlBody || `<p>${escapeHtml(data.textBody).replace(/\r\n/g, "\n").replace(/\n/g, "<br/>")}</p>`;
 
   const editor = useEditor({
-    extensions: [StarterKit, InlineImage, SignatureBlock],
+    extensions: [
+      StarterKit.configure({
+        link: { openOnClick: false },
+      }),
+      InlineImage,
+      SignatureBlock,
+    ],
     content: initialContent,
     onUpdate: ({ editor: ed }) => {
       const htmlBody = ed.getHTML();
@@ -192,6 +262,34 @@ export function ComposeTab({
       }));
     },
   });
+
+  const editorState = useEditorState({
+    editor,
+    selector: ({ editor: ed }) => ({
+      bold: ed?.isActive("bold") ?? false,
+      italic: ed?.isActive("italic") ?? false,
+      underline: ed?.isActive("underline") ?? false,
+      strike: ed?.isActive("strike") ?? false,
+      h2: ed?.isActive("heading", { level: 2 }) ?? false,
+      link: ed?.isActive("link") ?? false,
+      bulletList: ed?.isActive("bulletList") ?? false,
+      orderedList: ed?.isActive("orderedList") ?? false,
+      blockquote: ed?.isActive("blockquote") ?? false,
+      code: ed?.isActive("code") ?? false,
+      canUndo: ed?.can().undo() ?? false,
+      canRedo: ed?.can().redo() ?? false,
+    }),
+  });
+
+  useEffect(() => {
+    editor?.setEditable(!isLocked);
+  }, [editor, isLocked]);
+
+  useEffect(() => {
+    if (Boolean(dataRef.current.sendingPending) !== isLocked) {
+      onChangeRef.current((prev) => ({ ...prev, sendingPending: isLocked }));
+    }
+  }, [isLocked]);
 
   const clearUndoTimers = useCallback(() => {
     if (undoTimerRef.current !== null) {
@@ -216,7 +314,7 @@ export function ComposeTab({
   }, [clearUndoTimers]);
 
   const handleAttachFiles = async (fileList: FileList | File[] | null) => {
-    if (!fileList) return;
+    if (!fileList || isLocked) return;
     const files = Array.isArray(fileList) ? fileList : Array.from(fileList);
     if (files.length === 0) return;
     const added: ComposeAttachment[] = [];
@@ -249,6 +347,7 @@ export function ComposeTab({
   };
 
   const handlePasteInlineImage = async (file: File) => {
+    if (isLocked) return;
     if (file.size > MAX_ATTACHMENT_BYTES) {
       toast.error(t("compose.imageTooLarge"));
       return;
@@ -291,7 +390,7 @@ export function ComposeTab({
 
   const handleApplySignature = useCallback(
     (sigId: string | null) => {
-      if (!editor) return;
+      if (!editor || isLocked) return;
       const sig = sigId ? signatures.find((s) => s.id === sigId) ?? null : null;
       const nextHtml = applySignatureToHtml(editor.getHTML(), sig);
       editor.commands.setContent(nextHtml, { emitUpdate: false });
@@ -304,11 +403,18 @@ export function ComposeTab({
         dirty: true,
       }));
     },
-    [editor, signatures, emitDirtyChange],
+    [editor, signatures, emitDirtyChange, isLocked],
   );
 
   const handleSwitchAccount = (nextAccountId: string) => {
+    if (isLocked) return;
     const defSig = resolveDefaultSignature(signatures, nextAccountId, data.composeKind ?? "new");
+    const hasUserContent =
+      Boolean(data.to.trim()) ||
+      Boolean(data.cc.trim()) ||
+      Boolean(data.bcc.trim()) ||
+      Boolean(data.subject.trim()) ||
+      data.attachments.length > 0;
     if (editor) {
       const nextHtml = applySignatureToHtml(editor.getHTML(), defSig);
       editor.commands.setContent(nextHtml, { emitUpdate: false });
@@ -319,14 +425,14 @@ export function ComposeTab({
         signatureId: defSig?.id ?? null,
         htmlBody: editor.getHTML(),
         textBody: nextText,
-        dirty: true,
+        dirty: prev.dirty || hasUserContent,
       }));
     } else {
       emitDirtyChange((prev) => ({
         ...prev,
         accountId: nextAccountId,
         signatureId: defSig?.id ?? null,
-        dirty: true,
+        dirty: prev.dirty || hasUserContent,
       }));
     }
   };
@@ -358,6 +464,90 @@ export function ComposeTab({
     }
   }, []);
 
+  const flushPendingRecipients = useCallback(() => {
+    const nextTo = toInputRef.current ? toInputRef.current.flush() : dataRef.current.to;
+    const nextCc = ccInputRef.current ? ccInputRef.current.flush() : dataRef.current.cc;
+    const nextBcc = bccInputRef.current ? bccInputRef.current.flush() : dataRef.current.bcc;
+    if (
+      nextTo !== dataRef.current.to ||
+      nextCc !== dataRef.current.cc ||
+      nextBcc !== dataRef.current.bcc
+    ) {
+      dataRef.current = { ...dataRef.current, to: nextTo, cc: nextCc, bcc: nextBcc };
+    }
+    return dataRef.current;
+  }, []);
+
+  const persistDraftSerialized = useCallback(
+    async (notifySuccess: boolean): Promise<string | null> => {
+      if (saveInFlightRef.current) {
+        return saveInFlightRef.current;
+      }
+      const run = (async (): Promise<string | null> => {
+        if (sentFlagRef.current) return null;
+        const snap = flushPendingRecipients();
+        if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
+          if (notifySuccess) toast.error(t("compose.noValidImap"));
+          return null;
+        }
+        const capturedSeq = editSeqRef.current;
+        const combinedRaw = snap.quotedHtml ? `${snap.htmlBody}${snap.quotedHtml}` : snap.htmlBody;
+        const { html: normalizedHtml, attachments: cleanAttachments } = convertRawDataImagesAndPrune(
+          combinedRaw,
+          snap.attachments,
+        );
+        const htmlToSave = prepareHtmlForCidSend(normalizedHtml, cleanAttachments);
+        const saved = await api.saveDraft({
+          id: snap.draftId ?? null,
+          account_id: snap.accountId,
+          to_addrs: snap.to,
+          cc_addrs: snap.cc,
+          bcc_addrs: snap.bcc,
+          subject: snap.subject,
+          html_body: htmlToSave,
+          text_body: snap.textBody,
+          in_reply_to: snap.inReplyTo ?? null,
+          attachments: toDraftAttachmentPayload(cleanAttachments),
+        });
+        if (sentFlagRef.current) {
+          // If email finished sending while draft save was in flight, delete the zombie draft
+          void api.deleteDraft(saved.id).catch(() => {});
+          return null;
+        }
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, "0");
+        setLastAutoSavedAt(`${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
+        dataRef.current = { ...dataRef.current, draftId: saved.id, attachments: cleanAttachments };
+        onChangeRef.current((prev) => ({
+          ...prev,
+          draftId: saved.id,
+          attachments: cleanAttachments,
+          dirty: editSeqRef.current === capturedSeq ? false : prev.dirty,
+        }));
+        if (cleanAttachments.length > 0) {
+          await syncStagedAttachments(saved.id);
+        }
+        if (notifySuccess) toast.success(t("compose.draftSaved"));
+        return saved.id;
+      })();
+
+      saveInFlightRef.current = run;
+      try {
+        return await run;
+      } catch (err) {
+        if (notifySuccess) {
+          toast.error(t("compose.saveDraftFailed", { err: String(err) }));
+        }
+        return null;
+      } finally {
+        if (saveInFlightRef.current === run) {
+          saveInFlightRef.current = null;
+        }
+      }
+    },
+    [flushPendingRecipients, sendableAccounts, syncStagedAttachments, t],
+  );
+
   useEffect(() => {
     const hasContent =
       Boolean(data.to.trim()) ||
@@ -377,39 +567,8 @@ export function ComposeTab({
     ) {
       return;
     }
-    const capturedSeq = editSeqRef.current;
     const timer = window.setTimeout(() => {
-      const snap = dataRef.current;
-      const htmlToSave = prepareHtmlForCidSend(snap.htmlBody, snap.attachments);
-      void api
-        .saveDraft({
-          id: snap.draftId ?? null,
-          account_id: snap.accountId,
-          to_addrs: snap.to,
-          cc_addrs: snap.cc,
-          bcc_addrs: snap.bcc,
-          subject: snap.subject,
-          html_body: htmlToSave,
-          text_body: snap.textBody,
-          in_reply_to: snap.inReplyTo ?? null,
-          attachments: toDraftAttachmentPayload(snap.attachments),
-        })
-        .then((saved) => {
-          const now = new Date();
-          const pad = (n: number) => String(n).padStart(2, "0");
-          setLastAutoSavedAt(`${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
-          onChangeRef.current((prev) => ({
-            ...prev,
-            draftId: saved.id,
-            dirty: editSeqRef.current === capturedSeq ? false : prev.dirty,
-          }));
-          if (snap.attachments.length > 0) {
-            void syncStagedAttachments(saved.id);
-          }
-        })
-        .catch(() => {
-          // Keep dirty=true so manual save / close guard still protects content.
-        });
+      void persistDraftSerialized(false);
     }, autoSaveSecs * 1000);
     return () => window.clearTimeout(timer);
   }, [
@@ -423,94 +582,70 @@ export function ComposeTab({
     data.subject,
     data.htmlBody,
     data.textBody,
+    data.quotedHtml,
     data.inReplyTo,
     data.attachments.length,
     canSendAccount,
     sending,
     undoCountdown,
-    syncStagedAttachments,
+    persistDraftSerialized,
   ]);
 
-  const handleSaveDraft = async () => {
-    if (!data.accountId || !canSendAccount) {
-      toast.error(t("compose.noValidImap"));
-      return;
-    }
-    const capturedSeq = editSeqRef.current;
-    try {
-      const htmlToSave = prepareHtmlForCidSend(data.htmlBody, data.attachments);
-      const saved = await api.saveDraft({
-        id: data.draftId ?? null,
-        account_id: data.accountId,
-        to_addrs: data.to,
-        cc_addrs: data.cc,
-        bcc_addrs: data.bcc,
-        subject: data.subject,
-        html_body: htmlToSave,
-        text_body: data.textBody,
-        in_reply_to: data.inReplyTo ?? null,
-        attachments: toDraftAttachmentPayload(data.attachments),
-      });
-      const now = new Date();
-      const pad = (n: number) => String(n).padStart(2, "0");
-      setLastAutoSavedAt(`${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
-      onChange((prev) => ({
-        ...prev,
-        draftId: saved.id,
-        dirty: editSeqRef.current === capturedSeq ? false : prev.dirty,
-      }));
-      if (data.attachments.length > 0) {
-        await syncStagedAttachments(saved.id);
-      }
-      toast.success(t("compose.draftSaved"));
-    } catch (err) {
-      toast.error(t("compose.saveDraftFailed", { err: String(err) }));
-    }
+  const handleSaveDraft = () => {
+    void persistDraftSerialized(true);
   };
 
-  const flushPendingRecipients = useCallback(() => {
-    const nextTo = toInputRef.current ? toInputRef.current.flush() : dataRef.current.to;
-    const nextCc = ccInputRef.current ? ccInputRef.current.flush() : dataRef.current.cc;
-    const nextBcc = bccInputRef.current ? bccInputRef.current.flush() : dataRef.current.bcc;
-    if (
-      nextTo !== dataRef.current.to ||
-      nextCc !== dataRef.current.cc ||
-      nextBcc !== dataRef.current.bcc
-    ) {
-      dataRef.current = { ...dataRef.current, to: nextTo, cc: nextCc, bcc: nextBcc };
-    }
-    return dataRef.current;
-  }, []);
+  const validateRecipientsForSend = useCallback(
+    (snap: ComposeData): { toList: string[]; ccList: string[]; bccList: string[] } | null => {
+      const toList = parseEmailList(snap.to);
+      if (toList.length === 0) {
+        toast.error(t("compose.needRecipient"));
+        return null;
+      }
+      const ccList = parseEmailList(snap.cc);
+      const bccList = parseEmailList(snap.bcc);
+      const invalid = [...toList, ...ccList, ...bccList].filter((entry) => !isValidRecipientEntry(entry));
+      if (invalid.length > 0) {
+        toast.error(t("compose.invalidRecipients", { entries: invalid.join(", ") }));
+        return null;
+      }
+      return { toList, ccList, bccList };
+    },
+    [t],
+  );
 
   const executeSendNow = useCallback(async () => {
     clearUndoTimers();
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current.catch(() => null);
+    }
     const snap = flushPendingRecipients();
     if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
       toast.error(t("compose.noValidImap"));
       return;
     }
-    const toList = parseEmailList(snap.to);
-    if (toList.length === 0) {
-      toast.error(t("compose.needRecipient"));
-      return;
-    }
-    const ccList = parseEmailList(snap.cc);
-    const bccList = parseEmailList(snap.bcc);
+    const validated = validateRecipientsForSend(snap);
+    if (!validated) return;
 
     setSending(true);
     try {
-      const htmlForSend = prepareHtmlForCidSend(snap.htmlBody, snap.attachments);
+      const combinedRaw = snap.quotedHtml ? `${snap.htmlBody}${snap.quotedHtml}` : snap.htmlBody;
+      const { html: normalizedHtml, attachments: cleanAttachments } = convertRawDataImagesAndPrune(
+        combinedRaw,
+        snap.attachments,
+      );
+      const htmlForSend = prepareHtmlForCidSend(normalizedHtml, cleanAttachments);
       const res = await api.sendEmail({
         account_id: snap.accountId,
-        to: toList,
-        cc: ccList,
-        bcc: bccList,
+        to: validated.toList,
+        cc: validated.ccList,
+        bcc: validated.bccList,
         subject: snap.subject || t("common.noSubject"),
         text_body: snap.textBody,
         html_body: htmlForSend,
         in_reply_to: snap.inReplyTo ?? null,
         references: snap.references,
-        attachments: snap.attachments.map((att) => ({
+        attachments: cleanAttachments.map((att) => ({
           filename: att.filename,
           content_type: att.content_type,
           base64: att.draft_attachment_id ? undefined : att.base64,
@@ -520,8 +655,9 @@ export function ComposeTab({
           content_id: att.content_id,
           is_inline: att.is_inline,
         })),
-        draft_id: snap.draftId ?? null,
+        draft_id: dataRef.current.draftId ?? snap.draftId ?? null,
       });
+      sentFlagRef.current = true;
       toast.success(
         res.mode === "demo" || res.mode === "demo-local" ? t("compose.demoSent") : t("compose.sent"),
       );
@@ -534,7 +670,7 @@ export function ComposeTab({
     } finally {
       setSending(false);
     }
-  }, [clearUndoTimers, flushPendingRecipients, onSent, sendableAccounts, tabId, t]);
+  }, [clearUndoTimers, flushPendingRecipients, validateRecipientsForSend, onSent, sendableAccounts, tabId, t]);
 
   const handleSend = () => {
     if (sending || undoCountdown !== null) return;
@@ -543,11 +679,7 @@ export function ComposeTab({
       toast.error(t("compose.noValidImap"));
       return;
     }
-    const toList = parseEmailList(snap.to);
-    if (toList.length === 0) {
-      toast.error(t("compose.needRecipient"));
-      return;
-    }
+    if (!validateRecipientsForSend(snap)) return;
     if (undoSendSecs <= 0) {
       void executeSendNow();
       return;
@@ -564,7 +696,7 @@ export function ComposeTab({
       void executeSendNow();
     }, undoSendSecs * 1000);
     undoToastIdRef.current = toast(
-      t("compose.undoScheduled", { secs: undoSendSecs, subject: data.subject || t("common.noSubject") }),
+      t("compose.undoScheduled", { secs: undoSendSecs, subject: snap.subject || t("common.noSubject") }),
       {
         duration: undoSendSecs * 1000 + 400,
         action: {
@@ -578,6 +710,38 @@ export function ComposeTab({
     );
   };
 
+  const removeInlineImageByCid = (cidToRemove: string) => {
+    if (!editor || isLocked) return;
+    const { state, dispatch } = editor.view;
+    let tr = state.tr;
+    const deletions: Array<{ from: number; to: number }> = [];
+    state.doc.descendants((node, pos) => {
+      if (node.type.name === "inlineImage" && node.attrs["data-cid"] === cidToRemove) {
+        deletions.push({ from: pos, to: pos + node.nodeSize });
+      }
+    });
+    for (let i = deletions.length - 1; i >= 0; i--) {
+      tr = tr.delete(deletions[i].from, deletions[i].to);
+    }
+    if (deletions.length > 0) {
+      dispatch(tr);
+    }
+  };
+
+  const quotePreviewDoc = useMemo(() => {
+    if (!quoteExpanded || !data.quotedHtml) return "";
+    const clean = DOMPurify.sanitize(data.quotedHtml, {
+      USE_PROFILES: { html: true },
+      FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+      FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
+    });
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    const bg = isDark ? "#191919" : "#ffffff";
+    const fg = isDark ? "#e0e0e0" : "#1f1f1f";
+    const border = isDark ? "#2f2f2f" : "#e5e5e5";
+    return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" /><style>body{margin:0;padding:12px 14px;background:${bg};color:${fg};font-family:"Segoe UI Variable Text","Microsoft YaHei UI",system-ui,sans-serif;font-size:12.5px;line-height:1.55;}img{max-width:100%;height:auto;}table{max-width:100%;border-collapse:collapse;}blockquote{margin:8px 0 0 0;padding-left:10px;border-left:2px solid ${border};}</style></head><body>${clean}</body></html>`;
+  }, [quoteExpanded, data.quotedHtml]);
+
   const regularAttachments = data.attachments.filter((a) => !a.is_inline);
   const inlineAttachments = data.attachments.filter((a) => a.is_inline);
 
@@ -586,6 +750,7 @@ export function ComposeTab({
       className="rf-compose-pane"
       style={dragOver ? { outline: "1px dashed var(--accent)", outlineOffset: -2 } : undefined}
       onDragOver={(e) => {
+        if (isLocked) return;
         e.preventDefault();
         if (!dragOver) setDragOver(true);
       }}
@@ -600,20 +765,21 @@ export function ComposeTab({
         void handleAttachFiles(e.dataTransfer.files);
       }}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
           const snap = flushPendingRecipients();
-          if (confirmShortcutSend && !sending && undoCountdown === null && canSendAccount && parseEmailList(snap.to).length > 0) {
+          if (confirmShortcutSend && !sending && undoCountdown === null && canSendAccount && validateRecipientsForSend(snap)) {
             setConfirmSendOpen(true);
           } else {
             handleSend();
           }
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
-          void handleSaveDraft();
+          handleSaveDraft();
         } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a") {
           e.preventDefault();
-          fileInputRef.current?.click();
+          if (!isLocked) fileInputRef.current?.click();
         }
       }}
     >
@@ -624,6 +790,17 @@ export function ComposeTab({
         style={{ display: "none" }}
         onChange={(e) => {
           void handleAttachFiles(e.target.files);
+          e.target.value = "";
+        }}
+      />
+      <input
+        ref={inlineImageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp,image/bmp"
+        style={{ display: "none" }}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) void handlePasteInlineImage(file);
           e.target.value = "";
         }}
       />
@@ -663,8 +840,8 @@ export function ComposeTab({
           <button
             type="button"
             className="rf-btn-secondary"
-            disabled={sendableAccounts.length === 0 || !canSendAccount || undoCountdown !== null}
-            onClick={() => void handleSaveDraft()}
+            disabled={sendableAccounts.length === 0 || !canSendAccount || isLocked}
+            onClick={handleSaveDraft}
           >
             <Save size={13} strokeWidth={1.75} />
             <span>{t("compose.saveDraftWithShortcut")}</span>
@@ -672,7 +849,7 @@ export function ComposeTab({
           <button
             type="button"
             className="rf-btn-secondary"
-            disabled={undoCountdown !== null}
+            disabled={isLocked}
             onClick={() => fileInputRef.current?.click()}
             title={t("compose.addAttachTip")}
           >
@@ -684,7 +861,7 @@ export function ComposeTab({
             <select
               className="rf-input"
               aria-label={t("compose.selectSigAria")}
-              disabled={undoCountdown !== null}
+              disabled={isLocked}
               style={{ height: 28, fontSize: 12, padding: "0 8px", minWidth: 120 }}
               value={data.signatureId ?? ""}
               onChange={(e) => handleApplySignature(e.target.value || null)}
@@ -719,7 +896,7 @@ export function ComposeTab({
           <span className="rf-compose-label">{t("compose.fromAccount")}</span>
           <select
             className="rf-compose-select"
-            disabled={undoCountdown !== null}
+            disabled={isLocked}
             value={canSendAccount ? data.accountId : ""}
             onChange={(e) => handleSwitchAccount(e.target.value)}
           >
@@ -741,6 +918,7 @@ export function ComposeTab({
           <RecipientInput
             ref={toInputRef}
             ariaLabel={t("compose.toLabel")}
+            disabled={isLocked}
             value={data.to}
             placeholder={t("compose.toPlaceholder")}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, to: next, dirty: true }))}
@@ -751,6 +929,7 @@ export function ComposeTab({
           <RecipientInput
             ref={ccInputRef}
             ariaLabel={t("compose.ccLabel")}
+            disabled={isLocked}
             value={data.cc}
             placeholder={t("compose.ccPlaceholder")}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, cc: next, dirty: true }))}
@@ -761,6 +940,7 @@ export function ComposeTab({
           <RecipientInput
             ref={bccInputRef}
             ariaLabel={t("compose.bccLabel")}
+            disabled={isLocked}
             value={data.bcc}
             placeholder={t("compose.bccPlaceholder")}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, bcc: next, dirty: true }))}
@@ -770,7 +950,7 @@ export function ComposeTab({
           <span className="rf-compose-label">{t("compose.subjectLabel")}</span>
           <input
             className="rf-compose-input"
-            disabled={undoCountdown !== null}
+            disabled={isLocked}
             value={data.subject}
             onChange={(e) =>
               emitDirtyChange(
@@ -784,7 +964,7 @@ export function ComposeTab({
       </div>
 
       {(regularAttachments.length > 0 || inlineAttachments.length > 0) && (
-        <div className="rf-attachments" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border)" }}>
+        <div className="rf-attachments" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border-hairline)" }}>
           {regularAttachments.map((att) => (
             <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }}>
               <Paperclip size={12} strokeWidth={1.7} />
@@ -797,8 +977,10 @@ export function ComposeTab({
               <button
                 type="button"
                 className="rf-icon-btn"
+                disabled={isLocked}
                 style={{ width: 18, height: 18 }}
                 title={t("compose.removeAttachTip")}
+                aria-label={t("compose.removeAttachTip")}
                 onClick={() =>
                   emitDirtyChange((prev) => ({
                     ...prev,
@@ -823,13 +1005,13 @@ export function ComposeTab({
               <button
                 type="button"
                 className="rf-icon-btn"
+                disabled={isLocked}
                 style={{ width: 18, height: 18 }}
                 title={t("compose.removeInlineTip")}
+                aria-label={t("compose.removeInlineTip")}
                 onClick={() => {
-                  if (editor && att.content_id) {
-                    const doc = new DOMParser().parseFromString(editor.getHTML(), "text/html");
-                    doc.querySelectorAll(`img[data-cid="${att.content_id}"]`).forEach((el) => el.remove());
-                    editor.commands.setContent(doc.body.innerHTML, { emitUpdate: false });
+                  if (att.content_id) {
+                    removeInlineImageByCid(att.content_id);
                   }
                   emitDirtyChange((prev) => ({
                     ...prev,
@@ -847,66 +1029,227 @@ export function ComposeTab({
         </div>
       )}
 
-      <div className="rf-tiptap-toolbar">
+      <div className="rf-tiptap-toolbar" style={{ flexWrap: "wrap" }}>
         <button
           type="button"
-          className={`rf-icon-btn${editor?.isActive("bold") ? " active" : ""}`}
+          className={`rf-icon-btn${editorState?.bold ? " active" : ""}`}
+          disabled={isLocked}
           onClick={() => editor?.chain().focus().toggleBold().run()}
           title={t("compose.fmtBold")}
+          aria-label={t("compose.fmtBold")}
         >
           <Bold size={13} />
         </button>
         <button
           type="button"
-          className={`rf-icon-btn${editor?.isActive("italic") ? " active" : ""}`}
+          className={`rf-icon-btn${editorState?.italic ? " active" : ""}`}
+          disabled={isLocked}
           onClick={() => editor?.chain().focus().toggleItalic().run()}
           title={t("compose.fmtItalic")}
+          aria-label={t("compose.fmtItalic")}
         >
           <Italic size={13} />
         </button>
         <button
           type="button"
-          className={`rf-icon-btn${editor?.isActive("bulletList") ? " active" : ""}`}
+          className={`rf-icon-btn${editorState?.underline ? " active" : ""}`}
+          disabled={isLocked}
+          onClick={() => editor?.chain().focus().toggleUnderline().run()}
+          title={t("compose.fmtUnderline")}
+          aria-label={t("compose.fmtUnderline")}
+        >
+          <UnderlineIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className={`rf-icon-btn${editorState?.strike ? " active" : ""}`}
+          disabled={isLocked}
+          onClick={() => editor?.chain().focus().toggleStrike().run()}
+          title={t("compose.fmtStrike")}
+          aria-label={t("compose.fmtStrike")}
+        >
+          <Strikethrough size={13} />
+        </button>
+        <button
+          type="button"
+          className={`rf-icon-btn${editorState?.h2 ? " active" : ""}`}
+          disabled={isLocked}
+          onClick={() => editor?.chain().focus().toggleHeading({ level: 2 }).run()}
+          title={t("compose.fmtHeading")}
+          aria-label={t("compose.fmtHeading")}
+        >
+          <Heading2 size={13} />
+        </button>
+        <button
+          type="button"
+          className={`rf-icon-btn${editorState?.link || linkPopoverOpen ? " active" : ""}`}
+          disabled={isLocked}
+          onClick={() => {
+            const currentHref = (editor?.getAttributes("link").href as string | undefined) ?? "";
+            setLinkUrlInput(currentHref);
+            setLinkPopoverOpen((v) => !v);
+          }}
+          title={t("compose.fmtLink")}
+          aria-label={t("compose.fmtLink")}
+        >
+          <Link2 size={13} />
+        </button>
+        <button
+          type="button"
+          className={`rf-icon-btn${editorState?.bulletList ? " active" : ""}`}
+          disabled={isLocked}
           onClick={() => editor?.chain().focus().toggleBulletList().run()}
           title={t("compose.fmtBulletList")}
+          aria-label={t("compose.fmtBulletList")}
         >
           <List size={13} />
         </button>
         <button
           type="button"
-          className={`rf-icon-btn${editor?.isActive("orderedList") ? " active" : ""}`}
+          className={`rf-icon-btn${editorState?.orderedList ? " active" : ""}`}
+          disabled={isLocked}
           onClick={() => editor?.chain().focus().toggleOrderedList().run()}
           title={t("compose.fmtOrderedList")}
+          aria-label={t("compose.fmtOrderedList")}
         >
           <ListOrdered size={13} />
         </button>
         <button
           type="button"
-          className={`rf-icon-btn${editor?.isActive("blockquote") ? " active" : ""}`}
+          className={`rf-icon-btn${editorState?.blockquote ? " active" : ""}`}
+          disabled={isLocked}
           onClick={() => editor?.chain().focus().toggleBlockquote().run()}
           title={t("compose.fmtQuote")}
+          aria-label={t("compose.fmtQuote")}
         >
           <Quote size={13} />
         </button>
         <button
           type="button"
-          className={`rf-icon-btn${editor?.isActive("code") ? " active" : ""}`}
+          className={`rf-icon-btn${editorState?.code ? " active" : ""}`}
+          disabled={isLocked}
           onClick={() => editor?.chain().focus().toggleCode().run()}
           title={t("compose.fmtCode")}
+          aria-label={t("compose.fmtCode")}
         >
           <Code size={13} />
         </button>
-        <button type="button" className="rf-icon-btn" onClick={() => editor?.chain().focus().undo().run()} title={t("compose.fmtUndo")}>
+        <button
+          type="button"
+          className="rf-icon-btn"
+          disabled={isLocked}
+          onClick={() => editor?.chain().focus().setHorizontalRule().run()}
+          title={t("compose.fmtHr")}
+          aria-label={t("compose.fmtHr")}
+        >
+          <Minus size={13} />
+        </button>
+        <button
+          type="button"
+          className="rf-icon-btn"
+          disabled={isLocked}
+          onClick={() => inlineImageInputRef.current?.click()}
+          title={t("compose.fmtImage")}
+          aria-label={t("compose.fmtImage")}
+        >
+          <ImageIcon size={13} />
+        </button>
+        <button
+          type="button"
+          className="rf-icon-btn"
+          disabled={isLocked}
+          onClick={() => editor?.chain().focus().unsetAllMarks().clearNodes().run()}
+          title={t("compose.fmtClear")}
+          aria-label={t("compose.fmtClear")}
+        >
+          <RemoveFormatting size={13} />
+        </button>
+        <button
+          type="button"
+          className="rf-icon-btn"
+          disabled={isLocked || !editorState?.canUndo}
+          onClick={() => editor?.chain().focus().undo().run()}
+          title={t("compose.fmtUndo")}
+          aria-label={t("compose.fmtUndo")}
+        >
           <Undo2 size={13} />
         </button>
-        <button type="button" className="rf-icon-btn" onClick={() => editor?.chain().focus().redo().run()} title={t("compose.fmtRedo")}>
+        <button
+          type="button"
+          className="rf-icon-btn"
+          disabled={isLocked || !editorState?.canRedo}
+          onClick={() => editor?.chain().focus().redo().run()}
+          title={t("compose.fmtRedo")}
+          aria-label={t("compose.fmtRedo")}
+        >
           <Redo2 size={13} />
         </button>
+
+        {linkPopoverOpen && !isLocked && (
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, marginLeft: 8 }}>
+            <input
+              className="rf-input"
+              style={{ height: 24, width: 220, fontSize: 12 }}
+              value={linkUrlInput}
+              onChange={(e) => setLinkUrlInput(e.target.value)}
+              placeholder={t("compose.fmtLinkPlaceholder")}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  const href = linkUrlInput.trim();
+                  if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+                    editor?.chain().focus().extendMarkRange("link").setLink({ href }).run();
+                  } else if (!href) {
+                    editor?.chain().focus().extendMarkRange("link").unsetLink().run();
+                  }
+                  setLinkPopoverOpen(false);
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  setLinkPopoverOpen(false);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => {
+                const href = linkUrlInput.trim();
+                if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+                  editor?.chain().focus().extendMarkRange("link").setLink({ href }).run();
+                } else if (!href) {
+                  editor?.chain().focus().extendMarkRange("link").unsetLink().run();
+                }
+                setLinkPopoverOpen(false);
+              }}
+            >
+              {t("compose.fmtLinkApply")}
+            </button>
+            {editorState?.link && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => {
+                  editor?.chain().focus().extendMarkRange("link").unsetLink().run();
+                  setLinkPopoverOpen(false);
+                }}
+              >
+                {t("compose.fmtLinkUnlink")}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div
         className="rf-tiptap-editor"
         onPaste={(e) => {
+          if (isLocked) {
+            e.preventDefault();
+            return;
+          }
           const items = Array.from(e.clipboardData?.items ?? []);
           const imageFiles: File[] = [];
           const otherFiles: File[] = [];
@@ -933,6 +1276,70 @@ export function ComposeTab({
       >
         <EditorContent editor={editor} />
       </div>
+
+      {data.quotedHtml && data.quotedHtml.trim().length > 0 && (
+        <div className="rf-preserved-quote-card">
+          <div className="rf-preserved-quote-bar">
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => setQuoteExpanded((v) => !v)}
+            >
+              {quoteExpanded ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+              <span>{t("compose.preservedQuoteLabel")}</span>
+              <span>· {quoteExpanded ? t("compose.quoteCollapse") : t("compose.quoteExpand")}</span>
+            </button>
+            <div style={{ display: "inline-flex", gap: 6 }}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={isLocked}
+                style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => {
+                  if (!editor || !data.quotedHtml) return;
+                  const combined = `${editor.getHTML()}${data.quotedHtml}`;
+                  editor.commands.setContent(combined, { emitUpdate: false });
+                  emitDirtyChange((prev) => ({
+                    ...prev,
+                    htmlBody: editor.getHTML(),
+                    textBody: editor.getText(),
+                    quotedHtml: "",
+                    dirty: true,
+                  }));
+                }}
+              >
+                {t("compose.quoteEditInline")}
+              </button>
+              <button
+                type="button"
+                className="rf-icon-btn"
+                disabled={isLocked}
+                style={{ width: 24, height: 24 }}
+                title={t("compose.quoteRemove")}
+                aria-label={t("compose.quoteRemove")}
+                onClick={() =>
+                  emitDirtyChange((prev) => ({
+                    ...prev,
+                    quotedHtml: "",
+                    dirty: true,
+                  }))
+                }
+              >
+                <Trash2 size={12} />
+              </button>
+            </div>
+          </div>
+          {quoteExpanded && (
+            <iframe
+              className="rf-preserved-quote-frame"
+              title={t("compose.preservedQuoteLabel")}
+              sandbox="allow-same-origin"
+              srcDoc={quotePreviewDoc}
+            />
+          )}
+        </div>
+      )}
 
       <ConfirmDialog
         open={confirmSendOpen}

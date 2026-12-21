@@ -53,8 +53,10 @@ import {
 import {
   applySignatureToHtml,
   buildSignatureBlockText,
+  extractSignatureIdFromHtml,
   hydrateDraftInlineImages,
   resolveDefaultSignature,
+  splitQuotedHtmlFromDraft,
 } from "./utils/signatures";
 
 function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activeId: string } {
@@ -145,6 +147,7 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
     const validSec: SettingsSection =
       secParam === "general" ||
       secParam === "reading_compose" ||
+      secParam === "signatures" ||
       secParam === "privacy" ||
       secParam === "shortcuts" ||
       secParam === "storage_about"
@@ -250,6 +253,26 @@ export function App() {
     conversationMode: settings.conversationMode,
     mailSort: settings.mailSort,
     lang,
+    onMessagesRemoved: (removedIds) => {
+      if (removedIds.length === 0) return;
+      const removedSet = new Set(removedIds);
+      setTabs((prev) => {
+        const next = prev.filter((t) => !(t.kind === "message" && removedSet.has(t.messageId)));
+        if (next.length !== prev.length) {
+          setActiveTabId((cur) => (next.some((t) => t.id === cur) ? cur : "mail"));
+        }
+        return next;
+      });
+    },
+    onDraftDeleted: (deletedDraftId) => {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.kind === "compose" && t.compose.draftId === deletedDraftId
+            ? { ...t, compose: { ...t.compose, draftId: null, dirty: true } }
+            : t,
+        ),
+      );
+    },
   });
   selectedIdRef.current = mailbox.selectedId;
 
@@ -296,7 +319,7 @@ export function App() {
     [mailbox, settings.markReadOnSelect],
   );
 
-  // Dismiss context menus on outside click
+  // Dismiss context & popover menus on outside click, blur, resize, or external scroll
   useEffect(() => {
     const closeMenus = () => {
       setTabContextMenu(null);
@@ -305,8 +328,22 @@ export function App() {
       setOverflowMenuOpen(false);
       setBulkLabelMenuOpen(false);
     };
+    const handleScrollCapture = (e: Event) => {
+      if (e.target instanceof Element && e.target.closest(".rf-popover-menu")) {
+        return;
+      }
+      closeMenus();
+    };
     window.addEventListener("click", closeMenus);
-    return () => window.removeEventListener("click", closeMenus);
+    window.addEventListener("blur", closeMenus);
+    window.addEventListener("resize", closeMenus);
+    window.addEventListener("scroll", handleScrollCapture, true);
+    return () => {
+      window.removeEventListener("click", closeMenus);
+      window.removeEventListener("blur", closeMenus);
+      window.removeEventListener("resize", closeMenus);
+      window.removeEventListener("scroll", handleScrollCapture, true);
+    };
   }, []);
 
   const activeFolderLabel = useMemo(() => {
@@ -408,6 +445,7 @@ export function App() {
       const composeKind = init?.composeKind ?? "new";
       let htmlBody = init?.htmlBody ?? "<p></p>";
       let textBody = init?.textBody ?? "";
+      const quotedHtml = init?.quotedHtml ?? "";
       let signatureId: string | null = init?.signatureId ?? null;
 
       if (!init?.draftId) {
@@ -417,18 +455,24 @@ export function App() {
           htmlBody = applySignatureToHtml(htmlBody, defaultNamedSig);
           const sigText = buildSignatureBlockText(defaultNamedSig);
           if (sigText) {
-            textBody = textBody ? `${textBody}${sigText}` : sigText;
+            if (composeKind === "new") {
+              textBody = textBody ? `${textBody}${sigText}` : sigText;
+            } else {
+              textBody = `${sigText}${textBody}`;
+            }
           }
         } else {
           const legacySig = mailbox.signaturesByAccount[chosenAcct]?.trim() ?? "";
           if (legacySig) {
             const sigHtml = `<div data-rf-signature="1"><hr id="FMSigSeperator" style="width: 210px; height: 1px; border: 0; background-color: #d6d3cd; margin: 12px 0 8px 0;" /><p>${escapeHtmlInline(legacySig).replace(/\r?\n/g, "<br/>")}</p></div>`;
             const sigText = `\r\n\r\n--------------\r\n${legacySig}`;
-            if (!init?.htmlBody && !init?.textBody) {
+            if (!init?.htmlBody && !init?.textBody && !quotedHtml) {
               htmlBody = `<p></p>${sigHtml}`;
               textBody = sigText;
-            } else if (htmlBody.startsWith("<p></p>")) {
-              htmlBody = `<p></p>${sigHtml}${htmlBody.slice("<p></p>".length)}`;
+            } else if (composeKind !== "new") {
+              htmlBody = htmlBody.startsWith("<p></p>")
+                ? `<p></p>${sigHtml}${htmlBody.slice("<p></p>".length)}`
+                : `${htmlBody}${sigHtml}`;
               textBody = `${sigText}${textBody}`;
             } else {
               htmlBody = `${htmlBody}${sigHtml}`;
@@ -456,6 +500,7 @@ export function App() {
               subject: init?.subject ?? "",
               htmlBody,
               textBody,
+              quotedHtml,
               inReplyTo: init?.inReplyTo ?? null,
               references: init?.references ?? [],
               attachments: init?.attachments ?? [],
@@ -498,6 +543,8 @@ export function App() {
           }));
           const rawHtml = d.html_body || `<p>${escapeHtmlInline(d.text_body).replace(/\r?\n/g, "<br/>")}</p>`;
           const hydratedHtml = hydrateDraftInlineImages(rawHtml, atts);
+          const { bodyHtml, quotedHtml } = splitQuotedHtmlFromDraft(hydratedHtml);
+          const restoredSigId = extractSignatureIdFromHtml(bodyHtml);
           openComposeTab({
             draftId: d.id,
             accountId: d.account_id,
@@ -505,7 +552,9 @@ export function App() {
             cc: d.cc_addrs,
             bcc: d.bcc_addrs,
             subject: d.subject,
-            htmlBody: hydratedHtml,
+            htmlBody: bodyHtml,
+            quotedHtml,
+            signatureId: restoredSigId,
             textBody: d.text_body,
             inReplyTo: d.in_reply_to,
             attachments: atts,
@@ -549,22 +598,28 @@ export function App() {
     (tabId: string) => {
       const target = tabs.find((t) => t.id === tabId);
       if (!target || !target.closable) return;
+      if (target.kind === "compose" && target.compose.sendingPending) {
+        toast.info(translate(lang, "compose.pendingSendCloseBlocked"));
+        return;
+      }
       if (target.kind === "compose" && target.compose.dirty) {
         setDirtyCloseTabId(tabId);
         return;
       }
       forceCloseTab(tabId);
     },
-    [tabs, forceCloseTab],
+    [tabs, forceCloseTab, lang],
   );
 
   const closeOtherTabs = (keepId: string) => {
+    const isProtectedCompose = (t: WorkspaceTab) =>
+      t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending));
     const closingIds = tabsRef.current
-      .filter((t) => t.closable && t.id !== keepId && !(t.kind === "compose" && t.compose.dirty))
+      .filter((t) => t.closable && t.id !== keepId && !isProtectedCompose(t))
       .flatMap((t) => (t.kind === "message" ? [t.messageId] : []));
     mailbox.evictTabDetails(closingIds);
     setTabs((prev) =>
-      prev.filter((t) => !t.closable || t.id === keepId || (t.kind === "compose" && t.compose.dirty)),
+      prev.filter((t) => !t.closable || t.id === keepId || isProtectedCompose(t)),
     );
     setActiveTabId(keepId);
   };
@@ -572,12 +627,14 @@ export function App() {
   const closeTabsToRight = (pivotId: string) => {
     const idx = tabsRef.current.findIndex((t) => t.id === pivotId);
     if (idx < 0) return;
+    const isProtectedCompose = (t: WorkspaceTab) =>
+      t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending));
     const closingIds = tabsRef.current
-      .filter((t, i) => i > idx && t.closable && !(t.kind === "compose" && t.compose.dirty))
+      .filter((t, i) => i > idx && t.closable && !isProtectedCompose(t))
       .flatMap((t) => (t.kind === "message" ? [t.messageId] : []));
     mailbox.evictTabDetails(closingIds);
     setTabs((prev) =>
-      prev.filter((t, i) => i <= idx || !t.closable || (t.kind === "compose" && t.compose.dirty)),
+      prev.filter((t, i) => i <= idx || !t.closable || isProtectedCompose(t)),
     );
     const activeIdx = tabsRef.current.findIndex((t) => t.id === activeTabId);
     if (activeIdx > idx) setActiveTabId(pivotId);
@@ -623,16 +680,22 @@ export function App() {
               ]),
             );
 
+      const htmlLower = (msg.sanitized_html ?? "").toLowerCase();
       const attachments =
         mode === "forward"
-          ? msg.attachments.map((att) => ({
-              id: `fwd_${msg.header.id}_${att.part_index}`,
-              filename: att.filename,
-              content_type: att.content_type,
-              size_bytes: att.size_bytes,
-              source_message_id: msg.header.id,
-              source_part_index: att.part_index,
-            }))
+          ? msg.attachments
+              .filter((att) => {
+                const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim().toLowerCase();
+                return !cid || !htmlLower.includes(`cid:${cid}`);
+              })
+              .map((att) => ({
+                id: `fwd_${msg.header.id}_${att.part_index}`,
+                filename: att.filename,
+                content_type: att.content_type,
+                size_bytes: att.size_bytes,
+                source_message_id: msg.header.id,
+                source_part_index: att.part_index,
+              }))
           : [];
 
       const fromDisplay = msg.header.from_name
@@ -666,7 +729,8 @@ export function App() {
             cc,
             bcc: "",
             subject,
-            htmlBody: `<p></p>${cleanQuote}`,
+            htmlBody: "<p></p>",
+            quotedHtml: cleanQuote,
             textBody: formatPlaintextQuote(plainHeader, msg.text_body),
             inReplyTo: mode === "forward" ? null : msg.header.rfc_message_id,
             references,
@@ -731,7 +795,8 @@ export function App() {
             cc: "",
             bcc: "",
             subject,
-            htmlBody: `${leadHtml}${cleanQuote}`,
+            htmlBody: leadHtml,
+            quotedHtml: cleanQuote,
             textBody: leadText,
             inReplyTo: msg.header.rfc_message_id,
             references,
@@ -768,6 +833,8 @@ export function App() {
 
   const hasModalOpen =
     cmdkOpen ||
+    overflowMenuOpen ||
+    bulkLabelMenuOpen ||
     Boolean(tabContextMenu) ||
     Boolean(mailContextMenu) ||
     Boolean(folderContextMenu) ||
@@ -783,6 +850,7 @@ export function App() {
     (target: { account_id: string; folder_id: string; message_id: string }) => {
       mailbox.setSpecialView(null);
       mailbox.setSearchInput("");
+      mailbox.pendingSelectIdRef.current = target.message_id;
       mailbox.setActiveAccountId(target.account_id);
       mailbox.setActiveFolderId(target.folder_id);
       mailbox.setSelectedId(target.message_id);
@@ -819,7 +887,9 @@ export function App() {
     activeTabId,
     tabs,
     shortcutScheme: settings.shortcutScheme,
+    conversationMode: settings.conversationMode,
     messages: mailbox.messages,
+    threads: mailbox.threads,
     selectedId: mailbox.selectedId,
     checkedIds: mailbox.checkedIds,
     labels: mailbox.labels,
@@ -835,6 +905,7 @@ export function App() {
     onToggleCmdk: () => setCmdkOpen((v) => !v),
     onDismissOverlays: () => {
       setCmdkOpen(false);
+      setOverflowMenuOpen(false);
       setTabContextMenu(null);
       setMailContextMenu(null);
       setFolderContextMenu(null);
@@ -857,10 +928,10 @@ export function App() {
     onScrollToIndex: (idx) => scrollToIndexRef.current?.(idx),
     onReplyAction: handleReplyAction,
     onMoveRole: mailbox.handleMoveRole,
-    onRequestPermanentDelete: (msg) =>
-      setPermDeleteTarget({ ids: [msg.header.id], subject: msg.header.subject }),
+    onRequestPermanentDelete: (ids, subject) => setPermDeleteTarget({ ids, subject }),
     onToggleStar: mailbox.handleToggleStar,
     onToggleRead: mailbox.handleToggleRead,
+    onSetCheckedIds: mailbox.setCheckedIds,
     onToggleBulkLabelMenu: () => setBulkLabelMenuOpen((v) => !v),
     onOpenSingleLabelMenu: () => setSingleLabelMenuTrigger((n) => n + 1),
     onOpenRawSource: (msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject }),
@@ -919,8 +990,20 @@ export function App() {
         onOpenCompose={() => openComposeTab()}
         onSelectTab={setActiveTabId}
         onRequestCloseTab={requestCloseTab}
-        onOpenTabContextMenu={(tabId, x, y) => setTabContextMenu({ tabId, x, y })}
-        onToggleOverflowMenu={() => setOverflowMenuOpen((v) => !v)}
+        onOpenTabContextMenu={(tabId, x, y) => {
+          setMailContextMenu(null);
+          setFolderContextMenu(null);
+          setOverflowMenuOpen(false);
+          setBulkLabelMenuOpen(false);
+          setTabContextMenu({ tabId, x, y });
+        }}
+        onToggleOverflowMenu={() => {
+          setTabContextMenu(null);
+          setMailContextMenu(null);
+          setFolderContextMenu(null);
+          setBulkLabelMenuOpen(false);
+          setOverflowMenuOpen((v) => !v);
+        }}
         onCloseOverflowMenu={() => setOverflowMenuOpen(false)}
         onSearchInputChange={mailbox.setSearchInput}
         onOpenCmdk={() => setCmdkOpen(true)}
@@ -982,6 +1065,8 @@ export function App() {
             allLabels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
             resolvedTheme={settings.resolvedTheme}
+            darkSafePaper={settings.darkSafePaper}
+            onToggleDarkSafePaper={() => settings.setDarkSafePaper((v) => !v)}
             fontSize={settings.fontSize}
             collapseQuotesDefault={settings.collapseQuotesDefault}
             confirmShortcutSend={settings.confirmShortcutSend}
@@ -997,7 +1082,16 @@ export function App() {
             }}
             onViewSource={(msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject })}
             onReply={handleReplyAction}
-            onMailto={(to, subject) => openComposeTab({ to, subject: subject ?? "" })}
+            onMailto={(to, subject, extra) =>
+              openComposeTab({
+                to,
+                subject: subject ?? "",
+                cc: extra?.cc ?? "",
+                bcc: extra?.bcc ?? "",
+                textBody: extra?.body ?? "",
+                htmlBody: extra?.body ? `<p>${escapeHtmlInline(extra.body).replace(/\r?\n/g, "<br/>")}</p>` : undefined,
+              })
+            }
             onQuickSend={mailbox.handleQuickSend}
             onPopOutQuickReply={handlePopOutQuickReply}
             onTrustSender={mailbox.handleTrustSender}
@@ -1046,6 +1140,7 @@ export function App() {
             onLocateMessage={(item) => {
               mailbox.setSpecialView(null);
               mailbox.setSearchInput("");
+              mailbox.pendingSelectIdRef.current = item.message_id;
               mailbox.setActiveAccountId(item.account_id);
               mailbox.setActiveFolderId(item.folder_id);
               mailbox.setSelectedId(item.message_id);
@@ -1117,6 +1212,8 @@ export function App() {
               railCollapsed={railCollapsed}
               specialView={mailbox.specialView}
               activeFolderId={mailbox.activeFolderId}
+              activeTabKind="mail"
+              activeAccountsSection={undefined}
               settingsActive={false}
               accounts={mailbox.accounts}
               foldersByAccount={mailbox.foldersByAccount}
@@ -1126,10 +1223,12 @@ export function App() {
               draggingPayload={draggingPayload}
               onToggleCollapse={() => setRailCollapsed((v) => !v)}
               onSelectSpecialView={(view) => {
+                mailbox.setSearchInput("");
                 mailbox.setSpecialView(view);
                 mailbox.setActiveFolderId(null);
               }}
               onSelectFolder={(accountId, folderId) => {
+                mailbox.setSearchInput("");
                 mailbox.setSpecialView(null);
                 mailbox.setActiveAccountId(accountId);
                 mailbox.setActiveFolderId(folderId);
@@ -1137,9 +1236,13 @@ export function App() {
               onJumpToLabel={jumpToLabelFilter}
               onOpenSingletonTab={openSingletonTab}
               onOpenSettings={openSettingsTab}
-              onOpenFolderContextMenu={(account, folder, x, y) =>
-                setFolderContextMenu({ account, folder, x, y })
-              }
+              onOpenFolderContextMenu={(account, folder, x, y) => {
+                setTabContextMenu(null);
+                setMailContextMenu(null);
+                setOverflowMenuOpen(false);
+                setBulkLabelMenuOpen(false);
+                setFolderContextMenu({ account, folder, x, y });
+              }}
               onRequestCreateFolder={(accountId, parentFolder) =>
                 setFolderNameModal({
                   mode: "create",
@@ -1161,6 +1264,12 @@ export function App() {
             >
               <Panel defaultSize={settings.layout === "right" ? "35%" : "42%"} minSize="22%" maxSize="65%">
                 <MailList
+                  viewKey={mailbox.viewKey}
+                  hasActiveFilter={Boolean(mailbox.debouncedQuery.trim() || mailbox.specialView)}
+                  onClearFilters={() => {
+                    mailbox.setSearchInput("");
+                    mailbox.setSpecialView(null);
+                  }}
                   activeFolderLabel={activeFolderLabel}
                   isDraftsView={mailbox.isDraftsView}
                   density={settings.density}
@@ -1174,6 +1283,7 @@ export function App() {
                   loadingMessages={mailbox.loadingMessages}
                   messagesError={mailbox.messagesError}
                   loadingMore={mailbox.loadingMore}
+                  loadMoreFailed={mailbox.loadMoreFailed}
                   drafts={mailbox.drafts}
                   labels={mailbox.labels}
                   labelsByMsg={mailbox.labelsByMsg}
@@ -1184,7 +1294,13 @@ export function App() {
                   onToggleConversationMode={settings.toggleConversationMode}
                   onSetMailSort={settings.setMailSort}
                   onToggleOperatorChip={mailbox.toggleOperatorChip}
-                  onToggleBulkLabelMenu={() => setBulkLabelMenuOpen((v) => !v)}
+                  onToggleBulkLabelMenu={() => {
+                    setTabContextMenu(null);
+                    setMailContextMenu(null);
+                    setFolderContextMenu(null);
+                    setOverflowMenuOpen(false);
+                    setBulkLabelMenuOpen((v) => !v);
+                  }}
                   onCloseBulkLabelMenu={() => setBulkLabelMenuOpen(false)}
                   onToggleLabel={mailbox.handleToggleLabel}
                   onMoveRole={mailbox.handleMoveRole}
@@ -1195,6 +1311,10 @@ export function App() {
                   onSelectMessage={(m) => selectMessageByUser(m.id, m.is_read)}
                   onOpenMessageTab={openMessageTab}
                   onOpenMailContextMenu={(msg, x, y, threadIds) => {
+                    setTabContextMenu(null);
+                    setFolderContextMenu(null);
+                    setOverflowMenuOpen(false);
+                    setBulkLabelMenuOpen(false);
                     mailbox.setSelectedId(msg.id);
                     setMailContextMenu({ msg, x, y, threadIds });
                   }}
@@ -1220,6 +1340,8 @@ export function App() {
                   allLabels={mailbox.labels}
                   trustedSenders={mailbox.trustedSenders}
                   resolvedTheme={settings.resolvedTheme}
+                  darkSafePaper={settings.darkSafePaper}
+                  onToggleDarkSafePaper={() => settings.setDarkSafePaper((v) => !v)}
                   fontSize={settings.fontSize}
                   collapseQuotesDefault={settings.collapseQuotesDefault}
                   confirmShortcutSend={settings.confirmShortcutSend}
@@ -1227,11 +1349,20 @@ export function App() {
                   highlightQuery={mailbox.debouncedQuery}
                   labelMenuTrigger={singleLabelMenuTrigger}
                   onZoom={settings.zoomFont}
-                  onSelectMessage={(id) => selectMessageByUser(id)}
+                  onSelectMessage={(id, isReadHint) => selectMessageByUser(id, isReadHint)}
                   onOpenInTab={openMessageTab}
                   onViewSource={(msg) => setRawSourceTarget({ id: msg.header.id, subject: msg.header.subject })}
                   onReply={handleReplyAction}
-                  onMailto={(to, subject) => openComposeTab({ to, subject: subject ?? "" })}
+                  onMailto={(to, subject, extra) =>
+                    openComposeTab({
+                      to,
+                      subject: subject ?? "",
+                      cc: extra?.cc ?? "",
+                      bcc: extra?.bcc ?? "",
+                      textBody: extra?.body ?? "",
+                      htmlBody: extra?.body ? `<p>${escapeHtmlInline(extra.body).replace(/\r?\n/g, "<br/>")}</p>` : undefined,
+                    })
+                  }
                   onQuickSend={mailbox.handleQuickSend}
                   onPopOutQuickReply={handlePopOutQuickReply}
                   onTrustSender={mailbox.handleTrustSender}
@@ -1251,6 +1382,7 @@ export function App() {
         tabContextMenu={tabContextMenu}
         mailContextMenu={mailContextMenu}
         folderContextMenu={folderContextMenu}
+        checkedIds={mailbox.checkedIds}
         labels={mailbox.labels}
         labelsByMsg={mailbox.labelsByMsg}
         activeFolderRole={mailbox.activeFolder?.role}
@@ -1292,6 +1424,15 @@ export function App() {
         cmdkOpen={cmdkOpen}
         setCmdkOpen={setCmdkOpen}
         tabs={tabs}
+        onMarkComposeTabSaved={(tabId, draftId) =>
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === tabId && t.kind === "compose"
+                ? { ...t, compose: { ...t.compose, draftId, dirty: false } }
+                : t,
+            ),
+          )
+        }
         allowWindowCloseRef={allowWindowCloseRef}
         languagePref={settings.languagePref}
         themePref={settings.themePref}

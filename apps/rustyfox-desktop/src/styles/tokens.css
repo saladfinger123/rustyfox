@@ -64,7 +64,13 @@
   --radius-control: 5px;
   --radius-row: 6px;
   --radius-drawer: 8px;
-  --ease-fast: 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  --radius-dialog: 8px;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-press: cubic-bezier(0.2, 0, 0, 1);
+  --dur-enter: 170ms;
+  --dur-exit: 110ms;
+  --ease-fast: 140ms var(--ease-out);
 }
 
 :root[data-mica="true"] {
@@ -143,6 +149,26 @@
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-tertiary);
 }
 
 html,
@@ -197,6 +223,36 @@ input[type="checkbox"] {
   to { transform: rotate(360deg); }
 }
 
+@keyframes rf-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes rf-tab-in {
+  from { opacity: 0; transform: translateY(3px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes rf-bar-in {
+  from { opacity: 0.4; clip-path: inset(28% 0 28% 0); }
+  to { opacity: 1; clip-path: inset(0 0 0 0); }
+}
+
+@keyframes rf-popover-in {
+  from { opacity: 0; transform: scale(0.96) translateY(-4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes rf-modal-in {
+  from { opacity: 0; transform: scale(0.96) translateY(-6px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes rf-opacity-only {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .spin {
   animation: rf-spin 0.8s linear infinite;
 }
@@ -221,6 +277,8 @@ input[type="checkbox"] {
  * only .rf-drag-spacer carries data-tauri-drag-region so buttons/tabs/inputs never lose clicks.
  */
 .rf-titlebar {
+  position: relative;
+  z-index: 10;
   height: 38px;
   display: flex;
   align-items: center;
@@ -242,8 +300,8 @@ input[type="checkbox"] {
 }
 
 .rf-drag-spacer {
-  flex: 1 1 28px;
-  min-width: 24px;
+  flex: 1 1 48px;
+  min-width: 48px;
   height: 100%;
 }
 
@@ -260,12 +318,16 @@ input[type="checkbox"] {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background var(--ease-fast);
+  transition: background var(--ease-fast), transform 80ms var(--ease-press);
   white-space: nowrap;
 }
 
 .rf-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
+}
+
+.rf-btn-primary:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .rf-btn-primary:disabled {
@@ -285,13 +347,17 @@ input[type="checkbox"] {
   color: var(--ink-primary);
   font-size: 12px;
   cursor: pointer;
-  transition: background var(--ease-fast), border-color var(--ease-fast);
+  transition: background var(--ease-fast), border-color var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
   white-space: nowrap;
 }
 
 .rf-btn-secondary:hover:not(:disabled) {
   background: var(--surface-hover);
   border-color: var(--border-strong);
+}
+
+.rf-btn-secondary:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .rf-btn-secondary.active {
@@ -318,17 +384,28 @@ input[type="checkbox"] {
   color: var(--status-danger);
   font-size: 12px;
   cursor: pointer;
+  transition: background var(--ease-fast), border-color var(--ease-fast), transform 80ms var(--ease-press);
   white-space: nowrap;
 }
 
-.rf-btn-danger:hover {
+.rf-btn-danger:hover:not(:disabled) {
   background: color-mix(in oklch, var(--status-danger) 18%, transparent);
+}
+
+.rf-btn-danger:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.rf-btn-danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* Thunderbird-Style Multi-Tab Strip */
 .rf-tabstrip-wrap {
   display: flex;
   align-items: center;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 62vw;
   height: 100%;
@@ -364,6 +441,7 @@ input[type="checkbox"] {
   max-width: 196px;
   flex-shrink: 0;
   transition: background var(--ease-fast), color var(--ease-fast), border-color var(--ease-fast);
+  animation: rf-tab-in 140ms var(--ease-out);
 }
 
 .rf-tab-main {
@@ -379,6 +457,11 @@ input[type="checkbox"] {
   padding: 0 4px;
   border-radius: var(--radius-control);
   cursor: pointer;
+  transition: transform 80ms var(--ease-press);
+}
+
+.rf-tab-main:active {
+  transform: scale(0.98);
 }
 
 .rf-tab:hover {
@@ -419,6 +502,7 @@ input[type="checkbox"] {
   border-radius: 3px;
   color: var(--ink-tertiary);
   flex-shrink: 0;
+  transition: background var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
 }
 
 .rf-tab-close:hover {
@@ -426,9 +510,14 @@ input[type="checkbox"] {
   color: var(--ink-primary);
 }
 
+.rf-tab-close:active {
+  transform: scale(0.9);
+}
+
 /* Search Bar */
 .rf-search-bar {
   width: 240px;
+  min-width: 160px;
   flex-shrink: 1;
   display: flex;
   align-items: center;
@@ -439,6 +528,7 @@ input[type="checkbox"] {
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-control);
   color: var(--ink-tertiary);
+  transition: border-color 120ms var(--ease-out);
 }
 
 .rf-search-bar:focus-within {
@@ -474,6 +564,16 @@ input[type="checkbox"] {
   color: var(--ink-tertiary);
   background: var(--surface-elevated);
   cursor: pointer;
+  transition: border-color var(--ease-fast), color var(--ease-fast), background var(--ease-fast), transform 80ms var(--ease-press);
+}
+
+.rf-search-kbd:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.rf-search-kbd:active {
+  transform: scale(0.95);
 }
 
 .rf-titlebar-right {
@@ -498,7 +598,7 @@ input[type="checkbox"] {
   font-family: var(--font-mono);
   font-size: 11px;
   cursor: pointer;
-  transition: border-color var(--ease-fast), color var(--ease-fast), background var(--ease-fast);
+  transition: border-color var(--ease-fast), color var(--ease-fast), background var(--ease-fast), transform 80ms var(--ease-press);
 }
 
 .rf-mcp-pill:hover,
@@ -506,6 +606,10 @@ input[type="checkbox"] {
   border-color: var(--border-strong);
   color: var(--ink-primary);
   background: var(--surface-hover);
+}
+
+.rf-mcp-pill:active {
+  transform: scale(0.96);
 }
 
 .rf-mcp-dot {
@@ -534,12 +638,21 @@ input[type="checkbox"] {
   background: transparent;
   color: var(--ink-secondary);
   cursor: pointer;
-  transition: background var(--ease-fast), color var(--ease-fast);
+  transition: background var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
 }
 
-.rf-icon-btn:hover {
+.rf-icon-btn:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--ink-primary);
+}
+
+.rf-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.rf-icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .rf-icon-btn.active {
@@ -563,11 +676,16 @@ input[type="checkbox"] {
   background: transparent;
   color: var(--ink-secondary);
   cursor: pointer;
+  transition: background 100ms var(--ease-out), color 100ms var(--ease-out), opacity 80ms var(--ease-press);
 }
 
 .rf-win-btn:hover {
   background: var(--surface-hover);
   color: var(--ink-primary);
+}
+
+.rf-win-btn:active {
+  opacity: 0.72;
 }
 
 .rf-win-btn.close:hover {
@@ -581,6 +699,7 @@ input[type="checkbox"] {
   min-height: 0;
   display: flex;
   position: relative;
+  overflow: hidden;
 }
 
 /* Macro-Geometry Sidebar Rail */
@@ -594,7 +713,6 @@ input[type="checkbox"] {
   justify-content: space-between;
   padding: 8px;
   overflow-y: auto;
-  transition: width var(--ease-fast);
 }
 
 .rf-rail.collapsed {
@@ -611,9 +729,46 @@ input[type="checkbox"] {
   font-weight: 600;
   color: var(--ink-tertiary);
   letter-spacing: 0.02em;
+  gap: 6px;
+}
+
+.rf-rail-acct-toggle {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+.rf-rail-acct-toggle:hover {
+  color: var(--ink-primary);
+}
+
+.rf-rail-sep {
+  height: 1px;
+  margin: 6px 8px;
+  background: var(--border-hairline);
+}
+
+.rf-collapsed-dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .rf-nav-item {
+  position: relative;
   height: var(--sidebar-row-height);
   width: 100%;
   padding: 0 8px;
@@ -629,7 +784,11 @@ input[type="checkbox"] {
   font-size: 13px;
   cursor: pointer;
   text-align: left;
-  transition: background var(--ease-fast), color var(--ease-fast);
+  transition: background var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
+}
+
+.rf-nav-item:active {
+  transform: scale(0.985);
 }
 
 .rf-rail.collapsed .rf-nav-item {
@@ -648,6 +807,7 @@ input[type="checkbox"] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  animation: rf-fade-in 120ms var(--ease-out);
 }
 
 .rf-nav-item.active {
@@ -831,11 +991,16 @@ button.rf-label-pill {
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
+  transition: background var(--ease-fast), border-color var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
 }
 
 .rf-chip:hover {
   border-color: var(--border-strong);
   color: var(--ink-primary);
+}
+
+.rf-chip:active {
+  transform: scale(0.96);
 }
 
 .rf-chip.active {
@@ -875,6 +1040,8 @@ button.rf-label-pill {
   flex-direction: column;
   justify-content: center;
   gap: 2px;
+  overflow: hidden;
+  user-select: none;
   background: var(--surface-list);
   transition: background var(--ease-fast);
 }
@@ -886,6 +1053,10 @@ button.rf-label-pill {
 
 .rf-mail-row:hover {
   background: var(--surface-hover);
+}
+
+.rf-mail-row:active {
+  background: var(--surface-active);
 }
 
 .rf-mail-row:focus-visible {
@@ -905,6 +1076,8 @@ button.rf-label-pill {
   bottom: 0;
   width: 2px;
   background: var(--accent);
+  transform-origin: center;
+  animation: rf-bar-in 140ms var(--ease-out);
 }
 
 .rf-mail-top {
@@ -1120,6 +1293,7 @@ button.rf-label-pill {
 
 .rf-iframe-paper.dark-paper {
   background: var(--surface-2);
+  color-scheme: dark;
 }
 
 .rf-quick-reply {
@@ -1162,14 +1336,15 @@ button.rf-label-pill {
 }
 
 .rf-page-header {
-  height: 44px;
-  padding: 0 20px;
+  min-height: 44px;
+  padding: 8px 20px;
   border-bottom: 1px solid var(--border-hairline);
   background: var(--surface-canvas);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  flex-wrap: wrap;
   flex-shrink: 0;
 }
 
@@ -1188,10 +1363,16 @@ button.rf-label-pill {
   padding: 18px 22px;
 }
 
+.rf-page-subtitle {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
 .rf-page-grid {
   max-width: 1120px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -1354,6 +1535,24 @@ button.rf-label-pill {
   outline-offset: -1px;
 }
 
+.rf-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+select option,
+.rf-input option,
+.rf-compose-select option,
+.rf-list-sort-select option {
+  background: var(--surface-2);
+  color: var(--ink-primary);
+}
+
+.rf-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
 .rf-toggle-row {
   display: flex;
   align-items: center;
@@ -1409,14 +1608,18 @@ button.rf-label-pill {
 .rf-popover-menu {
   position: fixed;
   min-width: 184px;
+  max-height: min(360px, calc(100vh - 16px));
+  overflow-y: auto;
   padding: 4px;
   background: var(--surface-canvas);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-row);
-  z-index: 80;
+  z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 1px;
+  transform-origin: top left;
+  animation: rf-popover-in 130ms var(--ease-out);
 }
 
 .rf-popover-item {
@@ -1433,10 +1636,21 @@ button.rf-label-pill {
   gap: 8px;
   cursor: pointer;
   text-align: left;
+  transition: background var(--ease-fast), transform 80ms var(--ease-press);
 }
 
 .rf-popover-item:hover:not(:disabled) {
   background: var(--surface-hover);
+}
+
+.rf-popover-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rf-popover-item:active:not(:disabled) {
+  transform: scale(0.985);
 }
 
 .rf-popover-item:disabled {
@@ -1461,6 +1675,21 @@ button.rf-label-pill {
   z-index: 90;
 }
 
+.rf-modal-backdrop[data-state] {
+  opacity: 0;
+  transition: opacity var(--dur-enter) var(--ease-out);
+}
+
+.rf-modal-backdrop[data-state="open"] {
+  opacity: 1;
+}
+
+.rf-modal-backdrop[data-state="exiting"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--ease-in);
+}
+
 .rf-modal-box {
   width: 400px;
   max-width: 90vw;
@@ -1473,6 +1702,27 @@ button.rf-label-pill {
   gap: 12px;
 }
 
+.rf-modal-box:not([data-state]) {
+  animation: rf-modal-in var(--dur-enter) var(--ease-out);
+}
+
+.rf-modal-box[data-state] {
+  opacity: 0;
+  transform: scale(0.96) translateY(-6px);
+  transition: opacity var(--dur-enter) var(--ease-out), transform var(--dur-enter) var(--ease-out);
+}
+
+.rf-modal-box[data-state="open"] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+.rf-modal-box[data-state="exiting"] {
+  opacity: 0;
+  transform: scale(0.97) translateY(-4px);
+  transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
+}
+
 /* Command Palette (cmdk) */
 .rf-cmdk-backdrop {
   position: fixed;
@@ -1482,7 +1732,22 @@ button.rf-label-pill {
   align-items: flex-start;
   justify-content: center;
   padding-top: 84px;
-  z-index: 70;
+  z-index: 80;
+}
+
+.rf-cmdk-backdrop[data-state] {
+  opacity: 0;
+  transition: opacity var(--dur-enter) var(--ease-out);
+}
+
+.rf-cmdk-backdrop[data-state="open"] {
+  opacity: 1;
+}
+
+.rf-cmdk-backdrop[data-state="exiting"] {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--dur-exit) var(--ease-in);
 }
 
 .rf-cmdk-dialog {
@@ -1492,6 +1757,23 @@ button.rf-label-pill {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-drawer);
   overflow: hidden;
+}
+
+.rf-cmdk-dialog[data-state] {
+  opacity: 0;
+  transform: scale(0.96) translateY(-8px);
+  transition: opacity var(--dur-enter) var(--ease-out), transform var(--dur-enter) var(--ease-out);
+}
+
+.rf-cmdk-dialog[data-state="open"] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+.rf-cmdk-dialog[data-state="exiting"] {
+  opacity: 0;
+  transform: scale(0.97) translateY(-4px);
+  transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
 }
 
 .rf-cmdk-dialog [cmdk-input] {
@@ -1533,10 +1815,15 @@ button.rf-label-pill {
   font-size: 12.5px;
   color: var(--ink-primary);
   cursor: pointer;
+  transition: background 100ms var(--ease-out), transform 80ms var(--ease-press);
 }
 
 .rf-cmdk-dialog [cmdk-item][data-selected="true"] {
   background: var(--surface-selected);
+}
+
+.rf-cmdk-dialog [cmdk-item]:active {
+  transform: scale(0.985);
 }
 
 .rf-cmdk-dialog [cmdk-empty] {
@@ -1575,6 +1862,15 @@ button.rf-label-pill {
   border: 2px solid transparent;
   cursor: pointer;
   padding: 0;
+  transition: border-color var(--ease-fast), transform 80ms var(--ease-press);
+}
+
+.rf-swatch:hover {
+  transform: scale(1.08);
+}
+
+.rf-swatch:active {
+  transform: scale(0.92);
 }
 
 .rf-swatch.active {
@@ -1683,10 +1979,15 @@ button.rf-label-pill {
   align-items: center;
   gap: 5px;
   white-space: nowrap;
+  transition: background var(--ease-fast), border-color var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
 }
 
 .rf-segmented-btn:hover {
   color: var(--ink-primary);
+}
+
+.rf-segmented-btn:active {
+  transform: scale(0.96);
 }
 
 .rf-segmented-btn[aria-checked="true"] {
@@ -1720,14 +2021,22 @@ button.rf-label-pill {
   left: 2px;
   width: 14px;
   height: 14px;
-  border-radius: 50%;
+  border-radius: 9999px;
   background: var(--ink-secondary);
-  transition: transform var(--ease-fast), background var(--ease-fast);
+  transition: transform 160ms var(--ease-out), background var(--ease-fast);
 }
 
 .rf-switch[aria-checked="true"] .rf-switch-thumb {
   transform: translateX(16px);
   background: var(--accent-ink);
+}
+
+.rf-switch:active:not(:disabled) .rf-switch-thumb {
+  transform: scale(0.92);
+}
+
+.rf-switch[aria-checked="true"]:active:not(:disabled) .rf-switch-thumb {
+  transform: translateX(16px) scale(0.92);
 }
 
 .rf-font-preview {
@@ -1921,6 +2230,19 @@ button.rf-label-pill {
   overflow: hidden;
 }
 
+.rf-sig-editor-box:focus-within {
+  border-color: var(--accent);
+}
+
+.rf-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-primary);
+  cursor: pointer;
+}
+
 .rf-editor-toolbar {
   display: flex;
   align-items: center;
@@ -1928,13 +2250,49 @@ button.rf-label-pill {
   padding: 4px 6px;
   border-bottom: 1px solid var(--edge);
   background: var(--surface-1);
+  flex-wrap: wrap;
 }
 
 .rf-sig-tiptap .ProseMirror {
   min-height: 110px;
+  max-height: 280px;
+  overflow-y: auto;
   padding: 10px 12px;
   font-size: 13px;
   line-height: 1.55;
+  color: var(--ink-primary);
+  outline: none;
+}
+
+.rf-preserved-quote-card {
+  margin: 0 16px 14px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-row);
+  background: var(--surface-1);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.rf-preserved-quote-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
+}
+
+.rf-preserved-quote-frame {
+  width: 100%;
+  min-height: 140px;
+  max-height: 360px;
+  border: 0;
+  background: var(--surface-canvas);
+  display: block;
 }
 
 .rf-inline-img {
@@ -2018,10 +2376,15 @@ button.rf-label-pill {
   color: var(--ink-primary);
   font-size: 11.5px;
   cursor: pointer;
+  transition: background var(--ease-fast);
 }
 
 .rf-attach-chip-main:hover {
   background: var(--surface-hover);
+}
+
+.rf-attach-chip-main:active {
+  background: var(--surface-active);
 }
 
 .rf-attach-chip-act {
@@ -2035,11 +2398,16 @@ button.rf-label-pill {
   background: transparent;
   color: var(--ink-secondary);
   cursor: pointer;
+  transition: background var(--ease-fast), color var(--ease-fast), transform 80ms var(--ease-press);
 }
 
 .rf-attach-chip-act:hover {
   background: var(--surface-hover);
   color: var(--ink-primary);
+}
+
+.rf-attach-chip-act:active {
+  transform: scale(0.92);
 }
 
 .rf-conv-stack {
@@ -2105,7 +2473,8 @@ button.rf-label-pill {
 }
 
 .rf-conv-iframe.dark-paper {
-  background: #191919;
+  background: var(--surface-2);
+  color-scheme: dark;
 }
 
 .rf-attach-center-list {
@@ -2113,12 +2482,13 @@ button.rf-label-pill {
   border-radius: var(--radius-row);
   background: var(--surface-2);
   overflow: hidden;
+  min-width: 720px;
 }
 
 .rf-attach-center-header,
 .rf-attach-center-row {
   display: grid;
-  grid-template-columns: minmax(200px, 2fr) minmax(180px, 2fr) 76px 86px 150px;
+  grid-template-columns: minmax(180px, 2fr) minmax(180px, 2fr) 76px 86px minmax(188px, auto);
   align-items: center;
   gap: 10px;
   padding: 8px 12px;
@@ -2155,6 +2525,23 @@ button.rf-label-pill {
   overflow: hidden;
 }
 
+.rf-preview-modal[data-state] {
+  opacity: 0;
+  transform: scale(0.96) translateY(-6px);
+  transition: opacity var(--dur-enter) var(--ease-out), transform var(--dur-enter) var(--ease-out);
+}
+
+.rf-preview-modal[data-state="open"] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+.rf-preview-modal[data-state="exiting"] {
+  opacity: 0;
+  transform: scale(0.97) translateY(-4px);
+  transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
+}
+
 .rf-preview-modal-head {
   display: flex;
   align-items: center;
@@ -2177,8 +2564,6 @@ button.rf-label-pill {
 .rf-preview-image-stage {
   flex: 1;
   display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 16px;
   overflow: auto;
 }
@@ -2200,4 +2585,67 @@ button.rf-label-pill {
   word-break: break-word;
   overflow: auto;
   color: var(--ink-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rf-btn-primary:active:not(:disabled),
+  .rf-btn-secondary:active:not(:disabled),
+  .rf-btn-danger:active:not(:disabled),
+  .rf-tab-main:active,
+  .rf-tab-close:active,
+  .rf-search-kbd:active,
+  .rf-mcp-pill:active,
+  .rf-icon-btn:active:not(:disabled),
+  .rf-nav-item:active,
+  .rf-chip:active,
+  .rf-popover-item:active:not(:disabled),
+  .rf-cmdk-dialog [cmdk-item]:active,
+  .rf-swatch:hover,
+  .rf-swatch:active,
+  .rf-segmented-btn:active,
+  .rf-attach-chip-act:active {
+    transform: none;
+    scale: none;
+  }
+
+  .rf-switch-thumb {
+    transition: none;
+  }
+
+  .rf-nav-label {
+    animation: none;
+  }
+
+  .rf-switch:active:not(:disabled) .rf-switch-thumb {
+    transform: none;
+    scale: none;
+  }
+
+  .rf-switch[aria-checked="true"]:active:not(:disabled) .rf-switch-thumb {
+    transform: translateX(16px);
+    scale: none;
+  }
+
+  .rf-tab,
+  .rf-popover-menu,
+  .rf-modal-box:not([data-state]),
+  .rf-mail-row.selected::before {
+    animation: rf-opacity-only 120ms ease-out;
+  }
+
+  .rf-modal-box[data-state],
+  .rf-cmdk-dialog[data-state],
+  .rf-preview-modal[data-state] {
+    transform: none;
+    scale: none;
+    transition: opacity 120ms ease-out;
+  }
+
+  .rf-modal-box[data-state="exiting"],
+  .rf-cmdk-dialog[data-state="exiting"],
+  .rf-preview-modal[data-state="exiting"] {
+    transform: none;
+    scale: none;
+    transition: opacity 90ms ease-out;
+  }
 }

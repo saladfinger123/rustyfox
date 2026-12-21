@@ -193,10 +193,23 @@ impl StorageStore {
                 )?;
             }
             if let Some(sid) = clean_sig {
-                self.conn.execute(
-                    &format!("UPDATE signatures SET {col} = 1, updated_at = ?1 WHERE id = ?2"),
-                    params![Utc::now().timestamp(), sid],
-                )?;
+                if let Some(aid) = clean_acct {
+                    self.conn.execute(
+                        &format!(
+                            "UPDATE signatures SET {col} = 1, updated_at = ?1
+                             WHERE id = ?2 AND account_id = ?3"
+                        ),
+                        params![Utc::now().timestamp(), sid, aid],
+                    )?;
+                } else {
+                    self.conn.execute(
+                        &format!(
+                            "UPDATE signatures SET {col} = 1, updated_at = ?1
+                             WHERE id = ?2 AND account_id IS NULL"
+                        ),
+                        params![Utc::now().timestamp(), sid],
+                    )?;
+                }
             }
             Ok(())
         })();
@@ -264,7 +277,20 @@ impl StorageStore {
             )));
         }
         let now = Utc::now().timestamp();
-        let existing_id: Option<String> = self
+        let req_id = contact.id.trim();
+        let id_exists = if !req_id.is_empty() {
+            self.conn
+                .query_row(
+                    "SELECT id FROM contacts WHERE id = ?1",
+                    params![req_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .is_some()
+        } else {
+            false
+        };
+        let existing_email_id: Option<String> = self
             .conn
             .query_row(
                 "SELECT id FROM contacts WHERE LOWER(email) = LOWER(?1)",
@@ -272,10 +298,10 @@ impl StorageStore {
                 |r| r.get(0),
             )
             .optional()?;
-        let id = if !contact.id.trim().is_empty() {
-            contact.id.trim().to_string()
-        } else if let Some(eid) = existing_id {
-            eid
+        let id = if !req_id.is_empty() {
+            req_id.to_string()
+        } else if let Some(ref eid) = existing_email_id {
+            eid.clone()
         } else {
             format!("cnt_{}", uuid::Uuid::new_v4().simple())
         };
@@ -291,24 +317,37 @@ impl StorageStore {
         let group_name = contact.group_name.trim().to_string();
         let notes = contact.notes.trim().to_string();
 
-        self.conn.execute(
-            "INSERT INTO contacts (id, display_name, email, group_name, notes, frequency, last_used_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(email) DO UPDATE SET
-                display_name = excluded.display_name,
-                group_name = excluded.group_name,
-                notes = excluded.notes",
-            params![
-                id,
-                display_name,
-                clean_email,
-                group_name,
-                notes,
-                i64::from(contact.frequency),
-                contact.last_used_at,
-                if contact.created_at > 0 { contact.created_at } else { now },
-            ],
-        )?;
+        if id_exists {
+            if let Some(conflict_id) = existing_email_id.filter(|eid| eid != &id) {
+                self.conn
+                    .execute("DELETE FROM contacts WHERE id = ?1", params![conflict_id])?;
+            }
+            self.conn.execute(
+                "UPDATE contacts
+                 SET display_name = ?1, email = ?2, group_name = ?3, notes = ?4
+                 WHERE id = ?5",
+                params![display_name, clean_email, group_name, notes, id],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO contacts (id, display_name, email, group_name, notes, frequency, last_used_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(email) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    group_name = excluded.group_name,
+                    notes = excluded.notes",
+                params![
+                    id,
+                    display_name,
+                    clean_email,
+                    group_name,
+                    notes,
+                    i64::from(contact.frequency),
+                    contact.last_used_at,
+                    if contact.created_at > 0 { contact.created_at } else { now },
+                ],
+            )?;
+        }
         self.conn
             .query_row(
                 "SELECT id, display_name, email, group_name, notes, frequency, last_used_at, created_at

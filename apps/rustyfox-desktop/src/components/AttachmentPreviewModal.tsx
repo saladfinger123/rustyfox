@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import type React from "react";
 import { Download, FileText, Image as ImageIcon, X, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import { useI18n } from "../i18n";
 import type { AttachmentPreviewPayload } from "../types";
 import { formatSize } from "../utils/mail";
@@ -26,6 +28,53 @@ export function AttachmentPreviewModal({
   const [error, setError] = useState<string | null>(null);
   const [payload, setPayload] = useState<AttachmentPreviewPayload | null>(null);
   const [zoom, setZoom] = useState(100);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const objectUrlRef = useRef<string | null>(null);
+  const lastFilenameRef = useRef<string>(filename);
+  if (open && filename) {
+    lastFilenameRef.current = filename;
+  }
+  const displayFilename = open && filename ? filename : lastFilenameRef.current;
+
+  const isOpen = open && Boolean(messageId) && partIndex !== null;
+  const { mounted, state, onTransitionEnd } = useAnimatedPresence(isOpen);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    const releaseScroll = acquireScrollLock();
+    const timer = window.setTimeout(() => {
+      const btn = modalRef.current?.querySelector<HTMLElement>("button:not([disabled])");
+      if (btn) btn.focus();
+      else modalRef.current?.focus();
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || modalRef.current?.contains(active)) {
+        previousFocusRef.current?.focus();
+      }
+    };
+  }, [isOpen]);
+
+  // Revoke blob: URL only after exit transition unmounts (or on component unmount), never mid-fade.
+  useEffect(() => {
+    if (!mounted && objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
+  }, [mounted]);
+
+  useEffect(() => {
+    return () => {
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || !messageId || partIndex === null) return;
@@ -34,17 +83,22 @@ export function AttachmentPreviewModal({
     setError(null);
     setPayload(null);
     setZoom(100);
+    if (objectUrlRef.current) {
+      URL.revokeObjectURL(objectUrlRef.current);
+      objectUrlRef.current = null;
+    }
 
-    let objectUrlToRevoke: string | null = null;
     void api
       .readAttachmentPreview(messageId, partIndex)
       .then((res) => {
-        if (res.data_uri?.startsWith("blob:")) {
-          objectUrlToRevoke = res.data_uri;
-        }
         if (cancelled) {
-          if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
+          if (res.data_uri?.startsWith("blob:")) {
+            URL.revokeObjectURL(res.data_uri);
+          }
           return;
+        }
+        if (res.data_uri?.startsWith("blob:")) {
+          objectUrlRef.current = res.data_uri;
         }
         setPayload(res);
       })
@@ -57,27 +111,71 @@ export function AttachmentPreviewModal({
 
     return () => {
       cancelled = true;
-      if (objectUrlToRevoke) URL.revokeObjectURL(objectUrlToRevoke);
     };
   }, [open, messageId, partIndex]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopImmediatePropagation();
         onClose();
+        return;
+      }
+      if (payload?.kind === "image" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          setZoom((z) => Math.min(300, z + 25));
+        } else if (e.key === "-") {
+          e.preventDefault();
+          setZoom((z) => Math.max(25, z - 25));
+        } else if (e.key === "0") {
+          e.preventDefault();
+          setZoom(100);
+        }
       }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [isOpen, onClose, payload?.kind]);
 
-  if (!open || !messageId || partIndex === null) return null;
+  if (!mounted) return null;
+
+  const handleModalKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    if (e.key === "Tab") {
+      const box = modalRef.current;
+      if (!box) return;
+      const focusables = Array.from(
+        box.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    e.stopPropagation();
+  };
 
   const handleSaveAs = async () => {
+    if (!messageId || partIndex === null) return;
     try {
-      const dest = await api.pickSaveAttachmentPath(payload?.filename || filename);
+      const dest = await api.pickSaveAttachmentPath(payload?.filename || displayFilename);
       if (!dest) return;
       const saved = await api.extractAttachmentToPath(messageId, partIndex, dest);
       toast.success(t("preview.savedTo", { path: saved }));
@@ -87,13 +185,22 @@ export function AttachmentPreviewModal({
   };
 
   return (
-    <div className="rf-cmdk-backdrop" onClick={onClose}>
+    <div
+      className="rf-modal-backdrop"
+      data-state={state}
+      onTransitionEnd={onTransitionEnd}
+      onClick={onClose}
+    >
       <div
+        ref={modalRef}
         className="rf-preview-modal"
+        tabIndex={-1}
+        data-state={state}
         role="dialog"
         aria-modal="true"
-        aria-label={t("preview.ariaLabel", { filename })}
+        aria-label={t("preview.ariaLabel", { filename: displayFilename })}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={handleModalKeyDown}
       >
         <div className="rf-preview-modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
@@ -105,9 +212,9 @@ export function AttachmentPreviewModal({
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
               }}
-              title={payload?.filename || filename}
+              title={payload?.filename || displayFilename}
             >
-              {payload?.filename || filename}
+              {payload?.filename || displayFilename}
             </strong>
             {payload && (
               <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", flexShrink: 0 }}>
@@ -126,9 +233,15 @@ export function AttachmentPreviewModal({
                 >
                   <ZoomOut size={13} />
                 </button>
-                <span className="mono tabular" style={{ fontSize: 11, minWidth: 34, textAlign: "center" }}>
-                  {zoom}%
-                </span>
+                <button
+                  type="button"
+                  className="rf-icon-btn"
+                  style={{ width: "auto", padding: "0 6px", fontSize: 11 }}
+                  title="100% (0)"
+                  onClick={() => setZoom(100)}
+                >
+                  <span className="mono tabular">{zoom}%</span>
+                </button>
                 <button
                   type="button"
                   className="rf-icon-btn"
@@ -161,7 +274,7 @@ export function AttachmentPreviewModal({
               <img
                 src={payload.data_uri}
                 alt={payload.filename}
-                style={{ width: `${zoom}%`, maxWidth: zoom <= 100 ? "100%" : "none", height: "auto" }}
+                style={{ width: `${zoom}%`, maxWidth: zoom <= 100 ? "100%" : "none", height: "auto", margin: "auto" }}
               />
             </div>
           ) : payload.kind === "pdf" && payload.data_uri ? (

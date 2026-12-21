@@ -68,7 +68,11 @@ export function useNativeWindowBridge({
       void onSyncActive();
       return;
     }
-    void Promise.allSettled(imaps.map((a) => api.syncAccount(a.id))).then(() => {
+    void Promise.allSettled(imaps.map((a) => api.syncAccount(a.id))).then((results) => {
+      const failed = results.filter((r) => r.status === "rejected").length;
+      if (failed > 0) {
+        toast.error(translate(langRef.current, "bridge.syncAllFailed", { count: failed }));
+      }
       void onRefreshShellAndAccounts();
       void onRefreshMessages();
     });
@@ -122,16 +126,18 @@ export function useNativeWindowBridge({
   // Track Tauri window maximize state + intercept close when unsaved compose tabs exist
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let cancelled = false;
     const win = getCurrentWindow();
-    void win.isMaximized().then(setIsMaximized).catch(() => {});
+    void win.isMaximized().then((m) => { if (!cancelled) setIsMaximized(m); }).catch(() => {});
     let unlistenResize: (() => void) | undefined;
     let unlistenClose: (() => void) | undefined;
     void win
       .onResized(() => {
-        void win.isMaximized().then(setIsMaximized).catch(() => {});
+        void win.isMaximized().then((m) => { if (!cancelled) setIsMaximized(m); }).catch(() => {});
       })
       .then((fn) => {
-        unlistenResize = fn;
+        if (cancelled) fn();
+        else unlistenResize = fn;
       })
       .catch(() => {});
     void win
@@ -142,17 +148,25 @@ export function useNativeWindowBridge({
           void win.hide();
           return;
         }
-        const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
-        if (hasDirty) {
+        const hasPending = tabsRef.current.some(
+          (t) => t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending)),
+        );
+        if (hasPending) {
           event.preventDefault();
           requestWindowCloseConfirmRef.current();
         }
       })
       .then((fn) => {
-        unlistenClose = fn;
+        if (cancelled) fn();
+        else unlistenClose = fn;
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
+      if (snapTimerRef.current) {
+        window.clearTimeout(snapTimerRef.current);
+        snapTimerRef.current = null;
+      }
       if (unlistenResize) unlistenResize();
       if (unlistenClose) unlistenClose();
     };
@@ -172,8 +186,10 @@ export function useNativeWindowBridge({
           syncAllAccountsRef.current();
           toast.info(translate(langRef.current, "bridge.syncingAll"));
         } else if (action === "quit") {
-          const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
-          if (hasDirty) {
+          const hasPending = tabsRef.current.some(
+            (t) => t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending)),
+          );
+          if (hasPending) {
             const win = getCurrentWindow();
             void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});
             requestWindowCloseConfirmRef.current();
@@ -255,9 +271,12 @@ export function useNativeWindowBridge({
     if (!isTauriRuntime()) return;
     if (snapTimerRef.current) window.clearTimeout(snapTimerRef.current);
     snapTimerRef.current = window.setTimeout(() => {
-      void getCurrentWindow()
-        .setFocus()
-        .then(() => api.showSnapOverlay())
+      const win = getCurrentWindow();
+      void win
+        .isFocused()
+        .then((focused) => {
+          if (focused) return api.showSnapOverlay();
+        })
         .catch(() => {});
     }, 620);
   };

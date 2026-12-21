@@ -1,6 +1,7 @@
-import { useState, type MutableRefObject } from "react";
+import { useEffect, useRef, useState, type MutableRefObject } from "react";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
+import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import type {
   AccentMode,
   ComposeData,
@@ -23,15 +24,16 @@ export type FolderNameModalState =
   | { mode: "create"; accountId: string; parentFolder: Folder | null; value: string }
   | { mode: "rename"; folder: Folder; value: string };
 
-async function saveComposeDataAsDraft(c: ComposeData) {
-  await api.saveDraft({
+async function saveComposeDataAsDraft(c: ComposeData): Promise<string> {
+  const combinedHtml = c.quotedHtml ? `${c.htmlBody}${c.quotedHtml}` : c.htmlBody;
+  const saved = await api.saveDraft({
     id: c.draftId ?? null,
     account_id: c.accountId,
     to_addrs: c.to,
     cc_addrs: c.cc,
     bcc_addrs: c.bcc,
     subject: c.subject,
-    html_body: prepareHtmlForCidSend(c.htmlBody, c.attachments),
+    html_body: prepareHtmlForCidSend(combinedHtml, c.attachments),
     text_body: c.textBody,
     in_reply_to: c.inReplyTo ?? null,
     attachments: c.attachments.map((att) => ({
@@ -46,6 +48,7 @@ async function saveComposeDataAsDraft(c: ComposeData) {
       is_inline: att.is_inline,
     })),
   });
+  return saved.id;
 }
 
 export interface WorkspaceModalsProps {
@@ -66,6 +69,7 @@ export interface WorkspaceModalsProps {
   cmdkOpen: boolean;
   setCmdkOpen: (open: boolean) => void;
   tabs: WorkspaceTab[];
+  onMarkComposeTabSaved?: (tabId: string, draftId: string) => void;
   allowWindowCloseRef: MutableRefObject<boolean>;
   languagePref?: LanguagePreference;
   themePref: ThemePreference;
@@ -119,6 +123,7 @@ export function WorkspaceModals({
   cmdkOpen,
   setCmdkOpen,
   tabs,
+  onMarkComposeTabSaved,
   allowWindowCloseRef,
   languagePref,
   themePref,
@@ -160,6 +165,35 @@ export function WorkspaceModals({
   const [savingDirtyTab, setSavingDirtyTab] = useState(false);
   const [savingWindowClose, setSavingWindowClose] = useState(false);
   const [deletingPerm, setDeletingPerm] = useState(false);
+  const folderDialogRef = useRef<HTMLDivElement | null>(null);
+  const folderPrevFocusRef = useRef<HTMLElement | null>(null);
+  const lastFolderModalRef = useRef<FolderNameModalState | null>(null);
+  if (folderNameModal) lastFolderModalRef.current = folderNameModal;
+  const folderSnap = folderNameModal ?? lastFolderModalRef.current;
+  const folderPresence = useAnimatedPresence(Boolean(folderNameModal));
+
+  useEffect(() => {
+    if (!folderNameModal) return;
+    folderPrevFocusRef.current = document.activeElement as HTMLElement | null;
+    const releaseScroll = acquireScrollLock();
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!savingFolderModal) setFolderNameModal(null);
+      }
+    };
+    window.addEventListener("keydown", onWinKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onWinKeyDown, true);
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || folderDialogRef.current?.contains(active)) {
+        folderPrevFocusRef.current?.focus();
+      }
+    };
+  }, [Boolean(folderNameModal), savingFolderModal, setFolderNameModal]);
 
   const dirtyTab = tabs.find((t) => t.id === dirtyCloseTabId && t.kind === "compose");
 
@@ -185,30 +219,62 @@ export function WorkspaceModals({
   return (
     <>
       {/* Create / Rename Folder Modal */}
-      {folderNameModal && (
+      {folderPresence.mounted && folderSnap && (
         <div
           className="rf-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="rf-folder-modal-title"
+          data-state={folderPresence.state}
+          onTransitionEnd={folderPresence.onTransitionEnd}
           onClick={() => !savingFolderModal && setFolderNameModal(null)}
         >
-          <div className="rf-modal-box" onClick={(e) => e.stopPropagation()}>
+          <div
+            ref={folderDialogRef}
+            className="rf-modal-box"
+            tabIndex={-1}
+            data-state={folderPresence.state}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rf-folder-modal-title"
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (e.key === "Tab") {
+                const box = folderDialogRef.current;
+                if (!box) return;
+                const focusables = Array.from(
+                  box.querySelectorAll<HTMLElement>(
+                    'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+                  ),
+                );
+                if (focusables.length === 0) {
+                  e.preventDefault();
+                  return;
+                }
+                const first = focusables[0];
+                const last = focusables[focusables.length - 1];
+                if (e.shiftKey && document.activeElement === first) {
+                  e.preventDefault();
+                  last.focus();
+                } else if (!e.shiftKey && document.activeElement === last) {
+                  e.preventDefault();
+                  first.focus();
+                }
+              }
+            }}
+          >
             <strong id="rf-folder-modal-title" style={{ fontSize: 14 }}>
-              {folderNameModal.mode === "create"
-                ? folderNameModal.parentFolder
+              {folderSnap.mode === "create"
+                ? folderSnap.parentFolder
                   ? t("modal.createSubfolderTitle", {
                       parent: localizeFolderName(
-                        folderNameModal.parentFolder.role,
-                        folderNameModal.parentFolder.display_name,
+                        folderSnap.parentFolder.role,
+                        folderSnap.parentFolder.display_name,
                         lang,
                       ),
                     })
                   : t("modal.createFolderTitle")
                 : t("modal.renameFolderTitle", {
                     name: localizeFolderName(
-                      folderNameModal.folder.role,
-                      folderNameModal.folder.display_name,
+                      folderSnap.folder.role,
+                      folderSnap.folder.display_name,
                       lang,
                     ),
                   })}
@@ -217,15 +283,17 @@ export function WorkspaceModals({
               autoFocus
               className="rf-input"
               aria-label={t("modal.folderNameLabel")}
-              value={folderNameModal.value}
+              value={folderNameModal?.value ?? folderSnap.value}
               disabled={savingFolderModal}
               placeholder={t("modal.folderNamePlaceholder")}
               onChange={(e) =>
                 setFolderNameModal((prev) => (prev ? { ...prev, value: e.target.value } : null))
               }
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
+                  e.stopPropagation();
                   if (!savingFolderModal) setFolderNameModal(null);
                 } else if (e.key === "Enter") {
                   e.preventDefault();
@@ -245,12 +313,12 @@ export function WorkspaceModals({
               <button
                 type="button"
                 className="rf-btn-primary"
-                disabled={savingFolderModal || !folderNameModal.value.trim()}
+                disabled={savingFolderModal || !(folderNameModal?.value ?? folderSnap.value).trim()}
                 onClick={submitFolderModal}
               >
                 {savingFolderModal
                   ? t("common.processing")
-                  : folderNameModal.mode === "create"
+                  : folderSnap.mode === "create"
                     ? t("modal.create")
                     : t("modal.rename")}
               </button>
@@ -387,7 +455,8 @@ export function WorkspaceModals({
           void (async () => {
             try {
               for (const tab of dirtyCompose) {
-                await saveComposeDataAsDraft(tab.compose);
+                const savedId = await saveComposeDataAsDraft(tab.compose);
+                onMarkComposeTabSaved?.(tab.id, savedId);
               }
               allowWindowCloseRef.current = true;
               setWindowCloseConfirmOpen(false);

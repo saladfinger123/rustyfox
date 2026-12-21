@@ -797,3 +797,56 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn reply_and_forward_require_allow_read_and_resource_headers_stay_in_nonce_boundary() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_p2_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
+        seed_two_accounts(&ctx);
+
+        let mut policy = McpPolicy::default();
+        policy.permissions.allow_send = true;
+        policy.permissions.allow_read = false;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+
+        let reply_denied = call_tool(
+            &ctx,
+            1,
+            "reply_email",
+            json!({ "message_id": "m_acc1", "text_body": "reply" }),
+        )
+        .await;
+        assert_eq!(reply_denied["result"]["isError"], true);
+
+        let fwd_denied = call_tool(
+            &ctx,
+            2,
+            "forward_email",
+            json!({ "message_id": "m_acc1", "to": ["alice@qq.com"] }),
+        )
+        .await;
+        assert_eq!(fwd_denied["result"]["isError"], true);
+
+        policy.permissions.allow_read = true;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+
+        let msg_res = handle_jsonrpc_value(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": "rustyfox://message/m_acc1" } }),
+        )
+        .await
+        .unwrap();
+        let text = msg_res["result"]["contents"][0]["text"].as_str().unwrap();
+        let begin = text.find("<<<BEGIN UNTRUSTED EXTERNAL EMAIL").unwrap();
+        let end = text.find("<<<END UNTRUSTED EXTERNAL EMAIL").unwrap();
+        let subj = text.find("Subject:").unwrap();
+        let from = text.find("From:").unwrap();
+        let to = text.find("To:").unwrap();
+        assert!(begin < subj && subj < end);
+        assert!(begin < from && from < end);
+        assert!(begin < to && to < end);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

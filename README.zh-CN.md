@@ -37,7 +37,7 @@
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check-all.ps1
 
 # 2. 标准化 ARM64 发版流程（整合桌面端 + CLI + MCP 的单安装包 NSIS）、PE 0xAA64 校验、行为门禁回放与更新清单生成
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-arm64.ps1 -Version 0.0.4 -DryRun
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-arm64.ps1 -Version 0.1.0 -DryRun
 ```
 
 ## 开源许可

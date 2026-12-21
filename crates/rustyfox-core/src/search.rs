@@ -178,12 +178,23 @@ pub fn parse_search_query(input: &str) -> SearchQuery {
         if term.is_empty() {
             continue;
         }
+        let total_terms = result.fts_terms.len()
+            + result.short_terms.len()
+            + result.exclude_terms.len();
+        if total_terms >= 64 {
+            break;
+        }
+        let clean_fts: String = term
+            .chars()
+            .map(|c| if (c as u32) <= 0x1f { ' ' } else { c })
+            .collect();
+        let clean_fts_trimmed = trim_js(&clean_fts);
         if negated {
             result.exclude_terms.push(term.to_string());
-        } else if term.chars().count() >= 3 {
-            result.fts_terms.push(term.to_string());
-        } else {
-            result.short_terms.push(term.to_string());
+        } else if clean_fts_trimmed.chars().count() >= 3 {
+            result.fts_terms.push(clean_fts_trimmed.to_string());
+        } else if !clean_fts_trimmed.is_empty() {
+            result.short_terms.push(clean_fts_trimmed.to_string());
         }
     }
 
@@ -227,5 +238,17 @@ mod tests {
             prop_assert_eq!(fts_expr.matches('"').count() % 2, 0);
             prop_assert!(!fts_expr.chars().any(|c| (c as u32) <= 0x1f));
         }
+    }
+
+    #[test]
+    fn caps_terms_at_64_and_routes_control_stripped_short_tokens() {
+        let many: String = (0..100).map(|i| format!("word{i:03}")).collect::<Vec<_>>().join(" ");
+        let parsed = parse_search_query(&many);
+        assert_eq!(parsed.fts_terms.len(), 64);
+
+        let ctl = parse_search_query("\u{0001}hi\u{0002} invoice");
+        assert!(ctl.short_terms.contains(&"hi".to_string()));
+        assert!(!ctl.fts_terms.iter().any(|t| t.contains("hi")));
+        assert!(ctl.fts_terms.contains(&"invoice".to_string()));
     }
 }

@@ -73,3 +73,10 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
   - `--brand-sheet-base` (`#161616` light / `#D4D4D4` dark)
   - `--brand-ear` (`#C2410C` light / `#EA580C` dark)
 - **Rules（用户确认）**: Strictly flat solid polygons with zero gradients or shadows; use `assets/brand/rustyfox-icon.svg` and `apps/rustyfox-desktop/src-tauri/icons/icon.ico` for OS taskbar/window/tray icons and the theme-adaptive `BrandMark` (`18px`) in the `38px` frameless titlebar.
+
+## 6. Tactile Feedback & Motion Tokens（Agent 推断）
+
+- **Motion Tokens (`apps/rustyfox-desktop/src/styles/tokens.css`)**:
+  - `--ease-out` / `--ease-in` / `--ease-press` / `--dur-enter` (`170ms`) / `--dur-exit` (`110ms`) / `--ease-fast`
+- **Interactive Tactile Detent**: Buttons, tabs, sidebar items, chips, popover items, and switches apply `80ms` press feedback without `transition: all`, without container `width`/`height` layout transitions on `.rf-rail`, and without `transform` on virtualized `.rf-mail-row` items.
+- **Interruptible Modals & Reduced Motion**: `apps/rustyfox-desktop/src/hooks/useAnimatedPresence.ts` drives `data-state` enter/exit transitions with `Escape` and focus return; `@media (prefers-reduced-motion: reduce)` strips transforms/scales and retains `90–120ms` opacity fades.

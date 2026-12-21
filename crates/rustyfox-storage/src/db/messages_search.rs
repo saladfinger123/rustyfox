@@ -518,6 +518,9 @@ impl StorageStore {
         let Some(target_folder) = self.get_folder(target_folder_id)? else {
             return Ok(false);
         };
+        if target_folder.account_id != account_id {
+            return Ok(false);
+        }
 
         let target_folder_seg = if !target_folder.display_name.trim().is_empty() {
             target_folder.display_name.as_str()
@@ -824,8 +827,9 @@ impl StorageStore {
         let (joins, where_clause, mut args) =
             Self::build_search_filter(raw_query, account_id, folder_id);
 
-        let count_sql =
-            format!("SELECT COUNT(DISTINCT m.thread_id) FROM messages m{joins}{where_clause}");
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM messages m{joins}{where_clause} GROUP BY m.account_id, m.thread_id)"
+        );
         let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
         let total_i64: i64 =
             count_stmt.query_row(rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
@@ -850,26 +854,29 @@ impl StorageStore {
         let offset_idx = args.len();
 
         let thread_ids_sql = format!(
-            "SELECT m.thread_id FROM messages m{joins}{where_clause}
-             GROUP BY m.thread_id {order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+            "SELECT m.account_id, m.thread_id FROM messages m{joins}{where_clause}
+             GROUP BY m.account_id, m.thread_id {order_clause} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
         let mut id_stmt = self.conn.prepare_cached(&thread_ids_sql)?;
-        let thread_ids: Vec<String> = id_stmt
-            .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
+        let thread_keys: Vec<(String, String)> = id_stmt
+            .query_map(rusqlite::params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
-        if thread_ids.is_empty() {
+        if thread_keys.is_empty() {
             return Ok((Vec::new(), total));
         }
 
-        // Fetch all messages belonging to the selected page of threads (ordered ascending by date).
-        // When scoped to a specific folder/account, restrict membership to that scope if folder_id
-        // is Trash/Junk/Drafts, otherwise include full thread rows within the account so replies in
-        // Sent & Inbox unify cleanly.
-        let placeholders = (1..=thread_ids.len())
-            .map(|i| format!("?{i}"))
+        // Fetch all messages belonging to the selected page of (account_id, thread_id) pairs.
+        // Grouping by (account_id, thread_id) prevents cross-account thread bleed even if two accounts
+        // receive messages referencing the same external Message-ID.
+        let tuple_clauses = (0..thread_keys.len())
+            .map(|i| format!("(m.account_id = ?{} AND m.thread_id = ?{})", i * 2 + 1, i * 2 + 2))
             .collect::<Vec<_>>()
-            .join(", ");
-        let mut fetch_args: Vec<Value> = thread_ids.iter().cloned().map(Value::Text).collect();
+            .join(" OR ");
+        let mut fetch_args: Vec<Value> = Vec::with_capacity(thread_keys.len() * 2 + 1);
+        for (aid, tid) in &thread_keys {
+            fetch_args.push(Value::Text(aid.clone()));
+            fetch_args.push(Value::Text(tid.clone()));
+        }
         let mut extra_filter = String::new();
         if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
             fetch_args.push(Value::Text(aid.to_string()));
@@ -881,7 +888,7 @@ impl StorageStore {
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
                     m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
              FROM messages m
-             WHERE m.thread_id IN ({placeholders}){extra_filter}
+             WHERE ({tuple_clauses}){extra_filter}
              ORDER BY m.date_ts ASC, m.id ASC"
         );
         let mut member_stmt = self.conn.prepare(&member_sql)?;
@@ -889,14 +896,17 @@ impl StorageStore {
             .query_map(rusqlite::params_from_iter(fetch_args), row_to_message_header)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut grouped: HashMap<String, Vec<MessageHeader>> = HashMap::new();
+        let mut grouped: HashMap<(String, String), Vec<MessageHeader>> = HashMap::new();
         for msg in members {
-            grouped.entry(msg.thread_id.clone()).or_default().push(msg);
+            grouped
+                .entry((msg.account_id.clone(), msg.thread_id.clone()))
+                .or_default()
+                .push(msg);
         }
 
-        let mut out = Vec::with_capacity(thread_ids.len());
-        for tid in thread_ids {
-            let Some(mut msgs) = grouped.remove(&tid) else {
+        let mut out = Vec::with_capacity(thread_keys.len());
+        for (aid, tid) in thread_keys {
+            let Some(mut msgs) = grouped.remove(&(aid, tid.clone())) else {
                 continue;
             };
             if msgs.is_empty() {

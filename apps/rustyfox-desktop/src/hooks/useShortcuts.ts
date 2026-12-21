@@ -1,12 +1,22 @@
 import { useEffect } from "react";
-import type { LabelWithCounts, MessageHeader, RenderedMessage, SettingsSection, ShortcutScheme, WorkspaceTab } from "../types";
+import type {
+  LabelWithCounts,
+  MessageHeader,
+  RenderedMessage,
+  SettingsSection,
+  ShortcutScheme,
+  ThreadSummary,
+  WorkspaceTab,
+} from "../types";
 
 interface UseShortcutsParams {
   activeTab: WorkspaceTab | undefined;
   activeTabId: string;
   tabs: WorkspaceTab[];
   shortcutScheme: ShortcutScheme;
+  conversationMode?: boolean;
   messages: MessageHeader[];
+  threads?: ThreadSummary[];
   selectedId: string | null;
   checkedIds: Set<string>;
   labels: LabelWithCounts[];
@@ -32,9 +42,10 @@ interface UseShortcutsParams {
   onScrollToIndex: (index: number) => void;
   onReplyAction: (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage) => void;
   onMoveRole: (ids: string[], role: "archive" | "trash") => Promise<void> | void;
-  onRequestPermanentDelete: (msg: RenderedMessage) => void;
+  onRequestPermanentDelete: (ids: string[], subject: string) => void;
   onToggleStar: (id: string, starred: boolean) => Promise<void> | void;
   onToggleRead: (id: string, read: boolean) => Promise<void> | void;
+  onSetCheckedIds?: (next: Set<string>) => void;
   onToggleBulkLabelMenu: () => void;
   onOpenSingleLabelMenu: () => void;
   onOpenRawSource: (msg: RenderedMessage) => void;
@@ -45,7 +56,9 @@ export function useShortcuts({
   activeTabId,
   tabs,
   shortcutScheme,
+  conversationMode = false,
   messages,
+  threads = [],
   selectedId,
   checkedIds,
   labels,
@@ -71,12 +84,20 @@ export function useShortcuts({
   onRequestPermanentDelete,
   onToggleStar,
   onToggleRead,
+  onSetCheckedIds,
   onToggleBulkLabelMenu,
   onOpenSingleLabelMenu,
   onOpenRawSource,
 }: UseShortcutsParams) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      const hasActiveModalDialog = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+      if (hasActiveModalDialog) {
+        // Active modal dialogs own Escape (including busy guards) and block background shortcuts.
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const inInput =
         Boolean(target) &&
@@ -97,12 +118,12 @@ export function useShortcuts({
         onOpenSettings();
         return;
       }
-      if (ctrl && !e.altKey && key === "k") {
+      if (ctrl && !e.altKey && !e.shiftKey && key === "k") {
         e.preventDefault();
         onToggleCmdk();
         return;
       }
-      if (ctrl && !e.altKey && key === "w") {
+      if (ctrl && !e.altKey && !e.shiftKey && key === "w") {
         e.preventDefault();
         onRequestCloseTab(activeTabId);
         return;
@@ -116,14 +137,14 @@ export function useShortcuts({
         }
         return;
       }
-      if (ctrl && !e.altKey && /^[1-9]$/.test(e.key)) {
+      if (ctrl && !e.altKey && !e.shiftKey && /^[1-9]$/.test(e.key)) {
         e.preventDefault();
         const num = Number(e.key);
         const dest = num === 9 ? tabs[tabs.length - 1] : tabs[num - 1];
         if (dest) onSelectTab(dest.id);
         return;
       }
-      if (ctrl && !e.altKey && key === "n") {
+      if (ctrl && !e.altKey && !e.shiftKey && key === "n") {
         e.preventDefault();
         onOpenCompose();
         return;
@@ -159,7 +180,7 @@ export function useShortcuts({
           onDismissOverlays();
           return;
         }
-        if (activeTab?.kind === "compose") {
+        if (activeTab?.kind === "compose" && !inInput) {
           e.preventDefault();
           onRequestCloseTab(activeTab.id);
           return;
@@ -169,6 +190,16 @@ export function useShortcuts({
       }
 
       if (inInput) return;
+
+      // Ctrl+A selects all loaded rows on Mail tab (never letting Chromium select page chrome text)
+      if (ctrl && !e.shiftKey && !e.altKey && key === "a" && activeTab?.kind === "mail" && onSetCheckedIds) {
+        e.preventDefault();
+        const allIds = conversationMode ? threads.flatMap((t) => t.message_ids) : messages.map((m) => m.id);
+        if (allIds.length > 0) {
+          onSetCheckedIds(new Set(allIds));
+        }
+        return;
+      }
 
       // Search focus (all schemes support Ctrl+E / F3 / /)
       if ((ctrl && !e.shiftKey && !e.altKey && key === "e") || e.key === "F3") {
@@ -207,6 +238,23 @@ export function useShortcuts({
       // Single-key shortcuts only on Mail or standalone Message tab
       if (activeTab?.kind !== "mail" && activeTab?.kind !== "message") return;
 
+      const navRows = conversationMode ? threads.map((t) => t.latest_message) : messages;
+      const selectedNavIndex = conversationMode
+        ? threads.findIndex((t) => selectedId !== null && t.message_ids.includes(selectedId))
+        : messages.findIndex((m) => m.id === selectedId);
+      const inNonListRegion = Boolean(target?.closest(".rf-rail, .rf-reading-pane"));
+
+      const activeTargetIds = (): string[] => {
+        if (activeTab.kind === "mail" && checkedIds.size > 0) {
+          return Array.from(checkedIds);
+        }
+        if (conversationMode && currentDetail) {
+          const thr = threads.find((t) => t.message_ids.includes(currentDetail.header.id));
+          if (thr && thr.message_ids.length > 0) return thr.message_ids;
+        }
+        return currentDetail ? [currentDetail.header.id] : [];
+      };
+
       if (e.key === "/" && !ctrl && !e.altKey) {
         e.preventDefault();
         onFocusSearch();
@@ -216,20 +264,28 @@ export function useShortcuts({
       } else if (shortcutScheme === "gmail" && key === "c" && !ctrl && !e.altKey) {
         e.preventDefault();
         onOpenCompose();
-      } else if ((key === "j" || e.key === "ArrowDown") && !ctrl && !e.altKey && activeTab.kind === "mail") {
+      } else if (
+        (key === "j" || (e.key === "ArrowDown" && !inNonListRegion)) &&
+        !ctrl &&
+        !e.altKey &&
+        activeTab.kind === "mail"
+      ) {
         e.preventDefault();
-        const idx = messages.findIndex((m) => m.id === selectedId);
-        const nextIdx = idx < 0 ? 0 : Math.min(messages.length - 1, idx + 1);
-        if (messages[nextIdx]) {
-          onSelectMessage(messages[nextIdx].id);
+        const nextIdx = selectedNavIndex < 0 ? 0 : Math.min(navRows.length - 1, selectedNavIndex + 1);
+        if (navRows[nextIdx]) {
+          onSelectMessage(navRows[nextIdx].id);
           onScrollToIndex(nextIdx);
         }
-      } else if ((key === "k" || e.key === "ArrowUp") && !ctrl && !e.altKey && activeTab.kind === "mail") {
+      } else if (
+        (key === "k" || (e.key === "ArrowUp" && !inNonListRegion)) &&
+        !ctrl &&
+        !e.altKey &&
+        activeTab.kind === "mail"
+      ) {
         e.preventDefault();
-        const idx = messages.findIndex((m) => m.id === selectedId);
-        const prevIdx = idx <= 0 ? 0 : idx - 1;
-        if (messages[prevIdx]) {
-          onSelectMessage(messages[prevIdx].id);
+        const prevIdx = selectedNavIndex <= 0 ? 0 : selectedNavIndex - 1;
+        if (navRows[prevIdx]) {
+          onSelectMessage(navRows[prevIdx].id);
           onScrollToIndex(prevIdx);
         }
       } else if (
@@ -249,26 +305,37 @@ export function useShortcuts({
         currentDetail
       ) {
         e.preventDefault();
-        void onToggleStar(currentDetail.header.id, !currentDetail.header.is_starred);
+        const ids = activeTargetIds();
+        const nextStar = !currentDetail.header.is_starred;
+        for (const id of ids) void onToggleStar(id, nextStar);
       } else if (
         ((shortcutScheme !== "outlook" && key === "e") || (shortcutScheme === "outlook" && e.key === "Backspace")) &&
         !ctrl &&
         !e.altKey &&
-        currentDetail
+        (currentDetail || checkedIds.size > 0)
       ) {
-        e.preventDefault();
-        void onMoveRole([currentDetail.header.id], "archive");
-      } else if (e.key === "Delete" && e.shiftKey && currentDetail) {
-        e.preventDefault();
-        onRequestPermanentDelete(currentDetail);
+        const ids = activeTargetIds();
+        if (ids.length > 0) {
+          e.preventDefault();
+          void onMoveRole(ids, "archive");
+        }
+      } else if (e.key === "Delete" && e.shiftKey && (currentDetail || checkedIds.size > 0)) {
+        const ids = activeTargetIds();
+        if (ids.length > 0) {
+          e.preventDefault();
+          onRequestPermanentDelete(ids, currentDetail?.header.subject ?? "");
+        }
       } else if (
         (e.key === "Delete" || (shortcutScheme === "gmail" && e.key === "#")) &&
         !ctrl &&
         !e.altKey &&
-        currentDetail
+        (currentDetail || checkedIds.size > 0)
       ) {
-        e.preventDefault();
-        void onMoveRole([currentDetail.header.id], "trash");
+        const ids = activeTargetIds();
+        if (ids.length > 0) {
+          e.preventDefault();
+          void onMoveRole(ids, "trash");
+        }
       } else if (key === "r" && !ctrl && !e.altKey && currentDetail && shortcutScheme !== "outlook") {
         e.preventDefault();
         onReplyAction("reply", currentDetail);
@@ -294,7 +361,8 @@ export function useShortcuts({
   }, [
     activeTab,
     activeTabId,
-    checkedIds.size,
+    checkedIds,
+    conversationMode,
     detail,
     hasModalOpen,
     labels.length,
@@ -314,6 +382,7 @@ export function useShortcuts({
     onScrollToIndex,
     onSelectMessage,
     onSelectTab,
+    onSetCheckedIds,
     onSyncActive,
     onToggleBulkLabelMenu,
     onToggleCmdk,
@@ -325,5 +394,6 @@ export function useShortcuts({
     shortcutScheme,
     tabDetails,
     tabs,
+    threads,
   ]);
 }

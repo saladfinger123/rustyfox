@@ -1,10 +1,12 @@
 use rustyfox_core::{
-    filters::{FilterAction, FilterCondition, FilterMatchMode, FilterRule},
+    eml::{ParseEmlParams, parse_eml_bytes},
+    filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
     model::{
-        Account, AccountKind, AttachmentMeta, Draft, DraftAttachmentMeta, Folder,
+        Account, AccountKind, AttachmentMeta, Contact, Draft, DraftAttachmentMeta, Folder,
         FolderRole, MessageDetail, MessageHeader, MessageSortBy, Signature, TlsMode,
     },
 };
+use uuid::Uuid;
 
 use super::*;
 use crate::EmlStore;
@@ -1375,4 +1377,208 @@ use crate::EmlStore;
             MAX_THREAD_MESSAGES
         );
         assert_ne!(overflow.header.thread_id, root.header.thread_id);
+    }
+
+    #[test]
+    fn cross_account_filter_move_is_blocked_and_manual_run_enqueues_imap_op() {
+        let dir = std::env::temp_dir().join(format!("rf_flt_guard_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct1 = Account {
+            id: "acc_imap_1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "imap.qq.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.qq.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        let acct2 = Account::new_local_archive("acc_local_2", "Archive2");
+        store.upsert_account(&acct1).unwrap();
+        store.upsert_account(&acct2).unwrap();
+
+        let f1 = store.get_or_create_folder("acc_imap_1", "INBOX", FolderRole::Inbox).unwrap();
+        let f2 = store.get_or_create_folder("acc_local_2", "Target2", FolderRole::Custom).unwrap();
+        let f1_arch = store.get_or_create_folder("acc_imap_1", "Archive", FolderRole::Archive).unwrap();
+
+        let raw = b"From: x@example.com\r\nSubject: Invoice 2026\r\n\r\nHi";
+        let (rel, sha) = eml_store.write_eml("acc_imap_1", "INBOX", 1_790_000_000, "m_flt1", raw).unwrap();
+        let msg = parse_eml_bytes(
+            raw,
+            ParseEmlParams {
+                id: "m_flt1".into(),
+                account_id: "acc_imap_1",
+                folder_id: &f1.id,
+                imap_uid: Some(42),
+                eml_rel_path: rel,
+                content_sha256: sha,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&msg).unwrap();
+
+        // Account-scoped filter pointing to another account's folder is rejected.
+        let bad_rule = FilterRule {
+            id: "flt_bad".into(),
+            account_id: Some("acc_imap_1".into()),
+            name: "Bad".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: FilterMatchMode::All,
+            conditions: vec![FilterCondition {
+                field: FilterField::Subject,
+                op: FilterOp::Contains,
+                value: "Invoice".into(),
+            }],
+            actions: vec![FilterAction::MoveToFolder { folder_id: f2.id.clone() }],
+            stop_processing: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(store.upsert_filter(&bad_rule).is_err());
+
+        // Global rule pointing to another account's folder must not move m_flt1 across accounts.
+        let global_cross = FilterRule {
+            id: "flt_global_cross".into(),
+            account_id: None,
+            ..bad_rule
+        };
+        store.upsert_filter(&global_cross).unwrap();
+        let _ = store.run_filters_on_folder(&f1.id, None, false).unwrap();
+        assert_eq!(store.get_message_detail("m_flt1").unwrap().unwrap().header.folder_id, f1.id);
+        let _ = store.delete_filter("flt_global_cross");
+
+        // Same-account manual filter run enqueues IMAP writeback ops.
+        let good_rule = FilterRule {
+            id: "flt_good".into(),
+            account_id: Some("acc_imap_1".into()),
+            name: "Good".into(),
+            enabled: true,
+            priority: 1,
+            match_mode: FilterMatchMode::All,
+            conditions: vec![FilterCondition {
+                field: FilterField::Subject,
+                op: FilterOp::Contains,
+                value: "Invoice".into(),
+            }],
+            actions: vec![FilterAction::MarkRead, FilterAction::MoveToFolder { folder_id: f1_arch.id.clone() }],
+            stop_processing: true,
+            created_at: 0,
+            updated_at: 0,
+        };
+        store.upsert_filter(&good_rule).unwrap();
+        let rep = store.run_filters_on_folder(&f1.id, None, false).unwrap();
+        assert_eq!(rep.matched, 1);
+        assert_eq!(store.get_message_detail("m_flt1").unwrap().unwrap().header.folder_id, f1_arch.id);
+        let ops = store.list_pending_imap_ops("acc_imap_1").unwrap();
+        assert_eq!(ops.len(), 2);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_contact_email_update_signature_scope_and_thread_page_isolation() {
+        let dir = std::env::temp_dir().join(format!("rf_p2_db_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+
+        let a1 = Account::new_local_archive("acc_p2_1", "Acc1");
+        let a2 = Account::new_local_archive("acc_p2_2", "Acc2");
+        store.upsert_account(&a1).unwrap();
+        store.upsert_account(&a2).unwrap();
+        let f1 = store.get_or_create_folder("acc_p2_1", "INBOX", FolderRole::Inbox).unwrap();
+        let f2 = store.get_or_create_folder("acc_p2_2", "INBOX", FolderRole::Inbox).unwrap();
+
+        // 1. upsert_contact updates an existing contact's email by ID without PK conflict
+        let saved = store
+            .upsert_contact(&Contact {
+                id: "c_1".into(),
+                display_name: "Alice".into(),
+                email: "alice@old.example".into(),
+                group_name: String::new(),
+                notes: String::new(),
+                frequency: 0,
+                last_used_at: 0,
+                created_at: 100,
+            })
+            .unwrap();
+        let updated = store
+            .upsert_contact(&Contact {
+                email: "alice@new.example".into(),
+                ..saved
+            })
+            .unwrap();
+        assert_eq!(updated.id, "c_1");
+        assert_eq!(updated.email, "alice@new.example");
+
+        // 2. set_default_signature ignores signature belonging to a different account
+        let sig_a1 = store
+            .upsert_signature(&Signature {
+                id: "sig_a1".into(),
+                name: "Sig A1".into(),
+                account_id: Some("acc_p2_1".into()),
+                html_body: "<p>A1</p>".into(),
+                text_body: "A1".into(),
+                is_default_new: false,
+                is_default_reply: false,
+                updated_at: 10,
+            })
+            .unwrap();
+        store
+            .set_default_signature(Some("acc_p2_2"), "new", Some(&sig_a1.id))
+            .unwrap();
+        let sigs = store.list_signatures().unwrap();
+        assert!(!sigs.iter().find(|s| s.id == sig_a1.id).unwrap().is_default_new);
+
+        // 3. search_threads_page separates identical thread_ids across accounts in both count & rows
+        for (mid, aid, fid) in [("m_p2_1", "acc_p2_1", &f1.id), ("m_p2_2", "acc_p2_2", &f2.id)] {
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: mid.into(),
+                        account_id: aid.into(),
+                        folder_id: fid.clone(),
+                        imap_uid: None,
+                        rfc_message_id: Some("<shared-root@example.com>".into()),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: "thr_shared_1".into(),
+                        subject: "Shared Topic".into(),
+                        from_name: None,
+                        from_addr: "sender@example.com".into(),
+                        to_addrs: "me@example.com".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1_790_000_000,
+                        snippet: "hello".into(),
+                        is_read: false,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: 256,
+                        eml_rel_path: format!("Mail/{aid}/INBOX/2026-12/{mid}.eml"),
+                        content_sha256: format!("sha_{mid}"),
+                    },
+                    text_body: "shared body".into(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+        }
+        let (rows, total) = store
+            .search_threads_page("", None, None, MessageSortBy::DateDesc, 50, 0)
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(rows.len(), 2);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }

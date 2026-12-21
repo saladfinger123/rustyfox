@@ -4,7 +4,6 @@ use async_imap::{
     Client, Session,
     types::{Capability, NameAttribute},
 };
-use futures_util::TryStreamExt;
 use rustls::pki_types::ServerName;
 use rustyfox_core::{
     mime::{decode_mutf7_folder, infer_folder_role},
@@ -39,6 +38,13 @@ where
             format!("{ctx}: timed out after {}s", IMAP_IO_TIMEOUT.as_secs()),
         ))
     })?
+}
+
+pub(crate) async fn logout_with_timeout<T>(session: &mut Session<T>)
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let _ = timeout(IMAP_IO_TIMEOUT, session.logout()).await;
 }
 
 /// Collect an async-imap response stream with an inactivity timeout that resets on every
@@ -398,14 +404,20 @@ where
     let id_handshake_sent = send_imap_id || has_cap(&capabilities, "ID");
 
     let raw_folders: Vec<_> = {
-        let stream = session
-            .list(Some(""), Some("*"))
-            .await
-            .map_err(|e| ImapError::Protocol(format!("LIST failed: {e}")))?;
-        stream
-            .try_collect()
-            .await
-            .map_err(|e| ImapError::Protocol(format!("LIST collect failed: {e}")))?
+        let stream = with_imap_timeout("IMAP LIST probe", async {
+            session
+                .list(Some(""), Some("*"))
+                .await
+                .map_err(|e| ImapError::Protocol(format!("LIST failed: {e}")))
+        })
+        .await?;
+        collect_stream_with_idle_timeout(
+            "IMAP LIST probe",
+            stream,
+            IMAP_STREAM_IDLE_TIMEOUT,
+            IMAP_STREAM_MAX_TOTAL,
+        )
+        .await?
     };
 
     let mut folders = Vec::with_capacity(raw_folders.len());
@@ -422,7 +434,7 @@ where
         });
     }
 
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
 
     Ok(ImapProbeReport {
         capabilities,
@@ -445,10 +457,13 @@ where
     if uids.is_empty() || (is_read.is_none() && is_starred.is_none()) {
         return Ok(());
     }
-    session
-        .select(folder_imap_name)
-        .await
-        .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))?;
+    with_imap_timeout("IMAP SELECT set_flags", async {
+        session
+            .select(folder_imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))
+    })
+    .await?;
     let uid_set = format_uid_set(uids);
 
     if let Some(read) = is_read {
@@ -457,10 +472,13 @@ where
         } else {
             "-FLAGS.SILENT (\\Seen)"
         };
-        session
-            .run_command_and_check_ok(&format!("UID STORE {uid_set} {query}"))
-            .await
-            .map_err(|e| map_imap_err("UID STORE Seen failed", e))?;
+        with_imap_timeout("IMAP UID STORE Seen", async {
+            session
+                .run_command_and_check_ok(&format!("UID STORE {uid_set} {query}"))
+                .await
+                .map_err(|e| map_imap_err("UID STORE Seen failed", e))
+        })
+        .await?;
     }
     if let Some(starred) = is_starred {
         let query = if starred {
@@ -468,10 +486,13 @@ where
         } else {
             "-FLAGS.SILENT (\\Flagged)"
         };
-        session
-            .run_command_and_check_ok(&format!("UID STORE {uid_set} {query}"))
-            .await
-            .map_err(|e| map_imap_err("UID STORE Flagged failed", e))?;
+        with_imap_timeout("IMAP UID STORE Flagged", async {
+            session
+                .run_command_and_check_ok(&format!("UID STORE {uid_set} {query}"))
+                .await
+                .map_err(|e| map_imap_err("UID STORE Flagged failed", e))
+        })
+        .await?;
     }
     Ok(())
 }
@@ -489,47 +510,71 @@ where
     if uids.is_empty() || src_folder == target_folder {
         return Ok(());
     }
-    session
-        .select(src_folder)
-        .await
-        .map_err(|e| map_imap_err(&format!("SELECT '{src_folder}' failed"), e))?;
+    with_imap_timeout("IMAP SELECT move", async {
+        session
+            .select(src_folder)
+            .await
+            .map_err(|e| map_imap_err(&format!("SELECT '{src_folder}' failed"), e))
+    })
+    .await?;
     let uid_set = format_uid_set(uids);
 
     if has_cap(caps, "MOVE") {
-        session
-            .uid_mv(&uid_set, target_folder)
-            .await
-            .map_err(|e| map_imap_err("UID MOVE failed", e))?;
+        with_imap_timeout("IMAP UID MOVE", async {
+            session
+                .uid_mv(&uid_set, target_folder)
+                .await
+                .map_err(|e| map_imap_err("UID MOVE failed", e))
+        })
+        .await?;
         return Ok(());
     }
 
-    session
-        .uid_copy(&uid_set, target_folder)
-        .await
-        .map_err(|e| map_imap_err("UID COPY failed", e))?;
-    session
-        .run_command_and_check_ok(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
-        .await
-        .map_err(|e| map_imap_err("UID STORE Deleted failed", e))?;
+    with_imap_timeout("IMAP UID COPY", async {
+        session
+            .uid_copy(&uid_set, target_folder)
+            .await
+            .map_err(|e| map_imap_err("UID COPY failed", e))
+    })
+    .await?;
+    with_imap_timeout("IMAP UID STORE Deleted", async {
+        session
+            .run_command_and_check_ok(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+            .await
+            .map_err(|e| map_imap_err("UID STORE Deleted failed", e))
+    })
+    .await?;
 
     if has_cap(caps, "UIDPLUS") {
-        let exp_stream = session
-            .uid_expunge(&uid_set)
-            .await
-            .map_err(|e| map_imap_err("UID EXPUNGE failed", e))?;
-        let _: Vec<_> = exp_stream
-            .try_collect()
-            .await
-            .map_err(|e| map_imap_err("UID EXPUNGE stream failed", e))?;
+        let exp_stream = with_imap_timeout("IMAP UID EXPUNGE", async {
+            session
+                .uid_expunge(&uid_set)
+                .await
+                .map_err(|e| map_imap_err("UID EXPUNGE failed", e))
+        })
+        .await?;
+        let _: Vec<_> = collect_stream_with_idle_timeout(
+            "IMAP UID EXPUNGE stream",
+            exp_stream,
+            IMAP_STREAM_IDLE_TIMEOUT,
+            IMAP_STREAM_MAX_TOTAL,
+        )
+        .await?;
     } else {
-        let exp_stream = session
-            .expunge()
-            .await
-            .map_err(|e| map_imap_err("EXPUNGE failed", e))?;
-        let _: Vec<_> = exp_stream
-            .try_collect()
-            .await
-            .map_err(|e| map_imap_err("EXPUNGE stream failed", e))?;
+        let exp_stream = with_imap_timeout("IMAP EXPUNGE", async {
+            session
+                .expunge()
+                .await
+                .map_err(|e| map_imap_err("EXPUNGE failed", e))
+        })
+        .await?;
+        let _: Vec<_> = collect_stream_with_idle_timeout(
+            "IMAP EXPUNGE stream",
+            exp_stream,
+            IMAP_STREAM_IDLE_TIMEOUT,
+            IMAP_STREAM_MAX_TOTAL,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -546,35 +591,53 @@ where
     if uids.is_empty() {
         return Ok(());
     }
-    session
-        .select(folder_imap_name)
-        .await
-        .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))?;
+    with_imap_timeout("IMAP SELECT delete_permanent", async {
+        session
+            .select(folder_imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))
+    })
+    .await?;
     let uid_set = format_uid_set(uids);
 
-    session
-        .run_command_and_check_ok(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
-        .await
-        .map_err(|e| map_imap_err("UID STORE Deleted failed", e))?;
+    with_imap_timeout("IMAP UID STORE Deleted", async {
+        session
+            .run_command_and_check_ok(&format!("UID STORE {uid_set} +FLAGS.SILENT (\\Deleted)"))
+            .await
+            .map_err(|e| map_imap_err("UID STORE Deleted failed", e))
+    })
+    .await?;
 
     if has_cap(caps, "UIDPLUS") {
-        let exp_stream = session
-            .uid_expunge(&uid_set)
-            .await
-            .map_err(|e| map_imap_err("UID EXPUNGE failed", e))?;
-        let _: Vec<_> = exp_stream
-            .try_collect()
-            .await
-            .map_err(|e| map_imap_err("UID EXPUNGE stream failed", e))?;
+        let exp_stream = with_imap_timeout("IMAP UID EXPUNGE", async {
+            session
+                .uid_expunge(&uid_set)
+                .await
+                .map_err(|e| map_imap_err("UID EXPUNGE failed", e))
+        })
+        .await?;
+        let _: Vec<_> = collect_stream_with_idle_timeout(
+            "IMAP UID EXPUNGE stream",
+            exp_stream,
+            IMAP_STREAM_IDLE_TIMEOUT,
+            IMAP_STREAM_MAX_TOTAL,
+        )
+        .await?;
     } else {
-        let exp_stream = session
-            .expunge()
-            .await
-            .map_err(|e| map_imap_err("EXPUNGE failed", e))?;
-        let _: Vec<_> = exp_stream
-            .try_collect()
-            .await
-            .map_err(|e| map_imap_err("EXPUNGE stream failed", e))?;
+        let exp_stream = with_imap_timeout("IMAP EXPUNGE", async {
+            session
+                .expunge()
+                .await
+                .map_err(|e| map_imap_err("EXPUNGE failed", e))
+        })
+        .await?;
+        let _: Vec<_> = collect_stream_with_idle_timeout(
+            "IMAP EXPUNGE stream",
+            exp_stream,
+            IMAP_STREAM_IDLE_TIMEOUT,
+            IMAP_STREAM_MAX_TOTAL,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -589,10 +652,13 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let flags = if seen { Some("(\\Seen)") } else { None };
-    session
-        .append(folder_imap_name, flags, None, raw_eml)
-        .await
-        .map_err(|e| ImapError::Protocol(format!("APPEND '{folder_imap_name}' failed: {e}")))
+    with_imap_timeout("IMAP APPEND", async {
+        session
+            .append(folder_imap_name, flags, None, raw_eml)
+            .await
+            .map_err(|e| ImapError::Protocol(format!("APPEND '{folder_imap_name}' failed: {e}")))
+    })
+    .await
 }
 
 pub async fn imap_set_flags(
@@ -607,7 +673,7 @@ pub async fn imap_set_flags(
     let (mut session, _) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_set_flags_on_session(&mut session, folder_imap_name, uids, is_read, is_starred).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -622,7 +688,7 @@ pub async fn imap_move_messages(
     let (mut session, caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -636,7 +702,7 @@ pub async fn imap_delete_permanently(
     let (mut session, caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_delete_permanently_on_session(&mut session, &caps, folder_imap_name, uids).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -651,7 +717,7 @@ pub async fn imap_append_message(
     let (mut session, _) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_append_message_on_session(&mut session, folder_imap_name, raw_eml, seen).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -662,10 +728,13 @@ pub async fn imap_create_folder_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    session
-        .create(imap_name)
-        .await
-        .map_err(|e| map_imap_err(&format!("CREATE '{imap_name}' failed"), e))
+    with_imap_timeout("IMAP CREATE", async {
+        session
+            .create(imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("CREATE '{imap_name}' failed"), e))
+    })
+    .await
 }
 
 pub async fn imap_rename_folder_on_session<T>(
@@ -676,10 +745,13 @@ pub async fn imap_rename_folder_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    session
-        .rename(old_imap_name, new_imap_name)
-        .await
-        .map_err(|e| map_imap_err(&format!("RENAME '{old_imap_name}' -> '{new_imap_name}' failed"), e))
+    with_imap_timeout("IMAP RENAME", async {
+        session
+            .rename(old_imap_name, new_imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("RENAME '{old_imap_name}' -> '{new_imap_name}' failed"), e))
+    })
+    .await
 }
 
 pub async fn imap_delete_folder_on_session<T>(
@@ -689,10 +761,13 @@ pub async fn imap_delete_folder_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    session
-        .delete(imap_name)
-        .await
-        .map_err(|e| map_imap_err(&format!("DELETE '{imap_name}' failed"), e))
+    with_imap_timeout("IMAP DELETE", async {
+        session
+            .delete(imap_name)
+            .await
+            .map_err(|e| map_imap_err(&format!("DELETE '{imap_name}' failed"), e))
+    })
+    .await
 }
 
 pub async fn imap_create_folder(
@@ -704,7 +779,7 @@ pub async fn imap_create_folder(
     let (mut session, _) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_create_folder_on_session(&mut session, imap_name).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -718,7 +793,7 @@ pub async fn imap_rename_folder(
     let (mut session, _) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_rename_folder_on_session(&mut session, old_imap_name, new_imap_name).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -731,7 +806,7 @@ pub async fn imap_delete_folder(
     let (mut session, _) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let res = imap_delete_folder_on_session(&mut session, imap_name).await;
-    let _ = session.logout().await;
+    logout_with_timeout(&mut session).await;
     res
 }
 
@@ -761,11 +836,8 @@ where
     let mut flushed = 0usize;
     for op in ops {
         if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
-            eprintln!(
-                "[imap] dropping pending op {} (kind={}, folder={}, uid={}) after {} attempts",
-                op.id, op.op_kind, op.src_folder_imap, op.uid, op.attempts
-            );
-            let _ = store.delete_pending_imap_op(op.id);
+            // Keep dead-lettered ops in `imap_pending_ops` so `pending_uids_by_folder`
+            // continues protecting local deletes/moves from sync resurrection.
             continue;
         }
         let valid_folder = match folder_uidvalidity_ok.get(&op.src_folder_imap).copied() {
@@ -857,14 +929,12 @@ where
             }
             Err(e) => {
                 let err_msg = e.to_string();
+                let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
                 if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
                     eprintln!(
-                        "[imap] dropping pending op {} (kind={}, folder={}, uid={}) after reaching max attempts ({}): {}",
+                        "[imap] dead-lettered pending op {} (kind={}, folder={}, uid={}) after reaching max attempts ({}): {}",
                         op.id, op.op_kind, op.src_folder_imap, op.uid, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
                     );
-                    let _ = store.delete_pending_imap_op(op.id);
-                } else {
-                    let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
                 }
                 if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
                     return Err(e);

@@ -251,7 +251,7 @@ impl StorageStore {
         uid: u32,
         payload_json: &str,
         last_error: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<i64, StorageError> {
         let initial_attempts: i64 = if last_error.trim().is_empty() { 0 } else { 1 };
         self.conn.execute(
             "INSERT INTO imap_pending_ops (
@@ -269,7 +269,7 @@ impl StorageStore {
                 Utc::now().timestamp()
             ],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     pub fn list_pending_imap_ops(&self, account_id: &str) -> Result<Vec<PendingImapOp>, StorageError> {
