@@ -6,6 +6,17 @@ use super::{
     StorageError, StorageStore, kind_to_str, role_to_str, row_to_account, str_to_role, tls_to_str,
 };
 
+pub struct RebuildMessageRow {
+    pub id: String,
+    pub account_id: String,
+    pub eml_rel_path: String,
+    pub content_sha256: String,
+    pub imap_uid: Option<u32>,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub sync_state: String,
+}
+
 impl StorageStore {
     pub fn upsert_account(&self, acct: &Account) -> Result<(), StorageError> {
         let now = Utc::now().timestamp();
@@ -582,6 +593,39 @@ impl StorageStore {
         Ok((folders, labels))
     }
 
+    #[allow(clippy::type_complexity)]
+    pub fn snapshot_rebuild_state(
+        &self,
+    ) -> Result<
+        (
+            Vec<Folder>,
+            Vec<RebuildMessageRow>,
+            Vec<(String, String, String)>,
+        ),
+        StorageError,
+    > {
+        let (folders, labels) = self.snapshot_rebuild_metadata()?;
+        let mut m_stmt = self.conn.prepare(
+            "SELECT id, account_id, eml_rel_path, content_sha256, imap_uid, is_read, is_starred, sync_state
+             FROM messages",
+        )?;
+        let msgs = m_stmt
+            .query_map([], |r| {
+                Ok(RebuildMessageRow {
+                    id: r.get(0)?,
+                    account_id: r.get(1)?,
+                    eml_rel_path: r.get(2)?,
+                    content_sha256: r.get(3)?,
+                    imap_uid: r.get(4)?,
+                    is_read: r.get::<_, i64>(5)? != 0,
+                    is_starred: r.get::<_, i64>(6)? != 0,
+                    sync_state: r.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((folders, msgs, labels))
+    }
+
     pub fn list_folder_uid_states(
         &self,
         folder_id: &str,
@@ -674,6 +718,21 @@ impl StorageStore {
         folder_path: &str,
         role: FolderRole,
     ) -> Result<Folder, StorageError> {
+        self.get_or_create_folder_with_display(account_id, folder_path, folder_path, role)
+    }
+
+    pub fn get_or_create_folder_with_display(
+        &self,
+        account_id: &str,
+        folder_path: &str,
+        display_name: &str,
+        role: FolderRole,
+    ) -> Result<Folder, StorageError> {
+        let desired_display = if display_name.trim().is_empty() {
+            folder_path
+        } else {
+            display_name
+        };
         let existing: Option<Folder> = self
             .conn
             .prepare(
@@ -693,14 +752,26 @@ impl StorageStore {
                 })
             })
             .optional()?;
-        if let Some(f) = existing {
+        if let Some(mut f) = existing {
+            let mut changed = false;
+            if f.display_name == f.imap_name && desired_display != f.imap_name {
+                f.display_name = desired_display.to_string();
+                changed = true;
+            }
+            if f.role != role {
+                f.role = role;
+                changed = true;
+            }
+            if changed {
+                self.upsert_folder(&f)?;
+            }
             return Ok(f);
         }
         let folder = Folder {
             id: format!("fld_{}", uuid::Uuid::new_v4().simple()),
             account_id: account_id.to_string(),
             imap_name: folder_path.to_string(),
-            display_name: folder_path.to_string(),
+            display_name: desired_display.to_string(),
             role,
             uid_validity: None,
             last_uid: 0,
@@ -708,6 +779,26 @@ impl StorageStore {
         };
         self.upsert_folder(&folder)?;
         Ok(folder)
+    }
+
+    pub fn is_folder_sync_initialized(&self, folder_id: &str) -> Result<bool, StorageError> {
+        let val: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT sync_initialized FROM folders WHERE id = ?1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or(0) != 0)
+    }
+
+    pub fn mark_folder_sync_initialized(&self, folder_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE folders SET sync_initialized = 1 WHERE id = ?1",
+            params![folder_id],
+        )?;
+        Ok(())
     }
 
     pub fn refresh_folder_unread_count(&self, folder_id: &str) -> Result<(), StorageError> {

@@ -1381,7 +1381,22 @@ impl StorageStore {
         cutoff_ts: i64,
         policy: RetentionPolicy,
     ) -> Result<Vec<String>, StorageError> {
+        self.prune_expired_local_messages_in_folders(account_id, None, cutoff_ts, policy)
+    }
+
+    /// Prune expired messages restricted to `only_folder_ids` when supplied, so failed or
+    /// excluded folders are never pruned after a partial sync.
+    pub fn prune_expired_local_messages_in_folders(
+        &self,
+        account_id: &str,
+        only_folder_ids: Option<&[String]>,
+        cutoff_ts: i64,
+        policy: RetentionPolicy,
+    ) -> Result<Vec<String>, StorageError> {
         if policy == RetentionPolicy::KeepLocal || cutoff_ts <= 0 {
+            return Ok(Vec::new());
+        }
+        if matches!(only_folder_ids, Some([])) {
             return Ok(Vec::new());
         }
         let own_tx = self.conn.is_autocommit();
@@ -1400,7 +1415,7 @@ impl StorageStore {
                 cc_addrs: String,
             }
             let candidates: Vec<PruneCandidate> = {
-                let mut stmt = self.conn.prepare(
+                let mut sql = String::from(
                     "SELECT m.rowid, m.id, m.eml_rel_path, m.subject, m.from_name, m.from_addr, m.to_addrs, m.cc_addrs
                      FROM messages m
                      WHERE m.account_id = ?1
@@ -1409,8 +1424,24 @@ impl StorageStore {
                        AND m.is_starred = 0
                        AND m.imap_uid IS NOT NULL
                        AND NOT EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)",
-                )?;
-                let rows = stmt.query_map(params![account_id, cutoff_ts], |r| {
+                );
+                let mut bind: Vec<rusqlite::types::Value> = vec![
+                    rusqlite::types::Value::Text(account_id.to_string()),
+                    rusqlite::types::Value::Integer(cutoff_ts),
+                ];
+                if let Some(fids) = only_folder_ids {
+                    sql.push_str(" AND m.folder_id IN (");
+                    for (idx, fid) in fids.iter().enumerate() {
+                        if idx > 0 {
+                            sql.push_str(", ");
+                        }
+                        bind.push(rusqlite::types::Value::Text(fid.clone()));
+                        sql.push_str(&format!("?{}", bind.len()));
+                    }
+                    sql.push(')');
+                }
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
                     Ok(PruneCandidate {
                         rowid: r.get(0)?,
                         id: r.get(1)?,

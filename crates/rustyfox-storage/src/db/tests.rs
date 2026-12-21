@@ -1149,7 +1149,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 7);
+        assert_eq!(ver, 8);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1807,4 +1807,54 @@ use crate::EmlStore;
             store.get_message_detail("m_hyd").unwrap().unwrap().header.sync_state,
             MessageSyncState::Full
         );
+    }
+
+    #[test]
+    fn migration_0008_backfills_sync_initialized_including_messages_without_uidvalidity() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mig8_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        {
+            let raw = rusqlite::Connection::open(&db_path).unwrap();
+            raw.execute_batch(MIGRATION_0001).unwrap();
+            raw.execute_batch(MIGRATION_0002).unwrap();
+            raw.execute_batch(MIGRATION_0003).unwrap();
+            raw.execute_batch(MIGRATION_0004).unwrap();
+            raw.execute_batch(MIGRATION_0005).unwrap();
+            raw.execute_batch(MIGRATION_0006).unwrap();
+            raw.execute_batch(MIGRATION_0007).unwrap();
+            raw.execute_batch("PRAGMA user_version = 7;").unwrap();
+            raw.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                 VALUES ('a1', 'imap', 'a@x.com', 'A', 'imap.x.com', 993, 'implicit_tls', 'smtp.x.com', 465, 'implicit_tls', 'a@x.com', 0, 0, 1)",
+                [],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
+                 VALUES ('f_uv', 'a1', 'INBOX', 'INBOX', 'inbox', 5, 0, 0)",
+                [],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
+                 VALUES ('f_msg', 'a1', 'Saved', 'Saved', 'custom', NULL, 0, 0)",
+                [],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
+                 VALUES ('f_empty', 'a1', 'Empty', 'Empty', 'custom', NULL, 0, 0)",
+                [],
+            ).unwrap();
+            raw.execute(
+                "INSERT INTO messages (id, account_id, folder_id, thread_id, subject, from_addr, to_addrs, date_ts, search_norm)
+                 VALUES ('m1', 'a1', 'f_msg', 't1', 'Subj', 's@x.com', 'a@x.com', 100, 'subj')",
+                [],
+            ).unwrap();
+        }
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 8);
+        assert!(store.is_folder_sync_initialized("f_uv").unwrap());
+        assert!(store.is_folder_sync_initialized("f_msg").unwrap());
+        assert!(!store.is_folder_sync_initialized("f_empty").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
