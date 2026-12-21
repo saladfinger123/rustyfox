@@ -78,7 +78,7 @@ enum Commands {
     /// Stream-import a Thunderbird mbox file or Mail profile directory (.sbd hierarchy preserved)
     ImportMbox {
         source: PathBuf,
-        #[arg(long, default_value = "Thunderbird归档")]
+        #[arg(long, default_value = "Thunderbird Archive")]
         archive_name: String,
         #[arg(long)]
         merge_account: Option<String>,
@@ -88,7 +88,7 @@ enum Commands {
     /// Import standard RFC 5322 .eml files from a folder tree
     ImportEml {
         source: PathBuf,
-        #[arg(long, default_value = "EML归档")]
+        #[arg(long, default_value = "EML Archive")]
         archive_name: String,
         #[arg(long)]
         merge_account: Option<String>,

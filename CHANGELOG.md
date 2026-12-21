@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.0.4] - 2026-12-21
+
+### Added
+- **Bilingual Chinese (`zh-CN`) & English (`en-US`) Compatibility**:
+  - Added zero-dependency type-safe frontend `i18n` (`apps/rustyfox-desktop/src/i18n/{zh-CN,en-US,index}.ts*`) supporting `"system" | "zh-CN" | "en-US"` persisted via `rf.language` (`?lang=` preview override supported) and synced to `<html lang>` + reading-pane `<iframe lang>`.
+  - Added Tauri host runtime locale state (`locale_is_zh: AtomicBool`) and `set_app_language` IPC (`84` total commands in `bindings.ts`), live rebuilding system tray menu items, dynamic unread tooltip, Windows native notifications, file picker titles/filters, and localized command errors.
+  - Localized all desktop components, modals, context menus, mail workbench, compose/quick-reply headers & subjects, contacts sorting, provider presets (`localizePreset`), and standard folder labels (`localizeFolderName`), plus an **Interface Language** switcher in Settings and Command Palette.
+  - Enabled bilingual Windows NSIS installer (`"languages": ["English", "SimpChinese"]` in `tauri.release.conf.json`), English CLI archive defaults (`"Thunderbird Archive"` / `"EML Archive"` in `rustyfox-cli`), automated `src/__tests__/i18n.test.tsx`, and [`README.zh-CN.md`](README.zh-CN.md).
+- **50,000-Message Synthetic Scale Benchmark (`scale_50k_bench`)**:
+  - Added `crates/rustyfox-storage/benches/scale_50k_bench.rs` and documented 50k-message `divan` latency, allocation, and `EXPLAIN QUERY PLAN` findings in [`docs/perf-baseline.md`](docs/perf-baseline.md).
+
+### Performance, Reliability & Sync Hardening
+- **Non-Blocking Tauri IPC & Lazy Thread Loading**:
+  - Migrated synchronous SQLite/CPU-bound desktop IPC handlers (`list_accounts`, `list_folders`, `list_thread_headers`, `list_draft_attachments`, `list_trusted_remote_senders`, `trust_remote_sender`, `untrust_remote_sender`, `build_reply_quote_ui`, and label/filter/signature/contact/MCP commands in `commands/org_mcp.rs`) to `async fn` + `tokio::task::spawn_blocking` backed by `StoragePool`.
+  - Updated `get_message_detail` to load only the selected message body alongside lightweight sibling headers (`body_loaded: false`) and added `get_thread_item_body` (`ReadingPane.tsx` auto-expands selected + latest + up to 3 latest unread items, and caps "Expand All" loads to 20 per click).
+- **Background Refresh Preservation & Tab Cache Eviction (`useMailbox`)**:
+  - Added `mergeHeadMessages`, `mergeHeadThreads`, and `refreshFoldersAndLabelsOnly` so background `IMAP IDLE` refreshes prepend incoming items without dropping loaded tail pages or resetting selection, and added `evictTabDetails` on message tab close (covered by `apps/rustyfox-desktop/src/__tests__/useMailbox.test.tsx`).
+- **Incremental INBOX Sync, IDLE Reconnect & Stream Timeout Hardening (`rustyfox-proto`)**:
+  - Added `SyncMode::IncrementalInbox` (`UID FETCH <last_uid+1>:*`, skipping `LIST` and ignoring RFC 3501 highest-UID echo) alongside periodic 30-minute full reconcile + `AppState` `sync_dirty` reruns (`MAX_DIRTY_RERUNS = 3`).
+  - Added reconnect catch-up `on_change` trigger in `idle.rs` for messages arriving during offline gaps, `collect_stream_with_idle_timeout` (`45s` metadata / `90s` body per-item idle reset, `10 min` total cap) in `imap.rs`, `SYNC_BATCH_SIZE = 16`, and orphan `.eml` file cleanup on SQLite batch rollback in `sync.rs`.
+- **Bounded Thread Grouping (`rustyfox-core` & `rustyfox-storage`)**:
+  - Removed subject-only `thr_subj_*` fallback in `crates/rustyfox-core/src/eml.rs` and enforced a 30-day `SUBJECT_THREAD_WINDOW_SECS` window plus `MAX_THREAD_MESSAGES = 100` cap in `StorageStore::resolve_thread_id`.
+
 ## [0.0.3] - 2026-12-21
 
 ### Added

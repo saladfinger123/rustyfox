@@ -33,6 +33,7 @@ import type {
   ShellStatus,
   Signature,
   SyncSummary,
+  ThreadItem,
   UpdateCheckResult,
 } from "./types";
 
@@ -234,6 +235,11 @@ export const api = {
   async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
     if (isTauriRuntime()) return commands.getMessageDetail(messageId);
     return (await getPreviewApi()).getMessageDetail(messageId);
+  },
+
+  async getThreadItemBody(messageId: string): Promise<ThreadItem | null> {
+    if (isTauriRuntime()) return commands.getThreadItemBody(messageId);
+    return (await getPreviewApi()).getThreadItemBody(messageId);
   },
 
   async setMessageFlags(messageIds: string[], isRead?: boolean, isStarred?: boolean): Promise<number> {
@@ -470,17 +476,17 @@ export const api = {
   },
 
   async pickSaveAttachmentPath(defaultName: string): Promise<string | null> {
-    if (isTauriRuntime()) return commands.pickDialogPath("save-attachment", "附件另存为", defaultName);
+    if (isTauriRuntime()) return commands.pickDialogPath("save-attachment", null, defaultName);
     return (await getPreviewApi()).pickSaveAttachmentPath(defaultName);
   },
 
   async pickSaveEmlPath(defaultName: string): Promise<string | null> {
-    if (isTauriRuntime()) return commands.pickDialogPath("save-eml", "导出邮件为 .eml", defaultName);
+    if (isTauriRuntime()) return commands.pickDialogPath("save-eml", null, defaultName);
     return (await getPreviewApi()).pickSaveEmlPath(defaultName);
   },
 
-  async pickDirectory(title = "选择保存目录"): Promise<string | null> {
-    if (isTauriRuntime()) return commands.pickDialogPath("save-dir", title, null);
+  async pickDirectory(title?: string): Promise<string | null> {
+    if (isTauriRuntime()) return commands.pickDialogPath("save-dir", title ?? null, null);
     return (await getPreviewApi()).pickDirectory(title);
   },
 
@@ -656,6 +662,12 @@ export const api = {
   async setAppBehaviorPrefs(closeToTray: boolean, desktopNotifications: boolean): Promise<void> {
     if (isTauriRuntime()) {
       await commands.setAppBehaviorPrefs(closeToTray, desktopNotifications);
+    }
+  },
+
+  async setAppLanguage(language: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.setAppLanguage(language);
     }
   },
 

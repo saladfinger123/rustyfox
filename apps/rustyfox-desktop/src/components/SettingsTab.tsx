@@ -23,12 +23,14 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
+import { useI18n, type I18nKey, type TranslateFn } from "../i18n";
 import type {
   AccentMode,
   Account,
   ComposeAutoSaveSecs,
   DensityMode,
   LabelWithCounts,
+  LanguagePreference,
   MarkReadOnSelectMode,
   PaneLayout,
   SettingsSection,
@@ -51,6 +53,7 @@ interface SettingsTabProps {
   labels: LabelWithCounts[];
   trustedSenders: string[];
   strokeW: number;
+  languagePref?: LanguagePreference;
   themePref: ThemePreference;
   accent: AccentMode;
   density: DensityMode;
@@ -70,6 +73,7 @@ interface SettingsTabProps {
   initialUpdateInfo?: UpdateCheckResult | null;
   updateCheckTrigger?: number;
   onChangeSection: (section: SettingsSection) => void;
+  onSetLanguagePref?: (v: LanguagePreference) => void;
   onSetThemePref: (v: ThemePreference) => void;
   onSetAccent: (v: AccentMode) => void;
   onSetDensity: (v: DensityMode) => void;
@@ -94,51 +98,56 @@ interface SettingsTabProps {
 }
 
 interface ShortcutItem {
-  group: "全局与标签页" | "邮件列表与阅读" | "写信与快速回复";
-  action: string;
+  groupKey: "settings.shortcutGroupGlobal" | "settings.shortcutGroupList" | "settings.shortcutGroupCompose";
+  actionKey: I18nKey;
   keys: Record<ShortcutScheme, string>;
+  nextPrevKeyKey?: I18nKey;
 }
 
 const SHORTCUT_ITEMS: ShortcutItem[] = [
-  { group: "全局与标签页", action: "打开 / 关闭命令面板", keys: { default: "Ctrl+K", outlook: "Ctrl+K", gmail: "Ctrl+K" } },
-  { group: "全局与标签页", action: "打开软件设置", keys: { default: "Ctrl+,", outlook: "Ctrl+,", gmail: "Ctrl+," } },
-  { group: "全局与标签页", action: "打开快捷键速查表", keys: { default: "?", outlook: "?", gmail: "?" } },
-  { group: "全局与标签页", action: "新建写邮件标签页", keys: { default: "Ctrl+N", outlook: "Ctrl+N", gmail: "C / Ctrl+N" } },
-  { group: "全局与标签页", action: "立即同步当前 IMAP 账户", keys: { default: "F5 / F9", outlook: "F9 / F5", gmail: "F5 / F9" } },
-  { group: "全局与标签页", action: "切换右侧 / 底部阅读区布局", keys: { default: "Ctrl+Shift+L", outlook: "Ctrl+Shift+L", gmail: "Ctrl+Shift+L" } },
-  { group: "全局与标签页", action: "放大 / 缩小阅读正文字号", keys: { default: "Ctrl+Shift+> / <", outlook: "Ctrl+Shift+> / <", gmail: "Ctrl+Shift+> / <" } },
-  { group: "全局与标签页", action: "切换下一个 / 上一个标签页", keys: { default: "Ctrl+Tab / Ctrl+Shift+Tab", outlook: "Ctrl+Tab / Ctrl+Shift+Tab", gmail: "Ctrl+Tab / Ctrl+Shift+Tab" } },
-  { group: "全局与标签页", action: "切换到第 N 个标签页（9 为末页）", keys: { default: "Ctrl+1..9", outlook: "Ctrl+1..9", gmail: "Ctrl+1..9" } },
-  { group: "全局与标签页", action: "关闭当前标签页", keys: { default: "Ctrl+W", outlook: "Ctrl+W", gmail: "Ctrl+W" } },
-  { group: "全局与标签页", action: "关闭弹窗或关闭当前写信页", keys: { default: "Esc", outlook: "Esc", gmail: "Esc" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scCmdk", keys: { default: "Ctrl+K", outlook: "Ctrl+K", gmail: "Ctrl+K" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scSettings", keys: { default: "Ctrl+,", outlook: "Ctrl+,", gmail: "Ctrl+," } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scHelp", keys: { default: "?", outlook: "?", gmail: "?" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scNewCompose", keys: { default: "Ctrl+N", outlook: "Ctrl+N", gmail: "C / Ctrl+N" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scSync", keys: { default: "F5 / F9", outlook: "F9 / F5", gmail: "F5 / F9" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scLayout", keys: { default: "Ctrl+Shift+L", outlook: "Ctrl+Shift+L", gmail: "Ctrl+Shift+L" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scZoom", keys: { default: "Ctrl+Shift+> / <", outlook: "Ctrl+Shift+> / <", gmail: "Ctrl+Shift+> / <" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scSwitchTab", keys: { default: "Ctrl+Tab / Ctrl+Shift+Tab", outlook: "Ctrl+Tab / Ctrl+Shift+Tab", gmail: "Ctrl+Tab / Ctrl+Shift+Tab" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scJumpTab", keys: { default: "Ctrl+1..9", outlook: "Ctrl+1..9", gmail: "Ctrl+1..9" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scCloseTab", keys: { default: "Ctrl+W", outlook: "Ctrl+W", gmail: "Ctrl+W" } },
+  { groupKey: "settings.shortcutGroupGlobal", actionKey: "settings.scEsc", keys: { default: "Esc", outlook: "Esc", gmail: "Esc" } },
 
-  { group: "邮件列表与阅读", action: "聚焦搜索框", keys: { default: "/ / Ctrl+E / F3", outlook: "Ctrl+E / / / F3", gmail: "/ / Ctrl+E / F3" } },
-  { group: "邮件列表与阅读", action: "下一封 / 上一封邮件", keys: { default: "J / K 或 ↓ / ↑", outlook: "J / K 或 ↓ / ↑", gmail: "J / K 或 ↓ / ↑" } },
-  { group: "邮件列表与阅读", action: "在独立标签页中打开选中邮件", keys: { default: "Enter", outlook: "Enter", gmail: "O / Enter" } },
-  { group: "邮件列表与阅读", action: "标为已读 / 标为未读", keys: { default: "Ctrl+Q / Ctrl+U", outlook: "Ctrl+Q / Ctrl+U", gmail: "Ctrl+Q / Ctrl+U" } },
-  { group: "邮件列表与阅读", action: "星标 / 取消星标", keys: { default: "S", outlook: "Insert", gmail: "S" } },
-  { group: "邮件列表与阅读", action: "贴标签（批量或当前邮件）", keys: { default: "L", outlook: "L", gmail: "L" } },
-  { group: "邮件列表与阅读", action: "归档邮件", keys: { default: "E", outlook: "Backspace", gmail: "E" } },
-  { group: "邮件列表与阅读", action: "移至已删除", keys: { default: "Delete", outlook: "Delete", gmail: "# / Delete" } },
-  { group: "邮件列表与阅读", action: "永久彻底删除（弹窗确认）", keys: { default: "Shift+Delete", outlook: "Shift+Delete", gmail: "Shift+Delete" } },
-  { group: "邮件列表与阅读", action: "回复", keys: { default: "R / Ctrl+R", outlook: "Ctrl+R", gmail: "R / Ctrl+R" } },
-  { group: "邮件列表与阅读", action: "全部回复", keys: { default: "A / Ctrl+Shift+R", outlook: "Ctrl+Shift+R", gmail: "A / Ctrl+Shift+R" } },
-  { group: "邮件列表与阅读", action: "转发", keys: { default: "F / Ctrl+F", outlook: "Ctrl+F", gmail: "F / Ctrl+F" } },
-  { group: "邮件列表与阅读", action: "查看原始邮件源码", keys: { default: "Ctrl+Alt+U", outlook: "Ctrl+Alt+U", gmail: "Ctrl+Alt+U" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scFocusSearch", keys: { default: "/ / Ctrl+E / F3", outlook: "Ctrl+E / / / F3", gmail: "/ / Ctrl+E / F3" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scNextPrevMail", keys: { default: "", outlook: "", gmail: "" }, nextPrevKeyKey: "settings.scNextPrevMailKey" },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scOpenTab", keys: { default: "Enter", outlook: "Enter", gmail: "O / Enter" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scReadUnread", keys: { default: "Ctrl+Q / Ctrl+U", outlook: "Ctrl+Q / Ctrl+U", gmail: "Ctrl+Q / Ctrl+U" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scStar", keys: { default: "S", outlook: "Insert", gmail: "S" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scLabel", keys: { default: "L", outlook: "L", gmail: "L" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scArchive", keys: { default: "E", outlook: "Backspace", gmail: "E" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scTrash", keys: { default: "Delete", outlook: "Delete", gmail: "# / Delete" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scPermDelete", keys: { default: "Shift+Delete", outlook: "Shift+Delete", gmail: "Shift+Delete" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scReply", keys: { default: "R / Ctrl+R", outlook: "Ctrl+R", gmail: "R / Ctrl+R" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scReplyAll", keys: { default: "A / Ctrl+Shift+R", outlook: "Ctrl+Shift+R", gmail: "A / Ctrl+Shift+R" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scForward", keys: { default: "F / Ctrl+F", outlook: "Ctrl+F", gmail: "F / Ctrl+F" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scRawSource", keys: { default: "Ctrl+Alt+U", outlook: "Ctrl+Alt+U", gmail: "Ctrl+Alt+U" } },
 
-  { group: "写信与快速回复", action: "发送邮件（写信页与快速回复框）", keys: { default: "Ctrl+Enter", outlook: "Ctrl+Enter", gmail: "Ctrl+Enter" } },
-  { group: "写信与快速回复", action: "保存草稿（写信页）", keys: { default: "Ctrl+S", outlook: "Ctrl+S", gmail: "Ctrl+S" } },
-  { group: "写信与快速回复", action: "关闭写信页（有改动时提示保存）", keys: { default: "Esc / Ctrl+W", outlook: "Esc / Ctrl+W", gmail: "Esc / Ctrl+W" } },
+  { groupKey: "settings.shortcutGroupCompose", actionKey: "settings.scSend", keys: { default: "Ctrl+Enter", outlook: "Ctrl+Enter", gmail: "Ctrl+Enter" } },
+  { groupKey: "settings.shortcutGroupCompose", actionKey: "settings.scSaveDraft", keys: { default: "Ctrl+S", outlook: "Ctrl+S", gmail: "Ctrl+S" } },
+  { groupKey: "settings.shortcutGroupCompose", actionKey: "settings.scCloseCompose", keys: { default: "Esc / Ctrl+W", outlook: "Esc / Ctrl+W", gmail: "Esc / Ctrl+W" } },
 ];
 
-const NAV_SECTIONS: { id: SettingsSection; label: string }[] = [
-  { id: "general", label: "通用与外观" },
-  { id: "reading_compose", label: "阅读与写信" },
-  { id: "signatures", label: "自定义签名" },
-  { id: "privacy", label: "隐私与安全" },
-  { id: "shortcuts", label: "快捷键" },
-  { id: "storage_about", label: "存储与关于" },
+const NAV_SECTIONS: { id: SettingsSection; labelKey: I18nKey }[] = [
+  { id: "general", labelKey: "settings.navGeneral" },
+  { id: "reading_compose", labelKey: "settings.navReadingCompose" },
+  { id: "signatures", labelKey: "settings.navSignatures" },
+  { id: "privacy", labelKey: "settings.navPrivacy" },
+  { id: "shortcuts", labelKey: "settings.navShortcuts" },
+  { id: "storage_about", labelKey: "settings.navStorageAbout" },
 ];
+
+function shortcutKeysDisplay(item: ShortcutItem, scheme: ShortcutScheme, t: TranslateFn): string {
+  return item.nextPrevKeyKey ? t(item.nextPrevKeyKey) : item.keys[scheme];
+}
 
 function SectionIcon({ id, strokeW }: { id: SettingsSection; strokeW: number }) {
   switch (id) {
@@ -188,6 +197,7 @@ export function SettingsTab({
   labels,
   trustedSenders,
   strokeW,
+  languagePref = "system",
   themePref,
   accent,
   density,
@@ -207,6 +217,7 @@ export function SettingsTab({
   initialUpdateInfo = null,
   updateCheckTrigger = 0,
   onChangeSection,
+  onSetLanguagePref,
   onSetThemePref,
   onSetAccent,
   onSetDensity,
@@ -229,6 +240,7 @@ export function SettingsTab({
   onRebuildIndex,
   onJumpToWorkspaceTab,
 }: SettingsTabProps) {
+  const { t } = useI18n();
   const [searchQuery, setSearchQuery] = useState("");
   const [shortcutFilter, setShortcutFilter] = useState("");
   const [senderFilter, setSenderFilter] = useState("");
@@ -281,9 +293,9 @@ export function SettingsTab({
       const res = await api.checkForUpdate();
       setUpdateInfo(res);
       if (res.available && res.version) {
-        toast.info(`发现新版本 v${res.version}`);
+        toast.info(t("settings.updateFoundToast", { version: res.version }));
       } else {
-        toast.success(`当前已是最新版本 v${res.current_version}`);
+        toast.success(t("settings.upToDateToast", { version: res.current_version }));
       }
     } catch (err) {
       const msg = String(err);
@@ -292,7 +304,7 @@ export function SettingsTab({
     } finally {
       setCheckingUpdate(false);
     }
-  }, [checkingUpdate, installingUpdate]);
+  }, [checkingUpdate, installingUpdate, t]);
 
   useEffect(() => {
     if (updateCheckTrigger > 0 && updateCheckTrigger !== lastTriggerRef.current) {
@@ -331,13 +343,13 @@ export function SettingsTab({
         window.setTimeout(() => setCopiedId(null), 1500);
         toast.success(successMessage);
       })
-      .catch((err) => toast.error(`复制失败：${String(err)}`));
+      .catch((err) => toast.error(t("raw.copyFailed", { err: String(err) })));
   };
 
   const handleAddTrustedSender = async () => {
     const clean = newSenderInput.trim().toLowerCase();
     if (!clean || !clean.includes("@")) {
-      toast.error("请输入有效的发件人邮箱地址");
+      toast.error(t("settings.invalidSenderEmail"));
       return;
     }
     setAddingSender(true);
@@ -360,11 +372,11 @@ export function SettingsTab({
     if (!effectiveShortcutQuery) return SHORTCUT_ITEMS;
     return SHORTCUT_ITEMS.filter(
       (item) =>
-        item.action.toLowerCase().includes(effectiveShortcutQuery) ||
-        item.group.toLowerCase().includes(effectiveShortcutQuery) ||
-        item.keys[shortcutScheme].toLowerCase().includes(effectiveShortcutQuery),
+        t(item.actionKey).toLowerCase().includes(effectiveShortcutQuery) ||
+        t(item.groupKey).toLowerCase().includes(effectiveShortcutQuery) ||
+        shortcutKeysDisplay(item, shortcutScheme, t).toLowerCase().includes(effectiveShortcutQuery),
     );
-  }, [effectiveShortcutQuery, shortcutScheme]);
+  }, [effectiveShortcutQuery, shortcutScheme, t]);
 
   // Reset inline confirm modals if tab switches
   useEffect(() => {
@@ -374,48 +386,57 @@ export function SettingsTab({
 
   const matchesKeyword = (...terms: string[]) => {
     if (!normalizedSearch) return true;
-    return terms.some((t) => t.toLowerCase().includes(normalizedSearch));
+    return terms.some((term) => term.toLowerCase().includes(normalizedSearch));
   };
 
-  // Visibility checks per row so global search works seamlessly across all 5 sections
-  const showThemeRow = (isSearching || section === "general") && matchesKeyword("主题模式 浅色 深色 跟随系统 theme light dark system 外观");
-  const showAccentRow = (isSearching || section === "general") && matchesKeyword("强调色 主题色 蓝 铜 accent blue copper 外观");
-  const showDensityRow = (isSearching || section === "general") && matchesKeyword("邮件列表密度 紧凑 舒适 density compact comfortable");
-  const showLayoutRow = (isSearching || section === "general") && matchesKeyword("阅读窗格布局 右侧分栏 底部阅读 layout right bottom");
-  const showFontSizeRow = (isSearching || section === "general") && matchesKeyword("阅读正文字号 字体 大小 font size 缩放 预览");
-  const showTrayRow = (isSearching || section === "general") && matchesKeyword("系统托盘 最小化 关闭 后台保活 tray close idle");
-  const showNotifyRow = (isSearching || section === "general") && matchesKeyword("桌面通知 原生通知 新邮件提醒 notification toast");
+  // Visibility checks per row so global search works seamlessly across all sections
+  const showLanguageRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwLanguage"));
+  const showThemeRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwTheme"));
+  const showAccentRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwAccent"));
+  const showDensityRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwDensity"));
+  const showLayoutRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwLayout"));
+  const showFontSizeRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwFontSize"));
+  const showTrayRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwTray"));
+  const showNotifyRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwNotify"));
 
-  const showMarkReadRow = (isSearching || section === "reading_compose") && matchesKeyword("选中未读邮件 自动标已读 立即 停留 1秒 手动 mark read");
-  const showCollapseQuotesRow = (isSearching || section === "reading_compose") && matchesKeyword("折叠引用 历史引用 blockquote 阅读");
-  const showConfirmSendRow = (isSearching || section === "reading_compose") && matchesKeyword("Ctrl+Enter 快捷键发信 二次确认 发送确认 confirm send");
-  const showUndoSendRow = (isSearching || section === "reading_compose") && matchesKeyword("撤回发送 延迟发送 5秒 10秒 undo send");
-  const showAutoSaveRow = (isSearching || section === "reading_compose") && matchesKeyword("自动保存 草稿 间隔 autosave draft");
-  const showDefaultSenderRow = (isSearching || section === "reading_compose") && matchesKeyword("默认发件账户 发件签名 signature 账户");
+  const showMarkReadRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwMarkRead"));
+  const showCollapseQuotesRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwCollapseQuotes"));
+  const showConfirmSendRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwConfirmSend"));
+  const showUndoSendRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwUndoSend"));
+  const showAutoSaveRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwAutoSave"));
+  const showDefaultSenderRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwDefaultSender"));
   const showSignaturesSection =
     (isSearching || section === "signatures") &&
-    (matchesKeyword("自定义签名 富文本 签名模板 新建默认 回复默认 signature") ||
+    (matchesKeyword(t("settings.kwSignatures")) ||
       signatures.some((s) => s.name.toLowerCase().includes(normalizedSearch)));
 
   const showTrustedSendersRow =
     (isSearching || section === "privacy") &&
-    (matchesKeyword("信任 远程图片 发件人 白名单 隐私 trusted sender remote image") ||
+    (matchesKeyword(t("settings.kwTrustedSenders")) ||
       trustedSenders.some((s) => s.toLowerCase().includes(normalizedSearch)));
-  const showSecurityNotesRow = (isSearching || section === "privacy") && matchesKeyword("内置安全防护 隐私 私网 代理 外链 附件 安全标记");
+  const showSecurityNotesRow = (isSearching || section === "privacy") && matchesKeyword(t("settings.kwSecurity"));
 
-  const showShortcutSchemeRow = (isSearching || section === "shortcuts") && matchesKeyword("快捷键方案 默认 outlook gmail shortcut scheme");
+  const showShortcutSchemeRow = (isSearching || section === "shortcuts") && matchesKeyword(t("settings.kwShortcutScheme"));
   const showShortcutTableRow =
     (isSearching || section === "shortcuts") &&
-    (matchesKeyword("快捷键速查 表 按键 keybind") || filteredShortcuts.length > 0);
+    (matchesKeyword(t("settings.kwShortcutTable")) || filteredShortcuts.length > 0);
 
-  const showPathsRow = (isSearching || section === "storage_about") && matchesKeyword("数据目录 策略文件 mcp_policy.toml 存储 路径 path");
-  const showRebuildRow = (isSearching || section === "storage_about") && matchesKeyword("重建本地索引 索引 全文 search rebuild index");
-  const showQuickJumpsRow = (isSearching || section === "storage_about") && matchesKeyword("账户与归档 过滤器与标签 MCP 审计 快捷入口");
-  const showUpdateRow = (isSearching || section === "storage_about") && matchesKeyword("更新 检查更新 自动更新 版本升级 软件更新 update");
-  const showAboutRow = (isSearching || section === "storage_about") && matchesKeyword("关于 版本 架构 Mica Decorum 诊断信息 about");
-  const showResetRow = (isSearching || section === "storage_about") && matchesKeyword("恢复默认偏好 重置 reset preferences");
+  const showPathsRow = (isSearching || section === "storage_about") && matchesKeyword(t("settings.kwPaths"));
+  const showRebuildRow = (isSearching || section === "storage_about") && matchesKeyword(t("settings.kwRebuild"));
+  const showQuickJumpsRow = (isSearching || section === "storage_about") && matchesKeyword(t("settings.kwQuickJumps"));
+  const showUpdateRow = (isSearching || section === "storage_about") && matchesKeyword(t("settings.kwUpdate"));
+  const showAboutRow = (isSearching || section === "storage_about") && matchesKeyword(t("settings.kwAbout"));
+  const showResetRow = (isSearching || section === "storage_about") && matchesKeyword(t("settings.kwReset"));
 
-  const anyGeneralVisible = showThemeRow || showAccentRow || showDensityRow || showLayoutRow || showFontSizeRow || showTrayRow || showNotifyRow;
+  const anyGeneralVisible =
+    showLanguageRow ||
+    showThemeRow ||
+    showAccentRow ||
+    showDensityRow ||
+    showLayoutRow ||
+    showFontSizeRow ||
+    showTrayRow ||
+    showNotifyRow;
   const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
   const anySignaturesVisible = showSignaturesSection;
   const anyPrivacyVisible = showTrustedSendersRow || showSecurityNotesRow;
@@ -454,6 +475,7 @@ export function SettingsTab({
         },
         labels_count: labels.length,
         preferences: {
+          languagePref,
           themePref,
           accent,
           density,
@@ -476,23 +498,23 @@ export function SettingsTab({
       <div className="rf-page-header">
         <div className="rf-page-title">
           <Settings size={15} strokeWidth={strokeW} />
-          <span>软件设置</span>
+          <span>{t("tab.settings")}</span>
         </div>
         <div className="rf-search-bar" style={{ width: 280 }}>
           <Search size={13} strokeWidth={strokeW} />
           <input
             className="rf-search-input"
-            aria-label="搜索设置项"
+            aria-label={t("settings.searchAria")}
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="搜索设置项、快捷键或白名单..."
+            placeholder={t("settings.searchPlaceholder")}
           />
           {searchQuery && (
             <button
               type="button"
               className="rf-icon-btn"
               style={{ width: 20, height: 20 }}
-              aria-label="清空设置搜索"
+              aria-label={t("settings.clearSearchAria")}
               onClick={() => setSearchQuery("")}
             >
               <X size={12} />
@@ -502,7 +524,7 @@ export function SettingsTab({
       </div>
 
       <div className="rf-settings-body">
-        <nav className="rf-settings-nav" role="tablist" aria-orientation="vertical" aria-label="设置分类">
+        <nav className="rf-settings-nav" role="tablist" aria-orientation="vertical" aria-label={t("settings.categoriesAria")}>
           {NAV_SECTIONS.map((nav) => {
             const active = !isSearching && section === nav.id;
             return (
@@ -519,7 +541,7 @@ export function SettingsTab({
               >
                 <span className="rf-nav-left">
                   <SectionIcon id={nav.id} strokeW={strokeW} />
-                  <span className="rf-nav-label">{nav.label}</span>
+                  <span className="rf-nav-label">{t(nav.labelKey)}</span>
                 </span>
               </button>
             );
@@ -529,36 +551,65 @@ export function SettingsTab({
         <div className="rf-settings-content" role="tabpanel">
           {!anyMatchAtAll ? (
             <div className="rf-empty-state">
-              <div>未找到匹配「{searchQuery}」的设置项</div>
+              <div>{t("settings.noMatch", { query: searchQuery })}</div>
               <button type="button" className="rf-btn-secondary" onClick={() => setSearchQuery("")}>
-                清空搜索
+                {t("settings.clearSearchBtn")}
               </button>
             </div>
           ) : (
             <div className="rf-settings-column">
               {isSearching && (
                 <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginBottom: 4 }}>
-                  正在跨全部分类筛选「{searchQuery.trim()}」
+                  {t("settings.searchingBanner", { query: searchQuery.trim() })}
                 </div>
               )}
 
-              {/* 1. 通用与外观 */}
+              {/* 1. General & Appearance */}
               {anyGeneralVisible && (
                 <div>
-                  <div className="rf-settings-group-title">通用与外观</div>
+                  <div className="rf-settings-group-title">{t("settings.navGeneral")}</div>
+
+                  {showLanguageRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">{t("settings.langTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.langDesc")}</span>
+                      </div>
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.langAria")}>
+                        {(
+                          [
+                            ["system", t("lang.system")],
+                            ["zh-CN", t("lang.zhCN")],
+                            ["en-US", t("lang.enUS")],
+                          ] as const
+                        ).map(([val, label]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            role="radio"
+                            aria-checked={languagePref === val}
+                            className="rf-segmented-btn"
+                            onClick={() => onSetLanguagePref?.(val)}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {showThemeRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">主题模式</span>
-                        <span className="rf-setting-desc">切换浅色、深色或跟随系统外观，并同步原生窗口边框。</span>
+                        <span className="rf-setting-title">{t("settings.themeTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.themeDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="主题模式">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.themeAria")}>
                         {(
                           [
-                            ["system", "跟随系统"],
-                            ["light", "浅色"],
-                            ["dark", "深色"],
+                            ["system", t("theme.system")],
+                            ["light", t("theme.light")],
+                            ["dark", t("theme.dark")],
                           ] as const
                         ).map(([val, label]) => (
                           <button
@@ -579,10 +630,10 @@ export function SettingsTab({
                   {showAccentRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">界面强调色</span>
-                        <span className="rf-setting-desc">用于主按钮、选中高亮与焦点轮廓。</span>
+                        <span className="rf-setting-title">{t("settings.accentTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.accentDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="界面强调色">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.accentAria")}>
                         <button
                           type="button"
                           role="radio"
@@ -610,10 +661,10 @@ export function SettingsTab({
                   {showDensityRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">邮件列表密度</span>
-                        <span className="rf-setting-desc">紧凑模式（46px）展示更多封数，舒适模式（74px）保留正文摘要预览。</span>
+                        <span className="rf-setting-title">{t("settings.densityTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.densityDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="邮件列表密度">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.densityAria")}>
                         <button
                           type="button"
                           role="radio"
@@ -621,7 +672,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetDensity("compact")}
                         >
-                          紧凑
+                          {t("density.compact")}
                         </button>
                         <button
                           type="button"
@@ -630,7 +681,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetDensity("comfortable")}
                         >
-                          舒适
+                          {t("density.comfortable")}
                         </button>
                       </div>
                     </div>
@@ -639,10 +690,10 @@ export function SettingsTab({
                   {showLayoutRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">阅读窗格布局</span>
-                        <span className="rf-setting-desc">选择邮件列表与正文预览的排布方式（Ctrl+Shift+L）。</span>
+                        <span className="rf-setting-title">{t("settings.layoutTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.layoutDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="阅读窗格布局">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.layoutAria")}>
                         <button
                           type="button"
                           role="radio"
@@ -650,7 +701,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetLayout("right")}
                         >
-                          右侧分栏
+                          {t("settings.layoutRight")}
                         </button>
                         <button
                           type="button"
@@ -659,7 +710,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetLayout("bottom")}
                         >
-                          底部阅读
+                          {t("settings.layoutBottom")}
                         </button>
                       </div>
                     </div>
@@ -668,12 +719,12 @@ export function SettingsTab({
                   {showTrayRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">关闭窗口时最小化至系统托盘</span>
-                        <span className="rf-setting-desc">开启后点击关闭按钮仅隐藏窗口，后台持续运行 IMAP IDLE 推送；需退出请右键托盘图标选择「退出 RustyFox」。</span>
+                        <span className="rf-setting-title">{t("settings.trayTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.trayDesc")}</span>
                       </div>
                       <SettingSwitch
                         checked={closeToTray}
-                        label="关闭窗口时最小化至系统托盘"
+                        label={t("settings.trayTitle")}
                         onToggle={onSetCloseToTray}
                       />
                     </div>
@@ -682,8 +733,8 @@ export function SettingsTab({
                   {showNotifyRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">Windows 原生新邮件桌面通知</span>
-                        <span className="rf-setting-desc">后台同步收到未读收件箱新邮件时弹出系统通知（多封自动合并防刷屏，点击托盘可直达新邮件）。</span>
+                        <span className="rf-setting-title">{t("settings.notifyTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.notifyDesc")}</span>
                       </div>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
                         <button
@@ -693,15 +744,15 @@ export function SettingsTab({
                           onClick={() => {
                             void api
                               .sendTestNotification()
-                              .then(() => toast.success("已发送系统测试通知"))
-                              .catch((err) => toast.error(`测试通知失败：${String(err)}`));
+                              .then(() => toast.success(t("settings.notifyTestSent")))
+                              .catch((err) => toast.error(t("settings.notifyTestFailed", { err: String(err) })));
                           }}
                         >
-                          发送测试通知
+                          {t("settings.notifyTestBtn")}
                         </button>
                         <SettingSwitch
                           checked={desktopNotifications}
-                          label="Windows 原生新邮件桌面通知"
+                          label={t("settings.notifyTitle")}
                           onToggle={onSetDesktopNotifications}
                         />
                       </div>
@@ -712,8 +763,8 @@ export function SettingsTab({
                     <div className="rf-setting-row vertical">
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 16, flexWrap: "wrap" }}>
                         <div className="rf-setting-info">
-                          <span className="rf-setting-title">阅读正文字号</span>
-                          <span className="rf-setting-desc">调节 12px–20px 正文基础字号（也可按 Ctrl+Shift+&gt; / &lt; 快捷缩放）。</span>
+                          <span className="rf-setting-title">{t("settings.fontSizeTitle")}</span>
+                          <span className="rf-setting-desc">{t("settings.fontSizeDesc")}</span>
                         </div>
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
                           <button
@@ -721,7 +772,7 @@ export function SettingsTab({
                             className="rf-btn-secondary"
                             disabled={fontSize <= 12}
                             onClick={() => onSetFontSize(fontSize - 1)}
-                            aria-label="减小正文字号"
+                            aria-label={t("settings.fontSizeDecAria")}
                           >
                             A-
                           </button>
@@ -731,7 +782,7 @@ export function SettingsTab({
                             max={20}
                             step={1}
                             value={fontSize}
-                            aria-label="正文字号滑块"
+                            aria-label={t("settings.fontSizeSliderAria")}
                             onChange={(e) => onSetFontSize(Number(e.target.value))}
                             style={{ width: 120 }}
                           />
@@ -740,7 +791,7 @@ export function SettingsTab({
                             className="rf-btn-secondary"
                             disabled={fontSize >= 20}
                             onClick={() => onSetFontSize(fontSize + 1)}
-                            aria-label="增大正文字号"
+                            aria-label={t("settings.fontSizeIncAria")}
                           >
                             A+
                           </button>
@@ -750,30 +801,30 @@ export function SettingsTab({
                         </div>
                       </div>
                       <div className="rf-font-preview" style={{ fontSize }}>
-                        RustyFox 邮件正文预览：2026 年 Q3 项目进度与发票明细已同步完成。The quick brown fox jumps over the lazy dog.
+                        {t("settings.fontPreview")}
                       </div>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* 2. 阅读与写信 */}
+              {/* 2. Reading & Compose */}
               {anyReadingVisible && (
                 <div>
-                  <div className="rf-settings-group-title">阅读与写信</div>
+                  <div className="rf-settings-group-title">{t("settings.navReadingCompose")}</div>
 
                   {showMarkReadRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">选中未读邮件自动标为已读</span>
-                        <span className="rf-setting-desc">切换其他邮件或文件夹时会自动取消尚未触发的延时标记。</span>
+                        <span className="rf-setting-title">{t("settings.markReadTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.markReadDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="自动标已读策略">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.markReadAria")}>
                         {(
                           [
-                            ["immediate", "立即"],
-                            ["delay_1s", "停留 1 秒后"],
-                            ["manual", "仅手动"],
+                            ["immediate", t("settings.markReadImmediate")],
+                            ["delay_1s", t("settings.markReadDelay1s")],
+                            ["manual", t("settings.markReadManual")],
                           ] as const
                         ).map(([val, label]) => (
                           <button
@@ -794,12 +845,12 @@ export function SettingsTab({
                   {showCollapseQuotesRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">阅读时默认折叠历史引用内容</span>
-                        <span className="rf-setting-desc">隐藏邮件中的引用段落（可在阅读栏上方随时临时展开）。</span>
+                        <span className="rf-setting-title">{t("settings.collapseQuotesTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.collapseQuotesDesc")}</span>
                       </div>
                       <SettingSwitch
                         checked={collapseQuotesDefault}
-                        label="阅读时默认折叠历史引用内容"
+                        label={t("settings.collapseQuotesTitle")}
                         onToggle={onSetCollapseQuotesDefault}
                       />
                     </div>
@@ -808,12 +859,12 @@ export function SettingsTab({
                   {showConfirmSendRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">Ctrl+Enter 快捷键发信前二次确认</span>
-                        <span className="rf-setting-desc">防止误触快捷键立即外发邮件（写信页与快速回复框均生效）。</span>
+                        <span className="rf-setting-title">{t("settings.confirmSendTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.confirmSendDesc")}</span>
                       </div>
                       <SettingSwitch
                         checked={confirmShortcutSend}
-                        label="快捷键发信前二次确认"
+                        label={t("settings.confirmSendAria")}
                         onToggle={onSetConfirmShortcutSend}
                       />
                     </div>
@@ -822,15 +873,15 @@ export function SettingsTab({
                   {showUndoSendRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">发送邮件延迟撤回（Undo Send）</span>
-                        <span className="rf-setting-desc">点击发送后提供短暂倒计时缓冲，可一键撤销并返回编辑。</span>
+                        <span className="rf-setting-title">{t("settings.undoSendTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.undoSendDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="发送延迟撤回时长">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.undoSendAria")}>
                         {(
                           [
-                            [0, "关闭"],
-                            [5, "5 秒"],
-                            [10, "10 秒"],
+                            [0, t("settings.off")],
+                            [5, t("settings.secs", { secs: 5 })],
+                            [10, t("settings.secs", { secs: 10 })],
                           ] as const
                         ).map(([secs, label]) => (
                           <button
@@ -851,16 +902,16 @@ export function SettingsTab({
                   {showAutoSaveRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">写信草稿自动保存间隔</span>
-                        <span className="rf-setting-desc">编辑邮件时按固定停顿间隔自动存入本地草稿箱。</span>
+                        <span className="rf-setting-title">{t("settings.autoSaveTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.autoSaveDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="草稿自动保存间隔">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.autoSaveAria")}>
                         {(
                           [
-                            [0, "关闭"],
-                            [15, "15 秒"],
-                            [30, "30 秒"],
-                            [60, "60 秒"],
+                            [0, t("settings.off")],
+                            [15, t("settings.secs", { secs: 15 })],
+                            [30, t("settings.secs", { secs: 30 })],
+                            [60, t("settings.secs", { secs: 60 })],
                           ] as const
                         ).map(([secs, label]) => (
                           <button
@@ -881,20 +932,18 @@ export function SettingsTab({
                   {showDefaultSenderRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">默认发件账户</span>
-                        <span className="rf-setting-desc">
-                          新建写信时优先使用的在线发件账户（若已删除则回退到当前活动账户）。
-                        </span>
+                        <span className="rf-setting-title">{t("settings.defaultSenderTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.defaultSenderDesc")}</span>
                       </div>
                       <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <select
                           className="rf-input"
-                          aria-label="默认发件账户"
+                          aria-label={t("settings.defaultSenderTitle")}
                           style={{ minWidth: 220 }}
                           value={selectedDefaultAcctValue}
                           onChange={(e) => onSetDefaultSendAccountId(e.target.value || null)}
                         >
-                          <option value="">跟随当前活动账户</option>
+                          <option value="">{t("settings.defaultSenderFollowActive")}</option>
                           {imapAccounts.map((a) => (
                             <option key={a.id} value={a.id}>
                               {a.display_name} &lt;{a.email}&gt;
@@ -906,7 +955,7 @@ export function SettingsTab({
                           className="rf-btn-secondary"
                           onClick={() => onChangeSection("signatures")}
                         >
-                          <span>管理自定义签名</span>
+                          <span>{t("settings.manageSignaturesBtn")}</span>
                           <ArrowRight size={12} />
                         </button>
                       </div>
@@ -915,10 +964,10 @@ export function SettingsTab({
                 </div>
               )}
 
-              {/* 2.5 自定义签名 */}
+              {/* 2.5 Custom Signatures */}
               {anySignaturesVisible && (
                 <div>
-                  <div className="rf-settings-group-title">自定义签名</div>
+                  <div className="rf-settings-group-title">{t("settings.navSignatures")}</div>
                   <SignatureManager
                     accounts={accounts}
                     signatures={signatures}
@@ -927,24 +976,22 @@ export function SettingsTab({
                 </div>
               )}
 
-              {/* 3. 隐私与安全 */}
+              {/* 3. Privacy & Security */}
               {anyPrivacyVisible && (
                 <div>
-                  <div className="rf-settings-group-title">隐私与安全</div>
+                  <div className="rf-settings-group-title">{t("settings.navPrivacy")}</div>
 
                   {showTrustedSendersRow && (
                     <div className="rf-setting-row vertical">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">已信任远程图片发件人白名单</span>
-                        <span className="rf-setting-desc">
-                          仅对白名单内发件人自动加载远程图片；其余邮件默认拦截外链追踪像素，需在阅读区手动放行。
-                        </span>
+                        <span className="rf-setting-title">{t("settings.trustedTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.trustedDesc")}</span>
                       </div>
 
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         <input
                           className="rf-input mono"
-                          aria-label="添加信任发件人邮箱"
+                          aria-label={t("settings.trustedAddAria")}
                           style={{ flex: 1, minWidth: 220 }}
                           value={newSenderInput}
                           onChange={(e) => setNewSenderInput(e.target.value)}
@@ -954,7 +1001,7 @@ export function SettingsTab({
                               void handleAddTrustedSender();
                             }
                           }}
-                          placeholder="输入邮箱地址，例如 billing@partner.cn"
+                          placeholder={t("settings.trustedAddPlaceholder")}
                         />
                         <button
                           type="button"
@@ -962,23 +1009,25 @@ export function SettingsTab({
                           disabled={addingSender || !newSenderInput.trim()}
                           onClick={() => void handleAddTrustedSender()}
                         >
-                          {addingSender ? "添加中..." : "添加信任"}
+                          {addingSender ? t("settings.adding") : t("settings.addTrustBtn")}
                         </button>
                       </div>
 
                       {trustedSenders.length > 0 && (
                         <input
                           className="rf-input"
-                          aria-label="筛选已信任发件人"
+                          aria-label={t("settings.trustedFilterAria")}
                           value={senderFilter}
                           onChange={(e) => setSenderFilter(e.target.value)}
-                          placeholder={`筛选已信任发件人（共 ${trustedSenders.length} 位）...`}
+                          placeholder={t("settings.trustedFilterPlaceholder", { count: trustedSenders.length })}
                         />
                       )}
 
                       {filteredTrustedSenders.length === 0 ? (
                         <div style={{ fontSize: 12, color: "var(--ink-tertiary)", padding: "4px 0" }}>
-                          {trustedSenders.length === 0 ? "当前尚未信任任何远程图片发件人" : "无匹配的已信任发件人"}
+                          {trustedSenders.length === 0
+                            ? t("settings.trustedEmpty")
+                            : t("settings.trustedNoMatch")}
                         </div>
                       ) : (
                         <div style={{ borderTop: "1px solid var(--edge)" }}>
@@ -1003,7 +1052,7 @@ export function SettingsTab({
                                 onClick={() => void onUntrustSender(addr)}
                               >
                                 <Trash2 size={12} />
-                                <span>移除</span>
+                                <span>{t("settings.removeBtn")}</span>
                               </button>
                             </div>
                           ))}
@@ -1015,37 +1064,37 @@ export function SettingsTab({
                   {showSecurityNotesRow && (
                     <div className="rf-setting-row vertical">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">内置隐私与安全防护机制</span>
-                        <span className="rf-setting-desc">以下边界默认启用并由客户端沙箱与本地内核强制执行：</span>
+                        <span className="rf-setting-title">{t("settings.securityTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.securityDesc")}</span>
                       </div>
                       <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12, color: "var(--ink-secondary)" }}>
-                        <div>• 远程图片默认拦截：仅在「本次显示」或发件人位于上方白名单时，经本地私网拦截代理（屏蔽回环/内网地址并拦截 SVG）转内联后展示。</div>
-                        <div>• 阅读窗格隔离：邮件正文运行在严格沙箱 iframe 中，仅允许小写 http/https 外链交由系统默认浏览器打开。</div>
-                        <div>• 下载附件安全：提取至下载目录时自动过滤非法字符与系统保留名，同名递增防覆盖并写入 Windows 安全区域标记（ZoneId=3）。</div>
-                        <div>• 本机 MCP 权限边界：默认仅只读，全部写入与发信开关均须在「MCP 与审计」页面由用户显式开启。</div>
+                        <div>{t("settings.secItem1")}</div>
+                        <div>{t("settings.secItem2")}</div>
+                        <div>{t("settings.secItem3")}</div>
+                        <div>{t("settings.secItem4")}</div>
                       </div>
                     </div>
                   )}
                 </div>
               )}
 
-              {/* 4. 快捷键 */}
+              {/* 4. Shortcuts */}
               {anyShortcutsVisible && (
                 <div>
-                  <div className="rf-settings-group-title">快捷键</div>
+                  <div className="rf-settings-group-title">{t("settings.navShortcuts")}</div>
 
                   {showShortcutSchemeRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">快捷键方案</span>
-                        <span className="rf-setting-desc">切换方案后下方速查表及全局键位立即同步生效。</span>
+                        <span className="rf-setting-title">{t("settings.shortcutSchemeTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.shortcutSchemeDesc")}</span>
                       </div>
-                      <div className="rf-segmented" role="radiogroup" aria-label="快捷键方案">
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.shortcutSchemeTitle")}>
                         {(
                           [
-                            ["default", "默认"],
-                            ["outlook", "Outlook"],
-                            ["gmail", "Gmail"],
+                            ["default", t("scheme.default")],
+                            ["outlook", t("scheme.outlook")],
+                            ["gmail", t("scheme.gmail")],
                           ] as const
                         ).map(([val, label]) => (
                           <button
@@ -1067,47 +1116,47 @@ export function SettingsTab({
                     <div className="rf-setting-row vertical">
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
                         <div className="rf-setting-info">
-                          <span className="rf-setting-title">快捷键速查表</span>
-                          <span className="rf-setting-desc">注：单键快捷键在输入框内不触发，在邮件正文阅读区中自动透传生效。</span>
+                          <span className="rf-setting-title">{t("settings.shortcutTableTitle")}</span>
+                          <span className="rf-setting-desc">{t("settings.shortcutTableDesc")}</span>
                         </div>
                         {!isSearching && (
                           <input
                             className="rf-input"
-                            aria-label="过滤快捷键"
+                            aria-label={t("settings.shortcutFilterAria")}
                             style={{ width: 210 }}
                             value={shortcutFilter}
                             onChange={(e) => setShortcutFilter(e.target.value)}
-                            placeholder="筛选功能或按键..."
+                            placeholder={t("settings.shortcutFilterPlaceholder")}
                           />
                         )}
                       </div>
 
                       {filteredShortcuts.length === 0 ? (
                         <div style={{ fontSize: 12, color: "var(--ink-tertiary)", padding: "6px 0" }}>
-                          无匹配的快捷键条目
+                          {t("settings.shortcutNoMatch")}
                         </div>
                       ) : (
-                        (["全局与标签页", "邮件列表与阅读", "写信与快速回复"] as const).map((grp) => {
-                          const rows = filteredShortcuts.filter((i) => i.group === grp);
+                        (["settings.shortcutGroupGlobal", "settings.shortcutGroupList", "settings.shortcutGroupCompose"] as const).map((grpKey) => {
+                          const rows = filteredShortcuts.filter((i) => i.groupKey === grpKey);
                           if (rows.length === 0) return null;
                           return (
-                            <div key={grp} style={{ marginTop: 6 }}>
+                            <div key={grpKey} style={{ marginTop: 6 }}>
                               <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)", marginBottom: 4 }}>
-                                {grp}
+                                {t(grpKey)}
                               </div>
                               <table className="rf-shortcut-table">
                                 <thead>
                                   <tr>
-                                    <th>操作说明</th>
-                                    <th style={{ width: 210, textAlign: "right" }}>当前按键</th>
+                                    <th>{t("settings.shortcutColAction")}</th>
+                                    <th style={{ width: 210, textAlign: "right" }}>{t("settings.shortcutColKey")}</th>
                                   </tr>
                                 </thead>
                                 <tbody>
                                   {rows.map((item) => (
-                                    <tr key={item.action}>
-                                      <td>{item.action}</td>
+                                    <tr key={item.actionKey}>
+                                      <td>{t(item.actionKey)}</td>
                                       <td style={{ textAlign: "right" }}>
-                                        <span className="rf-search-kbd">{item.keys[shortcutScheme]}</span>
+                                        <span className="rf-search-kbd">{shortcutKeysDisplay(item, shortcutScheme, t)}</span>
                                       </td>
                                     </tr>
                                   ))}
@@ -1122,18 +1171,18 @@ export function SettingsTab({
                 </div>
               )}
 
-              {/* 5. 存储、快捷入口与关于 */}
+              {/* 5. Storage, Quick Jumps & About */}
               {anyStorageVisible && (
                 <div>
-                  <div className="rf-settings-group-title">存储、快捷入口与关于</div>
+                  <div className="rf-settings-group-title">{t("settings.storageGroupTitle")}</div>
 
                   {showPathsRow && (
                     <>
                       <div className="rf-setting-row">
                         <div className="rf-setting-info">
-                          <span className="rf-setting-title">本地邮件与数据库目录</span>
+                          <span className="rf-setting-title">{t("settings.dataDirTitle")}</span>
                           <span className="rf-setting-desc mono" style={{ wordBreak: "break-all" }}>
-                            {status?.data_dir || "(读取中...)"}
+                            {status?.data_dir || t("settings.readingPlaceholder")}
                           </span>
                         </div>
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -1143,32 +1192,32 @@ export function SettingsTab({
                             disabled={!status?.data_dir}
                             onClick={() => {
                               void api.openDataDir().catch((err) => {
-                                toast.error(`无法打开数据目录：${String(err)}`);
+                                toast.error(t("settings.openDataDirFailed", { err: String(err) }));
                               });
                             }}
                           >
                             <FolderOpen size={12} />
-                            <span>打开目录</span>
+                            <span>{t("settings.openDirBtn")}</span>
                           </button>
                           <button
                             type="button"
                             className="rf-btn-secondary"
                             disabled={!status?.data_dir}
                             onClick={() =>
-                              status?.data_dir && copyText("data_dir", status.data_dir, "已复制数据目录路径")
+                              status?.data_dir && copyText("data_dir", status.data_dir, t("settings.dataDirCopied"))
                             }
                           >
                             {copiedId === "data_dir" ? <Check size={12} /> : <Copy size={12} />}
-                            <span>复制路径</span>
+                            <span>{t("settings.copyPathBtn")}</span>
                           </button>
                         </div>
                       </div>
 
                       <div className="rf-setting-row">
                         <div className="rf-setting-info">
-                          <span className="rf-setting-title">MCP 安全策略配置文件</span>
+                          <span className="rf-setting-title">{t("settings.policyPathTitle")}</span>
                           <span className="rf-setting-desc mono" style={{ wordBreak: "break-all" }}>
-                            {status?.policy_path || "(读取中...)"}
+                            {status?.policy_path || t("settings.readingPlaceholder")}
                           </span>
                         </div>
                         <button
@@ -1176,11 +1225,11 @@ export function SettingsTab({
                           className="rf-btn-secondary"
                           disabled={!status?.policy_path}
                           onClick={() =>
-                            status?.policy_path && copyText("policy_path", status.policy_path, "已复制策略文件路径")
+                            status?.policy_path && copyText("policy_path", status.policy_path, t("settings.policyPathCopied"))
                           }
                         >
                           {copiedId === "policy_path" ? <Check size={12} /> : <Copy size={12} />}
-                          <span>复制路径</span>
+                          <span>{t("settings.copyPathBtn")}</span>
                         </button>
                       </div>
                     </>
@@ -1189,10 +1238,8 @@ export function SettingsTab({
                   {showRebuildRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">重建本地邮件索引</span>
-                        <span className="rf-setting-desc">
-                          重新扫描磁盘上的标准邮件文件树并重建全文检索索引（不会删除已存邮件或账户配置）。
-                        </span>
+                        <span className="rf-setting-title">{t("settings.rebuildTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.rebuildDesc")}</span>
                       </div>
                       <button
                         type="button"
@@ -1201,7 +1248,7 @@ export function SettingsTab({
                         onClick={() => setConfirmRebuildOpen(true)}
                       >
                         <Database size={13} />
-                        <span>{rebuilding ? "重建中..." : "重建本地索引"}</span>
+                        <span>{rebuilding ? t("settings.rebuilding") : t("settings.rebuildBtn")}</span>
                       </button>
                     </div>
                   )}
@@ -1209,8 +1256,8 @@ export function SettingsTab({
                   {showQuickJumpsRow && (
                     <div className="rf-setting-row vertical">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">专项管理入口</span>
-                        <span className="rf-setting-desc">当前账户、规则与本机 MCP 状态摘要及直达入口：</span>
+                        <span className="rf-setting-title">{t("settings.quickJumpsTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.quickJumpsDesc")}</span>
                       </div>
 
                       <div style={{ borderTop: "1px solid var(--edge)" }}>
@@ -1225,9 +1272,12 @@ export function SettingsTab({
                           }}
                         >
                           <div>
-                            <div style={{ fontSize: 12.5, fontWeight: 500 }}>账户与归档</div>
+                            <div style={{ fontSize: 12.5, fontWeight: 500 }}>{t("tab.accountsArchive")}</div>
                             <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                              在线 IMAP 账户 {imapAccounts.length} 个 · 本地归档 {archiveAccounts.length} 个
+                              {t("settings.accountsArchiveSummary", {
+                                imap: imapAccounts.length,
+                                archive: archiveAccounts.length,
+                              })}
                             </div>
                           </div>
                           <button
@@ -1235,7 +1285,7 @@ export function SettingsTab({
                             className="rf-btn-secondary"
                             onClick={() => onJumpToWorkspaceTab("accounts_archive", "accounts")}
                           >
-                            <span>打开管理页</span>
+                            <span>{t("settings.openManagePage")}</span>
                             <ArrowRight size={12} />
                           </button>
                         </div>
@@ -1251,9 +1301,9 @@ export function SettingsTab({
                           }}
                         >
                           <div>
-                            <div style={{ fontSize: 12.5, fontWeight: 500 }}>过滤器与标签</div>
+                            <div style={{ fontSize: 12.5, fontWeight: 500 }}>{t("tab.filtersLabels")}</div>
                             <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                              当前已配置彩色标签 {labels.length} 个
+                              {t("settings.filtersLabelsSummary", { count: labels.length })}
                             </div>
                           </div>
                           <button
@@ -1261,7 +1311,7 @@ export function SettingsTab({
                             className="rf-btn-secondary"
                             onClick={() => onJumpToWorkspaceTab("filters_labels")}
                           >
-                            <span>打开管理页</span>
+                            <span>{t("settings.openManagePage")}</span>
                             <ArrowRight size={12} />
                           </button>
                         </div>
@@ -1278,13 +1328,13 @@ export function SettingsTab({
                         >
                           <div>
                             <div style={{ fontSize: 12.5, fontWeight: 500, display: "flex", alignItems: "center", gap: 6 }}>
-                              <span>MCP 与审计</span>
+                              <span>{t("tab.mcp")}</span>
                               <span className="rf-badge-tag">
                                 {status?.mcp_endpoint ?? "127.0.0.1:47291"} · {status?.mcp_mode ?? "RO"}
                               </span>
                             </div>
                             <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                              管理本地 HTTP/stdio MCP 权限开关与实时调用审计日志
+                              {t("settings.mcpAuditDesc")}
                             </div>
                           </div>
                           <button
@@ -1292,7 +1342,7 @@ export function SettingsTab({
                             className="rf-btn-secondary"
                             onClick={() => onJumpToWorkspaceTab("mcp")}
                           >
-                            <span>打开控制台</span>
+                            <span>{t("settings.openConsole")}</span>
                             <ArrowRight size={12} />
                           </button>
                         </div>
@@ -1304,9 +1354,9 @@ export function SettingsTab({
                     <div className="rf-setting-row vertical">
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, width: "100%" }}>
                         <div className="rf-setting-info">
-                          <span className="rf-setting-title">软件更新</span>
+                          <span className="rf-setting-title">{t("settings.updateTitle")}</span>
                           <span className="rf-setting-desc">
-                            从 GitHub Releases 校验 minisign 签名并安全升级客户端（当前版本 <span className="mono">v{currentVersion}</span>）
+                            {t("settings.updateDescPre")}<span className="mono">v{currentVersion}</span>{t("settings.updateDescEnd")}
                           </span>
                         </div>
                         <button
@@ -1316,7 +1366,7 @@ export function SettingsTab({
                           onClick={() => void handleCheckUpdate()}
                         >
                           <RefreshCw size={12} />
-                          <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+                          <span>{checkingUpdate ? t("settings.checkingUpdate") : t("settings.checkUpdateBtn")}</span>
                         </button>
                       </div>
 
@@ -1330,17 +1380,19 @@ export function SettingsTab({
                           borderTop: "1px solid var(--edge)",
                         }}
                       >
-                        <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>启动时自动检查更新</span>
+                        <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                          {t("settings.autoCheckUpdates")}
+                        </span>
                         <SettingSwitch
                           checked={autoCheckUpdates}
                           onToggle={onSetAutoCheckUpdates}
-                          label="启动时自动检查更新"
+                          label={t("settings.autoCheckUpdates")}
                         />
                       </div>
 
                       {updateInfo && !updateInfo.available && !updateError && (
                         <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                          当前已是最新版本 v{updateInfo.current_version}
+                          {t("settings.upToDateBanner", { version: updateInfo.current_version })}
                         </div>
                       )}
 
@@ -1358,7 +1410,7 @@ export function SettingsTab({
                         >
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                             <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              发现新版本 <span className="mono">v{updateInfo.version}</span>
+                              {t("settings.newVersionLabel")} <span className="mono">v{updateInfo.version}</span>
                             </span>
                             <button
                               type="button"
@@ -1373,7 +1425,7 @@ export function SettingsTab({
                               }}
                             >
                               <Download size={12} />
-                              <span>{installingUpdate ? "更新中..." : "下载并安装"}</span>
+                              <span>{installingUpdate ? t("settings.updatingBtn") : t("settings.downloadInstallBtn")}</span>
                             </button>
                           </div>
                           {updateInfo.notes && (
@@ -1384,10 +1436,16 @@ export function SettingsTab({
                           {updateProgress && (
                             <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
                               {updateProgress.stage === "installing"
-                                ? "已完成下载，正在启动安装并重启..."
+                                ? t("settings.updateInstalling")
                                 : updateProgress.total
-                                  ? `正在下载：${Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))}% (${Math.round(updateProgress.downloaded / 1024)} / ${Math.round(updateProgress.total / 1024)} KB)`
-                                  : `正在下载：${Math.round(updateProgress.downloaded / 1024)} KB`}
+                                  ? t("settings.updateProgressPercent", {
+                                      pct: Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100)),
+                                      downloaded: Math.round(updateProgress.downloaded / 1024),
+                                      total: Math.round(updateProgress.total / 1024),
+                                    })
+                                  : t("settings.updateProgressBytes", {
+                                      downloaded: Math.round(updateProgress.downloaded / 1024),
+                                    })}
                             </div>
                           )}
                         </div>
@@ -1413,11 +1471,11 @@ export function SettingsTab({
                             onClick={() => {
                               void api
                                 .openExternalUrl("https://github.com/saladfinger123/rustyfox/releases")
-                                .catch((err) => toast.error(`无法打开浏览器：${String(err)}`));
+                                .catch((err) => toast.error(t("settings.openBrowserFailed", { err: String(err) })));
                             }}
                           >
                             <ExternalLink size={12} />
-                            <span>前往 GitHub Releases</span>
+                            <span>{t("settings.gotoReleases")}</span>
                           </button>
                         </div>
                       )}
@@ -1427,24 +1485,27 @@ export function SettingsTab({
                   {showAboutRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">关于 RustyFox 与运行环境</span>
+                        <span className="rf-setting-title">{t("settings.aboutTitle")}</span>
                         <span className="rf-setting-desc">
-                          版本 {currentVersion} · 架构 <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
-                          {status?.demo_mode ? "演示数据集模式" : "正常存储模式"}
+                          {t("settings.aboutLine1", { version: currentVersion })} <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
+                          {status?.demo_mode ? t("settings.modeDemo") : t("settings.modeNormal")}
                         </span>
                         <span className="rf-setting-desc mono" style={{ fontSize: 11.5 }}>
-                          窗口材质：{status?.mica_status ?? "未知"} · 贴靠支持：{status?.decorum_status ?? "未知"}
+                          {t("settings.aboutEnvLine", {
+                            mica: status?.mica_status ?? t("settings.unknown"),
+                            decorum: status?.decorum_status ?? t("settings.unknown"),
+                          })}
                         </span>
                       </div>
                       <button
                         type="button"
                         className="rf-btn-secondary"
                         onClick={() =>
-                          copyText("diagnostics", buildDiagnosticsPayload(), "已复制非敏感环境诊断信息")
+                          copyText("diagnostics", buildDiagnosticsPayload(), t("settings.diagnosticsCopied"))
                         }
                       >
                         {copiedId === "diagnostics" ? <Check size={12} /> : <Copy size={12} />}
-                        <span>复制诊断信息</span>
+                        <span>{t("settings.copyDiagnosticsBtn")}</span>
                       </button>
                     </div>
                   )}
@@ -1452,10 +1513,8 @@ export function SettingsTab({
                   {showResetRow && (
                     <div className="rf-setting-row">
                       <div className="rf-setting-info">
-                        <span className="rf-setting-title">恢复默认界面偏好</span>
-                        <span className="rf-setting-desc">
-                          仅重置主题、强调色、密度、布局、阅读/写信与快捷键方案，不会改动账户、邮件、签名或白名单。
-                        </span>
+                        <span className="rf-setting-title">{t("settings.resetTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.resetDesc")}</span>
                       </div>
                       <button
                         type="button"
@@ -1463,7 +1522,7 @@ export function SettingsTab({
                         onClick={() => setConfirmResetOpen(true)}
                       >
                         <RotateCcw size={13} />
-                        <span>恢复默认偏好</span>
+                        <span>{t("settings.resetBtn")}</span>
                       </button>
                     </div>
                   )}
@@ -1476,10 +1535,10 @@ export function SettingsTab({
 
       <ConfirmDialog
         open={confirmRebuildOpen}
-        title="确认重建本地邮件索引？"
-        description="将重新扫描本地邮件文件并重建全文搜索索引，不会删除现有邮件或账户数据。"
-        cancelLabel="取消"
-        confirmLabel={rebuilding ? "重建中..." : "立即重建"}
+        title={t("settings.confirmRebuildTitle")}
+        description={t("settings.confirmRebuildDesc")}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={rebuilding ? t("settings.rebuilding") : t("settings.rebuildNow")}
         busy={rebuilding}
         onCancel={() => setConfirmRebuildOpen(false)}
         onConfirm={() => {
@@ -1492,25 +1551,25 @@ export function SettingsTab({
 
       <ConfirmDialog
         open={confirmResetOpen}
-        title="确认恢复默认偏好？"
-        description="将把主题、强调色、密度、阅读/写信与快捷键偏好还原为出厂默认值；您的邮箱账户、邮件、签名与白名单不受影响。"
-        cancelLabel="取消"
-        confirmLabel="恢复默认"
+        title={t("settings.confirmResetTitle")}
+        description={t("settings.confirmResetDesc")}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("settings.resetConfirmBtn")}
         confirmDanger
         onCancel={() => setConfirmResetOpen(false)}
         onConfirm={() => {
           onResetPreferences();
           setConfirmResetOpen(false);
-          toast.success("已恢复默认界面偏好");
+          toast.success(t("settings.resetDoneToast"));
         }}
       />
 
       <ConfirmDialog
         open={confirmUpdateRestartOpen}
-        title="确认安装更新并重启？"
-        description="检测到存在未保存的写信标签页。更新安装完成后将自动重启 RustyFox，未保存正文将会丢失，建议先存为草稿。"
-        cancelLabel="取消并保留编辑"
-        confirmLabel="继续安装更新"
+        title={t("settings.confirmUpdateRestartTitle")}
+        description={t("settings.confirmUpdateRestartDesc")}
+        cancelLabel={t("settings.cancelKeepEditing")}
+        confirmLabel={t("settings.continueInstallUpdate")}
         confirmDanger
         busy={installingUpdate}
         onCancel={() => setConfirmUpdateRestartOpen(false)}

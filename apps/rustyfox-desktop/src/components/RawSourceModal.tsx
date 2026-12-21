@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Check, Copy, X } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 
 interface RawSourceModalProps {
   open: boolean;
@@ -14,6 +15,7 @@ const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceModalProps) {
+  const { t } = useI18n();
   const titleId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -86,9 +88,9 @@ export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceM
       .then(() => {
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1500);
-        toast.success("已复制原始邮件源码");
+        toast.success(t("raw.copied"));
       })
-      .catch((err) => toast.error(`复制失败：${String(err)}`));
+      .catch((err) => toast.error(t("raw.copyFailed", { err: String(err) })));
   };
 
   return (
@@ -105,7 +107,7 @@ export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceM
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <strong id={titleId} style={{ fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-            原始邮件源码：{subject || "(无主题)"}
+            {t("raw.titlePrefix", { subject: subject || t("common.noSubject") })}
           </strong>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <button
@@ -115,14 +117,14 @@ export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceM
               onClick={handleCopy}
             >
               {copied ? <Check size={12} /> : <Copy size={12} />}
-              <span>复制原始源码</span>
+              <span>{t("raw.copyBtn")}</span>
             </button>
             <button
               type="button"
               className="rf-icon-btn"
               onClick={onClose}
-              aria-label="关闭源码窗口"
-              title="关闭 (Esc)"
+              aria-label={t("raw.closeAria")}
+              title={t("raw.closeTitle")}
             >
               <X size={14} />
             </button>
@@ -131,11 +133,11 @@ export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceM
 
         {loading ? (
           <div style={{ padding: 20, fontSize: 12.5, color: "var(--ink-secondary)" }}>
-            正在读取原始邮件源码...
+            {t("raw.loading")}
           </div>
         ) : error ? (
           <div style={{ padding: 14, fontSize: 12.5, color: "var(--status-danger)" }}>
-            读取原始源码失败：{error}
+            {t("raw.loadFailed", { err: error })}
           </div>
         ) : (
           <pre

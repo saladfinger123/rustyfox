@@ -18,119 +18,164 @@ use crate::state::{
 };
 
 #[tauri::command]
-pub(crate) fn list_labels(state: State<'_, AppState>) -> Result<Vec<LabelWithCounts>, String> {
-    let store = state.open_store()?;
-    store.list_labels_with_counts().map_err(|e| e.to_string())
+pub(crate) async fn list_labels(state: State<'_, AppState>) -> Result<Vec<LabelWithCounts>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_labels_with_counts().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn upsert_label(
+pub(crate) async fn upsert_label(
     state: State<'_, AppState>,
     id: Option<String>,
     name: String,
     color: String,
 ) -> Result<Label, String> {
     if name.trim().is_empty() {
-        return Err("标签名称不能为空".into());
+        return Err(state.tr("标签名称不能为空", "Label name cannot be empty").into());
     }
-    let store = state.open_store()?;
-    store
-        .upsert_label(id.as_deref(), &name, &color)
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .upsert_label(id.as_deref(), &name, &color)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn delete_label(state: State<'_, AppState>, label_id: String) -> Result<bool, String> {
-    let store = state.open_store()?;
-    store.delete_label(&label_id).map_err(|e| e.to_string())
+pub(crate) async fn delete_label(state: State<'_, AppState>, label_id: String) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.delete_label(&label_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn get_labels_for_messages(
+pub(crate) async fn get_labels_for_messages(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
 ) -> Result<HashMap<String, Vec<Label>>, String> {
-    let store = state.open_store()?;
-    store
-        .get_labels_for_messages(&message_ids)
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .get_labels_for_messages(&message_ids)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn set_messages_label(
+pub(crate) async fn set_messages_label(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
     label_name: String,
     attach: bool,
 ) -> Result<usize, String> {
-    let store = state.open_store()?;
-    store
-        .set_messages_label(&message_ids, &label_name, attach)
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .set_messages_label(&message_ids, &label_name, attach)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn list_filters(state: State<'_, AppState>) -> Result<Vec<FilterRule>, String> {
-    let store = state.open_store()?;
-    store.list_filters().map_err(|e| e.to_string())
+pub(crate) async fn list_filters(state: State<'_, AppState>) -> Result<Vec<FilterRule>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_filters().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn upsert_filter(
+pub(crate) async fn upsert_filter(
     state: State<'_, AppState>,
     input: FilterRuleInput,
 ) -> Result<FilterRule, String> {
     if input.name.trim().is_empty() {
-        return Err("规则名称不能为空".into());
+        return Err(state.tr("规则名称不能为空", "Filter name cannot be empty").into());
     }
     if input.conditions.is_empty() {
-        return Err("请至少配置一个匹配条件".into());
+        return Err(state.tr("请至少配置一个匹配条件", "Configure at least one condition").into());
     }
     if input.actions.is_empty() {
-        return Err("请至少配置一个执行动作".into());
+        return Err(state.tr("请至少配置一个执行动作", "Configure at least one action").into());
     }
-    let store = state.open_store()?;
-    let existing = store.list_filters().map_err(|e| e.to_string())?;
-    let now = Utc::now().timestamp();
-    let id = input
-        .id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("flt_{}", Uuid::new_v4().simple()));
-    let existing_rule = existing.iter().find(|r| r.id == id);
-    let priority = input.priority.unwrap_or_else(|| {
-        existing_rule
-            .map(|r| r.priority)
-            .unwrap_or(((existing.len() + 1) * 10) as i32)
-    });
-    let rule = FilterRule {
-        id,
-        name: input.name.trim().to_string(),
-        enabled: input.enabled,
-        priority,
-        match_mode: input.match_mode,
-        account_id: input.account_id.filter(|s| !s.trim().is_empty()),
-        conditions: input.conditions,
-        actions: input.actions,
-        stop_processing: input.stop_processing,
-        created_at: existing_rule.map(|r| r.created_at).unwrap_or(now),
-        updated_at: now,
-    };
-    store.upsert_filter(&rule).map_err(|e| e.to_string())?;
-    Ok(rule)
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let existing = store.list_filters().map_err(|e| e.to_string())?;
+        let now = Utc::now().timestamp();
+        let id = input
+            .id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("flt_{}", Uuid::new_v4().simple()));
+        let existing_rule = existing.iter().find(|r| r.id == id);
+        let priority = input.priority.unwrap_or_else(|| {
+            existing_rule
+                .map(|r| r.priority)
+                .unwrap_or(((existing.len() + 1) * 10) as i32)
+        });
+        let rule = FilterRule {
+            id,
+            name: input.name.trim().to_string(),
+            enabled: input.enabled,
+            priority,
+            match_mode: input.match_mode,
+            account_id: input.account_id.filter(|s| !s.trim().is_empty()),
+            conditions: input.conditions,
+            actions: input.actions,
+            stop_processing: input.stop_processing,
+            created_at: existing_rule.map(|r| r.created_at).unwrap_or(now),
+            updated_at: now,
+        };
+        store.upsert_filter(&rule).map_err(|e| e.to_string())?;
+        Ok(rule)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn delete_filter(state: State<'_, AppState>, filter_id: String) -> Result<bool, String> {
-    let store = state.open_store()?;
-    store.delete_filter(&filter_id).map_err(|e| e.to_string())
+pub(crate) async fn delete_filter(state: State<'_, AppState>, filter_id: String) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.delete_filter(&filter_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn reorder_filters(state: State<'_, AppState>, ordered_ids: Vec<String>) -> Result<(), String> {
-    let store = state.open_store()?;
-    store
-        .reorder_filters(&ordered_ids)
-        .map_err(|e| e.to_string())
+pub(crate) async fn reorder_filters(state: State<'_, AppState>, ordered_ids: Vec<String>) -> Result<(), String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .reorder_filters(&ordered_ids)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -152,113 +197,163 @@ pub(crate) async fn run_filters_on_folder(
 }
 
 #[tauri::command]
-pub(crate) fn list_account_signatures(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
-    let store = state.open_store()?;
-    store.list_account_signatures().map_err(|e| e.to_string())
+pub(crate) async fn list_account_signatures(state: State<'_, AppState>) -> Result<HashMap<String, String>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_account_signatures().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn set_account_signature(
+pub(crate) async fn set_account_signature(
     state: State<'_, AppState>,
     account_id: String,
     signature_text: String,
 ) -> Result<(), String> {
-    let store = state.open_store()?;
-    store
-        .set_account_signature(&account_id, &signature_text)
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .set_account_signature(&account_id, &signature_text)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Signature>, String> {
-    let store = state.open_store()?;
-    store.list_signatures().map_err(|e| e.to_string())
+pub(crate) async fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Signature>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_signatures().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn upsert_signature(
+pub(crate) async fn upsert_signature(
     state: State<'_, AppState>,
     input: SignatureInput,
 ) -> Result<Signature, String> {
-    let store = state.open_store()?;
-    let sig = Signature {
-        id: input.id.unwrap_or_default(),
-        name: input.name,
-        account_id: input.account_id.filter(|s| !s.trim().is_empty()),
-        html_body: sanitize_email_html(&input.html_body),
-        text_body: input.text_body,
-        is_default_new: input.is_default_new.unwrap_or(false),
-        is_default_reply: input.is_default_reply.unwrap_or(false),
-        updated_at: Utc::now().timestamp(),
-    };
-    store.upsert_signature(&sig).map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let sig = Signature {
+            id: input.id.unwrap_or_default(),
+            name: input.name,
+            account_id: input.account_id.filter(|s| !s.trim().is_empty()),
+            html_body: sanitize_email_html(&input.html_body),
+            text_body: input.text_body,
+            is_default_new: input.is_default_new.unwrap_or(false),
+            is_default_reply: input.is_default_reply.unwrap_or(false),
+            updated_at: Utc::now().timestamp(),
+        };
+        store.upsert_signature(&sig).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn delete_signature(state: State<'_, AppState>, signature_id: String) -> Result<bool, String> {
-    let store = state.open_store()?;
-    store
-        .delete_signature(&signature_id)
-        .map_err(|e| e.to_string())
+pub(crate) async fn delete_signature(state: State<'_, AppState>, signature_id: String) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .delete_signature(&signature_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn set_default_signature(
+pub(crate) async fn set_default_signature(
     state: State<'_, AppState>,
     account_id: Option<String>,
     kind: String,
     signature_id: Option<String>,
 ) -> Result<(), String> {
-    let store = state.open_store()?;
-    store
-        .set_default_signature(account_id.as_deref(), &kind, signature_id.as_deref())
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .set_default_signature(account_id.as_deref(), &kind, signature_id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn list_contacts(
+pub(crate) async fn list_contacts(
     state: State<'_, AppState>,
     query: Option<String>,
     group_name: Option<String>,
 ) -> Result<Vec<Contact>, String> {
-    let store = state.open_store()?;
-    store
-        .list_contacts(query.as_deref(), group_name.as_deref())
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_contacts(query.as_deref(), group_name.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn upsert_contact(state: State<'_, AppState>, input: ContactInput) -> Result<Contact, String> {
-    let store = state.open_store()?;
-    let contact = Contact {
-        id: input.id.unwrap_or_default(),
-        display_name: input.display_name,
-        email: input.email,
-        group_name: input.group_name.unwrap_or_default(),
-        notes: input.notes.unwrap_or_default(),
-        frequency: 0,
-        last_used_at: 0,
-        created_at: Utc::now().timestamp(),
-    };
-    store.upsert_contact(&contact).map_err(|e| e.to_string())
+pub(crate) async fn upsert_contact(state: State<'_, AppState>, input: ContactInput) -> Result<Contact, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let contact = Contact {
+            id: input.id.unwrap_or_default(),
+            display_name: input.display_name,
+            email: input.email,
+            group_name: input.group_name.unwrap_or_default(),
+            notes: input.notes.unwrap_or_default(),
+            frequency: 0,
+            last_used_at: 0,
+            created_at: Utc::now().timestamp(),
+        };
+        store.upsert_contact(&contact).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn delete_contact(state: State<'_, AppState>, contact_id: String) -> Result<bool, String> {
-    let store = state.open_store()?;
-    store.delete_contact(&contact_id).map_err(|e| e.to_string())
+pub(crate) async fn delete_contact(state: State<'_, AppState>, contact_id: String) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.delete_contact(&contact_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn suggest_contacts(
+pub(crate) async fn suggest_contacts(
     state: State<'_, AppState>,
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<ContactSuggestion>, String> {
-    let store = state.open_store()?;
-    store
-        .suggest_contacts(&query, limit.unwrap_or(10))
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .suggest_contacts(&query, limit.unwrap_or(10))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -269,15 +364,36 @@ pub(crate) async fn import_contacts_vcf(
     const MAX_VCF_BYTES: u64 = 20 * 1024 * 1024;
     let path = state.take_approved_read_path(&source_path)?;
     let pool = state.db_pool.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
-        let meta = std::fs::metadata(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            format!(
+                "{}: {e}",
+                if is_zh { "读取 vCard 文件失败" } else { "Failed to read vCard file" }
+            )
+        })?;
         if meta.len() > MAX_VCF_BYTES {
-            return Err("vCard 文件超过 20 MB 上限".to_string());
+            return Err(if is_zh {
+                "vCard 文件超过 20 MB 上限"
+            } else {
+                "vCard file exceeds 20 MB limit"
+            }
+            .to_string());
         }
-        let raw = std::fs::read(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
+        let raw = std::fs::read(&path).map_err(|e| {
+            format!(
+                "{}: {e}",
+                if is_zh { "读取 vCard 文件失败" } else { "Failed to read vCard file" }
+            )
+        })?;
         let parsed = parse_vcard(&raw);
         if parsed.is_empty() {
-            return Err("未在 .vcf 文件中解析到有效邮箱联系人".into());
+            return Err(if is_zh {
+                "未在 .vcf 文件中解析到有效邮箱联系人"
+            } else {
+                "No valid email contacts found in .vcf file"
+            }
+            .into());
         }
         let store = pool.get().map_err(|e| e.to_string())?;
         let (imported, updated) = store
@@ -296,6 +412,7 @@ pub(crate) async fn export_contacts_vcf(
 ) -> Result<usize, String> {
     let path = state.take_approved_write_path(&dest_path)?;
     let pool = state.db_pool.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let contacts = store.list_contacts(None, None).map_err(|e| e.to_string())?;
@@ -305,7 +422,12 @@ pub(crate) async fn export_contacts_vcf(
         {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&path, vcf.as_bytes()).map_err(|e| format!("写入 vCard 文件失败: {e}"))?;
+        std::fs::write(&path, vcf.as_bytes()).map_err(|e| {
+            format!(
+                "{}: {e}",
+                if is_zh { "写入 vCard 文件失败" } else { "Failed to write vCard file" }
+            )
+        })?;
         Ok(contacts.len())
     })
     .await
@@ -323,56 +445,75 @@ pub(crate) fn resolve_mcp_stdio_command_from_exe(current_exe: Option<&std::path:
 }
 
 #[tauri::command]
-pub(crate) fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, String> {
-    let policy = load_or_default_policy(&state.policy_path).map_err(|e| e.to_string())?;
+pub(crate) async fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, String> {
+    let policy_path = state.policy_path.clone();
     let endpoint = state
         .mcp_endpoint
         .lock()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| policy.server.http_bind.clone());
+        .ok();
     let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
-    let mcp_command = resolve_mcp_stdio_command_from_exe(std::env::current_exe().ok().as_deref());
-    let stdio_config_json = serde_json::to_string_pretty(&serde_json::json!({
-        "mcpServers": {
-            "rustyfox": {
-                "command": mcp_command,
-                "args": []
+    let bearer_token = state.mcp_bearer_token.clone();
+    let token_warning = state.mcp_token_warning.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let policy = load_or_default_policy(&policy_path).map_err(|e| e.to_string())?;
+        let endpoint = endpoint.unwrap_or_else(|| policy.server.http_bind.clone());
+        let mcp_command = resolve_mcp_stdio_command_from_exe(std::env::current_exe().ok().as_deref());
+        let stdio_config_json = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "rustyfox": {
+                    "command": mcp_command,
+                    "args": []
+                }
             }
-        }
-    }))
-    .unwrap_or_default();
-    Ok(McpSettingsSnapshot {
-        mode_badge: if !policy.server.http_enabled {
-            "OFF".into()
-        } else {
-            policy.mode_badge().into()
-        },
-        policy,
-        bearer_token: state.mcp_bearer_token.clone(),
-        token_warning: state.mcp_token_warning.clone(),
-        endpoint,
-        running,
-        policy_path: state.policy_path.to_string_lossy().to_string(),
-        stdio_config_json,
+        }))
+        .unwrap_or_default();
+        Ok(McpSettingsSnapshot {
+            mode_badge: if !policy.server.http_enabled {
+                "OFF".into()
+            } else {
+                policy.mode_badge().into()
+            },
+            policy,
+            bearer_token,
+            token_warning,
+            endpoint,
+            running,
+            policy_path: policy_path.to_string_lossy().to_string(),
+            stdio_config_json,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn save_mcp_policy_ui(state: State<'_, AppState>, policy: McpPolicy) -> Result<McpPolicy, String> {
+pub(crate) async fn save_mcp_policy_ui(state: State<'_, AppState>, policy: McpPolicy) -> Result<McpPolicy, String> {
     policy.validate()?;
-    save_policy(&state.policy_path, &policy).map_err(|e| e.to_string())?;
-    Ok(policy)
+    let policy_path = state.policy_path.clone();
+    tokio::task::spawn_blocking(move || {
+        save_policy(&policy_path, &policy).map_err(|e| e.to_string())?;
+        Ok(policy)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn list_mcp_audit_log(
+pub(crate) async fn list_mcp_audit_log(
     state: State<'_, AppState>,
     limit: Option<usize>,
 ) -> Result<Vec<AuditLogEntry>, String> {
-    let store = state.open_store()?;
-    store
-        .list_mcp_audit_log(limit.unwrap_or(50).clamp(1, 500))
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_mcp_audit_log(limit.unwrap_or(50).clamp(1, 500))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub(crate) fn validate_external_http_url(raw: &str) -> Result<String, String> {

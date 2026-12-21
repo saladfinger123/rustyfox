@@ -29,7 +29,15 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
-import type { AttachmentMeta, LabelWithCounts, RenderedMessage, ResolvedTheme, ThreadItem } from "../types";
+import { translate, useI18n } from "../i18n";
+import type {
+  AttachmentMeta,
+  LabelWithCounts,
+  RenderedMessage,
+  ResolvedLanguage,
+  ResolvedTheme,
+  ThreadItem,
+} from "../types";
 import { buildReplySubject, formatSize } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -138,6 +146,7 @@ export function buildSandboxedSrcDoc(
   darkPaper: boolean,
   collapseQuotes: boolean,
   highlightTerms: string[] = [],
+  lang: ResolvedLanguage = "zh-CN",
 ): string {
   let clean = DOMPurify.sanitize(bodyHtml, {
     USE_PROFILES: { html: true },
@@ -162,7 +171,7 @@ export function buildSandboxedSrcDoc(
     : `html { color-scheme: light; }`;
 
   return `<!doctype html>
-<html>
+<html lang="${lang}">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" />
@@ -187,6 +196,7 @@ export function prepareBodyHtmlWithRemoteImages(
   textBody: string,
   shouldLoadRemote: boolean,
   resolvedImages: Record<string, string>,
+  blockedImageAlt = translate("zh-CN", "reading.blockedImageAlt"),
 ): { html: string; isPlainText: boolean } {
   if (!sanitizedHtml) {
     const escaped = textBody
@@ -207,7 +217,7 @@ export function prepareBodyHtmlWithRemoteImages(
       } else {
         img.removeAttribute("src");
         if (!img.getAttribute("alt")) {
-          img.setAttribute("alt", "[已拦截远程图片]");
+          img.setAttribute("alt", blockedImageAlt);
         }
       }
     });
@@ -230,6 +240,7 @@ interface AttachmentStripProps {
 }
 
 function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: AttachmentStripProps) {
+  const { t } = useI18n();
   if (attachments.length === 0) return null;
 
   const handleSaveAs = async (att: AttachmentMeta) => {
@@ -237,20 +248,20 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
       const dest = await api.pickSaveAttachmentPath(att.filename);
       if (!dest) return;
       const saved = await api.extractAttachmentToPath(messageId, att.part_index, dest);
-      toast.success(`已保存附件至 ${saved}`);
+      toast.success(t("preview.savedTo", { path: saved }));
     } catch (err) {
-      toast.error(`另存附件失败：${String(err)}`);
+      toast.error(t("reading.saveAttachFailed", { err: String(err) }));
     }
   };
 
   const handleSaveAll = async () => {
     try {
-      const dir = await api.pickDirectory("选择保存全部附件的目录");
+      const dir = await api.pickDirectory(t("reading.pickSaveAllDir"));
       if (!dir) return;
       const paths = await api.extractAllAttachmentsToDir(messageId, dir);
-      toast.success(`已保存全部 ${paths.length} 个附件至 ${dir}`);
+      toast.success(t("reading.savedAllAttach", { count: paths.length, dir }));
     } catch (err) {
-      toast.error(`批量保存附件失败：${String(err)}`);
+      toast.error(t("reading.saveAllFailed", { err: String(err) }));
     }
   };
 
@@ -262,7 +273,7 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
             type="button"
             className="rf-attach-chip-main"
             onClick={() => onPreview(messageId, att)}
-            title="点击预览附件"
+            title={t("reading.clickPreviewAttach")}
           >
             <Paperclip size={12} strokeWidth={strokeW} />
             <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -276,8 +287,8 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
             type="button"
             className="rf-attach-chip-act"
             onClick={() => onPreview(messageId, att)}
-            title="预览"
-            aria-label={`预览 ${att.filename}`}
+            title={t("attach.previewBtn")}
+            aria-label={t("reading.previewAria", { filename: att.filename })}
           >
             <Eye size={11} />
           </button>
@@ -287,11 +298,11 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
             onClick={() => {
               void api
                 .extractAttachment(messageId, att.part_index, att.filename)
-                .then((dest) => toast.success(`已下载至 ${dest}`))
-                .catch((err) => toast.error(`下载附件失败：${String(err)}`));
+                .then((dest) => toast.success(t("reading.downloadedTo", { path: dest })))
+                .catch((err) => toast.error(t("reading.downloadFailed", { err: String(err) })));
             }}
-            title="快速下载至 Downloads"
-            aria-label={`下载 ${att.filename}`}
+            title={t("reading.quickDownloadTip")}
+            aria-label={t("reading.downloadAria", { filename: att.filename })}
           >
             <Download size={11} />
           </button>
@@ -299,8 +310,8 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
             type="button"
             className="rf-attach-chip-act"
             onClick={() => void handleSaveAs(att)}
-            title="另存为…"
-            aria-label={`另存为 ${att.filename}`}
+            title={t("preview.saveAsEllipsis")}
+            aria-label={t("reading.saveAsAria", { filename: att.filename })}
           >
             <FileDown size={11} />
           </button>
@@ -309,7 +320,7 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
       {attachments.length > 1 && (
         <button type="button" className="rf-btn-secondary" style={{ height: 26, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
           <FolderDown size={12} />
-          <span>全部保存 ({attachments.length})</span>
+          <span>{t("reading.saveAllBtn", { count: attachments.length })}</span>
         </button>
       )}
     </div>
@@ -319,6 +330,7 @@ function AttachmentStrip({ messageId, attachments, strokeW, onPreview }: Attachm
 interface StackedThreadCardProps {
   item: ThreadItem;
   expanded: boolean;
+  loadingBody?: boolean;
   isCurrent: boolean;
   fontSize: number;
   darkPaper: boolean;
@@ -338,6 +350,7 @@ interface StackedThreadCardProps {
 function StackedThreadCard({
   item,
   expanded,
+  loadingBody = false,
   isCurrent,
   fontSize,
   darkPaper,
@@ -353,17 +366,19 @@ function StackedThreadCard({
   onPreviewAttachment,
   onBindIframeEvents,
 }: StackedThreadCardProps) {
+  const { t, lang } = useI18n();
   const cardIframeRef = useRef<HTMLIFrameElement | null>(null);
   const srcDoc = useMemo(() => {
-    if (!expanded) return "";
+    if (!expanded || !item.body_loaded) return "";
     const { html, isPlainText } = prepareBodyHtmlWithRemoteImages(
       item.sanitized_html,
       item.text_body,
       shouldLoadRemote,
       resolvedImages,
+      t("reading.blockedImageAlt"),
     );
-    return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms);
-  }, [expanded, item.sanitized_html, item.text_body, shouldLoadRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms]);
+    return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang);
+  }, [expanded, item.body_loaded, item.sanitized_html, item.text_body, shouldLoadRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms, t, lang]);
 
   return (
     <article className={`rf-conv-card${expanded ? " expanded" : ""}${isCurrent ? " current" : ""}`}>
@@ -382,7 +397,7 @@ function StackedThreadCard({
       >
         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
           {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          {!item.header.is_read && <span className="rf-unread-dot" aria-label="未读" />}
+          {!item.header.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
           <strong style={{ fontSize: 12.5, flexShrink: 0 }}>{item.header.from_name || item.header.from_addr}</strong>
           {!expanded && (
             <span
@@ -399,10 +414,10 @@ function StackedThreadCard({
           )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {item.attachments.length > 0 && (
+          {(item.attachments.length > 0 || (!item.body_loaded && item.header.has_attachment)) && (
             <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 2 }}>
               <Paperclip size={11} />
-              {item.attachments.length}
+              {item.attachments.length > 0 ? item.attachments.length : null}
             </span>
           )}
           <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
@@ -415,22 +430,22 @@ function StackedThreadCard({
         <div className="rf-conv-card-body">
           <div className="rf-conv-card-subbar">
             <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", flexWrap: "wrap", gap: 8 }}>
-              <span>发件人：{item.header.from_addr}</span>
-              <span>收件人：{item.header.to_addrs}</span>
-              {item.header.cc_addrs && <span>抄送：{item.header.cc_addrs}</span>}
+              <span>{t("reading.fromColon")}{item.header.from_addr}</span>
+              <span>{t("reading.toColon")}{item.header.to_addrs}</span>
+              {item.header.cc_addrs && <span>{t("reading.ccColon")}{item.header.cc_addrs}</span>}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="回复此封" onClick={() => onReplyItem("reply", item)}>
+              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyThis")} onClick={() => onReplyItem("reply", item)}>
                 <Reply size={12} strokeWidth={strokeW} />
               </button>
-              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="全部回复" onClick={() => onReplyItem("reply_all", item)}>
+              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyAll")} onClick={() => onReplyItem("reply_all", item)}>
                 <ReplyAll size={12} strokeWidth={strokeW} />
               </button>
-              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="转发此封" onClick={() => onReplyItem("forward", item)}>
+              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.forwardThis")} onClick={() => onReplyItem("forward", item)}>
                 <Forward size={12} strokeWidth={strokeW} />
               </button>
               {onViewSourceItem && (
-                <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title="查看原始源码" onClick={() => onViewSourceItem(item)}>
+                <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("ctx.viewRawSource")} onClick={() => onViewSourceItem(item)}>
                   <FileCode size={12} strokeWidth={strokeW} />
                 </button>
               )}
@@ -438,7 +453,7 @@ function StackedThreadCard({
                 type="button"
                 className="rf-icon-btn"
                 style={{ width: 24, height: 24 }}
-                title="导出为 .eml"
+                title={t("reading.exportEml")}
                 onClick={() => onExportEml(item.header.id, item.header.subject)}
               >
                 <FileDown size={12} strokeWidth={strokeW} />
@@ -457,19 +472,28 @@ function StackedThreadCard({
             </div>
           )}
 
-          <iframe
-            ref={cardIframeRef}
-            className={`rf-conv-iframe${darkPaper ? " dark-paper" : ""}`}
-            title={`会话邮件 ${item.header.subject}`}
-            sandbox="allow-same-origin"
-            srcDoc={srcDoc}
-            onLoad={() => onBindIframeEvents(cardIframeRef.current, true)}
-          />
+          {!item.body_loaded ? (
+            <div className="rf-empty-state" role="status" aria-live="polite" style={{ padding: "16px", minHeight: 56 }}>
+              <div>{loadingBody ? t("reading.loading") : t("reading.loading")}</div>
+            </div>
+          ) : (
+            <iframe
+              ref={cardIframeRef}
+              className={`rf-conv-iframe${darkPaper ? " dark-paper" : ""}`}
+              title={t("reading.threadMsgTitle", { subject: item.header.subject })}
+              sandbox="allow-same-origin"
+              srcDoc={srcDoc}
+              onLoad={() => onBindIframeEvents(cardIframeRef.current, true)}
+            />
+          )}
         </div>
       )}
     </article>
   );
 }
+
+const MAX_AUTO_EXPAND_UNREAD = 3;
+const MAX_EXPAND_ALL_LOAD = 20;
 
 export function ReadingPane({
   detail,
@@ -500,10 +524,13 @@ export function ReadingPane({
   onClickLabelFilter,
   onMoveRole,
 }: ReadingPaneProps) {
+  const { t, lang } = useI18n();
   const [darkSafePaper, setDarkSafePaper] = useState(false);
   const [collapseQuotes, setCollapseQuotes] = useState(collapseQuotesDefault);
   const [showThreadList, setShowThreadList] = useState(true);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+  const [loadedItems, setLoadedItems] = useState<Record<string, ThreadItem>>({});
+  const [loadingItemIds, setLoadingItemIds] = useState<Record<string, boolean>>({});
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [quickLabelInput, setQuickLabelInput] = useState("");
   const [quickReply, setQuickReply] = useState("");
@@ -520,25 +547,93 @@ export function ReadingPane({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const onMailtoRef = useRef(onMailto);
   onMailtoRef.current = onMailto;
+  const loadedItemsRef = useRef<Record<string, ThreadItem>>({});
+  loadedItemsRef.current = loadedItems;
+  const inFlightItemRef = useRef<Record<string, Promise<ThreadItem | null>>>({});
+  const activeThreadIdRef = useRef<string | null>(null);
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
 
   const isStackedConv = Boolean(conversationMode && detail && detail.thread.length > 1);
   const highlightTerms = useMemo(() => extractHighlightTerms(highlightQuery), [highlightQuery]);
 
-  // Initialize stacked conversation card expansion: unread + selected + latest expanded; older read collapsed.
+  const effectiveThread = useMemo(() => {
+    if (!detail) return [];
+    return detail.thread.map((item) => loadedItems[item.header.id] ?? item);
+  }, [detail, loadedItems]);
+
+  useEffect(() => {
+    const threadId = detail?.header.thread_id ?? null;
+    if (activeThreadIdRef.current !== threadId) {
+      activeThreadIdRef.current = threadId;
+      inFlightItemRef.current = {};
+      setLoadedItems((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      setLoadingItemIds((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    }
+  }, [detail?.header.thread_id]);
+
+  const ensureItemLoaded = useCallback(async (item: ThreadItem): Promise<ThreadItem> => {
+    const existing = loadedItemsRef.current[item.header.id];
+    if (existing?.body_loaded) return existing;
+    if (item.body_loaded) return item;
+    const inflight = inFlightItemRef.current[item.header.id];
+    if (inflight) {
+      return (await inflight) ?? item;
+    }
+    const targetThreadId = item.header.thread_id;
+    setLoadingItemIds((prev) => ({ ...prev, [item.header.id]: true }));
+    const req = api
+      .getThreadItemBody(item.header.id)
+      .then((fetched) => {
+        if (fetched && activeThreadIdRef.current === targetThreadId) {
+          setLoadedItems((prev) => ({ ...prev, [item.header.id]: fetched }));
+        }
+        return fetched;
+      })
+      .catch(() => null)
+      .finally(() => {
+        delete inFlightItemRef.current[item.header.id];
+        if (activeThreadIdRef.current === targetThreadId) {
+          setLoadingItemIds((prev) => {
+            if (!prev[item.header.id]) return prev;
+            const next = { ...prev };
+            delete next[item.header.id];
+            return next;
+          });
+        }
+      });
+    inFlightItemRef.current[item.header.id] = req;
+    return (await req) ?? item;
+  }, []);
+
+  // Initialize stacked conversation card expansion: selected + latest + up to 3 latest unread expanded; older collapsed.
   useEffect(() => {
     if (!detail || !conversationMode || detail.thread.length <= 1) {
       setExpandedCards({});
       return;
     }
     const next: Record<string, boolean> = {};
+    const autoUnreadIds = new Set<string>();
+    for (let i = detail.thread.length - 1; i >= 0 && autoUnreadIds.size < MAX_AUTO_EXPAND_UNREAD; i--) {
+      const candidate = detail.thread[i];
+      if (!candidate.header.is_read && candidate.header.id !== detail.header.id && i !== detail.thread.length - 1) {
+        autoUnreadIds.add(candidate.header.id);
+      }
+    }
+    const toLoad: ThreadItem[] = [];
     detail.thread.forEach((item, idx) => {
       const isLatest = idx === detail.thread.length - 1;
       const isCurrent = item.header.id === detail.header.id;
-      next[item.header.id] = isLatest || isCurrent || !item.header.is_read;
+      const shouldExpand = isLatest || isCurrent || autoUnreadIds.has(item.header.id);
+      next[item.header.id] = shouldExpand;
+      if (shouldExpand && !item.body_loaded && !loadedItemsRef.current[item.header.id]) {
+        toLoad.push(item);
+      }
     });
     setExpandedCards(next);
-  }, [detail?.header.thread_id, detail?.header.id, detail?.thread.length, conversationMode]);
+    for (const item of toLoad) {
+      void ensureItemLoaded(item);
+    }
+  }, [detail, conversationMode, ensureItemLoaded]);
 
   useEffect(() => {
     setCollapseQuotes(collapseQuotesDefault);
@@ -599,7 +694,7 @@ export function ReadingPane({
         id: `qr_${detail.header.id}`,
         account_id: detail.header.account_id,
         to_addrs: detail.reply_to?.trim() || detail.header.from_addr,
-        subject: buildReplySubject(detail.header.subject, "reply"),
+        subject: buildReplySubject(detail.header.subject, "reply", lang),
         text_body: quickReply,
         in_reply_to: detail.header.rfc_message_id,
       });
@@ -607,17 +702,17 @@ export function ReadingPane({
     return () => {
       if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
     };
-  }, [detail, quickReply]);
+  }, [detail, quickReply, lang]);
 
   const effectiveDarkPaper = resolvedTheme === "dark" && !darkSafePaper;
 
   const hasQuote = useMemo(() => {
     if (!detail) return false;
     if (isStackedConv) {
-      return detail.thread.some((item) => item.sanitized_html?.includes("<blockquote"));
+      return effectiveThread.some((item) => item.body_loaded && item.sanitized_html?.includes("<blockquote"));
     }
     return Boolean(detail.sanitized_html?.includes("<blockquote"));
-  }, [detail, isStackedConv]);
+  }, [detail, isStackedConv, effectiveThread]);
 
   const trustedSet = useMemo(
     () => new Set(trustedSenders.map((s) => s.trim().toLowerCase()).filter(Boolean)),
@@ -637,8 +732,8 @@ export function ReadingPane({
     };
     if (!detail) return empty;
     const sources: Array<{ fromAddr: string; html: string }> = isStackedConv
-      ? detail.thread
-          .filter((t) => Boolean(t.sanitized_html))
+      ? effectiveThread
+          .filter((t) => t.body_loaded && Boolean(t.sanitized_html))
           .map((t) => ({ fromAddr: t.header.from_addr, html: t.sanitized_html as string }))
       : detail.sanitized_html
         ? [{ fromAddr: detail.header.from_addr, html: detail.sanitized_html }]
@@ -677,7 +772,7 @@ export function ReadingPane({
       blockedUrls: Array.from(blockedSet),
       blockedSenders: Array.from(blockedSenderMap.values()),
     };
-  }, [detail, isStackedConv, allowRemoteForMsg, isSenderTrusted]);
+  }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted]);
 
   const senderTrusted = isSenderTrusted(detail?.header.from_addr);
   const shouldLoadRemote = remoteImageAnalysis.allowedUrls.length > 0;
@@ -695,7 +790,7 @@ export function ReadingPane({
         if (!cancelled) setResolvedImages(map);
       })
       .catch((err) => {
-        if (!cancelled) toast.error(`加载远程图片失败：${String(err)}`);
+        if (!cancelled) toast.error(t("reading.loadRemoteFailed", { err: String(err) }));
       })
       .finally(() => {
         if (!cancelled) setLoadingRemote(false);
@@ -703,7 +798,7 @@ export function ReadingPane({
     return () => {
       cancelled = true;
     };
-  }, [shouldLoadRemote, remoteImageAnalysis.allowedUrls]);
+  }, [shouldLoadRemote, remoteImageAnalysis.allowedUrls, t]);
 
   const srcDoc = useMemo(() => {
     if (!detail || isStackedConv) return "";
@@ -712,9 +807,10 @@ export function ReadingPane({
       detail.text_body,
       shouldLoadSingleRemote,
       resolvedImages,
+      t("reading.blockedImageAlt"),
     );
-    return buildSandboxedSrcDoc(html, fontSize, effectiveDarkPaper, isPlainText ? false : collapseQuotes, highlightTerms);
-  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, resolvedImages, highlightTerms]);
+    return buildSandboxedSrcDoc(html, fontSize, effectiveDarkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang);
+  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, resolvedImages, highlightTerms, t, lang]);
 
   const bindIframeEvents = useCallback((iframe: HTMLIFrameElement | null, autoResize: boolean) => {
     try {
@@ -747,21 +843,21 @@ export function ReadingPane({
               parsed.searchParams.get("subject") ?? undefined,
             );
           } catch {
-            toast.error("无法解析 mailto 链接");
+            toast.error(t("reading.invalidMailto"));
           }
           return;
         }
         try {
           const parsed = new URL(href);
           if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-            toast.error(`已拦截非安全协议链接：${parsed.protocol}`);
+            toast.error(t("reading.blockedProtocol", { protocol: parsed.protocol }));
             return;
           }
           void api.openExternalUrl(parsed.toString()).catch((err) => {
-            toast.error(`链接已拦截：${String(err)}`);
+            toast.error(t("reading.blockedLink", { err: String(err) }));
           });
         } catch {
-          toast.error("已拦截无效外链");
+          toast.error(t("reading.invalidExternalLink"));
         }
       };
       doc.addEventListener("click", handleAnchorEvent, true);
@@ -814,11 +910,11 @@ export function ReadingPane({
       const dest = await api.pickSaveEmlPath(safeEmlFilename(subject, messageId));
       if (!dest) return;
       const saved = await api.exportMessageEml(messageId, dest);
-      toast.success(`已导出 .eml 至 ${saved}`);
+      toast.success(t("reading.exportedEml", { path: saved }));
     } catch (err) {
-      toast.error(`导出 .eml 失败：${String(err)}`);
+      toast.error(t("reading.exportEmlFailed", { err: String(err) }));
     }
-  }, []);
+  }, [t]);
 
   const handlePrint = useCallback(() => {
     if (!detail) return;
@@ -856,7 +952,7 @@ export function ReadingPane({
       quickEditedRef.current = false;
       setQuickReply("");
     } catch (err) {
-      toast.error(`发送快速回复失败：${String(err)}`);
+      toast.error(t("reading.quickSendFailed", { err: String(err) }));
     } finally {
       setSendingQuick(false);
     }
@@ -864,9 +960,9 @@ export function ReadingPane({
 
   if (loading && !detail) {
     return (
-      <section className="rf-reading-pane" aria-label="邮件正文">
+      <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
         <div className="rf-empty-state" role="status" aria-live="polite">
-          <div>正在读取邮件正文...</div>
+          <div>{t("reading.loading")}</div>
         </div>
       </section>
     );
@@ -874,9 +970,11 @@ export function ReadingPane({
 
   if (error && !detail) {
     return (
-      <section className="rf-reading-pane" aria-label="邮件正文">
+      <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
         <div className="rf-empty-state" role="alert">
-          <div style={{ color: "var(--status-danger)" }}>加载邮件正文失败：{error}</div>
+          <div style={{ color: "var(--status-danger)" }}>
+            {t("mailbox.loadDetailFailed", { err: error })}
+          </div>
         </div>
       </section>
     );
@@ -884,11 +982,11 @@ export function ReadingPane({
 
   if (!detail) {
     return (
-      <section className="rf-reading-pane" aria-label="邮件正文">
+      <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
         <div className="rf-empty-state">
-          <div>选择一封邮件查看正文，双击或中键点击可在独立标签页打开</div>
+          <div>{t("reading.emptyPrompt")}</div>
           <div className="mono" style={{ fontSize: 11 }}>
-            Ctrl+K 命令面板 · Ctrl+N 写邮件 · Ctrl+P 打印 · L 贴标签 · S 星标 · Ctrl+W 关闭标签
+            {t("reading.emptyShortcuts")}
           </div>
         </div>
       </section>
@@ -913,21 +1011,21 @@ export function ReadingPane({
         <div className="rf-reading-actions">
           <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply", detail)}>
             <Reply size={13} strokeWidth={strokeW} />
-            <span>回复</span>
+            <span>{t("reading.reply")}</span>
           </button>
           <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply_all", detail)}>
             <ReplyAll size={13} strokeWidth={strokeW} />
-            <span>全部回复</span>
+            <span>{t("reading.replyAll")}</span>
           </button>
           <button type="button" className="rf-btn-secondary" onClick={() => onReply("forward", detail)}>
             <Forward size={13} strokeWidth={strokeW} />
-            <span>转发</span>
+            <span>{t("reading.forward")}</span>
           </button>
           <button
             type="button"
             className="rf-icon-btn"
             onClick={() => onToggleStar(detail.header.id, !detail.header.is_starred)}
-            title="星标 / 取消星标"
+            title={t("reading.toggleStarTip")}
           >
             <Star
               size={14}
@@ -940,7 +1038,7 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onToggleRead(detail.header.id, !detail.header.is_read)}
-            title={detail.header.is_read ? "标为未读" : "标为已读"}
+            title={detail.header.is_read ? t("ctx.markUnread") : t("ctx.markRead")}
           >
             <MailOpen size={14} strokeWidth={strokeW} />
           </button>
@@ -952,10 +1050,10 @@ export function ReadingPane({
               className={`rf-btn-secondary${labelMenuOpen ? " active" : ""}`}
               aria-expanded={labelMenuOpen}
               onClick={() => setLabelMenuOpen((v) => !v)}
-              title="贴标签 (L)"
+              title={t("reading.labelKeyTip")}
             >
               <Tag size={12} strokeWidth={strokeW} />
-              <span>标签</span>
+              <span>{t("reading.labelBtn")}</span>
             </button>
             {labelMenuOpen && (
               <div
@@ -987,9 +1085,9 @@ export function ReadingPane({
                   <input
                     ref={quickLabelInputRef}
                     className="rf-input"
-                    aria-label="新建并贴标"
+                    aria-label={t("reading.newLabelAria")}
                     style={{ height: 24, flex: 1, fontSize: 11.5 }}
-                    placeholder="新建并贴标..."
+                    placeholder={t("reading.newLabelPlaceholder")}
                     value={quickLabelInput}
                     onChange={(e) => setQuickLabelInput(e.target.value)}
                     onKeyDown={(e) => {
@@ -1011,8 +1109,8 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onMoveRole(detail.header.id, "archive")}
-            aria-label="归档"
-            title="归档 (E)"
+            aria-label={t("ctx.archive")}
+            title={t("list.archiveKeyTip")}
           >
             <Archive size={14} strokeWidth={strokeW} />
           </button>
@@ -1020,8 +1118,8 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => onMoveRole(detail.header.id, "trash")}
-            aria-label="移至已删除"
-            title="移至已删除 (Del)"
+            aria-label={t("ctx.moveToTrash")}
+            title={t("reading.trashKeyTip")}
           >
             <Trash2 size={14} strokeWidth={strokeW} />
           </button>
@@ -1029,8 +1127,8 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={() => void handleExportEml(detail.header.id, detail.header.subject)}
-            aria-label="导出为 .eml"
-            title="导出为 .eml"
+            aria-label={t("reading.exportEml")}
+            title={t("reading.exportEml")}
           >
             <FileDown size={14} strokeWidth={strokeW} />
           </button>
@@ -1038,8 +1136,8 @@ export function ReadingPane({
             type="button"
             className="rf-icon-btn"
             onClick={handlePrint}
-            aria-label="打印邮件"
-            title="打印 (Ctrl+P)"
+            aria-label={t("reading.printAria")}
+            title={t("reading.printKeyTip")}
           >
             <Printer size={14} strokeWidth={strokeW} />
           </button>
@@ -1048,8 +1146,8 @@ export function ReadingPane({
               type="button"
               className="rf-icon-btn"
               onClick={() => onViewSource(detail)}
-              aria-label="查看原始邮件源码"
-              title="查看原始邮件源码 (Ctrl+Alt+U)"
+              aria-label={t("ctx.viewRawSource")}
+              title={t("reading.viewSourceKeyTip")}
             >
               <FileCode size={14} strokeWidth={strokeW} />
             </button>
@@ -1059,8 +1157,8 @@ export function ReadingPane({
               type="button"
               className="rf-icon-btn"
               onClick={() => onOpenInTab(detail.header.id, detail.header.subject)}
-              aria-label="在独立标签页中打开"
-              title="在独立标签页中打开"
+              aria-label={t("reading.openInTab")}
+              title={t("reading.openInTab")}
             >
               <ExternalLink size={14} strokeWidth={strokeW} />
             </button>
@@ -1069,8 +1167,11 @@ export function ReadingPane({
 
         <div className="rf-reading-actions">
           {highlightTerms.length > 0 && (
-            <span className="rf-badge-tag" title={`正文高亮关键词：${highlightTerms.join("、")}`}>
-              高亮 {highlightTerms.length} 词
+            <span
+              className="rf-badge-tag"
+              title={t("reading.highlightTitle", { terms: highlightTerms.join(t("reading.keywordSep")) })}
+            >
+              {t("reading.highlightBadge", { count: highlightTerms.length })}
             </span>
           )}
           {isStackedConv && (
@@ -1078,15 +1179,36 @@ export function ReadingPane({
               type="button"
               className="rf-btn-secondary"
               onClick={() => {
-                const allOpen = detail.thread.every((t) => expandedCards[t.header.id]);
+                const allOpen = effectiveThread.every((thr) => expandedCards[thr.header.id]);
                 const next: Record<string, boolean> = {};
-                detail.thread.forEach((t, idx) => {
-                  next[t.header.id] = allOpen ? idx === detail.thread.length - 1 : true;
-                });
+                if (allOpen) {
+                  effectiveThread.forEach((thr, idx) => {
+                    next[thr.header.id] = idx === effectiveThread.length - 1;
+                  });
+                  setExpandedCards(next);
+                  return;
+                }
+                let unloadedBudget = MAX_EXPAND_ALL_LOAD;
+                const toLoad: ThreadItem[] = [];
+                for (let i = effectiveThread.length - 1; i >= 0; i--) {
+                  const thr = effectiveThread[i];
+                  if (thr.body_loaded) {
+                    next[thr.header.id] = true;
+                  } else if (unloadedBudget > 0) {
+                    next[thr.header.id] = true;
+                    unloadedBudget -= 1;
+                    toLoad.push(thr);
+                  }
+                }
                 setExpandedCards(next);
+                for (const thr of toLoad) {
+                  void ensureItemLoaded(thr);
+                }
               }}
             >
-              {detail.thread.every((t) => expandedCards[t.header.id]) ? "折叠历史" : "全部展开"}
+              {effectiveThread.every((thr) => expandedCards[thr.header.id])
+                ? t("reading.collapseHistory")
+                : t("reading.expandAll")}
             </button>
           )}
           {hasQuote && (
@@ -1095,7 +1217,7 @@ export function ReadingPane({
               className={`rf-btn-secondary${!collapseQuotes ? " active" : ""}`}
               onClick={() => setCollapseQuotes((v) => !v)}
             >
-              {collapseQuotes ? "展开引用" : "折叠引用"}
+              {collapseQuotes ? t("reading.expandQuotes") : t("reading.collapseQuotes")}
             </button>
           )}
           {resolvedTheme === "dark" && (
@@ -1103,19 +1225,19 @@ export function ReadingPane({
               type="button"
               className={`rf-btn-secondary${darkSafePaper ? " active" : ""}`}
               onClick={() => setDarkSafePaper((v) => !v)}
-              title="切换 HTML 邮件原色白底 / 深色纸面"
+              title={t("reading.paperToggleTip")}
             >
               <Sun size={12} />
-              <span>{darkSafePaper ? "原色白底" : "深色纸面"}</span>
+              <span>{darkSafePaper ? t("reading.paperLight") : t("reading.paperDark")}</span>
             </button>
           )}
-          <button type="button" className="rf-icon-btn" onClick={() => onZoom(-1)} title="缩小正文 (Ctrl+Shift+<)">
+          <button type="button" className="rf-icon-btn" onClick={() => onZoom(-1)} title={t("reading.zoomOutTip")}>
             <ZoomOut size={13} />
           </button>
           <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 28, textAlign: "center" }}>
             {fontSize}px
           </span>
-          <button type="button" className="rf-icon-btn" onClick={() => onZoom(1)} title="放大正文 (Ctrl+Shift+>)">
+          <button type="button" className="rf-icon-btn" onClick={() => onZoom(1)} title={t("reading.zoomInTip")}>
             <ZoomIn size={13} />
           </button>
         </div>
@@ -1127,7 +1249,7 @@ export function ReadingPane({
             {detail.header.subject}
             {isStackedConv && (
               <span className="rf-thread-count-badge mono tabular" style={{ marginLeft: 8, verticalAlign: "middle" }}>
-                {detail.thread.length} 封会话
+                {t("reading.threadBadge", { count: detail.thread.length })}
               </span>
             )}
           </h1>
@@ -1143,7 +1265,7 @@ export function ReadingPane({
                     type="button"
                     className="rf-label-pill-btn"
                     onClick={() => onClickLabelFilter(lbl.name)}
-                    title={`按标签「${lbl.name}」筛选`}
+                    title={t("reading.filterByLabelTip", { name: lbl.name })}
                   >
                     <span className="rf-label-dot" style={{ width: 6, height: 6, background: lbl.color }} />
                     <span>{lbl.name}</span>
@@ -1152,8 +1274,8 @@ export function ReadingPane({
                     type="button"
                     className="rf-label-pill-remove"
                     onClick={() => void onToggleLabel(detail.header.id, lbl.name, false)}
-                    aria-label={`移除标签 ${lbl.name}`}
-                    title="移除标签"
+                    aria-label={t("reading.removeLabelAria", { name: lbl.name })}
+                    title={t("reading.removeLabelTip")}
                   >
                     <X size={10} />
                   </button>
@@ -1167,14 +1289,15 @@ export function ReadingPane({
           <>
             <div className="rf-reading-meta">
               <span>
-                发件人：<strong>{detail.header.from_name || detail.header.from_addr}</strong> &lt;
+                {t("reading.fromColon")}
+                <strong>{detail.header.from_name || detail.header.from_addr}</strong> &lt;
                 {detail.header.from_addr}&gt;
               </span>
-              <span>收件人：{detail.header.to_addrs}</span>
-              {detail.header.cc_addrs && <span>抄送：{detail.header.cc_addrs}</span>}
+              <span>{t("reading.toColon")}{detail.header.to_addrs}</span>
+              {detail.header.cc_addrs && <span>{t("reading.ccColon")}{detail.header.cc_addrs}</span>}
               <span className="tabular mono">{formatDateTime(detail.header.date_ts)}</span>
               <span className="mono" style={{ color: "var(--ink-tertiary)" }}>
-                {detail.header.imap_uid === null ? "本地归档" : "已同步"}
+                {detail.header.imap_uid === null ? t("reading.localArchiveTag") : t("reading.syncedTag")}
               </span>
             </div>
 
@@ -1198,7 +1321,7 @@ export function ReadingPane({
           >
             <span className="rf-nav-left">
               {showThreadList ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <span>会话串（{detail.thread.length} 封）</span>
+              <span>{t("reading.threadStrip", { count: detail.thread.length })}</span>
             </span>
           </button>
           {showThreadList &&
@@ -1241,7 +1364,11 @@ export function ReadingPane({
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <ShieldAlert size={13} strokeWidth={strokeW} />
-            <span>已拦截 {remoteImageAnalysis.blockedUrls.length} 张远程图片以保护隐私</span>
+            <span>
+              {t("reading.blockedRemoteBanner", {
+                count: remoteImageAnalysis.blockedUrls.length,
+              })}
+            </span>
           </span>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
@@ -1249,7 +1376,7 @@ export function ReadingPane({
               className="rf-btn-secondary"
               onClick={() => setAllowRemoteForMsg(true)}
             >
-              本次显示
+              {t("reading.showOnce")}
             </button>
             {remoteImageAnalysis.blockedSenders.length === 1 && (
               <button
@@ -1257,7 +1384,7 @@ export function ReadingPane({
                 className="rf-btn-secondary"
                 onClick={() => void onTrustSender(remoteImageAnalysis.blockedSenders[0])}
               >
-                总是信任此发件人
+                {t("reading.alwaysTrustSender")}
               </button>
             )}
           </div>
@@ -1274,17 +1401,18 @@ export function ReadingPane({
             color: "var(--ink-tertiary)",
           }}
         >
-          正在安全加载远程图片...
+          {t("reading.loadingRemote")}
         </div>
       )}
 
       {isStackedConv ? (
         <div className="rf-conv-stack">
-          {detail.thread.map((item) => (
+          {effectiveThread.map((item) => (
             <StackedThreadCard
               key={item.header.id}
               item={item}
               expanded={Boolean(expandedCards[item.header.id])}
+              loadingBody={Boolean(loadingItemIds[item.header.id])}
               isCurrent={item.header.id === detail.header.id}
               fontSize={fontSize}
               darkPaper={effectiveDarkPaper}
@@ -1293,14 +1421,26 @@ export function ReadingPane({
               strokeW={strokeW}
               shouldLoadRemote={allowRemoteForMsg || isSenderTrusted(item.header.from_addr)}
               resolvedImages={resolvedImages}
-              onToggleExpand={() =>
+              onToggleExpand={() => {
+                const nextOpen = !expandedCards[item.header.id];
                 setExpandedCards((prev) => ({
                   ...prev,
-                  [item.header.id]: !prev[item.header.id],
-                }))
+                  [item.header.id]: nextOpen,
+                }));
+                if (nextOpen && !item.body_loaded) {
+                  void ensureItemLoaded(item);
+                }
+              }}
+              onReplyItem={(mode, it) => {
+                void ensureItemLoaded(it).then((loaded) => onReply(mode, toRenderedFromItem(loaded)));
+              }}
+              onViewSourceItem={
+                onViewSource
+                  ? (it) => {
+                      void ensureItemLoaded(it).then((loaded) => onViewSource(toRenderedFromItem(loaded)));
+                    }
+                  : undefined
               }
-              onReplyItem={(mode, it) => onReply(mode, toRenderedFromItem(it))}
-              onViewSourceItem={onViewSource ? (it) => onViewSource(toRenderedFromItem(it)) : undefined}
               onExportEml={(mid, subj) => void handleExportEml(mid, subj)}
               onPreviewAttachment={(mid, att) => setPreviewTarget({ messageId: mid, att })}
               onBindIframeEvents={bindIframeEvents}
@@ -1312,7 +1452,7 @@ export function ReadingPane({
           <iframe
             ref={iframeRef}
             className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
-            title="邮件正文"
+            title={t("reading.paneAria")}
             sandbox="allow-same-origin"
             srcDoc={srcDoc}
             onLoad={() => bindIframeEvents(iframeRef.current, false)}
@@ -1337,13 +1477,15 @@ export function ReadingPane({
               }
             }
           }}
-          placeholder={`快速回复给 ${detail.header.from_name || detail.header.from_addr}（自动保存草稿 · Ctrl+Enter 发送）`}
+          placeholder={t("reading.quickReplyPlaceholder", {
+            name: detail.header.from_name || detail.header.from_addr,
+          })}
         />
         {onPopOutQuickReply && (
           <button
             type="button"
             className="rf-btn-secondary"
-            title="弹出为完整写信标签页（可加附件、排版、选签名）"
+            title={t("reading.popOutTip")}
             onClick={() => {
               const draftText = quickReply;
               hadQuickDraftRef.current = false;
@@ -1354,7 +1496,7 @@ export function ReadingPane({
             }}
           >
             <Maximize2 size={12} strokeWidth={strokeW} />
-            <span>弹出写信</span>
+            <span>{t("reading.popOutBtn")}</span>
           </button>
         )}
         <button
@@ -1363,16 +1505,18 @@ export function ReadingPane({
           disabled={quickReply.trim().length === 0 || sendingQuick}
           onClick={() => void handleQuickReplySubmit()}
         >
-          {sendingQuick ? "发送中..." : "发送"}
+          {sendingQuick ? t("reading.sending") : t("reading.sendBtn")}
         </button>
       </div>
 
       <ConfirmDialog
         open={confirmQuickSendOpen}
-        title="确认发送快速回复？"
-        description={`将回复至 ${detail.reply_to?.trim() || detail.header.from_addr}`}
-        cancelLabel="取消"
-        confirmLabel="立即发送"
+        title={t("reading.confirmQuickTitle")}
+        description={t("reading.confirmQuickDesc", {
+          addr: detail.reply_to?.trim() || detail.header.from_addr,
+        })}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("reading.sendNow")}
         onCancel={() => setConfirmQuickSendOpen(false)}
         onConfirm={() => {
           setConfirmQuickSendOpen(false);

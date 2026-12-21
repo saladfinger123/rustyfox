@@ -6,12 +6,14 @@ import type {
   ComposeData,
   DensityMode,
   Folder,
+  LanguagePreference,
   PaneLayout,
   SettingsSection,
   ShortcutScheme,
   ThemePreference,
   WorkspaceTab,
 } from "../types";
+import { localizeFolderName, useI18n } from "../i18n";
 import { prepareHtmlForCidSend } from "../utils/signatures";
 import { CommandPalette } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -65,6 +67,7 @@ export interface WorkspaceModalsProps {
   setCmdkOpen: (open: boolean) => void;
   tabs: WorkspaceTab[];
   allowWindowCloseRef: MutableRefObject<boolean>;
+  languagePref?: LanguagePreference;
   themePref: ThemePreference;
   density: DensityMode;
   accent: AccentMode;
@@ -81,6 +84,7 @@ export interface WorkspaceModalsProps {
   onCompose: () => void;
   onSync: () => void;
   onViewCurrentRawSource: () => void;
+  onCycleLanguage?: () => void;
   onCycleTheme: () => void;
   onToggleDensity: () => void;
   onToggleAccent: () => void;
@@ -116,6 +120,7 @@ export function WorkspaceModals({
   setCmdkOpen,
   tabs,
   allowWindowCloseRef,
+  languagePref,
   themePref,
   density,
   accent,
@@ -132,6 +137,7 @@ export function WorkspaceModals({
   onCompose,
   onSync,
   onViewCurrentRawSource,
+  onCycleLanguage,
   onCycleTheme,
   onToggleDensity,
   onToggleAccent,
@@ -147,6 +153,7 @@ export function WorkspaceModals({
   onRebuildIndex,
   onCheckUpdate,
 }: WorkspaceModalsProps) {
+  const { t, lang } = useI18n();
   const [savingFolderModal, setSavingFolderModal] = useState(false);
   const [deletingFolder, setDeletingFolder] = useState(false);
   const [emptyingTrash, setEmptyingTrash] = useState(false);
@@ -171,7 +178,7 @@ export function WorkspaceModals({
         : onRenameFolder(folderNameModal.folder.id, trimmed);
     void op
       .then(() => setFolderNameModal(null))
-      .catch((err) => toast.error(`操作失败：${String(err)}`))
+      .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })))
       .finally(() => setSavingFolderModal(false));
   };
 
@@ -190,17 +197,29 @@ export function WorkspaceModals({
             <strong id="rf-folder-modal-title" style={{ fontSize: 14 }}>
               {folderNameModal.mode === "create"
                 ? folderNameModal.parentFolder
-                  ? `在「${folderNameModal.parentFolder.display_name}」下新建子文件夹`
-                  : "新建文件夹"
-                : `重命名文件夹「${folderNameModal.folder.display_name}」`}
+                  ? t("modal.createSubfolderTitle", {
+                      parent: localizeFolderName(
+                        folderNameModal.parentFolder.role,
+                        folderNameModal.parentFolder.display_name,
+                        lang,
+                      ),
+                    })
+                  : t("modal.createFolderTitle")
+                : t("modal.renameFolderTitle", {
+                    name: localizeFolderName(
+                      folderNameModal.folder.role,
+                      folderNameModal.folder.display_name,
+                      lang,
+                    ),
+                  })}
             </strong>
             <input
               autoFocus
               className="rf-input"
-              aria-label="文件夹名称"
+              aria-label={t("modal.folderNameLabel")}
               value={folderNameModal.value}
               disabled={savingFolderModal}
-              placeholder="输入文件夹名称（不含 / 或 \\）"
+              placeholder={t("modal.folderNamePlaceholder")}
               onChange={(e) =>
                 setFolderNameModal((prev) => (prev ? { ...prev, value: e.target.value } : null))
               }
@@ -221,7 +240,7 @@ export function WorkspaceModals({
                 disabled={savingFolderModal}
                 onClick={() => setFolderNameModal(null)}
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -229,7 +248,11 @@ export function WorkspaceModals({
                 disabled={savingFolderModal || !folderNameModal.value.trim()}
                 onClick={submitFolderModal}
               >
-                {savingFolderModal ? "处理中..." : folderNameModal.mode === "create" ? "创建" : "重命名"}
+                {savingFolderModal
+                  ? t("common.processing")
+                  : folderNameModal.mode === "create"
+                    ? t("modal.create")
+                    : t("modal.rename")}
               </button>
             </div>
           </div>
@@ -239,14 +262,20 @@ export function WorkspaceModals({
       {/* Delete Custom Folder Confirmation */}
       <ConfirmDialog
         open={Boolean(folderDeleteTarget)}
-        title="确认删除文件夹？"
+        title={t("modal.deleteFolderTitle")}
         description={
           folderDeleteTarget
-            ? `将从本地与服务器删除文件夹「${folderDeleteTarget.display_name}」及其中的全部邮件，删除后不可恢复。`
+            ? t("modal.deleteFolderDesc", {
+                name: localizeFolderName(
+                  folderDeleteTarget.role,
+                  folderDeleteTarget.display_name,
+                  lang,
+                ),
+              })
             : ""
         }
-        cancelLabel="取消"
-        confirmLabel={deletingFolder ? "删除中..." : "确认删除"}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={deletingFolder ? t("common.deleting") : t("modal.confirmDelete")}
         confirmDanger
         busy={deletingFolder}
         onCancel={() => setFolderDeleteTarget(null)}
@@ -255,7 +284,7 @@ export function WorkspaceModals({
           setDeletingFolder(true);
           void onDeleteFolder(folderDeleteTarget.id)
             .then(() => setFolderDeleteTarget(null))
-            .catch((err) => toast.error(`删除文件夹失败：${String(err)}`))
+            .catch((err) => toast.error(t("modal.deleteFolderFailed", { err: String(err) })))
             .finally(() => setDeletingFolder(false));
         }}
       />
@@ -263,14 +292,20 @@ export function WorkspaceModals({
       {/* Empty Trash Confirmation */}
       <ConfirmDialog
         open={Boolean(emptyTrashTarget)}
-        title="确认清空废纸篓？"
+        title={t("modal.emptyTrashTitle")}
         description={
           emptyTrashTarget
-            ? `将永久清空「${emptyTrashTarget.display_name}」中的全部邮件，删除后不可恢复。`
+            ? t("modal.emptyTrashDesc", {
+                name: localizeFolderName(
+                  emptyTrashTarget.role,
+                  emptyTrashTarget.display_name,
+                  lang,
+                ),
+              })
             : ""
         }
-        cancelLabel="取消"
-        confirmLabel={emptyingTrash ? "清空中..." : "清空已删除"}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={emptyingTrash ? t("modal.emptying") : t("modal.emptyTrashConfirm")}
         confirmDanger
         busy={emptyingTrash}
         onCancel={() => setEmptyTrashTarget(null)}
@@ -279,7 +314,7 @@ export function WorkspaceModals({
           setEmptyingTrash(true);
           void onEmptyTrashFolder(emptyTrashTarget.id)
             .then(() => setEmptyTrashTarget(null))
-            .catch((err) => toast.error(`清空废纸篓失败：${String(err)}`))
+            .catch((err) => toast.error(t("modal.emptyTrashFailed", { err: String(err) })))
             .finally(() => setEmptyingTrash(false));
         }}
       />
@@ -287,16 +322,16 @@ export function WorkspaceModals({
       {/* Unsaved Compose Tab Close Confirmation */}
       <ConfirmDialog
         open={Boolean(dirtyTab && dirtyTab.kind === "compose")}
-        title="草稿尚未保存"
+        title={t("modal.unsavedDraftTitle")}
         description={
           dirtyTab && dirtyTab.kind === "compose"
-            ? `标签页「${dirtyTab.title}」存在未保存的编辑内容，关闭前是否存入草稿箱？`
+            ? t("modal.unsavedDraftDesc", { title: dirtyTab.title })
             : ""
         }
-        cancelLabel="取消"
-        secondaryLabel="丢弃并关闭"
+        cancelLabel={t("common.cancel")}
+        secondaryLabel={t("modal.discardAndClose")}
         secondaryDanger
-        confirmLabel={savingDirtyTab ? "保存中..." : "存草稿并关闭"}
+        confirmLabel={savingDirtyTab ? t("common.saving") : t("modal.saveDraftAndClose")}
         busy={savingDirtyTab}
         onCancel={() => setDirtyCloseTabId(null)}
         onSecondary={() => {
@@ -311,13 +346,13 @@ export function WorkspaceModals({
           setSavingDirtyTab(true);
           void saveComposeDataAsDraft(dirtyTab.compose)
             .then(() => {
-              toast.success("已存入草稿箱");
+              toast.success(t("modal.savedToDrafts"));
               setDirtyCloseTabId(null);
               onForceCloseTab(id);
               void onRefreshMessages();
             })
             .catch((err) => {
-              toast.error(`保存草稿失败，标签页未关闭：${String(err)}`);
+              toast.error(t("modal.saveDraftTabFailed", { err: String(err) }));
             })
             .finally(() => {
               setSavingDirtyTab(false);
@@ -328,12 +363,14 @@ export function WorkspaceModals({
       {/* Window Close Unsaved Drafts Confirmation */}
       <ConfirmDialog
         open={windowCloseConfirmOpen}
-        title="存在未保存的写信标签页"
-        description={`当前有 ${tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length} 个写信标签页包含未保存内容，是否在退出前全部存入草稿箱？`}
-        cancelLabel="取消"
-        secondaryLabel="丢弃全部并退出"
+        title={t("modal.unsavedExitTitle")}
+        description={t("modal.unsavedExitDesc", {
+          count: tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length,
+        })}
+        cancelLabel={t("common.cancel")}
+        secondaryLabel={t("modal.discardAllAndQuit")}
         secondaryDanger
-        confirmLabel={savingWindowClose ? "保存中..." : "全部存草稿并退出"}
+        confirmLabel={savingWindowClose ? t("common.saving") : t("modal.saveAllAndQuit")}
         busy={savingWindowClose}
         onCancel={() => setWindowCloseConfirmOpen(false)}
         onSecondary={() => {
@@ -349,14 +386,14 @@ export function WorkspaceModals({
           setSavingWindowClose(true);
           void (async () => {
             try {
-              for (const t of dirtyCompose) {
-                await saveComposeDataAsDraft(t.compose);
+              for (const tab of dirtyCompose) {
+                await saveComposeDataAsDraft(tab.compose);
               }
               allowWindowCloseRef.current = true;
               setWindowCloseConfirmOpen(false);
               if (isTauriRuntime()) await api.quitApp();
             } catch (err) {
-              toast.error(`保存草稿失败，已取消退出：${String(err)}`);
+              toast.error(t("modal.saveDraftQuitFailed", { err: String(err) }));
             } finally {
               setSavingWindowClose(false);
             }
@@ -367,14 +404,16 @@ export function WorkspaceModals({
       {/* Permanent Delete Confirmation (Shift+Delete / Trash Context Menu) */}
       <ConfirmDialog
         open={Boolean(permDeleteTarget)}
-        title="确认彻底删除邮件？"
+        title={t("modal.permDeleteTitle")}
         description={
           permDeleteTarget
-            ? `此操作将从本地与服务器永久删除「${permDeleteTarget.subject || "(无主题)"}」，删除后不可恢复。`
+            ? t("modal.permDeleteDesc", {
+                subject: permDeleteTarget.subject || t("common.noSubject"),
+              })
             : ""
         }
-        cancelLabel="取消"
-        confirmLabel={deletingPerm ? "删除中..." : "彻底删除"}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={deletingPerm ? t("common.deleting") : t("modal.permDeleteConfirm")}
         confirmDanger
         busy={deletingPerm}
         onCancel={() => setPermDeleteTarget(null)}
@@ -404,6 +443,7 @@ export function WorkspaceModals({
       <CommandPalette
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
+        languagePref={languagePref}
         themePref={themePref}
         density={density}
         accent={accent}
@@ -413,6 +453,7 @@ export function WorkspaceModals({
         onCompose={onCompose}
         onSync={onSync}
         onViewRawSource={onViewCurrentRawSource}
+        onCycleLanguage={onCycleLanguage}
         onCycleTheme={onCycleTheme}
         onToggleDensity={onToggleDensity}
         onToggleAccent={onToggleAccent}

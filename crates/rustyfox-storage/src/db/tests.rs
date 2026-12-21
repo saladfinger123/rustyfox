@@ -1187,8 +1187,8 @@ use crate::EmlStore;
         assert!(!plan_irt.contains("SCAN messages"), "unexpected scan: {plan_irt}");
 
         let plan_subj = explain(
-            "SELECT thread_id FROM messages WHERE account_id = ?1 AND norm_subject = ?2 ORDER BY date_ts ASC LIMIT 1",
-            &["acc1", "预算"],
+            "SELECT thread_id FROM messages WHERE account_id = ?1 AND norm_subject = ?2 AND date_ts >= ?3 AND date_ts <= ?4 ORDER BY date_ts DESC LIMIT 1",
+            &["acc1", "预算", "1700000000", "1800000000"],
         );
         assert!(
             plan_subj.contains("idx_messages_acct_norm_subject"),
@@ -1277,4 +1277,102 @@ use crate::EmlStore;
             .search_messages_for_accounts("", &["acc1".to_string()], 10)
             .unwrap();
         assert!(!hits_acc1.is_empty());
+    }
+
+    #[test]
+    fn resolve_thread_id_enforces_30d_subject_window_and_thread_member_cap() {
+        use super::messages_search::{MAX_THREAD_MESSAGES, SUBJECT_THREAD_WINDOW_SECS};
+
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_cap", "Cap Test");
+        store.upsert_account(&acct).unwrap();
+        let fld = store
+            .get_or_create_folder("acc_cap", "INBOX", FolderRole::Inbox)
+            .unwrap();
+
+        let mk = |id: &str, subj: &str, date_ts: i64, irt: Option<&str>| MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: "acc_cap".into(),
+                folder_id: fld.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some(format!("<{id}@cap.local>")),
+                in_reply_to: irt.map(Into::into),
+                references: irt.map(|r| vec![r.into()]).unwrap_or_default(),
+                thread_id: format!("thr_{id}"),
+                subject: subj.into(),
+                from_name: None,
+                from_addr: "ci@cap.local".into(),
+                to_addrs: "me@cap.local".into(),
+                cc_addrs: String::new(),
+                date_ts,
+                snippet: String::new(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 512,
+                eml_rel_path: format!("Mail/acc_cap/INBOX/2026-12/{id}.eml"),
+                content_sha256: format!("sha_{id}"),
+            },
+            text_body: "body".into(),
+            html_body: None,
+            attachments: vec![],
+        };
+
+        // 1. Same normalized subject within 30 days merges; outside 30 days or date_ts==0 splits.
+        let t0 = 1_790_000_000i64;
+        store.insert_message(&mk("s1", "Daily CI Report", t0, None)).unwrap();
+        store
+            .insert_message(&mk("s2", "Re: Daily CI Report", t0 + 10 * 86_400, None))
+            .unwrap();
+        store
+            .insert_message(&mk(
+                "s3",
+                "Daily CI Report",
+                t0 + SUBJECT_THREAD_WINDOW_SECS + 11 * 86_400,
+                None,
+            ))
+            .unwrap();
+        store.insert_message(&mk("s4", "Daily CI Report", 0, None)).unwrap();
+
+        let d1 = store.get_message_detail("s1").unwrap().unwrap();
+        let d2 = store.get_message_detail("s2").unwrap().unwrap();
+        let d3 = store.get_message_detail("s3").unwrap().unwrap();
+        let d4 = store.get_message_detail("s4").unwrap().unwrap();
+        assert_eq!(d2.header.thread_id, d1.header.thread_id);
+        assert_ne!(d3.header.thread_id, d1.header.thread_id);
+        assert_ne!(d4.header.thread_id, d1.header.thread_id);
+
+        // 2. Thread stops accepting members once it hits MAX_THREAD_MESSAGES (100).
+        store.begin_tx().unwrap();
+        store
+            .insert_message(&mk("cap_0", "Chain Root", t0, None))
+            .unwrap();
+        for i in 1..MAX_THREAD_MESSAGES {
+            store
+                .insert_message(&mk(
+                    &format!("cap_{i}"),
+                    "Re: Chain Root",
+                    t0 + i as i64,
+                    Some("<cap_0@cap.local>"),
+                ))
+                .unwrap();
+        }
+        store
+            .insert_message(&mk(
+                "cap_overflow",
+                "Re: Chain Root",
+                t0 + MAX_THREAD_MESSAGES as i64,
+                Some("<cap_0@cap.local>"),
+            ))
+            .unwrap();
+        store.commit_tx().unwrap();
+
+        let root = store.get_message_detail("cap_0").unwrap().unwrap();
+        let overflow = store.get_message_detail("cap_overflow").unwrap().unwrap();
+        assert_eq!(
+            store.list_thread_headers(&root.header.thread_id).unwrap().len(),
+            MAX_THREAD_MESSAGES
+        );
+        assert_ne!(overflow.header.thread_id, root.header.thread_id);
     }

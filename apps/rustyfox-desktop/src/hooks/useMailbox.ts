@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
+import { localizeFolderName, translate, type I18nKey } from "../i18n";
 import type {
   Account,
   Draft,
@@ -11,23 +12,44 @@ import type {
   MailSortBy,
   MessageHeader,
   RenderedMessage,
+  ResolvedLanguage,
   ShellStatus,
   Signature,
   ThreadSummary,
 } from "../types";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
 
+export function mergeHeadMessages(prev: MessageHeader[], incoming: MessageHeader[]): MessageHeader[] {
+  if (prev.length === 0) return incoming;
+  const incomingIds = new Set(incoming.map((m) => m.id));
+  return [...incoming, ...prev.filter((m) => !incomingIds.has(m.id))];
+}
+
+export function mergeHeadThreads(prev: ThreadSummary[], incoming: ThreadSummary[]): ThreadSummary[] {
+  if (prev.length === 0) return incoming;
+  const incomingIds = new Set(incoming.map((t) => t.thread_id));
+  return [...incoming, ...prev.filter((t) => !incomingIds.has(t.thread_id))];
+}
+
 interface UseMailboxOptions {
   activeMessageTabId: string | null;
   conversationMode: boolean;
   mailSort: MailSortBy;
+  lang?: ResolvedLanguage;
 }
 
 export function useMailbox({
   activeMessageTabId,
   conversationMode,
   mailSort,
+  lang = "zh-CN",
 }: UseMailboxOptions) {
+  const langRef = useRef<ResolvedLanguage>(lang);
+  langRef.current = lang;
+  const t = useCallback(
+    (key: I18nKey, vars?: Record<string, string | number>) => translate(langRef.current, key, vars),
+    [],
+  );
   const [status, setStatus] = useState<ShellStatus | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [foldersByAccount, setFoldersByAccount] = useState<Record<string, Folder[]>>({});
@@ -66,6 +88,10 @@ export function useMailbox({
   const detailReqSeqRef = useRef(0);
   const tabDetailSeqRef = useRef<Record<string, number>>({});
   const loadingMoreRef = useRef(false);
+  const messagesRef = useRef<MessageHeader[]>([]);
+  messagesRef.current = messages;
+  const threadsRef = useRef<ThreadSummary[]>([]);
+  threadsRef.current = threads;
 
   // 200ms debounced search query; clearing input triggers immediate reset
   useEffect(() => {
@@ -136,10 +162,10 @@ export function useMailbox({
       }
     } catch (err) {
       if (shellReqSeqRef.current === seq) {
-        toast.error(`加载账户与文件夹失败：${String(err)}`);
+        toast.error(t("mailbox.loadShellFailed", { err: String(err) }));
       }
     }
-  }, []);
+  }, [t]);
 
   const refreshAccountFolders = useCallback(async (accountId: string) => {
     try {
@@ -147,7 +173,25 @@ export function useMailbox({
       setFoldersByAccount((prev) => ({ ...prev, [accountId]: list }));
       setLabels(lbls);
     } catch (err) {
-      toast.error(`刷新文件夹失败：${String(err)}`);
+      toast.error(t("mailbox.refreshFoldersFailed", { err: String(err) }));
+    }
+  }, [t]);
+
+  const refreshFoldersAndLabelsOnly = useCallback(async () => {
+    try {
+      const [accts, lbls] = await Promise.all([api.listAccounts(), api.listLabels()]);
+      const folderPairs = await Promise.all(
+        accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
+      );
+      const map: Record<string, Folder[]> = {};
+      for (const [id, list] of folderPairs) {
+        map[id] = list;
+      }
+      setAccounts(accts);
+      setLabels(lbls);
+      setFoldersByAccount(map);
+    } catch {
+      // ignore transient background refresh errors
     }
   }, []);
 
@@ -162,60 +206,100 @@ export function useMailbox({
   );
   const isDraftsView = !specialView && !debouncedQuery.trim() && activeFolder?.role === "drafts";
 
-  const refreshMessages = useCallback(async () => {
-    const seq = ++messagesReqSeqRef.current;
-    setLoadingMessages(true);
-    setMessagesError(null);
-    try {
-      if (isDraftsView) {
-        const drfs = await api.listDrafts(activeAccountId);
-        if (messagesReqSeqRef.current !== seq) return;
-        setDrafts(drfs);
-        setMessages([]);
-        setThreads([]);
-        setTotalMessages(drfs.length);
-        setHasMoreMessages(false);
-        setLabelsByMsg({});
-        return;
+  const refreshMessages = useCallback(
+    async (options?: { background?: boolean }) => {
+      const background = Boolean(options?.background);
+      const seq = ++messagesReqSeqRef.current;
+      if (!background) {
+        setLoadingMessages(true);
+        setMessagesError(null);
       }
-      const page = await api.searchMessages({
-        query: debouncedQuery,
-        accountId: activeAccountId,
-        folderId: activeFolderId,
-        specialView,
-        sortBy: mailSort,
-        groupByThread: conversationMode,
-        limit: PAGE_SIZE,
-        offset: 0,
-      });
-      if (messagesReqSeqRef.current !== seq) return;
-      const rows = page.items;
-      setMessages(rows);
-      setThreads(page.threads ?? []);
-      setTotalMessages(page.total);
-      setHasMoreMessages(page.has_more);
-      setDrafts([]);
-      setSelectedId((prev) => (prev && rows.some((r) => r.id === prev) ? prev : rows[0]?.id ?? null));
+      try {
+        if (isDraftsView) {
+          const drfs = await api.listDrafts(activeAccountId);
+          if (messagesReqSeqRef.current !== seq) return;
+          setDrafts(drfs);
+          setMessages([]);
+          setThreads([]);
+          setTotalMessages(drfs.length);
+          setHasMoreMessages(false);
+          setLabelsByMsg({});
+          return;
+        }
+        const loadedCount = conversationMode ? threadsRef.current.length : messagesRef.current.length;
+        const limit =
+          background && mailSort !== "date_desc"
+            ? Math.min(Math.max(loadedCount, PAGE_SIZE), 500)
+            : PAGE_SIZE;
+        const page = await api.searchMessages({
+          query: debouncedQuery,
+          accountId: activeAccountId,
+          folderId: activeFolderId,
+          specialView,
+          sortBy: mailSort,
+          groupByThread: conversationMode,
+          limit,
+          offset: 0,
+        });
+        if (messagesReqSeqRef.current !== seq) return;
+        const rows = page.items;
+        const incomingThreads = page.threads ?? [];
 
-      if (rows.length > 0) {
-        const lmap = await api.getLabelsForMessages(rows.map((r) => r.id));
-        if (messagesReqSeqRef.current !== seq) return;
-        setLabelsByMsg(lmap);
-      } else {
-        setLabelsByMsg({});
+        if (background && mailSort === "date_desc") {
+          const prevKnownIds = new Set(
+            conversationMode
+              ? threadsRef.current.map((th) => th.thread_id)
+              : messagesRef.current.map((m) => m.id),
+          );
+          const addedCount = conversationMode
+            ? incomingThreads.filter((th) => !prevKnownIds.has(th.thread_id)).length
+            : rows.filter((m) => !prevKnownIds.has(m.id)).length;
+          const totalLoaded = prevKnownIds.size === 0 ? (conversationMode ? incomingThreads.length : rows.length) : prevKnownIds.size + addedCount;
+
+          setMessages((prev) => mergeHeadMessages(prev, rows));
+          setThreads((prev) => mergeHeadThreads(prev, incomingThreads));
+          setTotalMessages(page.total);
+          setHasMoreMessages(totalLoaded < page.total);
+          setDrafts([]);
+          setSelectedId((prev) => prev ?? (rows[0]?.id ?? null));
+        } else {
+          setMessages(rows);
+          setThreads(incomingThreads);
+          setTotalMessages(page.total);
+          setHasMoreMessages(page.has_more);
+          setDrafts([]);
+          if (background) {
+            setSelectedId((prev) => prev ?? (rows[0]?.id ?? null));
+          } else {
+            setSelectedId((prev) => (prev && rows.some((r) => r.id === prev) ? prev : rows[0]?.id ?? null));
+          }
+        }
+
+        if (rows.length > 0) {
+          const lmap = await api.getLabelsForMessages(rows.map((r) => r.id));
+          if (messagesReqSeqRef.current !== seq) return;
+          if (background) {
+            setLabelsByMsg((prev) => ({ ...prev, ...lmap }));
+          } else {
+            setLabelsByMsg(lmap);
+          }
+        } else if (!background) {
+          setLabelsByMsg({});
+        }
+      } catch (err) {
+        if (!background && messagesReqSeqRef.current === seq) {
+          const msg = String(err);
+          setMessagesError(msg);
+          toast.error(t("mailbox.loadListFailed", { err: msg }));
+        }
+      } finally {
+        if (!background && messagesReqSeqRef.current === seq) {
+          setLoadingMessages(false);
+        }
       }
-    } catch (err) {
-      if (messagesReqSeqRef.current === seq) {
-        const msg = String(err);
-        setMessagesError(msg);
-        toast.error(`加载邮件列表失败：${msg}`);
-      }
-    } finally {
-      if (messagesReqSeqRef.current === seq) {
-        setLoadingMessages(false);
-      }
-    }
-  }, [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView, mailSort, conversationMode]);
+    },
+    [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView, mailSort, conversationMode, t],
+  );
 
   const loadMoreMessages = useCallback(async () => {
     if (isDraftsView || !hasMoreMessages || loadingMoreRef.current) return;
@@ -255,7 +339,7 @@ export function useMailbox({
       setTotalMessages(page.total);
       setHasMoreMessages(page.has_more);
     } catch (err) {
-      toast.error(`加载更多邮件失败：${String(err)}`);
+      toast.error(t("mailbox.loadMoreFailed", { err: String(err) }));
     } finally {
       loadingMoreRef.current = false;
       setLoadingMore(false);
@@ -300,7 +384,7 @@ export function useMailbox({
         if (detailReqSeqRef.current === seq) {
           const msg = String(err);
           setDetailError(msg);
-          toast.error(`加载邮件正文失败：${msg}`);
+          toast.error(t("mailbox.loadDetailFailed", { err: msg }));
         }
       })
       .finally(() => {
@@ -308,7 +392,7 @@ export function useMailbox({
           setLoadingDetail(false);
         }
       });
-  }, [selectedId, isDraftsView]);
+  }, [selectedId, isDraftsView, t]);
 
   // Standalone message tab detail with stale-response race guard
   useEffect(() => {
@@ -325,13 +409,13 @@ export function useMailbox({
       })
       .catch((err) => {
         if (tabDetailSeqRef.current[mid] === seq) {
-          toast.error(`加载标签页邮件失败：${String(err)}`);
+          toast.error(t("mailbox.loadTabFailed", { err: String(err) }));
         }
       });
-  }, [activeMessageTabId]);
+  }, [activeMessageTabId, t]);
 
-  const refreshShellRef = useRef(refreshShellAndAccounts);
-  refreshShellRef.current = refreshShellAndAccounts;
+  const refreshFoldersAndLabelsRef = useRef(refreshFoldersAndLabelsOnly);
+  refreshFoldersAndLabelsRef.current = refreshFoldersAndLabelsOnly;
   const refreshMessagesRef = useRef(refreshMessages);
   refreshMessagesRef.current = refreshMessages;
 
@@ -344,8 +428,8 @@ export function useMailbox({
     void listen("mailbox-updated", () => {
       if (debounceTimer) window.clearTimeout(debounceTimer);
       debounceTimer = window.setTimeout(() => {
-        void refreshShellRef.current();
-        void refreshMessagesRef.current();
+        void refreshFoldersAndLabelsRef.current();
+        void refreshMessagesRef.current({ background: true });
       }, 400);
     })
       .then((fn) => {
@@ -373,7 +457,7 @@ export function useMailbox({
             setDetail(d);
           }
         } catch (err) {
-          toast.error(`刷新邮件详情失败：${String(err)}`);
+          toast.error(t("mailbox.refreshDetailFailed", { err: String(err) }));
         }
       }
       for (const id of ids) {
@@ -408,12 +492,12 @@ export function useMailbox({
       try {
         await api.setMessageFlags([id], undefined, starred);
       } catch (err) {
-        toast.error(`更新星标状态失败：${String(err)}`);
+        toast.error(t("mailbox.updateStarFailed", { err: String(err) }));
         await refreshMessages();
         await refreshDetailIfVisible([id]);
       }
     },
-    [refreshMessages, refreshDetailIfVisible],
+    [refreshMessages, refreshDetailIfVisible, t],
   );
 
   const handleToggleRead = useCallback(
@@ -451,7 +535,7 @@ export function useMailbox({
       try {
         await api.setMessageFlags([id], read, undefined);
       } catch (err) {
-        toast.error(`更新已读状态失败：${String(err)}`);
+        toast.error(t("mailbox.updateReadFailed", { err: String(err) }));
         if (targetMsg) {
           await refreshAccountFolders(targetMsg.account_id);
         }
@@ -459,7 +543,7 @@ export function useMailbox({
         await refreshDetailIfVisible([id]);
       }
     },
-    [messages, detail, tabDetails, refreshAccountFolders, refreshMessages, refreshDetailIfVisible],
+    [messages, detail, tabDetails, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
   );
 
   const handleToggleLabel = useCallback(
@@ -467,12 +551,16 @@ export function useMailbox({
       try {
         await api.setMessagesLabel(messageIds, labelName, attach);
         await Promise.all([refreshMessages(), refreshShellAndAccounts(), refreshDetailIfVisible(messageIds)]);
-        toast.success(attach ? `已添加标签「${labelName}」` : `已移除标签「${labelName}」`);
+        toast.success(
+          attach
+            ? t("mailbox.labelAdded", { name: labelName })
+            : t("mailbox.labelRemoved", { name: labelName }),
+        );
       } catch (err) {
-        toast.error(`更新标签失败：${String(err)}`);
+        toast.error(t("mailbox.updateLabelFailed", { err: String(err) }));
       }
     },
-    [refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible],
+    [refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible, t],
   );
 
   const handleMoveRole = useCallback(
@@ -495,10 +583,15 @@ export function useMailbox({
         await api.moveMessagesToRole(ids, role);
         setCheckedIds(new Set());
         await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
-        const label = role === "archive" ? "归档" : role === "junk" ? "垃圾邮件" : "已删除";
-        toast(`已移至${label}（${ids.length} 封）`, {
+        const label =
+          role === "archive"
+            ? t("ctx.archive")
+            : role === "junk"
+              ? t("folder.junk")
+              : t("folder.trash");
+        toast(t("mailbox.movedToRole", { role: label, count: ids.length }), {
           action: {
-            label: "撤销",
+            label: t("mailbox.undo"),
             onClick: () => {
               const restoreOp =
                 originals.length > 0
@@ -506,15 +599,15 @@ export function useMailbox({
                   : api.moveMessagesToRole(ids, "inbox");
               void restoreOp
                 .then(() => Promise.all([refreshMessages(), refreshShellAndAccounts()]))
-                .catch((err) => toast.error(`撤销移动失败：${String(err)}`));
+                .catch((err) => toast.error(t("mailbox.undoMoveFailed", { err: String(err) })));
             },
           },
         });
       } catch (err) {
-        toast.error(`移动邮件失败：${String(err)}`);
+        toast.error(t("mailbox.moveFailed", { err: String(err) }));
       }
     },
-    [messages, detail, tabDetails, refreshMessages, refreshShellAndAccounts],
+    [messages, detail, tabDetails, refreshMessages, refreshShellAndAccounts, t],
   );
 
   const handleBulkSetFlags = useCallback(
@@ -525,15 +618,23 @@ export function useMailbox({
         setCheckedIds(new Set());
         await Promise.all([refreshMessages(), refreshShellAndAccounts(), refreshDetailIfVisible(ids)]);
         if (isRead !== undefined) {
-          toast.success(isRead ? `已将 ${ids.length} 封标为已读` : `已将 ${ids.length} 封标为未读`);
+          toast.success(
+            isRead
+              ? t("mailbox.bulkRead", { count: ids.length })
+              : t("mailbox.bulkUnread", { count: ids.length }),
+          );
         } else if (isStarred !== undefined) {
-          toast.success(isStarred ? `已为 ${ids.length} 封加星标` : `已取消 ${ids.length} 封星标`);
+          toast.success(
+            isStarred
+              ? t("mailbox.bulkStar", { count: ids.length })
+              : t("mailbox.bulkUnstar", { count: ids.length }),
+          );
         }
       } catch (err) {
-        toast.error(`批量更新状态失败：${String(err)}`);
+        toast.error(t("mailbox.bulkUpdateFailed", { err: String(err) }));
       }
     },
-    [refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible],
+    [refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible, t],
   );
 
   const handleRejectSender = useCallback(
@@ -542,7 +643,7 @@ export function useMailbox({
       if (!sender) return;
       try {
         await api.upsertFilter({
-          name: `拒收发件人：${sender}`,
+          name: t("mailbox.rejectRuleName", { sender }),
           enabled: true,
           match_mode: "all",
           account_id: msg.account_id,
@@ -552,12 +653,12 @@ export function useMailbox({
         });
         const report = await api.runFiltersOnFolder(msg.folder_id, null, false);
         await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
-        toast.success(`已添加拒收规则「${sender}」，并将 ${report.matched} 封邮件移入垃圾邮件`);
+        toast.success(t("mailbox.rejectSuccess", { sender, count: report.matched }));
       } catch (err) {
-        toast.error(`拒收发件人失败：${String(err)}`);
+        toast.error(t("mailbox.rejectFailed", { err: String(err) }));
       }
     },
-    [refreshMessages, refreshShellAndAccounts],
+    [refreshMessages, refreshShellAndAccounts, t],
   );
 
   const handleMoveToFolder = useCallback(
@@ -576,54 +677,57 @@ export function useMailbox({
         })
         .filter((x): x is { message_id: string; folder_id: string } => x !== null);
 
-      const targetName = allFolders.find((f) => f.id === targetFolderId)?.display_name ?? "目标文件夹";
+      const targetFolder = allFolders.find((f) => f.id === targetFolderId);
+      const targetName = targetFolder
+        ? localizeFolderName(targetFolder.role, targetFolder.display_name, langRef.current)
+        : t("mailbox.targetFolder");
       try {
         const moved = await api.moveMessagesToFolder(ids, targetFolderId);
         if (moved === 0) {
-          toast.info("未移动跨账户或同目录邮件");
+          toast.info(t("mailbox.moveSkipped"));
           return;
         }
         setCheckedIds(new Set());
         await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
-        toast(`已移至「${targetName}」（${moved} 封）`, {
+        toast(t("mailbox.movedToFolder", { name: targetName, count: moved }), {
           action:
             originals.length > 0
               ? {
-                  label: "撤销",
+                  label: t("mailbox.undo"),
                   onClick: () => {
                     void api
                       .restoreMessagesToFolders(originals)
                       .then(() => Promise.all([refreshMessages(), refreshShellAndAccounts()]))
-                      .catch((err) => toast.error(`撤销移动失败：${String(err)}`));
+                      .catch((err) => toast.error(t("mailbox.undoMoveFailed", { err: String(err) })));
                   },
                 }
               : undefined,
         });
       } catch (err) {
-        toast.error(`移动邮件失败：${String(err)}`);
+        toast.error(t("mailbox.moveFailed", { err: String(err) }));
       }
     },
-    [messages, detail, tabDetails, allFolders, refreshMessages, refreshShellAndAccounts],
+    [messages, detail, tabDetails, allFolders, refreshMessages, refreshShellAndAccounts, t],
   );
 
   const handleCreateFolder = useCallback(
     async (accountId: string, name: string, parentFolderId?: string | null) => {
       const created = await api.createFolder(accountId, name, parentFolderId);
-      toast.success(`已创建文件夹「${created.display_name}」`);
+      toast.success(t("mailbox.folderCreated", { name: created.display_name }));
       await refreshShellAndAccounts();
       return created;
     },
-    [refreshShellAndAccounts],
+    [refreshShellAndAccounts, t],
   );
 
   const handleRenameFolder = useCallback(
     async (folderId: string, newName: string) => {
       const updated = await api.renameFolder(folderId, newName);
-      toast.success(`已重命名为「${updated.display_name}」`);
+      toast.success(t("mailbox.folderRenamed", { name: updated.display_name }));
       await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
       return updated;
     },
-    [refreshShellAndAccounts, refreshMessages],
+    [refreshShellAndAccounts, refreshMessages, t],
   );
 
   const handleDeleteFolder = useCallback(
@@ -633,32 +737,40 @@ export function useMailbox({
         setActiveFolderId(null);
         setSpecialView("all");
       }
-      toast.success(`已删除文件夹${removed > 0 ? `（含 ${removed} 封邮件）` : ""}`);
+      toast.success(
+        removed > 0
+          ? t("mailbox.folderDeletedWithCount", { count: removed })
+          : t("mailbox.folderDeleted"),
+      );
       await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
     },
-    [activeFolderId, refreshShellAndAccounts, refreshMessages],
+    [activeFolderId, refreshShellAndAccounts, refreshMessages, t],
   );
 
   const handleMarkFolderAllRead = useCallback(
     async (folderId: string) => {
       try {
         const count = await api.markFolderAllRead(folderId);
-        toast.success(count > 0 ? `已将 ${count} 封未读邮件标为已读` : "该文件夹暂无未读邮件");
+        toast.success(
+          count > 0
+            ? t("mailbox.markAllReadDone", { count })
+            : t("mailbox.markAllReadNone"),
+        );
         await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
       } catch (err) {
-        toast.error(`全部标为已读失败：${String(err)}`);
+        toast.error(t("mailbox.markAllReadFailed", { err: String(err) }));
       }
     },
-    [refreshShellAndAccounts, refreshMessages],
+    [refreshShellAndAccounts, refreshMessages, t],
   );
 
   const handleEmptyTrashFolder = useCallback(
     async (folderId: string) => {
       const count = await api.emptyTrashFolder(folderId);
-      toast.success(`已清空废纸篓（永久删除 ${count} 封）`);
+      toast.success(t("mailbox.trashEmptied", { count }));
       await Promise.all([refreshShellAndAccounts(), refreshMessages()]);
     },
-    [refreshShellAndAccounts, refreshMessages],
+    [refreshShellAndAccounts, refreshMessages, t],
   );
 
   const handleDeletePermanently = useCallback(
@@ -671,34 +783,34 @@ export function useMailbox({
           for (const id of ids) next.delete(id);
           return next;
         });
-        toast.success(`已永久删除（${ids.length} 封）`);
+        toast.success(t("mailbox.permDeleted", { count: ids.length }));
         await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
       } catch (err) {
-        toast.error(`彻底删除失败：${String(err)}`);
+        toast.error(t("mailbox.permDeleteFailed", { err: String(err) }));
       }
     },
-    [refreshMessages, refreshShellAndAccounts],
+    [refreshMessages, refreshShellAndAccounts, t],
   );
 
   const handleTrustSender = useCallback(async (addr: string) => {
     try {
       const next = await api.trustRemoteSender(addr);
       setTrustedSenders(next);
-      toast.success(`已信任发件人 ${addr}`);
+      toast.success(t("mailbox.trustedAdded", { addr }));
     } catch (err) {
-      toast.error(`添加信任发件人失败：${String(err)}`);
+      toast.error(t("mailbox.trustedAddFailed", { err: String(err) }));
     }
-  }, []);
+  }, [t]);
 
   const handleUntrustSender = useCallback(async (addr: string) => {
     try {
       const next = await api.untrustRemoteSender(addr);
       setTrustedSenders(next);
-      toast.success(`已移除信任发件人 ${addr}`);
+      toast.success(t("mailbox.trustedRemoved", { addr }));
     } catch (err) {
-      toast.error(`移除信任发件人失败：${String(err)}`);
+      toast.error(t("mailbox.trustedRemoveFailed", { err: String(err) }));
     }
-  }, []);
+  }, [t]);
 
   const handleQuickSend = useCallback(
     async (msg: RenderedMessage, text: string) => {
@@ -706,7 +818,7 @@ export function useMailbox({
         accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
         accounts.find((a) => a.kind === "imap");
       if (!imapAcct) {
-        toast.error("请先添加有效的 IMAP/SMTP 发件账户");
+        toast.error(t("mailbox.noImapSmtpAccount"));
         throw new Error("no imap account");
       }
       const references = Array.from(
@@ -718,62 +830,71 @@ export function useMailbox({
       const res = await api.sendEmail({
         account_id: imapAcct.id,
         to: [msg.reply_to?.trim() || msg.header.from_addr],
-        subject: buildReplySubject(msg.header.subject, "reply"),
+        subject: buildReplySubject(msg.header.subject, "reply", langRef.current),
         text_body: text,
         in_reply_to: msg.header.rfc_message_id,
         references,
         draft_id: `qr_${msg.header.id}`,
       });
-      toast.success(res.mode === "demo" ? "演示模式：快速回复已模拟发送" : "快速回复已发送");
+      toast.success(res.mode === "demo" ? t("mailbox.quickReplyDemoSent") : t("mailbox.quickReplySent"));
       if (res.warning) {
         toast.warning(res.warning);
       }
       await refreshMessages();
     },
-    [accounts, refreshMessages],
+    [accounts, refreshMessages, t],
   );
 
   const handleSyncActive = useCallback(async () => {
     const targetId = activeAccountId ?? accounts.find((a) => a.kind === "imap")?.id ?? null;
     if (!targetId) {
-      toast.info("尚未配置在线 IMAP 账户");
+      toast.info(t("mailbox.noOnlineImap"));
       return;
     }
     setSyncing(true);
     try {
       const res = await api.syncAccount(targetId);
-      const filterNote = res.filters_matched > 0 ? `，规则命中 ${res.filters_matched} 封` : "";
-      toast.success(`同步完成：扫描 ${res.folders_synced} 个文件夹，拉取 ${res.messages_fetched} 封${filterNote}`);
+      const filterNote =
+        res.filters_matched > 0
+          ? t("mailbox.syncFilterNote", { count: res.filters_matched })
+          : "";
+      toast.success(
+        t("mailbox.syncDone", {
+          folders: res.folders_synced,
+          fetched: res.messages_fetched,
+          filterNote,
+        }),
+      );
       await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
     } catch (err) {
-      toast.error(`同步失败：${String(err)}`);
+      toast.error(t("mailbox.syncFailed", { err: String(err) }));
     } finally {
       setSyncing(false);
     }
-  }, [activeAccountId, accounts, refreshMessages, refreshShellAndAccounts]);
+  }, [activeAccountId, accounts, refreshMessages, refreshShellAndAccounts, t]);
 
   const handleDeleteDraft = useCallback(
     async (draftId: string) => {
       try {
         await api.deleteDraft(draftId);
-        toast.success("已删除草稿");
+        toast.success(t("mailbox.draftDeleted"));
         await refreshMessages();
       } catch (err) {
-        toast.error(`删除草稿失败：${String(err)}`);
+        toast.error(t("mailbox.draftDeleteFailed", { err: String(err) }));
       }
     },
-    [refreshMessages],
+    [refreshMessages, t],
   );
 
   const handleRebuildIndex = useCallback(async () => {
     try {
       const st = await api.rebuildIndex();
-      toast.success(`已重建邮件索引（共 ${st.imported} 封）`);
+      toast.success(t("mailbox.indexRebuilt", { count: st.imported }));
       await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
     } catch (err) {
-      toast.error(`重建索引失败：${String(err)}`);
+      toast.error(t("mailbox.indexRebuildFailed", { err: String(err) }));
     }
-  }, [refreshMessages, refreshShellAndAccounts]);
+  }, [refreshMessages, refreshShellAndAccounts, t]);
 
   const toggleCheck = useCallback((id: string) => {
     setCheckedIds((prev) => {
@@ -791,6 +912,24 @@ export function useMailbox({
     } catch {
       // ignore transient errors
     }
+  }, []);
+
+  const evictTabDetails = useCallback((messageIds: string[]) => {
+    if (messageIds.length === 0) return;
+    for (const id of messageIds) {
+      delete tabDetailSeqRef.current[id];
+    }
+    setTabDetails((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of messageIds) {
+        if (id in next) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   return {
@@ -833,6 +972,7 @@ export function useMailbox({
     loadingDetail,
     detailError,
     tabDetails,
+    evictTabDetails,
     syncing,
     refreshShellAndAccounts,
     refreshMessages,

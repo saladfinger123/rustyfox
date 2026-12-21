@@ -1,10 +1,21 @@
 import { useEffect, useRef } from "react";
 import { Command } from "cmdk";
-import type { AccentMode, DensityMode, PaneLayout, SettingsSection, ShortcutScheme, ThemePreference } from "../types";
+import { useI18n } from "../i18n";
+import type {
+  AccentMode,
+  DensityMode,
+  LanguagePreference,
+  PaneLayout,
+  SettingsSection,
+  ShortcutScheme,
+  ThemePreference,
+} from "../types";
+import { getSchemeLabel } from "../utils/mail";
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
+  languagePref?: LanguagePreference;
   themePref: ThemePreference;
   density: DensityMode;
   accent: AccentMode;
@@ -14,6 +25,7 @@ interface CommandPaletteProps {
   onCompose: () => void;
   onSync: () => void;
   onViewRawSource?: () => void;
+  onCycleLanguage?: () => void;
   onCycleTheme: () => void;
   onToggleDensity: () => void;
   onToggleAccent: () => void;
@@ -30,21 +42,10 @@ interface CommandPaletteProps {
   onCheckUpdate?: () => void;
 }
 
-const THEME_LABELS: Record<ThemePreference, string> = {
-  system: "跟随系统",
-  light: "浅色",
-  dark: "深色",
-};
-
-const SCHEME_LABELS: Record<ShortcutScheme, string> = {
-  default: "默认",
-  outlook: "Outlook",
-  gmail: "Gmail",
-};
-
 export function CommandPalette({
   open,
   onClose,
+  languagePref = "system",
   themePref,
   density,
   accent,
@@ -54,6 +55,7 @@ export function CommandPalette({
   onCompose,
   onSync,
   onViewRawSource,
+  onCycleLanguage,
   onCycleTheme,
   onToggleDensity,
   onToggleAccent,
@@ -69,6 +71,7 @@ export function CommandPalette({
   onRebuildIndex,
   onCheckUpdate,
 }: CommandPaletteProps) {
+  const { lang, t } = useI18n();
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -86,107 +89,137 @@ export function CommandPalette({
     onClose();
   };
 
+  const themeLabel =
+    themePref === "system"
+      ? t("theme.system")
+      : themePref === "light"
+        ? t("theme.light")
+        : t("theme.dark");
+  const langLabel =
+    languagePref === "system"
+      ? t("lang.system")
+      : languagePref === "zh-CN"
+        ? t("lang.zhCN")
+        : t("lang.enUS");
+
   return (
     <div className="rf-cmdk-backdrop" onClick={onClose}>
       <div
         className="rf-cmdk-dialog"
         role="dialog"
         aria-modal="true"
-        aria-label="命令面板"
+        aria-label={t("cmdk.dialogAria")}
         onClick={(e) => e.stopPropagation()}
       >
-        <Command label="RustyFox 命令面板">
-          <Command.Input autoFocus placeholder="输入命令、工作区标签或设置（ESC 关闭）..." />
+        <Command label={t("cmdk.label")}>
+          <Command.Input autoFocus placeholder={t("cmdk.placeholder")} />
           <Command.List>
-            <Command.Empty>未匹配到相关命令</Command.Empty>
+            <Command.Empty>{t("cmdk.empty")}</Command.Empty>
 
-            <Command.Group heading="邮件与标签页">
+            <Command.Group heading={t("cmdk.groupMailTabs")}>
               <Command.Item onSelect={() => run(onCompose)}>
-                <span>新建邮件标签页</span>
+                <span>{t("cmdk.newCompose")}</span>
                 <span className="rf-search-kbd">{shortcutScheme === "gmail" ? "C" : "Ctrl+N"}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onSync)}>
-                <span>立即同步当前 IMAP 账户</span>
+                <span>{t("cmdk.syncNow")}</span>
                 <span className="rf-search-kbd">{shortcutScheme === "outlook" ? "F9" : "F5"}</span>
               </Command.Item>
               {canViewRawSource && onViewRawSource && (
                 <Command.Item onSelect={() => run(onViewRawSource)}>
-                  <span>查看当前邮件原始源码</span>
+                  <span>{t("cmdk.viewRawSource")}</span>
                   <span className="rf-search-kbd">Ctrl+Alt+U</span>
                 </Command.Item>
               )}
               <Command.Item onSelect={() => run(onOpenAttachmentsTab)}>
-                <span>打开附件管理中心（按类型浏览、预览与另存历史附件）</span>
+                <span>{t("cmdk.openAttachments")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onOpenContactsTab)}>
-                <span>打开通讯录与联系人管理（支持 .vcf 导入）</span>
+                <span>{t("cmdk.openContacts")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onOpenFiltersTab)}>
-                <span>打开过滤器（邮件规则）与标签管理</span>
+                <span>{t("cmdk.openFilters")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings())}>
-                <span>打开软件设置</span>
+                <span>{t("cmdk.openSettings")}</span>
                 <span className="rf-search-kbd">Ctrl+,</span>
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="设置分区直达">
+            <Command.Group heading={t("cmdk.groupSettings")}>
               <Command.Item onSelect={() => run(() => onOpenSettings("general"))}>
-                <span>设置：通用与外观</span>
+                <span>{t("cmdk.secGeneral")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("reading_compose"))}>
-                <span>设置：阅读与写信</span>
+                <span>{t("cmdk.secReadingCompose")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("signatures"))}>
-                <span>设置：自定义签名管理</span>
+                <span>{t("cmdk.secSignatures")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("privacy"))}>
-                <span>设置：隐私与安全</span>
+                <span>{t("cmdk.secPrivacy")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("shortcuts"))}>
-                <span>设置：快捷键速查与方案</span>
+                <span>{t("cmdk.secShortcuts")}</span>
                 <span className="rf-search-kbd">?</span>
               </Command.Item>
               <Command.Item onSelect={() => run(() => onOpenSettings("storage_about"))}>
-                <span>设置：存储与关于</span>
+                <span>{t("cmdk.secStorageAbout")}</span>
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="外观与快捷键（自动持久化）">
+            <Command.Group heading={t("cmdk.groupAppearance")}>
+              {onCycleLanguage && (
+                <Command.Item onSelect={() => run(onCycleLanguage)}>
+                  <span>{t("cmdk.cycleLanguage", { lang: langLabel })}</span>
+                </Command.Item>
+              )}
               <Command.Item onSelect={() => run(onCycleTheme)}>
-                <span>切换主题模式（当前：{THEME_LABELS[themePref]}）</span>
+                <span>{t("cmdk.cycleTheme", { theme: themeLabel })}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onToggleDensity)}>
-                <span>切换列表密度（当前：{density === "compact" ? "紧凑" : "舒适"}）</span>
+                <span>
+                  {t("cmdk.toggleDensity", {
+                    density: density === "compact" ? t("density.compact") : t("density.comfortable"),
+                  })}
+                </span>
               </Command.Item>
               <Command.Item onSelect={() => run(onToggleAccent)}>
-                <span>切换强调色（当前：{accent === "blue" ? "静谧蓝" : "锈狐铜"}）</span>
+                <span>
+                  {t("cmdk.toggleAccent", {
+                    accent: accent === "blue" ? t("accent.blue") : t("accent.copper"),
+                  })}
+                </span>
               </Command.Item>
               <Command.Item onSelect={() => run(onToggleLayout)}>
-                <span>切换阅读区布局（当前：{layout === "right" ? "右侧预览" : "底部预览"}）</span>
+                <span>
+                  {t("cmdk.toggleLayout", {
+                    layout: layout === "right" ? t("layout.right") : t("layout.bottom"),
+                  })}
+                </span>
                 <span className="rf-search-kbd">Ctrl+Shift+L</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onCycleShortcuts)}>
-                <span>切换快捷键方案（当前：{SCHEME_LABELS[shortcutScheme]}）</span>
+                <span>{t("cmdk.cycleShortcuts", { scheme: getSchemeLabel(shortcutScheme, lang) })}</span>
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="MCP 与归档管理">
+            <Command.Group heading={t("cmdk.groupMcpArchive")}>
               <Command.Item onSelect={() => run(onOpenMcpTab)}>
-                <span>打开 MCP 本地服务与审计日志</span>
+                <span>{t("cmdk.openMcp")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onOpenAccountsTab)}>
-                <span>打开邮箱账户配置</span>
+                <span>{t("cmdk.openAccounts")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onOpenArchiveTab)}>
-                <span>打开导入与本地归档管理</span>
+                <span>{t("cmdk.openArchive")}</span>
               </Command.Item>
               <Command.Item onSelect={() => run(onRebuildIndex)}>
-                <span>重建本地邮件全文索引</span>
+                <span>{t("cmdk.rebuildIndex")}</span>
               </Command.Item>
               {onCheckUpdate && (
                 <Command.Item onSelect={() => run(onCheckUpdate)}>
-                  <span>检查软件更新</span>
+                  <span>{t("cmdk.checkUpdate")}</span>
                 </Command.Item>
               )}
             </Command.Group>

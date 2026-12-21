@@ -73,11 +73,22 @@ pub(crate) fn build_attachment_preview(
     build_attachment_preview_with_mode(filename, content_type, bytes, false)
 }
 
+#[cfg(test)]
 pub(crate) fn build_attachment_preview_with_mode(
     filename: String,
     content_type: String,
     bytes: &[u8],
     binary_transfer: bool,
+) -> AttachmentPreviewPayload {
+    build_attachment_preview_with_locale(filename, content_type, bytes, binary_transfer, true)
+}
+
+pub(crate) fn build_attachment_preview_with_locale(
+    filename: String,
+    content_type: String,
+    bytes: &[u8],
+    binary_transfer: bool,
+    is_zh: bool,
 ) -> AttachmentPreviewPayload {
     const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
     let size_bytes = bytes.len() as u64;
@@ -89,7 +100,14 @@ pub(crate) fn build_attachment_preview_with_mode(
             kind: "unsupported",
             data_uri: None,
             text_content: None,
-            message: Some("附件超过 5 MB 预览上限，请使用「另存为…」保存后查看".to_string()),
+            message: Some(
+                if is_zh {
+                    "附件超过 5 MB 预览上限，请使用「另存为…」保存后查看"
+                } else {
+                    "Attachment exceeds the 5 MB preview limit; use Save As to open it locally."
+                }
+                .to_string(),
+            ),
         };
     }
 
@@ -112,7 +130,14 @@ pub(crate) fn build_attachment_preview_with_mode(
             kind: "text",
             data_uri: None,
             text_content: Some(txt),
-            message: Some("出于安全考虑，SVG 以纯源码方式预览".to_string()),
+            message: Some(
+                if is_zh {
+                    "出于安全考虑，SVG 以纯源码方式预览"
+                } else {
+                    "For security reasons, SVG files are previewed as plain source text."
+                }
+                .to_string(),
+            ),
         };
     }
 
@@ -216,7 +241,14 @@ pub(crate) fn build_attachment_preview_with_mode(
         kind: "unsupported",
         data_uri: None,
         text_content: None,
-        message: Some("暂不支持在应用内直接预览该格式，请点击「另存为…」保存后用本地应用打开".to_string()),
+        message: Some(
+            if is_zh {
+                "暂不支持在应用内直接预览该格式，请点击「另存为…」保存后用本地应用打开"
+            } else {
+                "In-app preview is not supported for this file format; use Save As to open it locally."
+            }
+            .to_string(),
+        ),
     }
 }
 
@@ -232,6 +264,7 @@ pub(crate) async fn pick_dialog_path(
     let title_owned = title.filter(|s| !s.trim().is_empty());
     let default_owned = default_name.filter(|s| !s.trim().is_empty());
     let app_for_dialog = app.clone();
+    let is_zh = state.is_zh();
 
     let picked_path: Option<PathBuf> = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, String> {
         let dialog = app_for_dialog.dialog();
@@ -239,7 +272,7 @@ pub(crate) async fn pick_dialog_path(
             "save-attachment" => {
                 let mut builder = dialog
                     .file()
-                    .set_title(title_owned.as_deref().unwrap_or("附件另存为"));
+                    .set_title(title_owned.as_deref().unwrap_or(if is_zh { "附件另存为" } else { "Save Attachment As" }));
                 if let Some(ref name) = default_owned {
                     builder = builder.set_file_name(name);
                 }
@@ -254,47 +287,52 @@ pub(crate) async fn pick_dialog_path(
                 };
                 dialog
                     .file()
-                    .set_title(title_owned.as_deref().unwrap_or("导出邮件为 .eml"))
+                    .set_title(title_owned.as_deref().unwrap_or(if is_zh { "导出邮件为 .eml" } else { "Export Message as .eml" }))
                     .set_file_name(&fname)
-                    .add_filter("EML 邮件文件", &["eml"])
+                    .add_filter(if is_zh { "EML 邮件文件" } else { "EML Message" }, &["eml"])
                     .blocking_save_file()
             }
             "save-mbox" => dialog
                 .file()
-                .set_title(title_owned.as_deref().unwrap_or("选择导出 mbox 保存路径"))
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择导出 mbox 保存路径" } else { "Export MBOX Destination" }))
                 .set_file_name(default_owned.as_deref().unwrap_or("export.mbox"))
-                .add_filter("MBOX 归档", &["mbox"])
+                .add_filter(if is_zh { "MBOX 归档" } else { "MBOX Archive" }, &["mbox"])
                 .blocking_save_file(),
             "save-vcf" => dialog
                 .file()
-                .set_title(title_owned.as_deref().unwrap_or("导出通讯录为 vCard (.vcf)"))
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "导出通讯录为 vCard (.vcf)" } else { "Export Contacts as vCard (.vcf)" }))
                 .set_file_name(default_owned.as_deref().unwrap_or("rustyfox-contacts.vcf"))
-                .add_filter("vCard 联系人", &["vcf"])
+                .add_filter(if is_zh { "vCard 联系人" } else { "vCard Contacts" }, &["vcf"])
                 .blocking_save_file(),
             "save-dir" => dialog
                 .file()
-                .set_title(title_owned.as_deref().unwrap_or("选择保存目录"))
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择保存目录" } else { "Select Destination Folder" }))
                 .blocking_pick_folder(),
             "vcf-file" => dialog
                 .file()
-                .set_title(title_owned.as_deref().unwrap_or("选择 vCard (.vcf) 联系人文件"))
-                .add_filter("vCard 联系人", &["vcf"])
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择 vCard (.vcf) 联系人文件" } else { "Select vCard (.vcf) Contacts File" }))
+                .add_filter(if is_zh { "vCard 联系人" } else { "vCard Contacts" }, &["vcf"])
                 .blocking_pick_file(),
             "mbox-file" => dialog
                 .file()
-                .set_title(title_owned.as_deref().unwrap_or("选择 mbox 邮件归档文件"))
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择 mbox 邮件归档文件" } else { "Select MBOX Archive File" }))
                 .blocking_pick_file(),
             "folder" | "read-folder" => dialog
                 .file()
-                .set_title(title_owned.as_deref().unwrap_or("选择文件夹"))
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择文件夹" } else { "Select Folder" }))
                 .blocking_pick_folder(),
-            other => return Err(format!("不支持的文件选择器类型: {other}")),
+            other => {
+                return Err(format!(
+                    "{}: {other}",
+                    if is_zh { "不支持的文件选择器类型" } else { "Unsupported file picker kind" }
+                ));
+            }
         };
         match file_path {
             Some(fp) => fp
                 .into_path()
                 .map(Some)
-                .map_err(|e| format!("无法解析所选路径: {e}")),
+                .map_err(|e| format!("{}: {e}", if is_zh { "无法解析所选路径" } else { "Failed to resolve selected path" })),
             None => Ok(None),
         }
     })
@@ -322,18 +360,25 @@ pub(crate) async fn extract_attachment_to_downloads(
 ) -> Result<String, String> {
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "找不到该邮件".to_string())?;
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
         let raw = rustyfox_storage::EmlStore::new(&data_dir)
             .map_err(|e| e.to_string())?
             .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
         let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+            .ok_or_else(|| {
+                if is_zh {
+                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
+                } else {
+                    format!("Attachment part #{part_index} not found in .eml")
+                }
+            })?;
 
         let downloads = std::env::var("USERPROFILE")
             .map(|u| PathBuf::from(u).join("Downloads"))
@@ -360,18 +405,25 @@ pub(crate) async fn extract_attachment_to_path(
     let approved_dest = state.take_approved_write_path(&dest_path)?;
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "找不到该邮件".to_string())?;
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
         let raw = rustyfox_storage::EmlStore::new(&data_dir)
             .map_err(|e| e.to_string())?
             .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
         let (_, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+            .ok_or_else(|| {
+                if is_zh {
+                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
+                } else {
+                    format!("Attachment part #{part_index} not found in .eml")
+                }
+            })?;
         let saved = write_bytes_with_motw(&approved_dest, &bytes)?;
         Ok(saved.to_string_lossy().to_string())
     })
@@ -388,16 +440,17 @@ pub(crate) async fn extract_all_attachments_to_dir(
     let approved_dir = state.take_approved_write_path(&dest_dir)?;
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "找不到该邮件".to_string())?;
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
         let raw = rustyfox_storage::EmlStore::new(&data_dir)
             .map_err(|e| e.to_string())?
             .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
 
         let non_inline: Vec<&AttachmentMeta> = detail
             .attachments
@@ -410,7 +463,12 @@ pub(crate) async fn extract_all_attachments_to_dir(
             non_inline
         };
         if targets.is_empty() {
-            return Err("该邮件没有可保存的附件".to_string());
+            return Err(if is_zh {
+                "该邮件没有可保存的附件"
+            } else {
+                "This message has no attachments to save"
+            }
+            .to_string());
         }
 
         let mut saved = Vec::with_capacity(targets.len());
@@ -440,12 +498,13 @@ pub(crate) async fn read_attachment_preview(
 ) -> Result<AttachmentPreviewPayload, String> {
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "找不到该邮件".to_string())?;
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
         let meta = detail
             .attachments
             .iter()
@@ -453,9 +512,15 @@ pub(crate) async fn read_attachment_preview(
         let raw = rustyfox_storage::EmlStore::new(&data_dir)
             .map_err(|e| e.to_string())?
             .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
         let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+            .ok_or_else(|| {
+                if is_zh {
+                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
+                } else {
+                    format!("Attachment part #{part_index} not found in .eml")
+                }
+            })?;
         let filename = meta
             .map(|m| m.filename.clone())
             .filter(|s| !s.trim().is_empty())
@@ -463,11 +528,12 @@ pub(crate) async fn read_attachment_preview(
         let content_type = meta
             .map(|m| m.content_type.clone())
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        let payload = build_attachment_preview_with_mode(
+        let payload = build_attachment_preview_with_locale(
             filename,
             content_type,
             &bytes,
             binary_transfer.unwrap_or(false),
+            is_zh,
         );
         Ok(payload)
     })
@@ -475,10 +541,20 @@ pub(crate) async fn read_attachment_preview(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(test)]
 pub(crate) fn validate_binary_attachment_preview(
     filename: &str,
     content_type: &str,
     byte_len: usize,
+) -> Result<(), String> {
+    validate_binary_attachment_preview_with_locale(filename, content_type, byte_len, true)
+}
+
+pub(crate) fn validate_binary_attachment_preview_with_locale(
+    filename: &str,
+    content_type: &str,
+    byte_len: usize,
+    is_zh: bool,
 ) -> Result<(), String> {
     const MAX_PREVIEW_BYTES: usize = 5 * 1024 * 1024;
     let ct_lower = content_type.to_lowercase();
@@ -488,10 +564,24 @@ pub(crate) fn validate_binary_attachment_preview(
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
     if ct_lower.contains("svg") || ext == "svg" {
-        return Err("SVG 附件禁止二进制内联渲染，仅支持纯文本源码预览".to_string());
+        return Err(
+            if is_zh {
+                "SVG 附件禁止二进制内联渲染，仅支持纯文本源码预览"
+            } else {
+                "SVG binary inline rendering is blocked; only plain-text source preview is allowed."
+            }
+            .to_string(),
+        );
     }
     if byte_len > MAX_PREVIEW_BYTES {
-        return Err("附件超过 5 MB 预览上限，请使用「另存为…」保存后查看".to_string());
+        return Err(
+            if is_zh {
+                "附件超过 5 MB 预览上限，请使用「另存为…」保存后查看"
+            } else {
+                "Attachment exceeds the 5 MB preview limit; use Save As to open it locally."
+            }
+            .to_string(),
+        );
     }
     Ok(())
 }
@@ -504,12 +594,13 @@ pub(crate) async fn read_attachment_binary(
 ) -> Result<tauri::ipc::Response, String> {
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "找不到该邮件".to_string())?;
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
         let meta = detail
             .attachments
             .iter()
@@ -517,9 +608,15 @@ pub(crate) async fn read_attachment_binary(
         let raw = rustyfox_storage::EmlStore::new(&data_dir)
             .map_err(|e| e.to_string())?
             .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
         let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| format!("未在 .eml 中找到索引为 {part_index} 的附件"))?;
+            .ok_or_else(|| {
+                if is_zh {
+                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
+                } else {
+                    format!("Attachment part #{part_index} not found in .eml")
+                }
+            })?;
         let filename = meta
             .map(|m| m.filename.clone())
             .filter(|s| !s.trim().is_empty())
@@ -527,7 +624,7 @@ pub(crate) async fn read_attachment_binary(
         let content_type = meta
             .map(|m| m.content_type.clone())
             .unwrap_or_else(|| "application/octet-stream".to_string());
-        validate_binary_attachment_preview(&filename, &content_type, bytes.len())?;
+        validate_binary_attachment_preview_with_locale(&filename, &content_type, bytes.len(), is_zh)?;
         Ok(bytes)
     })
     .await

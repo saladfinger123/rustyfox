@@ -14,7 +14,6 @@ use rustyfox_mcp_core::{
 use rustyfox_storage::{StoragePool, StorageStore};
 use tauri::{
     Emitter, Manager,
-    menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_deep_link::DeepLinkExt;
@@ -33,7 +32,7 @@ use demo::seed_demo_data;
 use mailto::{extract_mailto_from_args, parse_mailto_uri};
 use state::{AppState, default_data_dir, load_or_create_bearer_token};
 use tray_idle::{
-    TRAY_ID, compute_total_unread, format_tray_tooltip, reveal_main_window,
+    TRAY_ID, build_tray_menu, compute_total_unread, format_tray_tooltip, reveal_main_window,
     spawn_idle_for_account,
 };
 
@@ -43,6 +42,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             tray_idle::get_shell_status,
             tray_idle::set_window_theme,
             tray_idle::set_app_behavior_prefs,
+            tray_idle::set_app_language,
             tray_idle::update_tray_unread_count,
             tray_idle::send_test_notification,
             tray_idle::quit_app,
@@ -64,6 +64,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::messages::list_thread_headers,
             commands::messages::list_attachments_center,
             commands::messages::get_message_detail,
+            commands::messages::get_thread_item_body,
             commands::messages::get_message_raw_source,
             commands::messages::export_message_eml,
             commands::messages::set_message_flags,
@@ -241,12 +242,15 @@ pub fn run() {
                 mcp_event_bus: mcp_event_bus.clone(),
                 idle_handles: Mutex::new(HashMap::new()),
                 desktop_notifications: AtomicBool::new(true),
+                locale_is_zh: AtomicBool::new(true),
                 last_notified_message: Mutex::new(None),
                 pending_mailto: Mutex::new(cold_mailto),
                 pending_update: Mutex::new(None),
                 approved_read_paths: Mutex::new(HashSet::new()),
                 approved_write_paths: Mutex::new(HashSet::new()),
                 sync_locks: Mutex::new(HashMap::new()),
+                last_full_reconcile: Mutex::new(HashMap::new()),
+                sync_dirty: Mutex::new(HashSet::new()),
             });
 
             let deep_link_handle = app.handle().clone();
@@ -262,20 +266,12 @@ pub fn run() {
             });
 
             // Build Windows system tray icon & context menu
-            if let Ok(item_show) = MenuItemBuilder::with_id("tray_show_hide", "显示 / 隐藏 RustyFox").build(app)
-                && let Ok(item_sync) = MenuItemBuilder::with_id("tray_sync_all", "立即同步全部账户").build(app)
-                && let Ok(item_compose) = MenuItemBuilder::with_id("tray_compose", "新建邮件").build(app)
-                && let Ok(sep) = PredefinedMenuItem::separator(app)
-                && let Ok(item_quit) = MenuItemBuilder::with_id("tray_quit", "退出 RustyFox").build(app)
-                && let Ok(tray_menu) = MenuBuilder::new(app)
-                    .items(&[&item_show, &item_sync, &item_compose, &sep, &item_quit])
-                    .build()
-            {
+            if let Ok(tray_menu) = build_tray_menu(app.handle(), true) {
                 let initial_unread = compute_total_unread(&db_pool);
                 let mut builder = TrayIconBuilder::with_id(TRAY_ID)
                     .menu(&tray_menu)
                     .show_menu_on_left_click(false)
-                    .tooltip(format_tray_tooltip(initial_unread))
+                    .tooltip(format_tray_tooltip(initial_unread, true))
                     .on_menu_event(|app_handle, event| match event.id().as_ref() {
                         "tray_show_hide" => {
                             if let Some(win) = app_handle.get_webview_window("main") {

@@ -4114,7 +4114,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyfox"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "ammonia",
  "encoding_rs",
@@ -4157,7 +4157,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-mcp-core"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-proto"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-storage"
-version = "0.0.3"
+version = "0.0.4"
 dependencies = [
  "chrono",
  "keyring",

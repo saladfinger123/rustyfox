@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import type { RefObject } from "react";
+import { useI18n } from "../i18n";
 import type {
   AccentMode,
   DensityMode,
@@ -126,15 +127,27 @@ export function TitleBar({
   onMaximizeMouseLeave,
   onCloseWindow,
 }: TitleBarProps) {
+  const { t } = useI18n();
+  const themeLabel =
+    themePref === "system"
+      ? t("theme.system")
+      : themePref === "light"
+        ? t("theme.light")
+        : t("theme.dark");
   return (
     <header className="rf-titlebar">
-      <button type="button" className="rf-btn-primary" onClick={onOpenCompose} title="新建邮件 (Ctrl+N)">
+      <button
+        type="button"
+        className="rf-btn-primary"
+        onClick={onOpenCompose}
+        title={t("titlebar.composeTooltip")}
+      >
         <PenSquare size={13} strokeWidth={strokeW} />
-        <span>写邮件</span>
+        <span>{t("titlebar.compose")}</span>
       </button>
 
       <div className="rf-tabstrip-wrap">
-        <div className="rf-tabs" role="tablist" aria-label="工作区标签页">
+        <div className="rf-tabs" role="tablist" aria-label={t("titlebar.tablistAria")}>
           {tabs.map((tab) => (
             <div
               key={tab.id}
@@ -161,7 +174,11 @@ export function TitleBar({
                 {tabIcon(tab, strokeW)}
                 <span className="rf-tab-title">{tab.title}</span>
                 {tab.kind === "compose" && tab.compose.dirty && (
-                  <span className="rf-tab-dirty" aria-label="未保存改动" title="未保存改动" />
+                  <span
+                    className="rf-tab-dirty"
+                    aria-label={t("titlebar.dirtyLabel")}
+                    title={t("titlebar.dirtyLabel")}
+                  />
                 )}
               </button>
               {tab.closable && (
@@ -169,8 +186,8 @@ export function TitleBar({
                   type="button"
                   className="rf-tab-close"
                   onClick={() => onRequestCloseTab(tab.id)}
-                  aria-label={`关闭标签 ${tab.title}`}
-                  title="关闭标签 (Ctrl+W)"
+                  aria-label={t("titlebar.closeTabAria", { title: tab.title })}
+                  title={t("titlebar.closeTabTooltip")}
                 >
                   <X size={11} />
                 </button>
@@ -188,9 +205,9 @@ export function TitleBar({
                 e.stopPropagation();
                 onToggleOverflowMenu();
               }}
-              aria-label="所有已打开标签页"
+              aria-label={t("titlebar.allTabsAria")}
               aria-expanded={overflowMenuOpen}
-              title="所有已打开标签页"
+              title={t("titlebar.allTabsAria")}
             >
               <ChevronDown size={13} />
             </button>
@@ -201,20 +218,20 @@ export function TitleBar({
                 style={{ position: "absolute", top: 32, left: 0 }}
                 onClick={(e) => e.stopPropagation()}
               >
-                {tabs.map((t, idx) => (
+                {tabs.map((tItem, idx) => (
                   <button
-                    key={t.id}
+                    key={tItem.id}
                     type="button"
                     role="menuitem"
                     className="rf-popover-item"
                     onClick={() => {
-                      onSelectTab(t.id);
+                      onSelectTab(tItem.id);
                       onCloseOverflowMenu();
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, overflow: "hidden" }}>
-                      {tabIcon(t, strokeW)}
-                      <span className="rf-tab-title">{t.title}</span>
+                      {tabIcon(tItem, strokeW)}
+                      <span className="rf-tab-title">{tItem.title}</span>
                     </span>
                     <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>
                       Ctrl+{Math.min(idx + 1, 9)}
@@ -235,13 +252,13 @@ export function TitleBar({
         <input
           ref={searchInputRef}
           className="rf-search-input"
-          aria-label="搜索邮件"
+          aria-label={t("titlebar.searchAria")}
           value={searchInput}
           onFocus={() => {
             if (activeTabId !== "mail") onSelectTab("mail");
           }}
           onChange={(e) => onSearchInputChange(e.target.value)}
-          placeholder="搜索邮件、发件人或标签..."
+          placeholder={t("titlebar.searchPlaceholder")}
         />
         {searchInput && (
           <button
@@ -249,12 +266,12 @@ export function TitleBar({
             className="rf-icon-btn"
             style={{ width: 20, height: 20 }}
             onClick={() => onSearchInputChange("")}
-            aria-label="清空搜索"
+            aria-label={t("titlebar.clearSearchAria")}
           >
             <X size={12} />
           </button>
         )}
-        <button type="button" className="rf-search-kbd" onClick={onOpenCmdk} title="打开命令面板">
+        <button type="button" className="rf-search-kbd" onClick={onOpenCmdk} title={t("titlebar.cmdkTooltip")}>
           Ctrl+K
         </button>
       </div>
@@ -264,7 +281,7 @@ export function TitleBar({
           type="button"
           className={`rf-mcp-pill${activeTabId === "tab_mcp" ? " active" : ""}`}
           onClick={onOpenMcpTab}
-          title="打开 MCP 控制与审计标签页"
+          title={t("titlebar.mcpTooltip")}
         >
           <span
             className={`rf-mcp-dot${
@@ -280,8 +297,8 @@ export function TitleBar({
           type="button"
           className="rf-icon-btn"
           onClick={onSyncActive}
-          aria-label="立即收信同步"
-          title="立即收信同步 (F5 / F9)"
+          aria-label={t("titlebar.syncAria")}
+          title={t("titlebar.syncTooltip")}
         >
           <RefreshCw size={14} strokeWidth={strokeW} className={syncing ? "spin" : undefined} />
         </button>
@@ -289,8 +306,8 @@ export function TitleBar({
           type="button"
           className="rf-icon-btn"
           onClick={onToggleDensity}
-          aria-label={density === "compact" ? "切换舒适密度" : "切换紧凑密度"}
-          title={density === "compact" ? "切换舒适密度" : "切换紧凑密度"}
+          aria-label={density === "compact" ? t("titlebar.toComfortable") : t("titlebar.toCompact")}
+          title={density === "compact" ? t("titlebar.toComfortable") : t("titlebar.toCompact")}
         >
           {density === "compact" ? <Rows3 size={14} strokeWidth={strokeW} /> : <Rows2 size={14} strokeWidth={strokeW} />}
         </button>
@@ -298,8 +315,8 @@ export function TitleBar({
           type="button"
           className="rf-icon-btn"
           onClick={onToggleLayout}
-          aria-label="切换阅读区布局"
-          title="切换右侧 / 底部阅读区 (Ctrl+Shift+L)"
+          aria-label={t("titlebar.layoutAria")}
+          title={t("titlebar.layoutTooltip")}
         >
           {layout === "right" ? <Columns2 size={14} strokeWidth={strokeW} /> : <PanelBottom size={14} strokeWidth={strokeW} />}
         </button>
@@ -307,8 +324,8 @@ export function TitleBar({
           type="button"
           className="rf-icon-btn"
           onClick={onToggleAccent}
-          aria-label="切换强调色"
-          title={accent === "blue" ? "当前静谧蓝（点击切换锈狐铜）" : "当前锈狐铜（点击切换静谧蓝）"}
+          aria-label={t("titlebar.accentAria")}
+          title={accent === "blue" ? t("titlebar.accentBlueTip") : t("titlebar.accentCopperTip")}
         >
           <Palette size={14} strokeWidth={strokeW} />
         </button>
@@ -316,8 +333,8 @@ export function TitleBar({
           type="button"
           className="rf-icon-btn"
           onClick={onCycleTheme}
-          aria-label="切换主题模式"
-          title={`主题模式：${themePref === "system" ? "跟随系统" : themePref === "light" ? "浅色" : "深色"}（点击切换）`}
+          aria-label={t("titlebar.themeAria")}
+          title={t("titlebar.themeTooltip", { theme: themeLabel })}
         >
           {themePref === "system" ? (
             <Monitor size={14} strokeWidth={strokeW} />
@@ -329,7 +346,7 @@ export function TitleBar({
         </button>
 
         <div className="rf-win-controls">
-          <button type="button" className="rf-win-btn" onClick={onMinimize} aria-label="最小化">
+          <button type="button" className="rf-win-btn" onClick={onMinimize} aria-label={t("titlebar.minimizeAria")}>
             <Minus size={14} />
           </button>
           <button
@@ -338,12 +355,12 @@ export function TitleBar({
             onClick={onToggleMax}
             onMouseEnter={onMaximizeMouseEnter}
             onMouseLeave={onMaximizeMouseLeave}
-            aria-label={isMaximized ? "还原" : "最大化"}
-            title="悬停显示 Windows 11 贴靠布局"
+            aria-label={isMaximized ? t("titlebar.restoreAria") : t("titlebar.maximizeAria")}
+            title={t("titlebar.maximizeTooltip")}
           >
             {isMaximized ? <Copy size={12} /> : <Square size={12} />}
           </button>
-          <button type="button" className="rf-win-btn close" onClick={onCloseWindow} aria-label="关闭">
+          <button type="button" className="rf-win-btn close" onClick={onCloseWindow} aria-label={t("titlebar.closeAria")}>
             <X size={14} />
           </button>
         </div>

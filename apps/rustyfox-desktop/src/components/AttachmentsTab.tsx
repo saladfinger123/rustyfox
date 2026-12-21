@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n, type I18nKey } from "../i18n";
 import type {
   Account,
   AttachmentCenterItem,
@@ -28,14 +29,14 @@ interface AttachmentsTabProps {
   onLocateMessage: (item: AttachmentCenterItem) => void;
 }
 
-const KIND_TABS: { id: AttachmentKindFilter; label: string }[] = [
-  { id: "all", label: "全部" },
-  { id: "pdf", label: "PDF" },
-  { id: "doc", label: "文档" },
-  { id: "sheet", label: "表格" },
-  { id: "image", label: "图片" },
-  { id: "archive", label: "压缩包" },
-  { id: "other", label: "其他" },
+const KIND_TABS: { id: AttachmentKindFilter; labelKey?: I18nKey; fixedLabel?: string }[] = [
+  { id: "all", labelKey: "attach.kindAll" },
+  { id: "pdf", fixedLabel: "PDF" },
+  { id: "doc", labelKey: "attach.kindDoc" },
+  { id: "sheet", labelKey: "attach.kindSheet" },
+  { id: "image", labelKey: "attach.kindImage" },
+  { id: "archive", labelKey: "attach.kindArchive" },
+  { id: "other", labelKey: "attach.kindOther" },
 ];
 
 const PAGE_LIMIT = 80;
@@ -58,6 +59,7 @@ function attachmentIcon(item: AttachmentCenterItem) {
 }
 
 export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProps) {
+  const { t } = useI18n();
   const [kind, setKind] = useState<AttachmentKindFilter>("all");
   const [accountId, setAccountId] = useState<string>("");
   const [sortBy, setSortBy] = useState<AttachmentSortBy>("date_desc");
@@ -92,13 +94,13 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
         setHasMore(page.has_more);
         setItems((prev) => (append ? [...prev, ...page.items] : page.items));
       } catch (err) {
-        toast.error(`加载附件列表失败：${String(err)}`);
+        toast.error(t("attach.loadFailed", { err: String(err) }));
       } finally {
         setLoading(false);
         setLoadingMore(false);
       }
     },
-    [debouncedQuery, kind, accountId, sortBy],
+    [debouncedQuery, kind, accountId, sortBy, t],
   );
 
   useEffect(() => {
@@ -110,9 +112,9 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
       const dest = await api.pickSaveAttachmentPath(item.filename);
       if (!dest) return;
       const saved = await api.extractAttachmentToPath(item.message_id, item.part_index, dest);
-      toast.success(`已保存附件至 ${saved}`);
+      toast.success(t("preview.savedTo", { path: saved }));
     } catch (err) {
-      toast.error(`另存附件失败：${String(err)}`);
+      toast.error(t("attach.saveAsFailed", { err: String(err) }));
     }
   };
 
@@ -121,9 +123,9 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 12 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Paperclip size={16} />
-          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>附件管理中心</h2>
+          <h2 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>{t("attach.title")}</h2>
           <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-            共 {total} 个附件（按需从本地 .eml 提取，零重复占用空间）
+            {t("attach.subtitle", { total })}
           </span>
         </div>
         <button
@@ -133,7 +135,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
           onClick={() => void loadAttachments(0, false)}
         >
           <RefreshCw size={12} />
-          <span>刷新</span>
+          <span>{t("common.refresh")}</span>
         </button>
       </div>
 
@@ -157,7 +159,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
               aria-pressed={kind === tab.id}
               onClick={() => setKind(tab.id)}
             >
-              {tab.label}
+              {tab.fixedLabel ?? (tab.labelKey ? t(tab.labelKey) : "")}
             </button>
           ))}
         </div>
@@ -180,7 +182,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
               style={{ paddingLeft: 26, width: "100%", height: 28 }}
               value={queryInput}
               onChange={(e) => setQueryInput(e.target.value)}
-              placeholder="搜索文件名、主题或发件人..."
+              placeholder={t("attach.searchPlaceholder")}
             />
           </div>
           <select
@@ -188,9 +190,9 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
             style={{ height: 28, width: 150 }}
             value={accountId}
             onChange={(e) => setAccountId(e.target.value)}
-            aria-label="按账户筛选附件"
+            aria-label={t("attach.filterAccountAria")}
           >
-            <option value="">全部账户</option>
+            <option value="">{t("attach.allAccounts")}</option>
             {accounts.map((a) => (
               <option key={a.id} value={a.id}>
                 {a.display_name}
@@ -202,29 +204,29 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
             style={{ height: 28, width: 132 }}
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as AttachmentSortBy)}
-            aria-label="附件排序方式"
+            aria-label={t("attach.sortAria")}
           >
-            <option value="date_desc">时间：最新优先</option>
-            <option value="date_asc">时间：最早优先</option>
-            <option value="size_desc">大小：从大到小</option>
-            <option value="size_asc">大小：从小到大</option>
-            <option value="name_asc">名称：A → Z</option>
+            <option value="date_desc">{t("attach.sortDateDesc")}</option>
+            <option value="date_asc">{t("attach.sortDateAsc")}</option>
+            <option value="size_desc">{t("attach.sortSizeDesc")}</option>
+            <option value="size_asc">{t("attach.sortSizeAsc")}</option>
+            <option value="name_asc">{t("attach.sortNameAsc")}</option>
           </select>
         </div>
       </div>
 
       {loading && items.length === 0 ? (
-        <div className="rf-empty-state">正在扫描附件索引...</div>
+        <div className="rf-empty-state">{t("attach.scanning")}</div>
       ) : items.length === 0 ? (
-        <div className="rf-empty-state">未找到符合条件的附件</div>
+        <div className="rf-empty-state">{t("attach.empty")}</div>
       ) : (
         <div className="rf-attach-center-list">
           <div className="rf-attach-center-header">
-            <span>文件名</span>
-            <span>所属邮件与发件人</span>
-            <span>大小</span>
-            <span>日期</span>
-            <span>操作</span>
+            <span>{t("attach.colFilename")}</span>
+            <span>{t("attach.colMessageSender")}</span>
+            <span>{t("attach.colSize")}</span>
+            <span>{t("attach.colDate")}</span>
+            <span>{t("attach.colActions")}</span>
           </div>
           {items.map((item) => (
             <div key={item.id} className="rf-attach-center-row">
@@ -259,7 +261,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                   }}
                   title={item.subject}
                 >
-                  {item.subject || "(无主题)"}
+                  {item.subject || t("common.noSubject")}
                 </div>
                 <div
                   style={{
@@ -288,28 +290,28 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                   className="rf-btn-secondary"
                   style={{ height: 24, padding: "0 7px", fontSize: 11 }}
                   onClick={() => setPreviewTarget(item)}
-                  title="应用内预览"
+                  title={t("attach.previewTitle")}
                 >
                   <Eye size={11} />
-                  <span>预览</span>
+                  <span>{t("attach.previewBtn")}</span>
                 </button>
                 <button
                   type="button"
                   className="rf-btn-secondary"
                   style={{ height: 24, padding: "0 7px", fontSize: 11 }}
                   onClick={() => void handleSaveAs(item)}
-                  title="另存为…"
+                  title={t("preview.saveAsEllipsis")}
                 >
                   <Download size={11} />
-                  <span>另存为</span>
+                  <span>{t("attach.saveAsBtn")}</span>
                 </button>
                 <button
                   type="button"
                   className="rf-icon-btn"
                   style={{ width: 24, height: 24 }}
                   onClick={() => onLocateMessage(item)}
-                  title="定位原邮件"
-                  aria-label="定位原邮件"
+                  title={t("attach.locateMsg")}
+                  aria-label={t("attach.locateMsg")}
                 >
                   <ExternalLink size={12} />
                 </button>
@@ -325,7 +327,9 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                 disabled={loadingMore}
                 onClick={() => void loadAttachments(items.length, true)}
               >
-                {loadingMore ? "加载中..." : `加载更多（已显示 ${items.length} / ${total}）`}
+                {loadingMore
+                  ? t("common.loading")
+                  : t("attach.loadMore", { shown: items.length, total })}
               </button>
             </div>
           )}

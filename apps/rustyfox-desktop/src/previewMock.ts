@@ -30,6 +30,7 @@ import type {
   ShellStatus,
   Signature,
   SyncSummary,
+  ThreadItem,
   ThreadSummary,
   UpdateCheckResult,
 } from "./types";
@@ -807,16 +808,32 @@ export const previewApi = {
   async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
     const item = previewDetails[messageId];
     if (!item) return null;
-    const thread = Object.values(previewDetails)
+    const thread: ThreadItem[] = Object.values(previewDetails)
       .filter((d) => d.header.thread_id === item.header.thread_id)
       .sort((a, b) => a.header.date_ts - b.header.date_ts)
-      .map((d) => ({
-        header: d.header,
-        text_body: d.text_body,
-        sanitized_html: d.sanitized_html,
-        attachments: d.attachments,
-      }));
+      .map((d) => {
+        const isSelected = d.header.id === item.header.id;
+        return {
+          header: d.header,
+          text_body: isSelected ? d.text_body : "",
+          sanitized_html: isSelected ? d.sanitized_html : null,
+          attachments: isSelected ? d.attachments : [],
+          body_loaded: isSelected,
+        };
+      });
     return { ...item, labels: previewLabelsFor(messageId), thread };
+  },
+
+  async getThreadItemBody(messageId: string): Promise<ThreadItem | null> {
+    const item = previewDetails[messageId];
+    if (!item) return null;
+    return {
+      header: item.header,
+      text_body: item.text_body,
+      sanitized_html: item.sanitized_html,
+      attachments: item.attachments,
+      body_loaded: true,
+    };
   },
 
   async setMessageFlags(messageIds: string[], isRead?: boolean, isStarred?: boolean): Promise<number> {
@@ -1196,7 +1213,8 @@ export const previewApi = {
     return `C:\\Users\\demo\\Downloads\\${defaultName}`;
   },
 
-  async pickDirectory(title = "选择保存目录"): Promise<string | null> {
+  async pickDirectory(title?: string): Promise<string | null> {
+    void title;
     return "C:\\Users\\demo\\Downloads";
   },
 
@@ -1443,6 +1461,9 @@ export const previewApi = {
   },
 
   async setAppBehaviorPrefs(closeToTray: boolean, desktopNotifications: boolean): Promise<void> {
+  },
+
+  async setAppLanguage(_language: string): Promise<void> {
   },
 
   async updateTrayUnreadCount(unreadTotal: number): Promise<void> {

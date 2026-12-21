@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import type { ContactSuggestion } from "../types";
 import { extractBareEmail, parseEmailList } from "../utils/mail";
 
@@ -35,6 +36,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
   { value, placeholder, ariaLabel, onChange },
   ref,
 ) {
+  const { t } = useI18n();
   const [draftText, setDraftText] = useState("");
   const draftTextRef = useRef("");
   const [focused, setFocused] = useState(false);
@@ -149,13 +151,13 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
           <span
             key={`${entry}_${idx}`}
             className={`rf-recipient-pill${valid ? "" : " invalid"}`}
-            title={valid ? entry : `邮箱格式可能无效：${entry}`}
+            title={valid ? entry : t("recipient.invalidTitle", { entry })}
           >
             <span className="rf-recipient-pill-text">{entry}</span>
             <button
               type="button"
               className="rf-recipient-pill-x"
-              aria-label={`移除 ${entry}`}
+              aria-label={t("recipient.removeAria", { entry })}
               onClick={(e) => {
                 e.stopPropagation();
                 removePillAt(idx);
@@ -240,7 +242,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
       />
 
       {focused && suggestions.length > 0 && (
-        <div className="rf-recipient-dropdown" role="listbox" aria-label="联系人联想建议">
+        <div className="rf-recipient-dropdown" role="listbox" aria-label={t("recipient.suggestionsAria")}>
           {suggestions.map((item, idx) => (
             <button
               key={item.email}
@@ -259,7 +261,9 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
                 </strong>
                 {item.group_name && <span className="rf-badge-tag">{item.group_name}</span>}
                 {!item.is_saved_contact && (
-                  <span style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>历史往来</span>
+                  <span style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                    {t("recipient.historyBadge")}
+                  </span>
                 )}
               </div>
               <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>

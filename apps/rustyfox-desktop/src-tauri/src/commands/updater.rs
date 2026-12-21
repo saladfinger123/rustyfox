@@ -16,11 +16,11 @@ pub(crate) async fn check_for_update(
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let updater = app
         .updater()
-        .map_err(|e| format!("更新器初始化失败：{e}"))?;
+        .map_err(|e| format!("{}: {e}", state.tr("更新器初始化失败", "Failed to initialize updater")))?;
     let found = updater
         .check()
         .await
-        .map_err(|e| format!("检查更新失败：{e}"))?;
+        .map_err(|e| format!("{}: {e}", state.tr("检查更新失败", "Failed to check for updates")))?;
 
     let result = match found.as_ref() {
         Some(update) => UpdateCheckResult {
@@ -62,12 +62,16 @@ pub(crate) async fn install_pending_update(
         None => {
             let updater = app
                 .updater()
-                .map_err(|e| format!("更新器初始化失败：{e}"))?;
+                .map_err(|e| format!("{}: {e}", state.tr("更新器初始化失败", "Failed to initialize updater")))?;
             updater
                 .check()
                 .await
-                .map_err(|e| format!("检查更新失败：{e}"))?
-                .ok_or_else(|| "当前已是最新版本，无待安装更新".to_string())?
+                .map_err(|e| format!("{}: {e}", state.tr("检查更新失败", "Failed to check for updates")))?
+                .ok_or_else(|| {
+                    state
+                        .tr("当前已是最新版本，无待安装更新", "You are already on the latest version")
+                        .to_string()
+                })?
         }
     };
 
@@ -81,6 +85,9 @@ pub(crate) async fn install_pending_update(
     let inst_total = Arc::clone(&total_known);
     let inst_app = app.clone();
 
+    let install_err_prefix = state
+        .tr("下载或安装更新失败", "Failed to download or install update")
+        .to_string();
     update
         .download_and_install(
             move |chunk_len, content_len| {
@@ -110,7 +117,7 @@ pub(crate) async fn install_pending_update(
             },
         )
         .await
-        .map_err(|e| format!("下载或安装更新失败：{e}"))?;
+        .map_err(|e| format!("{install_err_prefix}: {e}"))?;
 
     app.restart();
 }

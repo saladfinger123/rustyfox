@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, Copy, Eye, EyeOff, RefreshCw, Shield } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import type { AuditLogEntry, McpPolicy, McpSettingsSnapshot } from "../types";
 
 interface McpTabProps {
@@ -15,6 +16,7 @@ function fmtTs(ts: number): string {
 }
 
 export function McpTab({ onPolicySaved }: McpTabProps) {
+  const { t } = useI18n();
   const [snapshot, setSnapshot] = useState<McpSettingsSnapshot | null>(null);
   const [policy, setPolicy] = useState<McpPolicy | null>(null);
   const [audits, setAudits] = useState<AuditLogEntry[]>([]);
@@ -30,7 +32,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
       setPolicy(s.policy);
       setAudits(logs);
     } catch (err) {
-      toast.error(`读取 MCP 状态失败：${String(err)}`);
+      toast.error(t("mcp.loadFailed", { err: String(err) }));
     }
   };
 
@@ -42,7 +44,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
     void navigator.clipboard.writeText(value).then(() => {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1500);
-      toast.success("已复制到剪贴板");
+      toast.success(t("mcp.copied"));
     });
   };
 
@@ -59,11 +61,11 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
     setSaving(true);
     try {
       await api.saveMcpPolicy(policy);
-      toast.success("已写入本地 mcp_policy.toml（即时生效）");
+      toast.success(t("mcp.policySaved"));
       await loadAll();
       onPolicySaved();
     } catch (err) {
-      toast.error(`保存策略失败：${String(err)}`);
+      toast.error(t("mcp.policySaveFailed", { err: String(err) }));
     } finally {
       setSaving(false);
     }
@@ -80,15 +82,15 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
       <div className="rf-page-header">
         <div className="rf-page-title">
           <Shield size={15} strokeWidth={1.75} />
-          <span>MCP 本地服务、权限边界与实时审计</span>
+          <span>{t("mcp.headerTitle")}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <button type="button" className="rf-btn-secondary" onClick={() => void loadAll()}>
             <RefreshCw size={13} />
-            <span>刷新状态</span>
+            <span>{t("mcp.refreshStatus")}</span>
           </button>
           <button type="button" className="rf-btn-primary" disabled={saving || !policy} onClick={() => void handleSave()}>
-            {saving ? "保存中..." : "保存安全策略"}
+            {saving ? t("common.saving") : t("mcp.savePolicy")}
           </button>
         </div>
       </div>
@@ -99,16 +101,16 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
             <div className="rf-page-grid">
               <div className="rf-section-box">
                 <div className="rf-section-heading">
-                  <span>Streamable HTTP 与 stdio 双模连接</span>
+                  <span>{t("mcp.transportHeading")}</span>
                   <span className="mono" style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
-                    {snapshot.running ? "运行中" : "已停止"} · {snapshot.mode_badge}
+                    {snapshot.running ? t("mcp.running") : t("mcp.stopped")} · {snapshot.mode_badge}
                   </span>
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                  服务地址：http://{snapshot.endpoint}/mcp
+                  {t("mcp.endpointLabel", { endpoint: snapshot.endpoint })}
                 </div>
                 <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                  策略文件：{snapshot.policy_path}
+                  {t("mcp.policyFileLabel", { path: snapshot.policy_path })}
                 </div>
 
                 {snapshot.token_warning && (
@@ -129,7 +131,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                 )}
 
                 <div className="rf-field">
-                  <label>Bearer Token（仅 127.0.0.1 回环，存于 Windows 凭据管理器）</label>
+                  <label>{t("mcp.tokenLabel")}</label>
                   <div style={{ display: "flex", gap: 6 }}>
                     <input
                       className="rf-input mono"
@@ -145,7 +147,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       type="button"
                       className="rf-btn-secondary"
                       onClick={() => setShowToken((v) => !v)}
-                      title={showToken ? "隐藏" : "显示"}
+                      title={showToken ? t("mcp.hide") : t("mcp.show")}
                     >
                       {showToken ? <EyeOff size={13} /> : <Eye size={13} />}
                     </button>
@@ -155,21 +157,21 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       onClick={() => copyText("token", snapshot.bearer_token)}
                     >
                       {copiedKey === "token" ? <Check size={13} /> : <Copy size={13} />}
-                      <span>复制</span>
+                      <span>{t("common.copy")}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="rf-field">
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <label>客户端 stdio 配置片段（桌面端运行时自动代理转发）</label>
+                    <label>{t("mcp.stdioLabel")}</label>
                     <button
                       type="button"
                       className="rf-btn-secondary"
                       onClick={() => copyText("stdio", snapshot.stdio_config_json)}
                     >
                       {copiedKey === "stdio" ? <Check size={12} /> : <Copy size={12} />}
-                      <span>复制 JSON</span>
+                      <span>{t("mcp.copyJson")}</span>
                     </button>
                   </div>
                   <pre className="rf-code-block">{snapshot.stdio_config_json}</pre>
@@ -178,11 +180,11 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
 
               <div className="rf-section-box">
                 <div className="rf-section-heading">
-                  <span>工具权限边界（MCP 协议无权修改此配置）</span>
+                  <span>{t("mcp.permHeading")}</span>
                 </div>
 
                 <label className="rf-toggle-row">
-                  <span>启用本机 HTTP MCP 服务（127.0.0.1）</span>
+                  <span>{t("mcp.permHttpEnabled")}</span>
                   <input
                     type="checkbox"
                     checked={policy.server.http_enabled}
@@ -192,7 +194,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许只读检索、标签与过滤器查看（allow_read）</span>
+                  <span>{t("mcp.permAllowRead")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_read}
@@ -200,7 +202,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许创建与更新草稿（allow_draft）</span>
+                  <span>{t("mcp.permAllowDraft")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_draft}
@@ -208,7 +210,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许导出附件至 McpExports（allow_attachment_write）</span>
+                  <span>{t("mcp.permAllowAttachWrite")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_attachment_write}
@@ -216,7 +218,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许标为已读/未读与星标（allow_mark_read_flag）</span>
+                  <span>{t("mcp.permAllowMarkReadFlag")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_mark_read_flag}
@@ -224,7 +226,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许移动、归档与贴标签（allow_move_archive_label）</span>
+                  <span>{t("mcp.permAllowMoveArchiveLabel")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_move_archive_label}
@@ -232,7 +234,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许移至废纸篓（allow_delete）</span>
+                  <span>{t("mcp.permAllowDelete")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_delete}
@@ -240,7 +242,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>允许直接发送邮件（allow_send，默认关闭）</span>
+                  <span>{t("mcp.permAllowSend")}</span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_send}
@@ -248,7 +250,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <div className="rf-toggle-row">
-                  <span>每小时发信上限（SQLite 滚动窗口限流）</span>
+                  <span>{t("mcp.limitMaxSendsHour")}</span>
                   <input
                     type="number"
                     min={1}
@@ -268,7 +270,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </div>
                 <div className="rf-toggle-row">
-                  <span>单封最大收件人数（max_recipients_per_send）</span>
+                  <span>{t("mcp.limitMaxRecipients")}</span>
                   <input
                     type="number"
                     min={1}
@@ -288,10 +290,10 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </div>
                 <div className="rf-field" style={{ marginTop: 8 }}>
-                  <label>允许的外发收件人域名白名单（留空不限，逗号分隔）</label>
+                  <label>{t("mcp.limitDomainsLabel")}</label>
                   <input
                     className="rf-input mono"
-                    placeholder="例如：company.com, partner.cn"
+                    placeholder={t("mcp.limitDomainsPlaceholder")}
                     value={policy.limits.allowed_recipient_domains.join(", ")}
                     onChange={(e) =>
                       setPolicy({
@@ -312,7 +314,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
 
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>实时调用审计日志（SQLite mcp_audit_log · 共 {filteredAudits.length} 条）</span>
+                <span>{t("mcp.auditHeading", { count: filteredAudits.length })}</span>
                 <div style={{ display: "flex", gap: 4 }}>
                   {(["all", "allowed", "denied"] as const).map((f) => (
                     <button
@@ -321,23 +323,27 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       className={`rf-chip${auditFilter === f ? " active" : ""}`}
                       onClick={() => setAuditFilter(f)}
                     >
-                      {f === "all" ? "全部" : f === "allowed" ? "已放行" : "已拦截"}
+                      {f === "all"
+                        ? t("common.all")
+                        : f === "allowed"
+                          ? t("mcp.auditAllowed")
+                          : t("mcp.auditDenied")}
                     </button>
                   ))}
                 </div>
               </div>
               {filteredAudits.length === 0 ? (
-                <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>暂无匹配的审计记录</div>
+                <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{t("mcp.auditEmpty")}</div>
               ) : (
                 <table className="rf-audit-table">
                   <thead>
                     <tr>
-                      <th>时间</th>
-                      <th>通道</th>
-                      <th>工具</th>
-                      <th>参数摘要</th>
-                      <th>状态</th>
-                      <th>详情</th>
+                      <th>{t("mcp.colTime")}</th>
+                      <th>{t("mcp.colTransport")}</th>
+                      <th>{t("mcp.colTool")}</th>
+                      <th>{t("mcp.colArgs")}</th>
+                      <th>{t("mcp.colStatus")}</th>
+                      <th>{t("mcp.colDetail")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -348,7 +354,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                         <td>{a.tool_name}</td>
                         <td style={{ color: "var(--ink-secondary)" }}>{a.args_digest}</td>
                         <td className={a.allowed ? "rf-audit-ok" : "rf-audit-deny"}>
-                          {a.allowed ? a.outcome : "已拦截"}
+                          {a.allowed ? a.outcome : t("mcp.auditDenied")}
                         </td>
                         <td style={{ color: "var(--ink-secondary)" }}>{a.detail}</td>
                       </tr>

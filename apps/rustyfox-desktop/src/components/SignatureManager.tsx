@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import type { Account, Signature } from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -29,6 +30,7 @@ export function SignatureManager({
   signatures,
   onChanged,
 }: SignatureManagerProps) {
+  const { t } = useI18n();
   const sendableAccounts = accounts.filter((a) => a.kind === "imap");
   const [selectedId, setSelectedId] = useState<string | null>(signatures[0]?.id ?? null);
   const [name, setName] = useState("");
@@ -47,11 +49,11 @@ export function SignatureManager({
   const loadIntoForm = (sig: Signature | null) => {
     if (!sig) {
       setSelectedId(null);
-      setName("新签名");
+      setName(t("sig.defaultName"));
       setAccountId("");
       setIsDefaultNew(false);
       setIsDefaultReply(false);
-      editor?.commands.setContent("<p>祝好，<br/>你的名字</p>");
+      editor?.commands.setContent(t("sig.defaultHtml"));
       return;
     }
     setSelectedId(sig.id);
@@ -87,7 +89,7 @@ export function SignatureManager({
     if (!editor) return;
     const cleanName = name.trim();
     if (!cleanName) {
-      toast.error("请填写签名名称");
+      toast.error(t("sig.needName"));
       return;
     }
     setSaving(true);
@@ -103,9 +105,9 @@ export function SignatureManager({
       });
       setSelectedId(saved.id);
       await onChanged();
-      toast.success(`已保存签名「${saved.name}」`);
+      toast.success(t("sig.saved", { name: saved.name }));
     } catch (err) {
-      toast.error(`保存签名失败：${String(err)}`);
+      toast.error(t("sig.saveFailed", { err: String(err) }));
     } finally {
       setSaving(false);
     }
@@ -115,7 +117,7 @@ export function SignatureManager({
     try {
       const copy = await api.upsertSignature({
         id: null,
-        name: `${sig.name} 副本`,
+        name: t("sig.copyName", { name: sig.name }),
         account_id: sig.account_id,
         html_body: sig.html_body,
         text_body: sig.text_body,
@@ -124,9 +126,9 @@ export function SignatureManager({
       });
       await onChanged();
       loadIntoForm(copy);
-      toast.success(`已复制签名「${copy.name}」`);
+      toast.success(t("sig.duplicated", { name: copy.name }));
     } catch (err) {
-      toast.error(`复制签名失败：${String(err)}`);
+      toast.error(t("sig.duplicateFailed", { err: String(err) }));
     }
   };
 
@@ -138,9 +140,9 @@ export function SignatureManager({
     try {
       await api.setDefaultSignature(acctId, kind, sigId || null);
       await onChanged();
-      toast.success(kind === "new" ? "已更新新建邮件默认签名" : "已更新回复/转发默认签名");
+      toast.success(kind === "new" ? t("sig.defaultNewUpdated") : t("sig.defaultReplyUpdated"));
     } catch (err) {
-      toast.error(`更新默认签名失败：${String(err)}`);
+      toast.error(t("sig.defaultUpdateFailed", { err: String(err) }));
     }
   };
 
@@ -150,9 +152,9 @@ export function SignatureManager({
       {sendableAccounts.length > 0 && (
         <div className="rf-setting-row vertical">
           <div className="rf-setting-info">
-            <span className="rf-setting-title">按账户分配默认签名</span>
+            <span className="rf-setting-title">{t("sig.perAccountTitle")}</span>
             <span className="rf-setting-desc">
-              新建邮件与回复/转发可分别指定不同签名，发信时自动插入在正文底部与引用块上方（带规范分隔线）。
+              {t("sig.perAccountDesc")}
             </span>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -187,33 +189,33 @@ export function SignatureManager({
                     </div>
                   </div>
                   <div className="rf-field">
-                    <label>新建邮件默认</label>
+                    <label>{t("sig.newMailDefaultLabel")}</label>
                     <select
                       className="rf-input"
                       value={defNew}
                       onChange={(e) => void handleAccountDefaultChange(acct.id, "new", e.target.value)}
                     >
-                      <option value="">无 / 跟随全局默认</option>
+                      <option value="">{t("sig.followGlobalOption")}</option>
                       {eligible.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}
-                          {s.account_id === null ? "（全局）" : ""}
+                          {s.account_id === null ? t("sig.globalParen") : ""}
                         </option>
                       ))}
                     </select>
                   </div>
                   <div className="rf-field">
-                    <label>回复 / 转发默认</label>
+                    <label>{t("sig.replyDefaultLabel")}</label>
                     <select
                       className="rf-input"
                       value={defReply}
                       onChange={(e) => void handleAccountDefaultChange(acct.id, "reply", e.target.value)}
                     >
-                      <option value="">无 / 跟随全局默认</option>
+                      <option value="">{t("sig.followGlobalOption")}</option>
                       {eligible.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}
-                          {s.account_id === null ? "（全局）" : ""}
+                          {s.account_id === null ? t("sig.globalParen") : ""}
                         </option>
                       ))}
                     </select>
@@ -230,7 +232,7 @@ export function SignatureManager({
         <div className="rf-sig-list">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingBottom: 8, borderBottom: "1px solid var(--edge)" }}>
             <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-secondary)" }}>
-              签名模板（{signatures.length}）
+              {t("sig.templatesHeading", { count: signatures.length })}
             </span>
             <button
               type="button"
@@ -238,12 +240,12 @@ export function SignatureManager({
               onClick={() => loadIntoForm(null)}
             >
               <Plus size={12} />
-              <span>新建</span>
+              <span>{t("sig.newBtn")}</span>
             </button>
           </div>
           {signatures.length === 0 ? (
             <div style={{ fontSize: 12, color: "var(--ink-tertiary)", padding: "12px 4px" }}>
-              暂无签名，点击上方「新建」创建第一套富文本签名。
+              {t("sig.emptyHint")}
             </div>
           ) : (
             signatures.map((sig) => {
@@ -264,7 +266,7 @@ export function SignatureManager({
                         type="button"
                         className="rf-icon-btn"
                         style={{ width: 22, height: 22 }}
-                        title="复制签名"
+                        title={t("sig.duplicateTip")}
                         onClick={(e) => {
                           e.stopPropagation();
                           void handleDuplicate(sig);
@@ -276,7 +278,7 @@ export function SignatureManager({
                         type="button"
                         className="rf-icon-btn"
                         style={{ width: 22, height: 22 }}
-                        title="删除签名"
+                        title={t("sig.deleteTip")}
                         onClick={(e) => {
                           e.stopPropagation();
                           setDeleteTarget(sig);
@@ -287,9 +289,9 @@ export function SignatureManager({
                     </div>
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap", marginTop: 4 }}>
-                    <span className="rf-badge-tag">{acct ? acct.email : "全局通用"}</span>
-                    {sig.is_default_new && <span className="rf-badge-tag">新邮件默认</span>}
-                    {sig.is_default_reply && <span className="rf-badge-tag">回复默认</span>}
+                    <span className="rf-badge-tag">{acct ? acct.email : t("sig.globalBadge")}</span>
+                    {sig.is_default_new && <span className="rf-badge-tag">{t("sig.newBadge")}</span>}
+                    {sig.is_default_reply && <span className="rf-badge-tag">{t("sig.replyBadge")}</span>}
                   </div>
                 </div>
               );
@@ -300,22 +302,22 @@ export function SignatureManager({
         <div className="rf-sig-editor-pane">
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <div className="rf-field">
-              <label>签名名称</label>
+              <label>{t("sig.nameLabel")}</label>
               <input
                 className="rf-input"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="例如：正式商务 / 英文简洁"
+                placeholder={t("sig.namePlaceholder")}
               />
             </div>
             <div className="rf-field">
-              <label>适用账户范围</label>
+              <label>{t("sig.scopeLabel")}</label>
               <select
                 className="rf-input"
                 value={accountId}
                 onChange={(e) => setAccountId(e.target.value)}
               >
-                <option value="">全局通用（全部账户可用）</option>
+                <option value="">{t("sig.scopeGlobalOption")}</option>
                 {sendableAccounts.map((a) => (
                   <option key={a.id} value={a.id}>
                     {a.display_name} ({a.email})
@@ -332,7 +334,7 @@ export function SignatureManager({
                 checked={isDefaultNew}
                 onChange={(e) => setIsDefaultNew(e.target.checked)}
               />
-              <span>设为该范围「新建邮件」默认签名</span>
+              <span>{t("sig.setDefaultNewCheck")}</span>
             </label>
             <label className="rf-toggle-row" style={{ gap: 6 }}>
               <input
@@ -340,7 +342,7 @@ export function SignatureManager({
                 checked={isDefaultReply}
                 onChange={(e) => setIsDefaultReply(e.target.checked)}
               />
-              <span>设为该范围「回复 / 转发」默认签名</span>
+              <span>{t("sig.setDefaultReplyCheck")}</span>
             </label>
           </div>
 
@@ -350,7 +352,7 @@ export function SignatureManager({
                 type="button"
                 className={`rf-icon-btn${editor?.isActive("bold") ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleBold().run()}
-                title="加粗"
+                title={t("compose.fmtBold")}
               >
                 <Bold size={13} />
               </button>
@@ -358,7 +360,7 @@ export function SignatureManager({
                 type="button"
                 className={`rf-icon-btn${editor?.isActive("italic") ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleItalic().run()}
-                title="斜体"
+                title={t("compose.fmtItalic")}
               >
                 <Italic size={13} />
               </button>
@@ -366,7 +368,7 @@ export function SignatureManager({
                 type="button"
                 className={`rf-icon-btn${editor?.isActive("bulletList") ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleBulletList().run()}
-                title="无序列表"
+                title={t("compose.fmtBulletList")}
               >
                 <List size={13} />
               </button>
@@ -374,7 +376,7 @@ export function SignatureManager({
                 type="button"
                 className={`rf-icon-btn${editor?.isActive("orderedList") ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleOrderedList().run()}
-                title="有序列表"
+                title={t("compose.fmtOrderedList")}
               >
                 <ListOrdered size={13} />
               </button>
@@ -382,7 +384,7 @@ export function SignatureManager({
                 type="button"
                 className={`rf-icon-btn${editor?.isActive("code") ? " active" : ""}`}
                 onClick={() => editor?.chain().focus().toggleCode().run()}
-                title="等宽代码"
+                title={t("sig.monoCodeTip")}
               >
                 <Code size={13} />
               </button>
@@ -390,7 +392,7 @@ export function SignatureManager({
                 type="button"
                 className="rf-icon-btn"
                 onClick={() => editor?.chain().focus().setHorizontalRule().run()}
-                title="插入分割线"
+                title={t("sig.hrTip")}
               >
                 <Minus size={13} />
               </button>
@@ -406,7 +408,7 @@ export function SignatureManager({
               onClick={() => void handleSave()}
             >
               <Save size={13} />
-              <span>{saving ? "保存中..." : selectedId ? "保存签名修改" : "创建签名"}</span>
+              <span>{saving ? t("common.saving") : selectedId ? t("sig.saveChangesBtn") : t("sig.createBtn")}</span>
             </button>
           </div>
         </div>
@@ -414,10 +416,10 @@ export function SignatureManager({
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}
-        title="确认删除签名？"
-        description={deleteTarget ? `将永久删除签名「${deleteTarget.name}」。` : ""}
-        cancelLabel="取消"
-        confirmLabel={deleting ? "删除中..." : "删除签名"}
+        title={t("sig.deleteTitle")}
+        description={deleteTarget ? t("sig.deleteDesc", { name: deleteTarget.name }) : ""}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={deleting ? t("common.deleting") : t("sig.deleteConfirm")}
         confirmDanger
         busy={deleting}
         onCancel={() => setDeleteTarget(null)}
@@ -432,9 +434,9 @@ export function SignatureManager({
               }
               setDeleteTarget(null);
               await onChanged();
-              toast.success("已删除签名");
+              toast.success(t("sig.deleted"));
             })
-            .catch((err) => toast.error(`删除签名失败：${String(err)}`))
+            .catch((err) => toast.error(t("sig.deleteFailed", { err: String(err) })))
             .finally(() => setDeleting(false));
         }}
       />

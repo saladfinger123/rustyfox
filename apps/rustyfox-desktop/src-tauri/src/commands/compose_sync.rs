@@ -10,7 +10,7 @@ use rustyfox_core::{
 use rustyfox_proto::{
     imap::imap_append_message,
     smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
-    sync::{SyncSummary, sync_account_imap},
+    sync::{SyncMode, SyncSummary, sync_account_imap_with_mode},
 };
 use rustyfox_storage::{
     EmlStore, ImportOptions, ImportStats, SecretStore, WindowsCredentialStore, export_mbox_folder,
@@ -25,6 +25,7 @@ use crate::state::{AppState, DraftAttachmentView, DraftInput, SendEmailInput, Se
 pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let draft = Draft {
@@ -69,19 +70,36 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
                 let bytes = if let Some(ref b64) = att.base64 {
                     base64::engine::general_purpose::STANDARD
                         .decode(b64.trim())
-                        .map_err(|e| format!("草稿附件 {} 解码失败: {e}", att.filename))?
+                        .map_err(|e| {
+                            if is_zh {
+                                format!("草稿附件 {} 解码失败: {e}", att.filename)
+                            } else {
+                                format!("Failed to decode draft attachment {}: {e}", att.filename)
+                            }
+                        })?
                 } else if let (Some(src_mid), Some(part_idx)) =
                     (att.source_message_id.as_deref(), att.source_part_index)
                 {
                     let src_detail = store
                         .get_message_detail(src_mid)
                         .map_err(|e| e.to_string())?
-                        .ok_or_else(|| format!("找不到源邮件 {src_mid}"))?;
+                        .ok_or_else(|| {
+                            if is_zh {
+                                format!("找不到源邮件 {src_mid}")
+                            } else {
+                                format!("Source message not found: {src_mid}")
+                            }
+                        })?;
                     let raw_src = eml_store
                         .read_eml(&src_detail.header.eml_rel_path)
                         .map_err(|e| e.to_string())?;
-                    let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx)
-                        .ok_or_else(|| format!("源邮件缺少附件索引 {part_idx}"))?;
+                    let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx).ok_or_else(|| {
+                        if is_zh {
+                            format!("源邮件缺少附件索引 {part_idx}")
+                        } else {
+                            format!("Source message missing attachment part #{part_idx}")
+                        }
+                    })?;
                     bytes
                 } else {
                     continue;
@@ -92,7 +110,12 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
                     .unwrap_or_else(|| format!("da_{}", Uuid::new_v4().simple()));
                 let rel = eml_store
                     .write_draft_attachment(&draft.id, &att_id, &safe_name, &bytes)
-                    .map_err(|e| format!("暂存草稿附件失败: {e}"))?;
+                    .map_err(|e| {
+                        format!(
+                            "{}: {e}",
+                            if is_zh { "暂存草稿附件失败" } else { "Failed to stage draft attachment" }
+                        )
+                    })?;
                 next_metas.push(DraftAttachmentMeta {
                     id: att_id,
                     draft_id: draft.id.clone(),
@@ -116,63 +139,84 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
 }
 
 #[tauri::command]
-pub(crate) fn list_draft_attachments(
+pub(crate) async fn list_draft_attachments(
     state: State<'_, AppState>,
     draft_id: String,
 ) -> Result<Vec<DraftAttachmentView>, String> {
-    let store = state.open_store()?;
-    let eml_store = state.eml_store()?;
-    let metas = store
-        .list_draft_attachments(&draft_id)
-        .map_err(|e| e.to_string())?;
-    let mut out = Vec::with_capacity(metas.len());
-    for m in metas {
-        let data_uri = if m.is_inline
-            && m.size_bytes <= 5 * 1024 * 1024
-            && m.content_type.to_ascii_lowercase().starts_with("image/")
-        {
-            eml_store.read_draft_attachment(&m.staging_rel_path).ok().map(|bytes| {
-                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                format!("data:{};base64,{b64}", m.content_type)
-            })
-        } else {
-            None
-        };
-        out.push(DraftAttachmentView {
-            id: m.id,
-            draft_id: m.draft_id,
-            filename: m.filename,
-            content_type: m.content_type,
-            size_bytes: m.size_bytes,
-            content_id: m.content_id,
-            is_inline: m.is_inline,
-            data_uri,
-        });
-    }
-    Ok(out)
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let metas = store
+            .list_draft_attachments(&draft_id)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(metas.len());
+        for m in metas {
+            let data_uri = if m.is_inline
+                && m.size_bytes <= 5 * 1024 * 1024
+                && m.content_type.to_ascii_lowercase().starts_with("image/")
+            {
+                eml_store.read_draft_attachment(&m.staging_rel_path).ok().map(|bytes| {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    format!("data:{};base64,{b64}", m.content_type)
+                })
+            } else {
+                None
+            };
+            out.push(DraftAttachmentView {
+                id: m.id,
+                draft_id: m.draft_id,
+                filename: m.filename,
+                content_type: m.content_type,
+                size_bytes: m.size_bytes,
+                content_id: m.content_id,
+                is_inline: m.is_inline,
+                data_uri,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn list_drafts(
+pub(crate) async fn list_drafts(
     state: State<'_, AppState>,
     account_id: Option<String>,
 ) -> Result<Vec<Draft>, String> {
-    let store = state.open_store()?;
-    store
-        .list_drafts(account_id.as_deref())
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_drafts(account_id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn get_draft(state: State<'_, AppState>, draft_id: String) -> Result<Option<Draft>, String> {
-    let store = state.open_store()?;
-    store.get_draft(&draft_id).map_err(|e| e.to_string())
+pub(crate) async fn get_draft(state: State<'_, AppState>, draft_id: String) -> Result<Option<Draft>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.get_draft(&draft_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<bool, String> {
-    let store = state.open_store()?;
-    store.delete_draft(&draft_id).map_err(|e| e.to_string())
+pub(crate) async fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.delete_draft(&draft_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -181,9 +225,10 @@ pub(crate) async fn send_email_ui(
     input: SendEmailInput,
 ) -> Result<SendEmailOutput, String> {
     if input.to.is_empty() {
-        return Err("请填写至少一个收件人".into());
+        return Err(state.tr("请填写至少一个收件人", "Please enter at least one recipient").into());
     }
 
+    let is_zh = state.is_zh();
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
@@ -195,9 +240,21 @@ pub(crate) async fn send_email_ui(
         let account = store
             .get_account(&account_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("找不到账户 {account_id}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{}: {account_id}",
+                    if is_zh { "找不到账户" } else { "Account not found" }
+                )
+            })?;
         if !demo_mode && account.kind == AccountKind::LocalArchive {
-            return Err("本地归档账户不能用于发送邮件，请选择 IMAP/SMTP 账户".into());
+            return Err(
+                if is_zh {
+                    "本地归档账户不能用于发送邮件，请选择 IMAP/SMTP 账户"
+                } else {
+                    "LocalArchive accounts cannot send email; select an IMAP/SMTP account"
+                }
+                .into(),
+            );
         }
 
         let mut resolved_atts = Vec::new();
@@ -210,30 +267,63 @@ pub(crate) async fn send_email_ui(
             let bytes = if let Some(ref b64) = att.base64 {
                 base64::engine::general_purpose::STANDARD
                     .decode(b64.trim())
-                    .map_err(|e| format!("附件 {} 解码失败: {e}", att.filename))?
+                    .map_err(|e| {
+                        if is_zh {
+                            format!("附件 {} 解码失败: {e}", att.filename)
+                        } else {
+                            format!("Failed to decode attachment {}: {e}", att.filename)
+                        }
+                    })?
             } else if let Some(ref draft_att_id) = att.draft_attachment_id {
                 let meta = store
                     .get_draft_attachment(draft_att_id)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("找不到暂存草稿附件 {draft_att_id}"))?;
+                    .ok_or_else(|| {
+                        if is_zh {
+                            format!("找不到暂存草稿附件 {draft_att_id}")
+                        } else {
+                            format!("Staged draft attachment not found: {draft_att_id}")
+                        }
+                    })?;
                 eml_store
                     .read_draft_attachment(&meta.staging_rel_path)
-                    .map_err(|e| format!("读取草稿附件 {} 失败: {e}", att.filename))?
+                    .map_err(|e| {
+                        if is_zh {
+                            format!("读取草稿附件 {} 失败: {e}", att.filename)
+                        } else {
+                            format!("Failed to read draft attachment {}: {e}", att.filename)
+                        }
+                    })?
             } else if let (Some(src_mid), Some(part_idx)) =
                 (att.source_message_id.as_deref(), att.source_part_index)
             {
                 let src_detail = store
                     .get_message_detail(src_mid)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("找不到转发源邮件 {src_mid}"))?;
+                    .ok_or_else(|| {
+                        if is_zh {
+                            format!("找不到转发源邮件 {src_mid}")
+                        } else {
+                            format!("Forward source message not found: {src_mid}")
+                        }
+                    })?;
                 let raw_src = eml_store
                     .read_eml(&src_detail.header.eml_rel_path)
                     .map_err(|e| e.to_string())?;
-                let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx)
-                    .ok_or_else(|| format!("源邮件缺少附件索引 {part_idx}"))?;
+                let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx).ok_or_else(|| {
+                    if is_zh {
+                        format!("源邮件缺少附件索引 {part_idx}")
+                    } else {
+                        format!("Source message missing attachment part #{part_idx}")
+                    }
+                })?;
                 bytes
             } else {
-                return Err(format!("附件 {} 缺少内容", att.filename));
+                return Err(if is_zh {
+                    format!("附件 {} 缺少内容", att.filename)
+                } else {
+                    format!("Attachment {} has no content", att.filename)
+                });
             };
             resolved_atts.push(OutgoingAttachment {
                 filename: safe_name,
@@ -288,7 +378,15 @@ pub(crate) async fn send_email_ui(
         } else {
             let password = WindowsCredentialStore
                 .get(&format!("account:{}", account.id))
-                .map_err(|e| format!("未找到账户授权码（Windows 凭据管理器）: {e}"))?;
+                .map_err(|e| {
+                    format!(
+                        "{}: {e}",
+                        state.tr(
+                            "未找到账户授权码（Windows 凭据管理器）",
+                            "Account password not found in Windows Credential Manager",
+                        )
+                    )
+                })?;
             let bytes = send_email(&account, &password, &outgoing)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -318,7 +416,7 @@ pub(crate) async fn send_email_ui(
                 .get_or_create_folder(&acct_id_c, "Sent", FolderRole::Sent)
                 .map_err(|e| e.to_string())?,
         };
-        if sent_folder.display_name == "Sent" {
+        if sent_folder.display_name == "Sent" && is_zh {
             sent_folder.display_name = "已发送".to_string();
             let _ = store.upsert_folder(&sent_folder);
         }
@@ -371,7 +469,13 @@ pub(crate) async fn send_email_ui(
         && let Err(e) =
             imap_append_message(&account, &pw, &sent_imap_name, &raw_for_append, true).await
     {
-        warning = Some(format!("邮件已发送，但同步写入远端「已发送」失败：{e}"));
+        warning = Some(format!(
+            "{}: {e}",
+            state.tr(
+                "邮件已发送，但同步写入远端「已发送」失败",
+                "Email sent, but appending to remote Sent folder failed",
+            )
+        ));
     }
 
     Ok(SendEmailOutput {
@@ -393,7 +497,12 @@ pub(crate) async fn sync_account_ui(
         store
             .get_account(&account_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("找不到账户 {account_id}"))?
+            .ok_or_else(|| {
+                format!(
+                    "{}: {account_id}",
+                    state.tr("找不到账户", "Account not found")
+                )
+            })?
     };
     if account.kind == AccountKind::LocalArchive || state.demo_mode {
         return Ok(SyncSummary {
@@ -407,19 +516,66 @@ pub(crate) async fn sync_account_ui(
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
     let password = WindowsCredentialStore
         .get(&format!("account:{}", account.id))
-        .map_err(|e| format!("未找到 IMAP 授权码: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+            )
+        })?;
     let data_dir = state.data_dir.clone();
     let dir_after = data_dir.clone();
     let pool = state.db_pool.clone();
-    let summary = tokio::task::spawn_blocking(move || {
+    let acct_for_sync = account.clone();
+    let pw_for_sync = password.clone();
+    let mut summary = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        rt.block_on(sync_account_imap(&store, &eml_store, &account, &password, 100))
-            .map_err(|e| e.to_string())
+        rt.block_on(sync_account_imap_with_mode(
+            &store,
+            &eml_store,
+            &acct_for_sync,
+            &pw_for_sync,
+            100,
+            SyncMode::Full,
+        ))
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())??;
+    state.record_full_reconcile(&account.id);
+
+    for _ in 0..crate::tray_idle::MAX_DIRTY_RERUNS {
+        if !state.take_sync_dirty(&account.id) {
+            break;
+        }
+        let dir_dirty = state.data_dir.clone();
+        let pool_dirty = state.db_pool.clone();
+        let acct_dirty = account.clone();
+        let pw_dirty = password.clone();
+        if let Ok(Ok(extra)) = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Handle::current();
+            let store = pool_dirty.get().map_err(|e| e.to_string())?;
+            let eml_store = EmlStore::new(&dir_dirty).map_err(|e| e.to_string())?;
+            rt.block_on(sync_account_imap_with_mode(
+                &store,
+                &eml_store,
+                &acct_dirty,
+                &pw_dirty,
+                100,
+                SyncMode::IncrementalInbox,
+            ))
+            .map_err(|e| e.to_string())
+        })
+        .await
+        {
+            summary.messages_fetched = summary.messages_fetched.saturating_add(extra.messages_fetched);
+            summary.filters_matched = summary.filters_matched.saturating_add(extra.filters_matched);
+            summary
+                .newly_fetched_inbox_ids
+                .extend(extra.newly_fetched_inbox_ids);
+        }
+    }
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);
@@ -447,10 +603,11 @@ pub(crate) async fn import_mbox_ui(
     let src = state.take_approved_read_path(&source_path)?;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
+    let fallback_archive = state.tr("本地归档", "Local Archive").to_string();
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
         archive_name: if archive_name.trim().is_empty() {
-            "本地归档".to_string()
+            fallback_archive
         } else {
             archive_name.trim().to_string()
         },
@@ -480,10 +637,11 @@ pub(crate) async fn import_eml_ui(
     let src = state.take_approved_read_path(&source_dir)?;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
+    let fallback_archive = state.tr("本地归档", "Local Archive").to_string();
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
         archive_name: if archive_name.trim().is_empty() {
-            "本地归档".to_string()
+            fallback_archive
         } else {
             archive_name.trim().to_string()
         },

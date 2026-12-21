@@ -25,6 +25,9 @@ pub type TlsImapStream = TlsStream<TcpStream>;
 
 pub const MAX_PENDING_IMAP_OP_ATTEMPTS: u32 = 5;
 pub const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub const IMAP_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+pub const IMAP_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+pub const IMAP_STREAM_MAX_TOTAL: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) async fn with_imap_timeout<T, F>(ctx: &str, fut: F) -> Result<T, ImapError>
 where
@@ -36,6 +39,48 @@ where
             format!("{ctx}: timed out after {}s", IMAP_IO_TIMEOUT.as_secs()),
         ))
     })?
+}
+
+/// Collect an async-imap response stream with an inactivity timeout that resets on every
+/// received item, bounded by a generous `max_total` hard cap so multi-megabyte batches on
+/// normal links finish cleanly while stalled sockets abort promptly.
+pub(crate) async fn collect_stream_with_idle_timeout<S, T>(
+    ctx: &str,
+    stream: S,
+    per_item_timeout: Duration,
+    max_total: Duration,
+) -> Result<Vec<T>, ImapError>
+where
+    S: futures_util::Stream<Item = Result<T, async_imap::error::Error>>,
+{
+    let mut stream = std::pin::pin!(stream);
+    let started = tokio::time::Instant::now();
+    let mut items = Vec::new();
+    loop {
+        let remaining = max_total.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(ImapError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{ctx}: exceeded total stream cap of {}s", max_total.as_secs()),
+            )));
+        }
+        let step_timeout = per_item_timeout.min(remaining);
+        match timeout(step_timeout, futures_util::StreamExt::next(&mut stream)).await {
+            Err(_) => {
+                return Err(ImapError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "{ctx}: stalled without data for {}s",
+                        step_timeout.as_secs()
+                    ),
+                )));
+            }
+            Ok(None) => break,
+            Ok(Some(Ok(v))) => items.push(v),
+            Ok(Some(Err(e))) => return Err(map_imap_err(ctx, e)),
+        }
+    }
+    Ok(items)
 }
 
 pub(crate) fn format_capability(cap: &Capability) -> String {
@@ -1184,5 +1229,60 @@ mod tests {
         assert!(log.contains(&format!("CREATE \"{created}\"")) || log.contains(&format!("CREATE {created}")));
         assert!(log.contains(&format!("RENAME \"{created}\" \"{renamed}\"")) || log.contains(&format!("RENAME {created} {renamed}")));
         assert!(log.contains(&format!("DELETE \"{renamed}\"")) || log.contains(&format!("DELETE {renamed}")));
+    }
+
+    #[tokio::test]
+    async fn collect_stream_with_idle_timeout_resets_per_item_and_rejects_stalls() {
+        use futures_util::stream;
+
+        // 4 items * 45ms = 180ms total, exceeding per_item_timeout (80ms) while each gap stays under 80ms.
+        let paced = stream::unfold(0usize, |idx| async move {
+            if idx >= 4 {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            Some((Ok::<usize, async_imap::error::Error>(idx), idx + 1))
+        });
+        let collected = collect_stream_with_idle_timeout(
+            "paced stream",
+            paced,
+            Duration::from_millis(80),
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("per-item reset allows total duration > per_item_timeout");
+        assert_eq!(collected, vec![0, 1, 2, 3]);
+
+        // Stalling longer than per_item_timeout triggers TimedOut.
+        let stalled = stream::unfold(0usize, |idx| async move {
+            if idx == 0 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            Some((Ok::<usize, async_imap::error::Error>(idx), idx + 1))
+        });
+        let err = collect_stream_with_idle_timeout(
+            "stalled stream",
+            stalled,
+            Duration::from_millis(40),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ImapError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut));
+
+        // Healthy items exceeding max_total hits total cap.
+        let capped = stream::unfold(0usize, |idx| async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            Some((Ok::<usize, async_imap::error::Error>(idx), idx + 1))
+        });
+        let cap_err = collect_stream_with_idle_timeout(
+            "capped stream",
+            capped,
+            Duration::from_millis(100),
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(cap_err, ImapError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut));
     }
 }

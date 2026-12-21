@@ -25,6 +25,13 @@ import { useMailbox } from "./hooks/useMailbox";
 import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
 import { useShortcuts } from "./hooks/useShortcuts";
+import {
+  I18nProvider,
+  localizeFolderName,
+  resolveLanguage,
+  translate,
+  type ResolvedLanguage,
+} from "./i18n";
 import type {
   ComposeAttachment,
   ComposeData,
@@ -50,23 +57,26 @@ import {
   resolveDefaultSignature,
 } from "./utils/signatures";
 
-function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
-  const base: WorkspaceTab[] = [{ id: "mail", kind: "mail", title: "邮件", closable: false }];
+function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activeId: string } {
+  const base: WorkspaceTab[] = [
+    { id: "mail", kind: "mail", title: translate(lang, "tab.mail"), closable: false },
+  ];
   const tabParam = getPreviewQueryParam("tab");
   if (tabParam === "compose") {
+    const title = translate(lang, "tab.previewComposeTitle");
     base.push({
       id: "cmp_preview",
       kind: "compose",
-      title: "回复：2026年Q3增值税专用发票确认",
+      title,
       closable: true,
       compose: {
         accountId: "demo_acc_1",
         to: "finance@partner.cn",
         cc: "ops@partner.cn",
         bcc: "",
-        subject: "回复：2026年Q3增值税专用发票确认",
-        htmlBody: "<p>周明你好，</p><p>附件中的发票明细与预算表已核对无误，可安排本月开票。</p>",
-        textBody: "周明你好，附件中的发票明细与预算表已核对无误，可安排本月开票。",
+        subject: title,
+        htmlBody: translate(lang, "tab.previewComposeHtml"),
+        textBody: translate(lang, "tab.previewComposeText"),
         references: [],
         attachments: [],
         dirty: true,
@@ -75,26 +85,46 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
     return { tabs: base, activeId: "cmp_preview" };
   }
   if (tabParam === "filters") {
-    base.push({ id: "tab_filters_labels", kind: "filters_labels", title: "过滤器与标签", closable: true });
+    base.push({
+      id: "tab_filters_labels",
+      kind: "filters_labels",
+      title: translate(lang, "tab.filtersLabels"),
+      closable: true,
+    });
     return { tabs: base, activeId: "tab_filters_labels" };
   }
   if (tabParam === "mcp") {
-    base.push({ id: "tab_mcp", kind: "mcp", title: "MCP 与审计", closable: true });
+    base.push({
+      id: "tab_mcp",
+      kind: "mcp",
+      title: translate(lang, "tab.mcp"),
+      closable: true,
+    });
     return { tabs: base, activeId: "tab_mcp" };
   }
   if (tabParam === "contacts") {
-    base.push({ id: "tab_contacts", kind: "contacts", title: "通讯录", closable: true });
+    base.push({
+      id: "tab_contacts",
+      kind: "contacts",
+      title: translate(lang, "tab.contacts"),
+      closable: true,
+    });
     return { tabs: base, activeId: "tab_contacts" };
   }
   if (tabParam === "attachments") {
-    base.push({ id: "tab_attachments", kind: "attachments", title: "附件中心", closable: true });
+    base.push({
+      id: "tab_attachments",
+      kind: "attachments",
+      title: translate(lang, "tab.attachments"),
+      closable: true,
+    });
     return { tabs: base, activeId: "tab_attachments" };
   }
   if (tabParam === "accounts" || tabParam === "archive") {
     base.push({
       id: "tab_accounts_archive",
       kind: "accounts_archive",
-      title: "账户与归档",
+      title: translate(lang, "tab.accountsArchive"),
       closable: true,
       section: tabParam === "archive" ? "archive" : "accounts",
     });
@@ -104,7 +134,7 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
     base.push({
       id: "msg_tab_demo_m1",
       kind: "message",
-      title: "2026年Q3增值税专用发票确认与预算清单",
+      title: translate(lang, "tab.previewMessageTitle"),
       closable: true,
       messageId: "demo_m1",
     });
@@ -123,7 +153,7 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
     base.push({
       id: "tab_settings",
       kind: "settings",
-      title: "软件设置",
+      title: translate(lang, "tab.settings"),
       closable: true,
       section: validSec,
     });
@@ -132,14 +162,59 @@ function buildInitialTabs(): { tabs: WorkspaceTab[]; activeId: string } {
   return { tabs: base, activeId: "mail" };
 }
 
+function localizedSingletonTitle(
+  kind: "mail" | "filters_labels" | "mcp" | "accounts_archive" | "contacts" | "attachments" | "settings",
+  lang: ResolvedLanguage,
+): string {
+  switch (kind) {
+    case "mail":
+      return translate(lang, "tab.mail");
+    case "filters_labels":
+      return translate(lang, "tab.filtersLabels");
+    case "mcp":
+      return translate(lang, "tab.mcp");
+    case "accounts_archive":
+      return translate(lang, "tab.accountsArchive");
+    case "contacts":
+      return translate(lang, "tab.contacts");
+    case "attachments":
+      return translate(lang, "tab.attachments");
+    case "settings":
+      return translate(lang, "tab.settings");
+  }
+}
+
 export function App() {
+  const settings = useSettings();
+  const lang = settings.resolvedLanguage;
+  const isZh = lang === "zh-CN";
   const [railCollapsed, setRailCollapsed] = useState(false);
 
   // Thunderbird-style Workspace Tabs
-  const initialTabs = useMemo(() => buildInitialTabs(), []);
+  const initialTabs = useMemo(() => {
+    const qp = getPreviewQueryParam("lang")?.toLowerCase();
+    const initialPref =
+      qp === "en" || qp === "en-us"
+        ? ("en-US" as const)
+        : qp === "zh" || qp === "zh-cn"
+          ? ("zh-CN" as const)
+          : ("system" as const);
+    return buildInitialTabs(initialPref === "system" ? resolveLanguage("system") : initialPref);
+  }, []);
   const [tabs, setTabs] = useState<WorkspaceTab[]>(initialTabs.tabs);
   const [activeTabId, setActiveTabId] = useState<string>(initialTabs.activeId);
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? tabs[0], [tabs, activeTabId]);
+
+  // Keep built-in singleton tab titles synced with active UI language
+  useEffect(() => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.kind === "message" || t.kind === "compose"
+          ? t
+          : { ...t, title: localizedSingletonTitle(t.kind, lang) },
+      ),
+    );
+  }, [lang]);
 
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
   const [tabContextMenu, setTabContextMenu] = useState<TabContextMenuState | null>(null);
@@ -170,12 +245,11 @@ export function App() {
   const markReadTimerRef = useRef<number | null>(null);
   const selectedIdRef = useRef<string | null>(null);
 
-  const settings = useSettings();
-
   const mailbox = useMailbox({
     activeMessageTabId: activeTab?.kind === "message" ? activeTab.messageId : null,
     conversationMode: settings.conversationMode,
     mailSort: settings.mailSort,
+    lang,
   });
   selectedIdRef.current = mailbox.selectedId;
 
@@ -236,13 +310,20 @@ export function App() {
   }, []);
 
   const activeFolderLabel = useMemo(() => {
-    if (mailbox.debouncedQuery.trim()) return `搜索：${mailbox.debouncedQuery.trim()}`;
-    if (mailbox.specialView?.startsWith("label:")) return `标签：${mailbox.specialView.slice(6)}`;
-    if (mailbox.specialView === "all") return "全部邮件";
-    if (mailbox.specialView === "unread") return "未读邮件";
-    if (mailbox.specialView === "starred") return "星标邮件";
-    return mailbox.activeFolder?.display_name ?? "邮件";
-  }, [mailbox.debouncedQuery, mailbox.specialView, mailbox.activeFolder]);
+    if (mailbox.debouncedQuery.trim()) {
+      return translate(lang, "app.searchPrefix", { query: mailbox.debouncedQuery.trim() });
+    }
+    if (mailbox.specialView?.startsWith("label:")) {
+      return translate(lang, "app.labelPrefix", { name: mailbox.specialView.slice(6) });
+    }
+    if (mailbox.specialView === "all") return translate(lang, "sidebar.allMail");
+    if (mailbox.specialView === "unread") return translate(lang, "sidebar.unreadMail");
+    if (mailbox.specialView === "starred") return translate(lang, "sidebar.starredMail");
+    if (mailbox.activeFolder) {
+      return localizeFolderName(mailbox.activeFolder.role, mailbox.activeFolder.display_name, lang);
+    }
+    return translate(lang, "tab.mail");
+  }, [lang, mailbox.debouncedQuery, mailbox.specialView, mailbox.activeFolder]);
 
   // Tab openers & close handlers
   const openSingletonTab = useCallback(
@@ -269,25 +350,25 @@ export function App() {
           return prev;
         }
         if (kind === "filters_labels") {
-          return [...prev, { id: "tab_filters_labels", kind: "filters_labels", title: "过滤器与标签", closable: true }];
+          return [...prev, { id: "tab_filters_labels", kind: "filters_labels", title: localizedSingletonTitle("filters_labels", lang), closable: true }];
         }
         if (kind === "contacts") {
-          return [...prev, { id: "tab_contacts", kind: "contacts", title: "通讯录", closable: true }];
+          return [...prev, { id: "tab_contacts", kind: "contacts", title: localizedSingletonTitle("contacts", lang), closable: true }];
         }
         if (kind === "attachments") {
-          return [...prev, { id: "tab_attachments", kind: "attachments", title: "附件中心", closable: true }];
+          return [...prev, { id: "tab_attachments", kind: "attachments", title: localizedSingletonTitle("attachments", lang), closable: true }];
         }
         if (kind === "mcp") {
-          return [...prev, { id: "tab_mcp", kind: "mcp", title: "MCP 与审计", closable: true }];
+          return [...prev, { id: "tab_mcp", kind: "mcp", title: localizedSingletonTitle("mcp", lang), closable: true }];
         }
         return [
           ...prev,
-          { id: "tab_accounts_archive", kind: "accounts_archive", title: "账户与归档", closable: true, section: section ?? "accounts" },
+          { id: "tab_accounts_archive", kind: "accounts_archive", title: localizedSingletonTitle("accounts_archive", lang), closable: true, section: section ?? "accounts" },
         ];
       });
       setActiveTabId(id);
     },
-    [],
+    [lang],
   );
 
   const openSettingsTab = useCallback((section?: SettingsSection) => {
@@ -303,11 +384,11 @@ export function App() {
       }
       return [
         ...prev,
-        { id: "tab_settings", kind: "settings", title: "软件设置", closable: true, section: section ?? "general" },
+        { id: "tab_settings", kind: "settings", title: localizedSingletonTitle("settings", lang), closable: true, section: section ?? "general" },
       ];
     });
     setActiveTabId("tab_settings");
-  }, []);
+  }, [lang]);
 
   const openComposeTab = useCallback(
     (init?: Partial<ComposeData> & { title?: string }) => {
@@ -319,7 +400,7 @@ export function App() {
         imapAccounts[0]?.id ??
         "";
       if (!chosenAcct) {
-        toast.error("尚未配置可发信的邮箱账户，请先在「账户管理」中添加账户");
+        toast.error(translate(lang, "app.noSendAccount"));
         openSingletonTab("accounts_archive", "accounts");
         return;
       }
@@ -365,7 +446,7 @@ export function App() {
           {
             id,
             kind: "compose",
-            title: init?.title || init?.subject || "新邮件",
+            title: init?.title || init?.subject || translate(lang, "tab.newCompose"),
             closable: true,
             compose: {
               accountId: chosenAcct,
@@ -389,6 +470,7 @@ export function App() {
       setActiveTabId(id);
     },
     [
+      lang,
       mailbox.accounts,
       mailbox.activeAccountId,
       mailbox.signatures,
@@ -427,31 +509,41 @@ export function App() {
             textBody: d.text_body,
             inReplyTo: d.in_reply_to,
             attachments: atts,
-            title: d.subject || "未命名草稿",
+            title: d.subject || translate(lang, "common.unnamedDraft"),
           });
         });
     },
-    [openComposeTab],
+    [lang, openComposeTab],
   );
 
   const openMessageTab = useCallback((messageId: string, subject: string) => {
     const id = `msg_tab_${messageId}`;
     setTabs((prev) => {
       if (prev.some((t) => t.id === id)) return prev;
-      return [...prev, { id, kind: "message", title: subject || "(无主题)", closable: true, messageId }];
+      return [
+        ...prev,
+        { id, kind: "message", title: subject || translate(lang, "common.noSubject"), closable: true, messageId },
+      ];
     });
     setActiveTabId(id);
-  }, []);
+  }, [lang]);
 
-  const forceCloseTab = useCallback((tabId: string) => {
-    setTabs((prev) => {
-      const idx = prev.findIndex((t) => t.id === tabId);
-      if (idx <= 0) return prev;
-      const next = prev.filter((t) => t.id !== tabId);
-      setActiveTabId((cur) => (cur === tabId ? (next[Math.min(idx, next.length - 1)]?.id ?? "mail") : cur));
-      return next;
-    });
-  }, []);
+  const forceCloseTab = useCallback(
+    (tabId: string) => {
+      const target = tabsRef.current.find((t) => t.id === tabId);
+      if (target?.kind === "message") {
+        mailbox.evictTabDetails([target.messageId]);
+      }
+      setTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tabId);
+        if (idx <= 0) return prev;
+        const next = prev.filter((t) => t.id !== tabId);
+        setActiveTabId((cur) => (cur === tabId ? (next[Math.min(idx, next.length - 1)]?.id ?? "mail") : cur));
+        return next;
+      });
+    },
+    [mailbox.evictTabDetails],
+  );
 
   const requestCloseTab = useCallback(
     (tabId: string) => {
@@ -467,6 +559,10 @@ export function App() {
   );
 
   const closeOtherTabs = (keepId: string) => {
+    const closingIds = tabsRef.current
+      .filter((t) => t.closable && t.id !== keepId && !(t.kind === "compose" && t.compose.dirty))
+      .flatMap((t) => (t.kind === "message" ? [t.messageId] : []));
+    mailbox.evictTabDetails(closingIds);
     setTabs((prev) =>
       prev.filter((t) => !t.closable || t.id === keepId || (t.kind === "compose" && t.compose.dirty)),
     );
@@ -474,18 +570,22 @@ export function App() {
   };
 
   const closeTabsToRight = (pivotId: string) => {
-    const idx = tabs.findIndex((t) => t.id === pivotId);
+    const idx = tabsRef.current.findIndex((t) => t.id === pivotId);
     if (idx < 0) return;
+    const closingIds = tabsRef.current
+      .filter((t, i) => i > idx && t.closable && !(t.kind === "compose" && t.compose.dirty))
+      .flatMap((t) => (t.kind === "message" ? [t.messageId] : []));
+    mailbox.evictTabDetails(closingIds);
     setTabs((prev) =>
       prev.filter((t, i) => i <= idx || !t.closable || (t.kind === "compose" && t.compose.dirty)),
     );
-    const activeIdx = tabs.findIndex((t) => t.id === activeTabId);
+    const activeIdx = tabsRef.current.findIndex((t) => t.id === activeTabId);
     if (activeIdx > idx) setActiveTabId(pivotId);
   };
 
   const handleReplyAction = useCallback(
     (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage) => {
-      const subject = buildReplySubject(msg.header.subject, mode);
+      const subject = buildReplySubject(msg.header.subject, mode, lang);
       const replyTarget = msg.reply_to?.trim() || msg.header.from_addr;
       const chosenImap =
         mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
@@ -538,12 +638,15 @@ export function App() {
       const fromDisplay = msg.header.from_name
         ? `${msg.header.from_name} <${msg.header.from_addr}>`
         : msg.header.from_addr;
-      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString();
-      const plainHeader = `在 ${dateDisplay}，${fromDisplay} 写道：`;
+      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString(lang);
+      const plainHeader = translate(lang, "app.plainQuoteHeader", {
+        date: dateDisplay,
+        from: fromDisplay,
+      });
 
       void api
         .buildReplyQuote({
-          chinese_locale: true,
+          chinese_locale: isZh,
           from: fromDisplay,
           date_display: dateDisplay,
           to: msg.header.to_addrs,
@@ -572,15 +675,15 @@ export function App() {
           });
         })
         .catch((err) => {
-          toast.error(`生成引用内容失败：${String(err)}`);
+          toast.error(translate(lang, "app.quoteError", { err: String(err) }));
         });
     },
-    [mailbox.accounts, openComposeTab],
+    [isZh, lang, mailbox.accounts, openComposeTab],
   );
 
   const handlePopOutQuickReply = useCallback(
     (msg: RenderedMessage, quickText: string) => {
-      const subject = buildReplySubject(msg.header.subject, "reply");
+      const subject = buildReplySubject(msg.header.subject, "reply", lang);
       const replyTarget = msg.reply_to?.trim() || msg.header.from_addr;
       const chosenImap =
         mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
@@ -594,8 +697,11 @@ export function App() {
       const fromDisplay = msg.header.from_name
         ? `${msg.header.from_name} <${msg.header.from_addr}>`
         : msg.header.from_addr;
-      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString();
-      const plainHeader = `在 ${dateDisplay}，${fromDisplay} 写道：`;
+      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString(lang);
+      const plainHeader = translate(lang, "app.plainQuoteHeader", {
+        date: dateDisplay,
+        from: fromDisplay,
+      });
       const leadHtml = quickText.trim()
         ? `<p>${escapeHtmlInline(quickText).replace(/\r?\n/g, "<br/>")}</p>`
         : "<p></p>";
@@ -605,7 +711,7 @@ export function App() {
 
       void api
         .buildReplyQuote({
-          chinese_locale: true,
+          chinese_locale: isZh,
           from: fromDisplay,
           date_display: dateDisplay,
           to: msg.header.to_addrs,
@@ -647,7 +753,7 @@ export function App() {
           });
         });
     },
-    [mailbox.accounts, openComposeTab],
+    [isZh, lang, mailbox.accounts, openComposeTab],
   );
 
   const jumpToLabelFilter = useCallback(
@@ -699,6 +805,7 @@ export function App() {
     allFolders: mailbox.allFolders,
     tabsRef,
     closeToTray: settings.closeToTray,
+    lang,
     onOpenComposeTab: openComposeTab,
     onSyncActive: mailbox.handleSyncActive,
     onRefreshShellAndAccounts: mailbox.refreshShellAndAccounts,
@@ -771,10 +878,10 @@ export function App() {
         .then((res) => {
           if (cancelled || !res.available || !res.version) return;
           setAvailableUpdate(res);
-          toast(`发现 RustyFox 新版本 v${res.version}`, {
-            description: "可前往设置 -> 存储与关于查看说明并安装更新。",
+          toast(translate(lang, "app.updateFoundTitle", { version: res.version }), {
+            description: translate(lang, "app.updateFoundDesc"),
             action: {
-              label: "查看更新",
+              label: translate(lang, "app.updateFoundAction"),
               onClick: () => openSettingsTab("storage_about"),
             },
           });
@@ -785,13 +892,14 @@ export function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [settings.autoCheckUpdates, mailbox.status?.demo_mode, openSettingsTab]);
+  }, [lang, settings.autoCheckUpdates, mailbox.status?.demo_mode, openSettingsTab]);
 
   const currentCommandDetail =
     activeTab?.kind === "message" ? (mailbox.tabDetails[activeTab.messageId] ?? null) : mailbox.detail;
 
   return (
-    <div className="rf-app">
+    <I18nProvider locale={lang}>
+      <div className="rf-app">
       <Toaster position="bottom-right" theme={settings.resolvedTheme} richColors={false} />
 
       <TitleBar
@@ -955,6 +1063,7 @@ export function App() {
             labels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
             strokeW={settings.strokeW}
+            languagePref={settings.languagePref}
             themePref={settings.themePref}
             accent={settings.accent}
             density={settings.density}
@@ -978,6 +1087,7 @@ export function App() {
                 prev.map((t) => (t.id === activeTab.id && t.kind === "settings" ? { ...t, section: sec } : t)),
               )
             }
+            onSetLanguagePref={settings.setLanguagePref}
             onSetThemePref={settings.setThemePref}
             onSetAccent={settings.setAccent}
             onSetDensity={settings.setDensity}
@@ -1001,7 +1111,7 @@ export function App() {
             onJumpToWorkspaceTab={openSingletonTab}
           />
         ) : (
-          /* Pinned Main "邮件" Tab */
+          /* Pinned Main Mail Tab */
           <>
             <Sidebar
               railCollapsed={railCollapsed}
@@ -1183,6 +1293,7 @@ export function App() {
         setCmdkOpen={setCmdkOpen}
         tabs={tabs}
         allowWindowCloseRef={allowWindowCloseRef}
+        languagePref={settings.languagePref}
         themePref={settings.themePref}
         density={settings.density}
         accent={settings.accent}
@@ -1206,6 +1317,7 @@ export function App() {
             });
           }
         }}
+        onCycleLanguage={settings.cycleLanguage}
         onCycleTheme={settings.cycleTheme}
         onToggleDensity={settings.toggleDensity}
         onToggleAccent={settings.toggleAccent}
@@ -1224,6 +1336,7 @@ export function App() {
           setUpdateCheckTrigger((n) => n + 1);
         }}
       />
-    </div>
+      </div>
+    </I18nProvider>
   );
 }

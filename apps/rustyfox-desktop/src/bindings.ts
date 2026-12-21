@@ -9,6 +9,7 @@ export const commands = {
 	getShellStatus: (options?: InvokeOptions) => __TAURI_INVOKE<ShellStatus>("get_shell_status", undefined, options),
 	setWindowTheme: (isDark: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_window_theme", { isDark }, options),
 	setAppBehaviorPrefs: (closeToTray: boolean, desktopNotifications: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_app_behavior_prefs", { closeToTray, desktopNotifications }, options),
+	setAppLanguage: (language: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_app_language", { language }, options),
 	updateTrayUnreadCount: (unreadTotal: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_tray_unread_count", { unreadTotal }, options),
 	sendTestNotification: (options?: InvokeOptions) => __TAURI_INVOKE<null>("send_test_notification", undefined, options),
 	quitApp: (options?: InvokeOptions) => __TAURI_INVOKE<void>("quit_app", undefined, options),
@@ -30,6 +31,7 @@ export const commands = {
 	listThreadHeaders: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<MessageHeader_Serialize[]>("list_thread_headers", { threadId }, options),
 	listAttachmentsCenter: (query: string | null, kind: string | null, accountId: string | null, sortBy: string | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentCenterPage_Serialize>("list_attachments_center", { query, kind, accountId, sortBy, limit, offset }, options),
 	getMessageDetail: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize | null>("get_message_detail", { messageId }, options),
+	getThreadItemBody: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadItem_Serialize | null>("get_thread_item_body", { messageId }, options),
 	getMessageRawSource: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("get_message_raw_source", { messageId }, options),
 	exportMessageEml: (messageId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_message_eml", { messageId, destPath }, options),
 	setMessageFlags: (messageIds: string[], isRead: boolean | null, isStarred: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("set_message_flags", { messageIds, isRead, isStarred }, options),
@@ -1012,6 +1014,7 @@ export type ThreadItem_Deserialize = {
 	text_body: string,
 	sanitized_html?: string | null,
 	attachments: AttachmentMeta_Deserialize[],
+	body_loaded: boolean,
 };
 
 export type ThreadItem_Serialize = {
@@ -1019,6 +1022,7 @@ export type ThreadItem_Serialize = {
 	text_body: string,
 	sanitized_html: string | null,
 	attachments: AttachmentMeta_Serialize[],
+	body_loaded: boolean,
 };
 
 export type ThreadSummary = ThreadSummary_Serialize | ThreadSummary_Deserialize;

@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use async_imap::Session;
-use futures_util::TryStreamExt;
 use rustyfox_core::{
     eml::{ParseEmlParams, parse_eml_bytes},
     mime::{decode_mutf7_folder, infer_folder_role},
-    model::{Account, AccountKind, FolderRole},
+    model::{Account, AccountKind, Folder, FolderRole},
 };
 use rustyfox_storage::{EmlStore, StorageStore};
 use serde::{Deserialize, Serialize};
@@ -13,12 +12,19 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
 
 use crate::imap::{
-    ImapError, MAX_PENDING_IMAP_OP_ATTEMPTS, connect_imap_tls, flush_pending_imap_ops_on_session,
-    format_uid_set, login_and_prepare_session, map_imap_err, name_attributes_to_rfc_strings,
-    with_imap_timeout,
+    IMAP_BODY_IDLE_TIMEOUT, IMAP_STREAM_IDLE_TIMEOUT, IMAP_STREAM_MAX_TOTAL, ImapError,
+    MAX_PENDING_IMAP_OP_ATTEMPTS, collect_stream_with_idle_timeout, connect_imap_tls,
+    flush_pending_imap_ops_on_session, format_uid_set, login_and_prepare_session, map_imap_err,
+    name_attributes_to_rfc_strings, with_imap_timeout,
 };
 
-const SYNC_BATCH_SIZE: usize = 32;
+const SYNC_BATCH_SIZE: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncMode {
+    Full,
+    IncrementalInbox,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
 pub struct SyncSummary {
@@ -43,15 +49,34 @@ fn flags_to_bools<'a>(flags: impl Iterator<Item = async_imap::types::Flag<'a>>) 
     (is_read, is_starred)
 }
 
-/// Perform two-phase incremental IMAP UID sync for an online IMAP account:
+/// Perform full two-phase IMAP UID sync across all folders for an online IMAP account:
 /// 1) `UID FETCH 1:* (UID FLAGS)` reconciles flag updates & expunged messages, and discovers missing UIDs.
-/// 2) Fetches missing UIDs newest-first in batches of 32 with `(UID FLAGS BODY.PEEK[])` and atomic SQLite transactions.
+/// 2) Fetches missing UIDs newest-first in batches of 16 with `(UID FLAGS BODY.PEEK[])` and atomic SQLite transactions.
 pub async fn sync_account_imap(
     store: &StorageStore,
     eml_store: &EmlStore,
     account: &Account,
     password: &str,
     max_per_folder: usize,
+) -> Result<SyncSummary, ImapError> {
+    sync_account_imap_with_mode(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        SyncMode::Full,
+    )
+    .await
+}
+
+pub async fn sync_account_imap_with_mode(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    mode: SyncMode,
 ) -> Result<SyncSummary, ImapError> {
     if account.kind != AccountKind::Imap {
         return Ok(SyncSummary {
@@ -66,8 +91,16 @@ pub async fn sync_account_imap(
     let client = connect_imap_tls(account).await?;
     let (mut session, caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let summary =
-        sync_session_imap(store, eml_store, account, &mut session, &caps, max_per_folder).await?;
+    let summary = sync_session_imap_with_mode(
+        store,
+        eml_store,
+        account,
+        &mut session,
+        &caps,
+        max_per_folder,
+        mode,
+    )
+    .await?;
     let _ = session.logout().await;
     Ok(summary)
 }
@@ -79,6 +112,30 @@ pub async fn sync_session_imap<T>(
     session: &mut Session<T>,
     caps: &[String],
     max_per_folder: usize,
+) -> Result<SyncSummary, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    sync_session_imap_with_mode(
+        store,
+        eml_store,
+        account,
+        session,
+        caps,
+        max_per_folder,
+        SyncMode::Full,
+    )
+    .await
+}
+
+pub async fn sync_session_imap_with_mode<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    caps: &[String],
+    max_per_folder: usize,
+    mode: SyncMode,
 ) -> Result<SyncSummary, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
@@ -104,17 +161,61 @@ where
             acc
         });
 
-    let raw_folders: Vec<_> = with_imap_timeout("IMAP LIST", async {
-        let stream = session
-            .list(Some(""), Some("*"))
-            .await
-            .map_err(|e| map_imap_err("LIST failed", e))?;
-        stream
-            .try_collect()
-            .await
-            .map_err(|e| map_imap_err("LIST collect failed", e))
-    })
-    .await?;
+    let folders_to_sync: Vec<Folder> = match mode {
+        SyncMode::IncrementalInbox => {
+            let inbox = match store
+                .find_folder_by_role(&account.id, FolderRole::Inbox)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+            {
+                Some(f) => f,
+                None => store
+                    .get_or_create_folder(&account.id, "INBOX", FolderRole::Inbox)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?,
+            };
+            vec![inbox]
+        }
+        SyncMode::Full => {
+            let raw_folders: Vec<_> = {
+                let stream = with_imap_timeout("IMAP LIST", async {
+                    session
+                        .list(Some(""), Some("*"))
+                        .await
+                        .map_err(|e| map_imap_err("LIST failed", e))
+                })
+                .await?;
+                collect_stream_with_idle_timeout(
+                    "IMAP LIST",
+                    stream,
+                    IMAP_STREAM_IDLE_TIMEOUT,
+                    IMAP_STREAM_MAX_TOTAL,
+                )
+                .await?
+            };
+
+            let mut resolved = Vec::with_capacity(raw_folders.len());
+            for mbox in raw_folders {
+                let imap_name = mbox.name().to_string();
+                let display_name = decode_mutf7_folder(&imap_name);
+                let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
+                if attr_strs
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("\\noselect"))
+                {
+                    continue;
+                }
+                let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
+                let role = infer_folder_role(&display_name, &attr_refs);
+
+                let mut folder = store
+                    .get_or_create_folder(&account.id, &imap_name, role)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                folder.display_name = display_name;
+                folder.role = role;
+                resolved.push(folder);
+            }
+            resolved
+        }
+    };
 
     let mut summary = SyncSummary {
         account_id: account.id.clone(),
@@ -124,24 +225,9 @@ where
         newly_fetched_inbox_ids: Vec::new(),
     };
 
-    for mbox in raw_folders {
-        let imap_name = mbox.name().to_string();
-        let display_name = decode_mutf7_folder(&imap_name);
-        let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
-        if attr_strs
-            .iter()
-            .any(|a| a.eq_ignore_ascii_case("\\noselect"))
-        {
-            continue;
-        }
-        let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
-        let role = infer_folder_role(&display_name, &attr_refs);
-
-        let mut folder = store
-            .get_or_create_folder(&account.id, &imap_name, role)
-            .map_err(|e| ImapError::Protocol(e.to_string()))?;
-        folder.display_name = display_name.clone();
-        folder.role = role;
+    for mut folder in folders_to_sync {
+        let imap_name = folder.imap_name.clone();
+        let display_name = folder.display_name.clone();
 
         let mailbox = match with_imap_timeout("IMAP SELECT", async {
             session
@@ -172,7 +258,10 @@ where
             }
         }
 
-        // Phase 1: Reconcile flags & expunged messages, and compute missing UIDs.
+        // Incremental INBOX fetch uses `<last_uid+1>:*` when we have an established UID watermark;
+        // first sync (`last_uid == 0`) or UIDVALIDITY reset runs full `1:*` phase-1 reconciliation.
+        let use_incremental_range = mode == SyncMode::IncrementalInbox && folder.last_uid > 0;
+
         let local_rows = store
             .list_folder_uid_states(&folder.id)
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -184,18 +273,64 @@ where
         let mut missing_uids: Vec<u32> = Vec::new();
         let mut remote_max_uid = folder.last_uid;
 
-        if mailbox.exists > 0 {
-            let meta_fetches: Vec<_> = with_imap_timeout("IMAP UID FLAGS", async {
-                let stream = session
-                    .uid_fetch("1:*", "(UID FLAGS)")
-                    .await
-                    .map_err(|e| map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e))?;
-                stream
-                    .try_collect()
-                    .await
-                    .map_err(|e| map_imap_err(&format!("UID FLAGS collect failed for '{imap_name}'"), e))
-            })
-            .await?;
+        if use_incremental_range {
+            if mailbox.exists > 0 {
+                let uid_range = format!("{}:*", folder.last_uid.saturating_add(1));
+                let meta_fetches: Vec<_> = {
+                    let stream = with_imap_timeout("IMAP UID FLAGS INCREMENTAL", async {
+                        session
+                            .uid_fetch(&uid_range, "(UID FLAGS)")
+                            .await
+                            .map_err(|e| {
+                                map_imap_err(
+                                    &format!("UID FLAGS incremental fetch failed for '{imap_name}'"),
+                                    e,
+                                )
+                            })
+                    })
+                    .await?;
+                    collect_stream_with_idle_timeout(
+                        "IMAP UID FLAGS INCREMENTAL",
+                        stream,
+                        IMAP_STREAM_IDLE_TIMEOUT,
+                        IMAP_STREAM_MAX_TOTAL,
+                    )
+                    .await?
+                };
+
+                let pending_uids = pending_uids_by_folder.get(&imap_name);
+                for item in meta_fetches {
+                    let Some(uid) = item.uid else {
+                        continue;
+                    };
+                    // RFC 3501 returns the highest existing UID when `<last_uid+1>:*` has no newer UIDs.
+                    if uid <= folder.last_uid {
+                        continue;
+                    }
+                    remote_max_uid = remote_max_uid.max(uid);
+                    let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
+                    if !is_pending && !local_by_uid.contains_key(&uid) {
+                        missing_uids.push(uid);
+                    }
+                }
+            }
+        } else if mailbox.exists > 0 {
+            let meta_fetches: Vec<_> = {
+                let stream = with_imap_timeout("IMAP UID FLAGS", async {
+                    session
+                        .uid_fetch("1:*", "(UID FLAGS)")
+                        .await
+                        .map_err(|e| map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e))
+                })
+                .await?;
+                collect_stream_with_idle_timeout(
+                    "IMAP UID FLAGS",
+                    stream,
+                    IMAP_STREAM_IDLE_TIMEOUT,
+                    IMAP_STREAM_MAX_TOTAL,
+                )
+                .await?
+            };
 
             let pending_uids = pending_uids_by_folder.get(&imap_name);
             let mut remote_uids = HashSet::with_capacity(meta_fetches.len());
@@ -303,8 +438,9 @@ where
             }
         }
 
-        // Phase 2: Fetch missing UIDs newest-first in batches of 32 with BODY.PEEK[].
+        // Phase 2: Fetch missing UIDs newest-first in batches of 16 with BODY.PEEK[].
         missing_uids.sort_unstable_by(|a, b| b.cmp(a));
+        let truncated_incremental = use_incremental_range && max_per_folder > 0 && missing_uids.len() > max_per_folder;
         if max_per_folder > 0 && missing_uids.len() > max_per_folder {
             missing_uids.truncate(max_per_folder);
         }
@@ -319,19 +455,25 @@ where
         let mut filter_writebacks_enqueued = false;
         for chunk in missing_uids.chunks(SYNC_BATCH_SIZE) {
             let uid_set = format_uid_set(chunk);
-            let fetches: Vec<_> = with_imap_timeout("IMAP UID BODY.PEEK[]", async {
-                let stream = session
-                    .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
-                    .await
-                    .map_err(|e| map_imap_err("UID BODY.PEEK[] failed", e))?;
-                stream
-                    .try_collect()
-                    .await
-                    .map_err(|e| map_imap_err("UID BODY.PEEK[] collect failed", e))
-            })
-            .await?;
+            let fetches: Vec<_> = {
+                let stream = with_imap_timeout("IMAP UID BODY.PEEK[]", async {
+                    session
+                        .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
+                        .await
+                        .map_err(|e| map_imap_err("UID BODY.PEEK[] failed", e))
+                })
+                .await?;
+                collect_stream_with_idle_timeout(
+                    "IMAP UID BODY.PEEK[]",
+                    stream,
+                    IMAP_BODY_IDLE_TIMEOUT,
+                    IMAP_STREAM_MAX_TOTAL,
+                )
+                .await?
+            };
 
             let mut pending_filter_ops: Vec<PendingFilterWriteback> = Vec::new();
+            let mut written_emls: Vec<String> = Vec::new();
             store
                 .begin_tx()
                 .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -376,6 +518,7 @@ where
                     let (eml_rel_path, content_sha256) = eml_store
                         .write_eml(&account.id, &display_name, detail.header.date_ts, &msg_id, raw_eml)
                         .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    written_emls.push(eml_rel_path.clone());
                     detail.header.eml_rel_path = eml_rel_path;
                     detail.header.content_sha256 = content_sha256;
 
@@ -391,6 +534,12 @@ where
                         && plan.has_matches()
                     {
                         summary.filters_matched += 1;
+                        if target_fld.is_some()
+                            && let Ok(Some(moved)) = store.get_message_detail(&detail.header.id)
+                            && !moved.header.eml_rel_path.is_empty()
+                        {
+                            written_emls.push(moved.header.eml_rel_path);
+                        }
                         if plan.mark_read || plan.move_to_trash || plan.move_to_junk {
                             notify_candidate = false;
                         }
@@ -421,12 +570,17 @@ where
                 }
                 Ok(())
             })();
-            match batch_res {
-                Ok(()) => store
+            match batch_res.and_then(|()| {
+                store
                     .commit_tx()
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?,
+                    .map_err(|e| ImapError::Protocol(e.to_string()))
+            }) {
+                Ok(()) => {}
                 Err(e) => {
                     let _ = store.rollback_tx();
+                    for rel in written_emls {
+                        let _ = eml_store.delete_eml(&rel);
+                    }
                     return Err(e);
                 }
             }
@@ -464,7 +618,9 @@ where
             }
         }
 
-        folder.last_uid = remote_max_uid;
+        if !truncated_incremental {
+            folder.last_uid = remote_max_uid;
+        }
         store
             .upsert_folder(&folder)
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -508,6 +664,8 @@ mod tests {
         fail_select_folders: HashSet<String>,
         fail_uid_store_uids: HashSet<u32>,
         recorded_store_cmds: Vec<String>,
+        recorded_cmds: Vec<String>,
+        echo_highest_on_empty_range: bool,
     }
 
     async fn spawn_stateful_sync_server(state: Arc<Mutex<MockInboxState>>) -> std::net::SocketAddr {
@@ -526,6 +684,7 @@ mod tests {
                         let Ok(n) = reader.read_line(&mut line).await else { break };
                         if n == 0 { break; }
                         let trimmed = line.trim();
+                        state.lock().unwrap().recorded_cmds.push(trimmed.to_string());
                         let mut parts = trimmed.splitn(3, ' ');
                         let tag = parts.next().unwrap_or("");
                         let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
@@ -570,9 +729,14 @@ mod tests {
                                 let uid_set = rparts.next().unwrap_or("");
                                 let items = rparts.next().unwrap_or("");
                                 if sub == "FETCH" {
-                                    let (fail_no, drop_conn, snapshot) = {
+                                    let (fail_no, drop_conn, echo_highest, snapshot) = {
                                         let st = state.lock().unwrap();
-                                        (st.fail_uid_fetch_no, st.drop_on_uid_fetch, st.msgs.clone())
+                                        (
+                                            st.fail_uid_fetch_no,
+                                            st.drop_on_uid_fetch,
+                                            st.echo_highest_on_empty_range,
+                                            st.msgs.clone(),
+                                        )
                                     };
                                     if drop_conn && !items.to_ascii_uppercase().contains("BODY") {
                                         break;
@@ -584,7 +748,11 @@ mod tests {
                                         continue;
                                     }
                                     let want_body = items.to_ascii_uppercase().contains("BODY");
-                                    let allowed_uids = parse_uid_set_for_mock(uid_set, &snapshot);
+                                    let mut allowed_uids = parse_uid_set_for_mock(uid_set, &snapshot);
+                                    if echo_highest && allowed_uids.is_empty() && let Some(last) = snapshot.last() {
+                                        // Simulate RFC 3501 server behavior returning the highest UID for `N:*` when N > max_uid.
+                                        allowed_uids.insert(last.uid);
+                                    }
                                     for (seq_idx, m) in snapshot.iter().enumerate() {
                                         if !allowed_uids.contains(&m.uid) {
                                             continue;
@@ -962,6 +1130,178 @@ mod tests {
         // UID 3 must NOT be resurrected while its delete_permanent op is still pending
         assert_eq!(sum2.messages_fetched, 0);
         assert!(store.search_messages("DeletedLocally", 5).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn incremental_inbox_sync_fetches_only_new_uids_and_ignores_last_uid_echo() {
+        let make_msg = |uid: u32, subj: &str| MockMsg {
+            uid,
+            seen: false,
+            flagged: false,
+            raw: format!(
+                "From: s@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <inc{uid}@qq.com>\r\nSubject: {subj}\r\nDate: Fri, 20 Dec 2026 0{uid}:00:00 +0000\r\n\r\nBody {uid}\r\n"
+            )
+            .into_bytes(),
+        };
+
+        let state = Arc::new(Mutex::new(MockInboxState {
+            uid_validity: 77,
+            msgs: vec![make_msg(1, "InitOne"), make_msg(2, "InitTwo")],
+            echo_highest_on_empty_range: true,
+            ..Default::default()
+        }));
+        let addr = spawn_stateful_sync_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_sync_inc_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Initial full sync establishes INBOX uid_validity=77 and last_uid=2.
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
+        let sum1 = sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s1, &caps1, 50, SyncMode::Full)
+            .await
+            .unwrap();
+        let _ = s1.logout().await;
+        assert_eq!(sum1.messages_fetched, 2);
+
+        // Incremental sync with NO new messages: server echoes UID 2 for `3:*` per RFC 3501;
+        // must skip LIST, must issue `UID FETCH 3:*`, and must fetch 0 messages.
+        state.lock().unwrap().recorded_cmds.clear();
+        let mut c2 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c2.read_response().await.unwrap();
+        let (mut s2, caps2) = login_and_prepare_session(c2, "a@qq.com", "pw", false).await.unwrap();
+        let sum2 = sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s2, &caps2, 50, SyncMode::IncrementalInbox)
+            .await
+            .unwrap();
+        let _ = s2.logout().await;
+        assert_eq!(sum2.messages_fetched, 0);
+        {
+            let cmds = state.lock().unwrap().recorded_cmds.join("\n");
+            assert!(!cmds.contains(" LIST "));
+            assert!(cmds.contains("UID FETCH 3:*"));
+            assert!(!cmds.contains("UID FETCH 1:*"));
+        }
+
+        // Add UID 3 -> incremental sync fetches only UID 3 and advances last_uid to 3.
+        state.lock().unwrap().msgs.push(make_msg(3, "NewThree"));
+        state.lock().unwrap().recorded_cmds.clear();
+        let mut c3 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c3.read_response().await.unwrap();
+        let (mut s3, caps3) = login_and_prepare_session(c3, "a@qq.com", "pw", false).await.unwrap();
+        let sum3 = sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s3, &caps3, 50, SyncMode::IncrementalInbox)
+            .await
+            .unwrap();
+        let _ = s3.logout().await;
+        assert_eq!(sum3.messages_fetched, 1);
+        assert_eq!(store.search_messages("NewThree", 5).unwrap().len(), 1);
+        let inbox = store.find_folder_by_role("acc1", FolderRole::Inbox).unwrap().unwrap();
+        assert_eq!(inbox.last_uid, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batch_rollback_deletes_newly_written_eml_files() {
+        let state = Arc::new(Mutex::new(MockInboxState {
+            uid_validity: 88,
+            msgs: vec![
+                MockMsg {
+                    uid: 1,
+                    seen: false,
+                    flagged: false,
+                    raw: b"From: s@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <rb1@qq.com>\r\nSubject: RollbackOne\r\nDate: Fri, 20 Dec 2026 01:00:00 +0000\r\n\r\nBody 1\r\n".to_vec(),
+                },
+                MockMsg {
+                    uid: 2,
+                    seen: false,
+                    flagged: false,
+                    raw: b"From: s@qq.com\r\nTo: a@qq.com\r\nMessage-ID: <rb2@qq.com>\r\nSubject: RollbackTwo\r\nDate: Fri, 20 Nov 2026 02:00:00 +0000\r\n\r\nBody 2\r\n".to_vec(),
+                },
+            ],
+            ..Default::default()
+        }));
+        let addr = spawn_stateful_sync_server(state).await;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_sync_rb_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc1".into(),
+            kind: AccountKind::Imap,
+            email: "a@qq.com".into(),
+            display_name: "A".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "a@qq.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Newest-first batch writes UID 2 (2026-11) or UID 1 (2026-12) first: UID 2 has older Date (2026-11)
+        // and higher UID so newest-first processes UID 2 first (2026-11 succeeds), then UID 1 (2026-12) hits
+        // a pre-placed blocker file where the 2026-12 bucket directory should be created!
+        let inbox_dir = eml_store.mail_root().join("acc1").join("INBOX");
+        std::fs::create_dir_all(&inbox_dir).unwrap();
+        std::fs::write(inbox_dir.join("2026-12"), b"dir-blocker").unwrap();
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, caps) = login_and_prepare_session(c, "a@qq.com", "pw", false).await.unwrap();
+        let err = sync_session_imap(&store, &eml_store, &acct, &mut s, &caps, 50)
+            .await
+            .unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        // Verify transaction rolled back AND the UID 2 .eml already written in 2026-11 was deleted.
+        let inbox = store.find_folder_by_role("acc1", FolderRole::Inbox).unwrap().unwrap();
+        assert_eq!(store.count_folder_messages(&inbox.id).unwrap(), 0);
+        fn count_eml_files(root: &std::path::Path) -> usize {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                return 0;
+            };
+            entries
+                .flatten()
+                .map(|e| {
+                    let p = e.path();
+                    if p.is_dir() {
+                        count_eml_files(&p)
+                    } else if p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("eml")) {
+                        1
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        }
+        assert_eq!(count_eml_files(&eml_store.mail_root()), 0, "orphan .eml files must be deleted on rollback");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

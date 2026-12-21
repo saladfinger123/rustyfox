@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Download, FileText, Image as ImageIcon, X, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import type { AttachmentPreviewPayload } from "../types";
 import { formatSize } from "../utils/mail";
 
@@ -20,6 +21,7 @@ export function AttachmentPreviewModal({
   filename,
   onClose,
 }: AttachmentPreviewModalProps) {
+  const { t } = useI18n();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [payload, setPayload] = useState<AttachmentPreviewPayload | null>(null);
@@ -78,9 +80,9 @@ export function AttachmentPreviewModal({
       const dest = await api.pickSaveAttachmentPath(payload?.filename || filename);
       if (!dest) return;
       const saved = await api.extractAttachmentToPath(messageId, partIndex, dest);
-      toast.success(`已保存附件至 ${saved}`);
+      toast.success(t("preview.savedTo", { path: saved }));
     } catch (err) {
-      toast.error(`保存附件失败：${String(err)}`);
+      toast.error(t("preview.saveFailed", { err: String(err) }));
     }
   };
 
@@ -90,7 +92,7 @@ export function AttachmentPreviewModal({
         className="rf-preview-modal"
         role="dialog"
         aria-modal="true"
-        aria-label={`预览附件 ${filename}`}
+        aria-label={t("preview.ariaLabel", { filename })}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="rf-preview-modal-head">
@@ -119,7 +121,7 @@ export function AttachmentPreviewModal({
                 <button
                   type="button"
                   className="rf-icon-btn"
-                  title="缩小"
+                  title={t("preview.zoomOut")}
                   onClick={() => setZoom((z) => Math.max(25, z - 25))}
                 >
                   <ZoomOut size={13} />
@@ -130,7 +132,7 @@ export function AttachmentPreviewModal({
                 <button
                   type="button"
                   className="rf-icon-btn"
-                  title="放大"
+                  title={t("preview.zoomIn")}
                   onClick={() => setZoom((z) => Math.min(300, z + 25))}
                 >
                   <ZoomIn size={13} />
@@ -139,9 +141,9 @@ export function AttachmentPreviewModal({
             )}
             <button type="button" className="rf-btn-secondary" onClick={() => void handleSaveAs()}>
               <Download size={12} />
-              <span>另存为…</span>
+              <span>{t("preview.saveAsEllipsis")}</span>
             </button>
-            <button type="button" className="rf-icon-btn" onClick={onClose} aria-label="关闭预览" title="关闭 (ESC)">
+            <button type="button" className="rf-icon-btn" onClick={onClose} aria-label={t("preview.closeAria")} title={t("preview.closeTitle")}>
               <X size={14} />
             </button>
           </div>
@@ -149,10 +151,10 @@ export function AttachmentPreviewModal({
 
         <div className="rf-preview-modal-body">
           {loading ? (
-            <div className="rf-empty-state">正在解码附件内容...</div>
+            <div className="rf-empty-state">{t("preview.decoding")}</div>
           ) : error ? (
             <div className="rf-empty-state" style={{ color: "var(--status-danger)" }}>
-              预览失败：{error}
+              {t("preview.failed", { err: error })}
             </div>
           ) : !payload ? null : payload.kind === "image" && payload.data_uri ? (
             <div className="rf-preview-image-stage">
@@ -164,7 +166,7 @@ export function AttachmentPreviewModal({
             </div>
           ) : payload.kind === "pdf" && payload.data_uri ? (
             <iframe
-              title={`PDF 预览 ${payload.filename}`}
+              title={t("preview.pdfTitle", { filename: payload.filename })}
               src={payload.data_uri}
               className="rf-preview-pdf-frame"
             />
@@ -187,10 +189,10 @@ export function AttachmentPreviewModal({
             </div>
           ) : (
             <div className="rf-empty-state">
-              <div>{payload.message || "暂不支持在应用内预览此文件格式"}</div>
+              <div>{payload.message || t("preview.unsupported")}</div>
               <button type="button" className="rf-btn-primary" onClick={() => void handleSaveAs()}>
                 <Download size={13} />
-                <span>另存到本地查看</span>
+                <span>{t("preview.saveLocalBtn")}</span>
               </button>
             </div>
           )}

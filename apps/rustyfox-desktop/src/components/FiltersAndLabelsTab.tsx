@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { localizeFolderName, useI18n, type I18nKey, type TranslateFn } from "../i18n";
 import type {
   Account,
   FilterAction,
@@ -22,6 +23,7 @@ import type {
   FilterRunReport,
   Folder,
   LabelWithCounts,
+  ResolvedLanguage,
 } from "../types";
 
 interface FiltersAndLabelsTabProps {
@@ -44,48 +46,54 @@ const LABEL_SWATCHES = [
   "#64748b",
 ];
 
-const FIELD_LABELS: Record<FilterField, string> = {
-  from: "发件人",
-  to: "收件人/抄送",
-  subject: "主题",
-  body: "正文关键字",
-  has_attachment: "是否含附件",
-  account: "所属账户",
-  size_kb: "邮件大小 (KB)",
+const FIELD_LABEL_KEYS: Record<FilterField, I18nKey> = {
+  from: "filters.fieldFrom",
+  to: "filters.fieldTo",
+  subject: "filters.fieldSubject",
+  body: "filters.fieldBody",
+  has_attachment: "filters.fieldHasAttachment",
+  account: "filters.fieldAccount",
+  size_kb: "filters.fieldSizeKb",
 };
 
-const OP_LABELS: Record<FilterOp, string> = {
-  contains: "包含",
-  not_contains: "不包含",
-  equals: "等于",
-  starts_with: "开头为",
-  ends_with: "结尾为",
-  is_true: "为是",
-  is_false: "为否",
-  greater_than: "大于",
-  less_than: "小于",
+const OP_LABEL_KEYS: Record<FilterOp, I18nKey> = {
+  contains: "filters.opContains",
+  not_contains: "filters.opNotContains",
+  equals: "filters.opEquals",
+  starts_with: "filters.opStartsWith",
+  ends_with: "filters.opEndsWith",
+  is_true: "filters.opIsTrue",
+  is_false: "filters.opIsFalse",
+  greater_than: "filters.opGreaterThan",
+  less_than: "filters.opLessThan",
 };
 
-function describeAction(a: FilterAction, folders: Folder[]): string {
+function describeAction(
+  a: FilterAction,
+  folders: Folder[],
+  t: TranslateFn,
+  lang: ResolvedLanguage,
+): string {
   switch (a.type) {
     case "mark_read":
-      return "标为已读";
+      return t("ctx.markRead");
     case "mark_unread":
-      return "标为未读";
+      return t("ctx.markUnread");
     case "star":
-      return "加星标";
+      return t("ctx.star");
     case "add_label":
-      return `贴标签「${a.label_name}」`;
+      return t("filters.actAddLabel", { name: a.label_name });
     case "move_to_folder": {
       const f = folders.find((x) => x.id === a.folder_id);
-      return `移至「${f ? f.display_name : a.folder_id}」`;
+      const fname = f ? localizeFolderName(f.role, f.display_name, lang) : a.folder_id;
+      return t("filters.actMoveToFolder", { name: fname });
     }
     case "archive":
-      return "归档";
+      return t("ctx.archive");
     case "move_to_trash":
-      return "移至已删除";
+      return t("ctx.moveToTrash");
     case "move_to_junk":
-      return "移至垃圾邮件";
+      return t("filters.actMoveToJunk");
   }
 }
 
@@ -96,6 +104,7 @@ export function FiltersAndLabelsTab({
   onDataChanged,
   onJumpToLabel,
 }: FiltersAndLabelsTabProps) {
+  const { t, lang } = useI18n();
   const [subView, setSubView] = useState<"filters" | "labels">("filters");
 
   // Labels state
@@ -115,7 +124,7 @@ export function FiltersAndLabelsTab({
     { field: "subject", op: "contains", value: "" },
   ]);
   const [actions, setActions] = useState<FilterAction[]>([
-    { type: "add_label", label_name: labels[0]?.name ?? "重要" },
+    { type: "add_label", label_name: labels[0]?.name ?? t("filters.defaultImportantLabel") },
   ]);
 
   // Manual execution / dry-run state
@@ -128,7 +137,7 @@ export function FiltersAndLabelsTab({
       const list = await api.listFilters();
       setFilters(list);
     } catch (err) {
-      toast.error(`加载过滤规则失败：${String(err)}`);
+      toast.error(t("filters.loadFailed", { err: String(err) }));
     }
   };
 
@@ -151,7 +160,7 @@ export function FiltersAndLabelsTab({
     setRuleAccountId("");
     setStopProcessing(false);
     setConditions([{ field: "subject", op: "contains", value: "" }]);
-    setActions([{ type: "add_label", label_name: labels[0]?.name ?? "财务发票" }]);
+    setActions([{ type: "add_label", label_name: labels[0]?.name ?? t("filters.defaultImportantLabel") }]);
   };
 
   const loadRuleIntoEditor = (r: FilterRule) => {
@@ -167,18 +176,18 @@ export function FiltersAndLabelsTab({
 
   const handleSaveLabel = async () => {
     if (!labelName.trim()) {
-      toast.error("请输入标签名称");
+      toast.error(t("filters.needLabelName"));
       return;
     }
     setBusy(true);
     try {
       await api.upsertLabel(editLabelId, labelName.trim(), labelColor);
-      toast.success(editLabelId ? "标签已更新" : "标签已创建");
+      toast.success(editLabelId ? t("filters.labelUpdated") : t("filters.labelCreated"));
       setEditLabelId(null);
       setLabelName("");
       onDataChanged();
     } catch (err) {
-      toast.error(`保存标签失败：${String(err)}`);
+      toast.error(t("filters.saveLabelFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -188,10 +197,10 @@ export function FiltersAndLabelsTab({
     setBusy(true);
     try {
       await api.deleteLabel(id);
-      toast.success(`已删除标签「${name}」`);
+      toast.success(t("filters.labelDeleted", { name }));
       onDataChanged();
     } catch (err) {
-      toast.error(`删除标签失败：${String(err)}`);
+      toast.error(t("filters.deleteLabelFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -199,7 +208,7 @@ export function FiltersAndLabelsTab({
 
   const handleSaveRule = async () => {
     if (!ruleName.trim()) {
-      toast.error("请填写规则名称");
+      toast.error(t("filters.needRuleName"));
       return;
     }
     setBusy(true);
@@ -214,11 +223,11 @@ export function FiltersAndLabelsTab({
         actions,
         stop_processing: stopProcessing,
       });
-      toast.success(editingRuleId ? "过滤规则已更新" : "过滤规则已新建");
+      toast.success(editingRuleId ? t("filters.ruleUpdated") : t("filters.ruleCreated"));
       resetRuleEditor();
       await loadFilters();
     } catch (err) {
-      toast.error(`保存规则失败：${String(err)}`);
+      toast.error(t("filters.saveRuleFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -229,7 +238,7 @@ export function FiltersAndLabelsTab({
       await api.upsertFilter({ ...r, enabled: !r.enabled });
       await loadFilters();
     } catch (err) {
-      toast.error(`切换规则状态失败：${String(err)}`);
+      toast.error(t("filters.toggleRuleFailed", { err: String(err) }));
     }
   };
 
@@ -243,7 +252,7 @@ export function FiltersAndLabelsTab({
       await api.reorderFilters(copy.map((f) => f.id));
       await loadFilters();
     } catch (err) {
-      toast.error(`调整优先级失败：${String(err)}`);
+      toast.error(t("filters.reorderFailed", { err: String(err) }));
     }
   };
 
@@ -251,16 +260,16 @@ export function FiltersAndLabelsTab({
     try {
       await api.deleteFilter(id);
       if (editingRuleId === id) resetRuleEditor();
-      toast.success("已删除规则");
+      toast.success(t("filters.ruleDeleted"));
       await loadFilters();
     } catch (err) {
-      toast.error(`删除规则失败：${String(err)}`);
+      toast.error(t("filters.deleteRuleFailed", { err: String(err) }));
     }
   };
 
   const handleRunFilters = async (dryRun: boolean) => {
     if (!targetFolderId) {
-      toast.error("请先选择目标文件夹");
+      toast.error(t("filters.needTargetFolder"));
       return;
     }
     setBusy(true);
@@ -268,13 +277,15 @@ export function FiltersAndLabelsTab({
       const report = await api.runFiltersOnFolder(targetFolderId, null, dryRun);
       setRunReport(report);
       if (dryRun) {
-        toast.info(`试运行完成：扫描 ${report.scanned} 封，预计命中 ${report.matched} 封（未修改数据）`);
+        toast.info(
+          t("filters.dryRunDone", { scanned: report.scanned, matched: report.matched }),
+        );
       } else {
-        toast.success(`规则执行完成：扫描 ${report.scanned} 封，已处理 ${report.matched} 封`);
+        toast.success(t("filters.runDone", { scanned: report.scanned, matched: report.matched }));
         onDataChanged();
       }
     } catch (err) {
-      toast.error(`执行规则失败：${String(err)}`);
+      toast.error(t("filters.runFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -285,7 +296,7 @@ export function FiltersAndLabelsTab({
       <div className="rf-page-header">
         <div className="rf-page-title">
           <Filter size={15} strokeWidth={1.75} />
-          <span>过滤器（邮件规则）与标签管理</span>
+          <span>{t("filters.headerTitle")}</span>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
           <button
@@ -294,7 +305,7 @@ export function FiltersAndLabelsTab({
             onClick={() => setSubView("filters")}
           >
             <Filter size={13} />
-            <span>邮件过滤器 ({filters.length})</span>
+            <span>{t("filters.subFilters", { count: filters.length })}</span>
           </button>
           <button
             type="button"
@@ -302,7 +313,7 @@ export function FiltersAndLabelsTab({
             onClick={() => setSubView("labels")}
           >
             <Tag size={13} />
-            <span>彩色标签 ({labels.length})</span>
+            <span>{t("filters.subLabels", { count: labels.length })}</span>
           </button>
         </div>
       </div>
@@ -312,7 +323,7 @@ export function FiltersAndLabelsTab({
           <div className="rf-page-grid">
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>{editLabelId ? "编辑标签" : "新建彩色标签"}</span>
+                <span>{editLabelId ? t("filters.editLabelHeading") : t("filters.newLabelHeading")}</span>
                 {editLabelId && (
                   <button
                     type="button"
@@ -322,21 +333,21 @@ export function FiltersAndLabelsTab({
                       setLabelName("");
                     }}
                   >
-                    取消编辑
+                    {t("contacts.cancelEdit")}
                   </button>
                 )}
               </div>
               <div className="rf-field">
-                <label>标签名称（同时支持搜索栏 label:标签名 检索）</label>
+                <label>{t("filters.labelNameInput")}</label>
                 <input
                   className="rf-input"
                   value={labelName}
                   onChange={(e) => setLabelName(e.target.value)}
-                  placeholder="例如：财务发票、待跟进、客户合同"
+                  placeholder={t("filters.labelNamePlaceholder")}
                 />
               </div>
               <div className="rf-field">
-                <label>标签色值</label>
+                <label>{t("filters.labelColorLabel")}</label>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   {LABEL_SWATCHES.map((hex) => (
                     <button
@@ -345,7 +356,7 @@ export function FiltersAndLabelsTab({
                       className={`rf-swatch${labelColor === hex ? " active" : ""}`}
                       style={{ background: hex }}
                       onClick={() => setLabelColor(hex)}
-                      aria-label={`选择颜色 ${hex}`}
+                      aria-label={t("filters.pickColorAria", { hex })}
                     />
                   ))}
                   <input
@@ -359,20 +370,20 @@ export function FiltersAndLabelsTab({
               <div>
                 <span className="rf-label-pill" style={{ ["--lbl-color" as string]: labelColor }}>
                   <span className="rf-label-dot" style={{ width: 6, height: 6, background: labelColor }} />
-                  <span>{labelName.trim() || "标签预览"}</span>
+                  <span>{labelName.trim() || t("filters.labelPreview")}</span>
                 </span>
               </div>
               <button type="button" className="rf-btn-primary" disabled={busy} onClick={() => void handleSaveLabel()}>
-                {editLabelId ? "更新标签" : "创建标签"}
+                {editLabelId ? t("filters.updateLabelBtn") : t("filters.createLabelBtn")}
               </button>
             </div>
 
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>全部标签（共 {labels.length} 个）</span>
+                <span>{t("filters.allLabelsHeading", { count: labels.length })}</span>
               </div>
               {labels.length === 0 ? (
-                <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>暂无自定义标签</div>
+                <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{t("filters.noLabels")}</div>
               ) : (
                 labels.map((l) => (
                   <div key={l.id} className="rf-rule-row" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
@@ -387,7 +398,7 @@ export function FiltersAndLabelsTab({
                         <span>{l.name}</span>
                       </button>
                       <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                        {l.total_count} 封（未读 {l.unread_count}）
+                        {t("filters.labelCountDetail", { total: l.total_count, unread: l.unread_count })}
                       </span>
                     </div>
                     <div style={{ display: "flex", gap: 4 }}>
@@ -400,14 +411,14 @@ export function FiltersAndLabelsTab({
                           setLabelColor(l.color);
                         }}
                       >
-                        编辑
+                        {t("common.edit")}
                       </button>
                       <button
                         type="button"
                         className="rf-btn-danger"
                         onClick={() => void handleDeleteLabel(l.id, l.name)}
                       >
-                        删除
+                        {t("common.delete")}
                       </button>
                     </div>
                   </div>
@@ -420,7 +431,7 @@ export function FiltersAndLabelsTab({
             {/* Manual execution & Dry-run preview bar */}
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>对指定文件夹手动运行（IMAP 增量同步收信时也会自动按优先级执行）</span>
+                <span>{t("filters.manualRunHeading")}</span>
               </div>
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                 <select
@@ -433,33 +444,37 @@ export function FiltersAndLabelsTab({
                     const acct = accounts.find((a) => a.id === f.account_id);
                     return (
                       <option key={f.id} value={f.id}>
-                        {acct?.display_name ?? f.account_id} / {f.display_name}
+                        {acct?.display_name ?? f.account_id} / {localizeFolderName(f.role, f.display_name, lang)}
                       </option>
                     );
                   })}
                 </select>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleRunFilters(true)}>
                   <Eye size={13} />
-                  <span>试运行预览命中数</span>
+                  <span>{t("filters.dryRunBtn")}</span>
                 </button>
                 <button type="button" className="rf-btn-primary" disabled={busy} onClick={() => void handleRunFilters(false)}>
                   <Play size={13} />
-                  <span>立即执行已启用规则</span>
+                  <span>{t("filters.runEnabledBtn")}</span>
                 </button>
               </div>
               {runReport && (
                 <div style={{ marginTop: 4 }}>
                   <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginBottom: 6 }}>
-                    [{runReport.dry_run ? "试运行预览" : "已正式执行"}] 扫描 {runReport.scanned} 封 · 命中 {runReport.matched} 封
+                    {t("filters.runSummary", {
+                      mode: runReport.dry_run ? t("filters.runModeDry") : t("filters.runModeLive"),
+                      scanned: runReport.scanned,
+                      matched: runReport.matched,
+                    })}
                   </div>
                   {runReport.previews.length > 0 && (
                     <table className="rf-audit-table">
                       <thead>
                         <tr>
-                          <th>主题</th>
-                          <th>发件人</th>
-                          <th>命中规则</th>
-                          <th>执行动作</th>
+                          <th>{t("filters.colSubject")}</th>
+                          <th>{t("filters.colFrom")}</th>
+                          <th>{t("filters.colMatchedRules")}</th>
+                          <th>{t("filters.colActions")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -482,14 +497,14 @@ export function FiltersAndLabelsTab({
               {/* Ordered Filter Rules List */}
               <div className="rf-section-box">
                 <div className="rf-section-heading">
-                  <span>已配置规则（按优先级从上到下执行）</span>
+                  <span>{t("filters.rulesHeading")}</span>
                   <button type="button" className="rf-btn-secondary" onClick={resetRuleEditor}>
                     <Plus size={12} />
-                    <span>新建规则</span>
+                    <span>{t("filters.newRuleBtn")}</span>
                   </button>
                 </div>
                 {filters.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>暂无过滤规则</div>
+                  <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>{t("filters.noRules")}</div>
                 ) : (
                   filters.map((r, idx) => (
                     <div key={r.id} className="rf-rule-row">
@@ -499,27 +514,30 @@ export function FiltersAndLabelsTab({
                           <span>{r.name}</span>
                         </label>
                         <div style={{ display: "flex", gap: 2 }}>
-                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, -1)} title="上移优先级" disabled={idx === 0}>
+                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, -1)} title={t("filters.moveUpTip")} disabled={idx === 0}>
                             <ArrowUp size={12} />
                           </button>
-                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, 1)} title="下移优先级" disabled={idx === filters.length - 1}>
+                          <button type="button" className="rf-icon-btn" onClick={() => void handleMoveRule(idx, 1)} title={t("filters.moveDownTip")} disabled={idx === filters.length - 1}>
                             <ArrowDown size={12} />
                           </button>
                           <button type="button" className="rf-btn-secondary" onClick={() => loadRuleIntoEditor(r)}>
-                            编辑
+                            {t("common.edit")}
                           </button>
-                          <button type="button" className="rf-icon-btn" onClick={() => void handleDeleteRule(r.id)} title="删除规则">
+                          <button type="button" className="rf-icon-btn" onClick={() => void handleDeleteRule(r.id)} title={t("filters.deleteRuleTip")}>
                             <Trash2 size={12} />
                           </button>
                         </div>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                        条件（{r.match_mode === "all" ? "满足全部" : "满足任一"}）：
-                        {r.conditions.map((c) => `${FIELD_LABELS[c.field]} ${OP_LABELS[c.op]} ${c.value}`).join(" ; ")}
+                        {t("filters.condPrefix", {
+                          mode: r.match_mode === "all" ? t("filters.matchAllShort") : t("filters.matchAnyShort"),
+                        })}
+                        {r.conditions.map((c) => `${t(FIELD_LABEL_KEYS[c.field])} ${t(OP_LABEL_KEYS[c.op])} ${c.value}`).join(" ; ")}
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
-                        动作：{r.actions.map((a) => describeAction(a, folders)).join(" · ")}
-                        {r.stop_processing ? " · [命中后停止后续规则]" : ""}
+                        {t("filters.actionPrefix")}
+                        {r.actions.map((a) => describeAction(a, folders, t, lang)).join(" · ")}
+                        {r.stop_processing ? t("filters.stopProcessingBadge") : ""}
                       </div>
                     </div>
                   ))
@@ -529,29 +547,29 @@ export function FiltersAndLabelsTab({
               {/* Filter Rule Editor */}
               <div className="rf-section-box">
                 <div className="rf-section-heading">
-                  <span>{editingRuleId ? "编辑过滤规则" : "新建过滤规则"}</span>
+                  <span>{editingRuleId ? t("filters.editRuleHeading") : t("filters.newRuleHeading")}</span>
                 </div>
                 <div className="rf-field">
-                  <label>规则名称</label>
+                  <label>{t("filters.ruleNameLabel")}</label>
                   <input
                     className="rf-input"
                     value={ruleName}
                     onChange={(e) => setRuleName(e.target.value)}
-                    placeholder="例如：财务发票自动贴标"
+                    placeholder={t("filters.ruleNamePlaceholder")}
                   />
                 </div>
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                   <div className="rf-field">
-                    <label>匹配逻辑</label>
+                    <label>{t("filters.matchLogicLabel")}</label>
                     <select className="rf-input" value={matchMode} onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)}>
-                      <option value="all">满足全部条件（且）</option>
-                      <option value="any">满足任一条件（或）</option>
+                      <option value="all">{t("filters.matchAllLong")}</option>
+                      <option value="any">{t("filters.matchAnyLong")}</option>
                     </select>
                   </div>
                   <div className="rf-field">
-                    <label>作用账户</label>
+                    <label>{t("filters.scopeAccountLabel")}</label>
                     <select className="rf-input" value={ruleAccountId} onChange={(e) => setRuleAccountId(e.target.value)}>
-                      <option value="">全部账户</option>
+                      <option value="">{t("attach.allAccounts")}</option>
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>
                           {a.display_name} ({a.email})
@@ -564,14 +582,14 @@ export function FiltersAndLabelsTab({
                 {/* Conditions */}
                 <div className="rf-field">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <label>匹配条件</label>
+                    <label>{t("filters.conditionsLabel")}</label>
                     <button
                       type="button"
                       className="rf-btn-secondary"
                       onClick={() => setConditions((prev) => [...prev, { field: "from", op: "contains", value: "" }])}
                     >
                       <Plus size={11} />
-                      <span>添加条件</span>
+                      <span>{t("filters.addConditionBtn")}</span>
                     </button>
                   </div>
                   {conditions.map((cond, idx) => (
@@ -604,9 +622,9 @@ export function FiltersAndLabelsTab({
                           );
                         }}
                       >
-                        {(Object.keys(FIELD_LABELS) as FilterField[]).map((k) => (
+                        {(Object.keys(FIELD_LABEL_KEYS) as FilterField[]).map((k) => (
                           <option key={k} value={k}>
-                            {FIELD_LABELS[k]}
+                            {t(FIELD_LABEL_KEYS[k])}
                           </option>
                         ))}
                       </select>
@@ -621,22 +639,22 @@ export function FiltersAndLabelsTab({
                       >
                         {cond.field === "has_attachment" ? (
                           <>
-                            <option value="is_true">为是</option>
-                            <option value="is_false">为否</option>
+                            <option value="is_true">{t("filters.opIsTrue")}</option>
+                            <option value="is_false">{t("filters.opIsFalse")}</option>
                           </>
                         ) : cond.field === "size_kb" ? (
                           <>
-                            <option value="greater_than">大于</option>
-                            <option value="less_than">小于</option>
-                            <option value="equals">等于</option>
+                            <option value="greater_than">{t("filters.opGreaterThan")}</option>
+                            <option value="less_than">{t("filters.opLessThan")}</option>
+                            <option value="equals">{t("filters.opEquals")}</option>
                           </>
                         ) : (
                           <>
-                            <option value="contains">包含</option>
-                            <option value="not_contains">不包含</option>
-                            <option value="equals">等于</option>
-                            <option value="starts_with">开头为</option>
-                            <option value="ends_with">结尾为</option>
+                            <option value="contains">{t("filters.opContains")}</option>
+                            <option value="not_contains">{t("filters.opNotContains")}</option>
+                            <option value="equals">{t("filters.opEquals")}</option>
+                            <option value="starts_with">{t("filters.opStartsWith")}</option>
+                            <option value="ends_with">{t("filters.opEndsWith")}</option>
                           </>
                         )}
                       </select>
@@ -648,10 +666,10 @@ export function FiltersAndLabelsTab({
                         value={cond.value}
                         placeholder={
                           cond.field === "has_attachment"
-                            ? "无需填写"
+                            ? t("filters.noValueNeeded")
                             : cond.field === "size_kb"
-                              ? "体积阈值 (KB)，例如 500"
-                              : "关键字或邮箱"
+                              ? t("filters.sizeThresholdPlaceholder")
+                              : t("filters.keywordOrEmailPlaceholder")
                         }
                         onChange={(e) =>
                           setConditions((prev) =>
@@ -674,14 +692,14 @@ export function FiltersAndLabelsTab({
                 {/* Actions */}
                 <div className="rf-field">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <label>执行动作</label>
+                    <label>{t("filters.actionsLabel")}</label>
                     <button
                       type="button"
                       className="rf-btn-secondary"
                       onClick={() => setActions((prev) => [...prev, { type: "mark_read" }])}
                     >
                       <Plus size={11} />
-                      <span>添加动作</span>
+                      <span>{t("filters.addActionBtn")}</span>
                     </button>
                   </div>
                   {actions.map((act, idx) => (
@@ -690,22 +708,22 @@ export function FiltersAndLabelsTab({
                         className="rf-input"
                         value={act.type}
                         onChange={(e) => {
-                          const t = e.target.value as FilterAction["type"];
+                          const actType = e.target.value as FilterAction["type"];
                           let nextAct: FilterAction;
-                          if (t === "add_label") nextAct = { type: "add_label", label_name: labels[0]?.name ?? "重要" };
-                          else if (t === "move_to_folder") nextAct = { type: "move_to_folder", folder_id: folders[0]?.id ?? "" };
-                          else nextAct = { type: t } as FilterAction;
+                          if (actType === "add_label") nextAct = { type: "add_label", label_name: labels[0]?.name ?? t("filters.defaultImportantLabel") };
+                          else if (actType === "move_to_folder") nextAct = { type: "move_to_folder", folder_id: folders[0]?.id ?? "" };
+                          else nextAct = { type: actType } as FilterAction;
                           setActions((prev) => prev.map((a, i) => (i === idx ? nextAct : a)));
                         }}
                       >
-                        <option value="mark_read">标为已读</option>
-                        <option value="mark_unread">标为未读</option>
-                        <option value="star">加星标</option>
-                        <option value="add_label">添加标签</option>
-                        <option value="move_to_folder">移动到文件夹</option>
-                        <option value="archive">归档</option>
-                        <option value="move_to_trash">移至已删除</option>
-                        <option value="move_to_junk">移至垃圾邮件</option>
+                        <option value="mark_read">{t("ctx.markRead")}</option>
+                        <option value="mark_unread">{t("ctx.markUnread")}</option>
+                        <option value="star">{t("ctx.star")}</option>
+                        <option value="add_label">{t("filters.actAddLabelOpt")}</option>
+                        <option value="move_to_folder">{t("filters.actMoveFolderOpt")}</option>
+                        <option value="archive">{t("ctx.archive")}</option>
+                        <option value="move_to_trash">{t("ctx.moveToTrash")}</option>
+                        <option value="move_to_junk">{t("filters.actMoveToJunk")}</option>
                       </select>
 
                       {act.type === "add_label" ? (
@@ -718,7 +736,7 @@ export function FiltersAndLabelsTab({
                               prev.map((a, i) => (i === idx ? { type: "add_label", label_name: e.target.value } : a)),
                             )
                           }
-                          placeholder="输入或选择标签名"
+                          placeholder={t("filters.labelInputPlaceholder")}
                         />
                       ) : act.type === "move_to_folder" ? (
                         <select
@@ -732,13 +750,13 @@ export function FiltersAndLabelsTab({
                         >
                           {folders.map((f) => (
                             <option key={f.id} value={f.id}>
-                              {f.display_name} ({f.imap_name})
+                              {localizeFolderName(f.role, f.display_name, lang)} ({f.imap_name})
                             </option>
                           ))}
                         </select>
                       ) : (
                         <div style={{ display: "flex", alignItems: "center", fontSize: 11.5, color: "var(--ink-tertiary)", paddingLeft: 6 }}>
-                          无附加参数
+                          {t("filters.noExtraParams")}
                         </div>
                       )}
 
@@ -760,12 +778,12 @@ export function FiltersAndLabelsTab({
                 </div>
 
                 <label className="rf-toggle-row">
-                  <span>命中此规则后停止执行后续规则</span>
+                  <span>{t("filters.stopProcessingCheck")}</span>
                   <input type="checkbox" checked={stopProcessing} onChange={(e) => setStopProcessing(e.target.checked)} />
                 </label>
 
                 <button type="button" className="rf-btn-primary" disabled={busy} onClick={() => void handleSaveRule()}>
-                  {editingRuleId ? "更新过滤规则" : "保存过滤规则"}
+                  {editingRuleId ? t("filters.updateRuleBtn") : t("filters.saveRuleBtn")}
                 </button>
               </div>
             </div>

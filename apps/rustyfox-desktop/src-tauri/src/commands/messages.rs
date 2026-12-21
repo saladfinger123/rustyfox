@@ -121,14 +121,19 @@ pub(crate) async fn search_messages(
 }
 
 #[tauri::command]
-pub(crate) fn list_thread_headers(
+pub(crate) async fn list_thread_headers(
     state: State<'_, AppState>,
     thread_id: String,
 ) -> Result<Vec<MessageHeader>, String> {
-    let store = state.open_store()?;
-    store
-        .list_thread_headers(&thread_id)
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_thread_headers(&thread_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -243,25 +248,41 @@ pub(crate) async fn get_message_detail(
         let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
 
         let sanitized_html = render_html_with_cids(eml_store.as_ref(), &detail, raw_main.as_deref());
-        let raw_thread = store
-            .get_thread_messages(&detail.header.thread_id)
+        let headers = store
+            .list_thread_headers(&detail.header.thread_id)
             .map_err(|e| e.to_string())?;
-        let thread = raw_thread
-            .into_iter()
-            .map(|item| {
-                let html = if item.header.id == detail.header.id {
-                    sanitized_html.clone()
-                } else {
-                    render_html_with_cids(eml_store.as_ref(), &item, None)
-                };
-                ThreadItem {
-                    header: item.header,
-                    text_body: item.text_body,
-                    sanitized_html: html,
-                    attachments: item.attachments,
-                }
-            })
-            .collect();
+        let thread = if headers.is_empty() {
+            vec![ThreadItem {
+                header: detail.header.clone(),
+                text_body: detail.text_body.clone(),
+                sanitized_html: sanitized_html.clone(),
+                attachments: detail.attachments.clone(),
+                body_loaded: true,
+            }]
+        } else {
+            headers
+                .into_iter()
+                .map(|header| {
+                    if header.id == detail.header.id {
+                        ThreadItem {
+                            header,
+                            text_body: detail.text_body.clone(),
+                            sanitized_html: sanitized_html.clone(),
+                            attachments: detail.attachments.clone(),
+                            body_loaded: true,
+                        }
+                    } else {
+                        ThreadItem {
+                            header,
+                            text_body: String::new(),
+                            sanitized_html: None,
+                            attachments: Vec::new(),
+                            body_loaded: false,
+                        }
+                    }
+                })
+                .collect()
+        };
 
         Ok(Some(RenderedMessage {
             header: detail.header,
@@ -278,6 +299,35 @@ pub(crate) async fn get_message_detail(
 }
 
 #[tauri::command]
+pub(crate) async fn get_thread_item_body(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<ThreadItem>, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).ok();
+        let Some(detail) = store
+            .get_message_detail(&message_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let sanitized_html = render_html_with_cids(eml_store.as_ref(), &detail, None);
+        Ok(Some(ThreadItem {
+            header: detail.header,
+            text_body: detail.text_body,
+            sanitized_html,
+            attachments: detail.attachments,
+            body_loaded: true,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn get_message_raw_source(
     state: State<'_, AppState>,
     message_id: String,
@@ -285,6 +335,7 @@ pub(crate) async fn get_message_raw_source(
     const MAX_RAW_SOURCE_BYTES: usize = 2 * 1024 * 1024;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
+    let is_zh = state.is_zh();
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
@@ -301,7 +352,11 @@ pub(crate) async fn get_message_raw_source(
                 end -= 1;
             }
             let mut out = String::from_utf8_lossy(&raw[..end]).into_owned();
-            out.push_str("\n\n--- [已截断：原始邮件超过 2 MB，仅显示前 2 MB 内容] ---");
+            out.push_str(if is_zh {
+                "\n\n--- [已截断：原始邮件超过 2 MB，仅显示前 2 MB 内容] ---"
+            } else {
+                "\n\n--- [Truncated: raw message exceeds 2 MB; showing first 2 MB] ---"
+            });
             Ok(out.into_bytes())
         } else {
             Ok(String::from_utf8_lossy(&raw).into_owned().into_bytes())
@@ -398,12 +453,18 @@ pub(crate) async fn move_messages_to_role(
     message_ids: Vec<String>,
     target_role: String,
 ) -> Result<usize, String> {
+    let is_zh = state.is_zh();
     let (imap_name, display_name, role) = match target_role.as_str() {
-        "archive" => ("Archive", "归档", FolderRole::Archive),
-        "trash" => ("Trash", "已删除", FolderRole::Trash),
-        "junk" => ("Junk", "垃圾邮件", FolderRole::Junk),
-        "inbox" => ("INBOX", "收件箱", FolderRole::Inbox),
-        other => return Err(format!("不支持的目标角色: {other}")),
+        "archive" => ("Archive", if is_zh { "归档" } else { "Archive" }, FolderRole::Archive),
+        "trash" => ("Trash", if is_zh { "已删除" } else { "Trash" }, FolderRole::Trash),
+        "junk" => ("Junk", if is_zh { "垃圾邮件" } else { "Junk" }, FolderRole::Junk),
+        "inbox" => ("INBOX", if is_zh { "收件箱" } else { "INBOX" }, FolderRole::Inbox),
+        other => {
+            return Err(format!(
+                "{}: {other}",
+                if is_zh { "不支持的目标角色" } else { "Unsupported target folder role" }
+            ));
+        }
     };
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
@@ -658,39 +719,54 @@ pub(crate) async fn fetch_remote_images(urls: Vec<String>) -> Result<HashMap<Str
 }
 
 #[tauri::command]
-pub(crate) fn list_trusted_remote_senders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    let store = state.open_store()?;
-    store
-        .list_trusted_remote_senders()
-        .map_err(|e| e.to_string())
+pub(crate) async fn list_trusted_remote_senders(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_trusted_remote_senders()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn trust_remote_sender(
+pub(crate) async fn trust_remote_sender(
     state: State<'_, AppState>,
     sender_addr: String,
 ) -> Result<Vec<String>, String> {
-    let store = state.open_store()?;
-    store
-        .trust_remote_sender(&sender_addr)
-        .map_err(|e| e.to_string())?;
-    store
-        .list_trusted_remote_senders()
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .trust_remote_sender(&sender_addr)
+            .map_err(|e| e.to_string())?;
+        store
+            .list_trusted_remote_senders()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn untrust_remote_sender(
+pub(crate) async fn untrust_remote_sender(
     state: State<'_, AppState>,
     sender_addr: String,
 ) -> Result<Vec<String>, String> {
-    let store = state.open_store()?;
-    store
-        .untrust_remote_sender(&sender_addr)
-        .map_err(|e| e.to_string())?;
-    store
-        .list_trusted_remote_senders()
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .untrust_remote_sender(&sender_addr)
+            .map_err(|e| e.to_string())?;
+        store
+            .list_trusted_remote_senders()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 
@@ -703,16 +779,24 @@ pub(crate) async fn export_message_eml(
     let approved_dest = state.take_approved_write_path(&dest_path)?;
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let detail = store
             .get_message_detail(&message_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| "找不到该邮件".to_string())?;
+            .ok_or_else(|| {
+                if is_zh { "找不到该邮件" } else { "Message not found" }.to_string()
+            })?;
         let raw = rustyfox_storage::EmlStore::new(&data_dir)
             .map_err(|e| e.to_string())?
             .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }
+                )
+            })?;
         let saved = crate::commands::attachments::write_bytes_with_motw(&approved_dest, &raw)?;
         Ok(saved.to_string_lossy().to_string())
     })
@@ -730,7 +814,7 @@ fn escape_plain_text_as_html(text: &str) -> String {
 }
 
 #[tauri::command]
-pub(crate) fn build_reply_quote_ui(
+pub(crate) async fn build_reply_quote_ui(
     chinese_locale: bool,
     from: String,
     date_display: String,
@@ -738,17 +822,21 @@ pub(crate) fn build_reply_quote_ui(
     subject: String,
     original_html: Option<String>,
     original_text: String,
-) -> String {
-    let safe_body = match original_html {
-        Some(ref html) if !html.trim().is_empty() => sanitize_email_html(html),
-        _ => escape_plain_text_as_html(&original_text),
-    };
-    build_reply_quote(
-        chinese_locale,
-        &from,
-        &date_display,
-        &to,
-        &subject,
-        &safe_body,
-    )
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let safe_body = match original_html {
+            Some(ref html) if !html.trim().is_empty() => sanitize_email_html(html),
+            _ => escape_plain_text_as_html(&original_text),
+        };
+        build_reply_quote(
+            chinese_locale,
+            &from,
+            &date_display,
+            &to,
+            &subject,
+            &safe_body,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())
 }

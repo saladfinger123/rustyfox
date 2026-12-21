@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef } from "react";
+import { useI18n } from "../i18n";
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -22,7 +23,7 @@ export function ConfirmDialog({
   open,
   title,
   description,
-  cancelLabel = "取消",
+  cancelLabel,
   secondaryLabel,
   secondaryDanger = false,
   confirmLabel,
@@ -32,6 +33,8 @@ export function ConfirmDialog({
   onSecondary,
   onConfirm,
 }: ConfirmDialogProps) {
+  const { t } = useI18n();
+  const resolvedCancelLabel = cancelLabel ?? t("common.cancel");
   const titleId = useId();
   const descId = useId();
   const dialogRef = useRef<HTMLDivElement | null>(null);
@@ -102,7 +105,7 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={onCancel}
           >
-            {cancelLabel}
+            {resolvedCancelLabel}
           </button>
           {secondaryLabel && onSecondary && (
             <button

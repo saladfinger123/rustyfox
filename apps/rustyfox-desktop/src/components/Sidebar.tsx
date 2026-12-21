@@ -18,6 +18,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
+import { localizeFolderName, useI18n } from "../i18n";
 import type {
   Account,
   DragMessagesPayload,
@@ -26,7 +27,7 @@ import type {
   SettingsSection,
   ShortcutScheme,
 } from "../types";
-import { SCHEME_LABELS } from "../utils/mail";
+import { getSchemeLabel } from "../utils/mail";
 
 interface SidebarProps {
   railCollapsed: boolean;
@@ -92,18 +93,19 @@ export function Sidebar({
   onDropMessagesToFolder,
 }: SidebarProps) {
   const [dropFolderId, setDropFolderId] = useState<string | null>(null);
+  const { lang, t } = useI18n();
   return (
-    <aside className={`rf-rail${railCollapsed ? " collapsed" : ""}`} aria-label="账户与文件夹导航">
+    <aside className={`rf-rail${railCollapsed ? " collapsed" : ""}`} aria-label={t("sidebar.navAria")}>
       <div>
         <div className="rf-rail-section-title" style={{ paddingTop: 2 }}>
-          {!railCollapsed && <span>视图</span>}
+          {!railCollapsed && <span>{t("sidebar.viewsHeading")}</span>}
           <button
             type="button"
             className="rf-icon-btn"
             style={{ width: 22, height: 22 }}
             onClick={onToggleCollapse}
-            aria-label={railCollapsed ? "展开侧栏" : "折叠侧栏"}
-            title={railCollapsed ? "展开侧栏" : "折叠侧栏"}
+            aria-label={railCollapsed ? t("sidebar.expandAria") : t("sidebar.collapseAria")}
+            title={railCollapsed ? t("sidebar.expandAria") : t("sidebar.collapseAria")}
           >
             {railCollapsed ? <ChevronRight size={13} /> : <ChevronLeft size={13} />}
           </button>
@@ -114,11 +116,11 @@ export function Sidebar({
           className={`rf-nav-item${specialView === "all" ? " active" : ""}`}
           aria-current={specialView === "all" ? "page" : undefined}
           onClick={() => onSelectSpecialView("all")}
-          title="全部邮件"
+          title={t("sidebar.allMail")}
         >
           <span className="rf-nav-left">
             <Mail size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">全部邮件</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.allMail")}</span>}
           </span>
         </button>
         <button
@@ -126,11 +128,11 @@ export function Sidebar({
           className={`rf-nav-item${specialView === "unread" ? " active" : ""}`}
           aria-current={specialView === "unread" ? "page" : undefined}
           onClick={() => onSelectSpecialView("unread")}
-          title="未读邮件"
+          title={t("sidebar.unreadMail")}
         >
           <span className="rf-nav-left">
             <MailOpen size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">未读邮件</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.unreadMail")}</span>}
           </span>
         </button>
         <button
@@ -138,11 +140,11 @@ export function Sidebar({
           className={`rf-nav-item${specialView === "starred" ? " active" : ""}`}
           aria-current={specialView === "starred" ? "page" : undefined}
           onClick={() => onSelectSpecialView("starred")}
-          title="星标邮件"
+          title={t("sidebar.starredMail")}
         >
           <span className="rf-nav-left">
             <Star size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">星标邮件</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.starredMail")}</span>}
           </span>
         </button>
 
@@ -158,15 +160,15 @@ export function Sidebar({
                   </span>
                   <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                     <span className="rf-badge-tag">
-                      {acct.kind === "local_archive" ? "归档" : "IMAP"}
+                      {acct.kind === "local_archive" ? t("sidebar.archiveBadge") : "IMAP"}
                     </span>
                     <button
                       type="button"
                       className="rf-icon-btn"
                       style={{ width: 20, height: 20 }}
                       onClick={() => onRequestCreateFolder(acct.id, null)}
-                      aria-label={`在 ${acct.display_name} 新建文件夹`}
-                      title="新建文件夹"
+                      aria-label={t("sidebar.newFolderAria", { account: acct.display_name })}
+                      title={t("sidebar.newFolderTitle")}
                     >
                       <Plus size={12} />
                     </button>
@@ -175,6 +177,7 @@ export function Sidebar({
               )}
               {folders.map((fld) => {
                 const isCurrent = !specialView && activeFolderId === fld.id;
+                const folderDisplay = localizeFolderName(fld.role, fld.display_name, lang);
                 const canDrop = Boolean(
                   draggingPayload &&
                     draggingPayload.accountId === acct.id &&
@@ -211,11 +214,11 @@ export function Sidebar({
                       setDropFolderId(null);
                       onDropMessagesToFolder(draggingPayload.ids, fld.id);
                     }}
-                    title={`${acct.display_name} / ${fld.display_name}`}
+                    title={`${acct.display_name} / ${folderDisplay}`}
                   >
                     <span className="rf-nav-left">
                       {roleIcon(fld.role, strokeW)}
-                      {!railCollapsed && <span className="rf-nav-label">{fld.display_name}</span>}
+                      {!railCollapsed && <span className="rf-nav-label">{folderDisplay}</span>}
                     </span>
                     {!railCollapsed && fld.unread_count > 0 && (
                       <span className="rf-badge-count">{fld.unread_count}</span>
@@ -230,14 +233,14 @@ export function Sidebar({
         {/* Colored Labels Group */}
         <div style={{ marginTop: 8 }}>
           <div className="rf-rail-section-title">
-            {!railCollapsed && <span>标签</span>}
+            {!railCollapsed && <span>{t("sidebar.labelsHeading")}</span>}
             <button
               type="button"
               className="rf-icon-btn"
               style={{ width: 22, height: 22 }}
               onClick={() => onOpenSingletonTab("filters_labels")}
-              aria-label="管理标签与邮件过滤器"
-              title="管理标签与邮件过滤器"
+              aria-label={t("sidebar.manageLabelsTitle")}
+              title={t("sidebar.manageLabelsTitle")}
             >
               <Plus size={12} />
             </button>
@@ -249,7 +252,7 @@ export function Sidebar({
               className={`rf-nav-item${specialView === `label:${lbl.name}` ? " active" : ""}`}
               aria-current={specialView === `label:${lbl.name}` ? "page" : undefined}
               onClick={() => onJumpToLabel(lbl.name)}
-              title={`${lbl.name} (${lbl.total_count} 封)`}
+              title={t("sidebar.labelCountTitle", { name: lbl.name, count: lbl.total_count })}
             >
               <span className="rf-nav-left">
                 <span className="rf-label-dot" style={{ background: lbl.color }} />
@@ -270,72 +273,72 @@ export function Sidebar({
           type="button"
           className="rf-nav-item"
           onClick={() => onOpenSingletonTab("attachments")}
-          title="附件管理中心（按类型浏览、预览与另存历史附件）"
+          title={t("sidebar.attachmentsTip")}
         >
           <span className="rf-nav-left">
             <Paperclip size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">附件中心</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.attachments")}</span>}
           </span>
         </button>
         <button
           type="button"
           className="rf-nav-item"
           onClick={() => onOpenSingletonTab("contacts")}
-          title="通讯录与历史联系人"
+          title={t("sidebar.contactsTip")}
         >
           <span className="rf-nav-left">
             <Users size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">通讯录</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.contacts")}</span>}
           </span>
         </button>
         <button
           type="button"
           className="rf-nav-item"
           onClick={() => onOpenSingletonTab("filters_labels")}
-          title="过滤器与标签管理"
+          title={t("sidebar.filtersLabelsTip")}
         >
           <span className="rf-nav-left">
             <Filter size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">过滤器与标签</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.filtersLabels")}</span>}
           </span>
         </button>
         <button
           type="button"
           className="rf-nav-item"
           onClick={() => onOpenSingletonTab("accounts_archive", "accounts")}
-          title="添加与管理邮箱账户"
+          title={t("sidebar.accountsTip")}
         >
           <span className="rf-nav-left">
             <Plus size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">账户管理</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.accounts")}</span>}
           </span>
         </button>
         <button
           type="button"
           className="rf-nav-item"
           onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
-          title="导入本地归档与备份"
+          title={t("sidebar.importArchiveTip")}
         >
           <span className="rf-nav-left">
             <FolderInput size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">导入与本地归档</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.importArchive")}</span>}
           </span>
         </button>
         <button
           type="button"
           className={`rf-nav-item${settingsActive ? " active" : ""}`}
           onClick={() => onOpenSettings()}
-          title="软件设置 (Ctrl+,)"
+          title={t("sidebar.settingsTip")}
         >
           <span className="rf-nav-left">
             <Settings size={15} strokeWidth={strokeW} />
-            {!railCollapsed && <span className="rf-nav-label">软件设置</span>}
+            {!railCollapsed && <span className="rf-nav-label">{t("sidebar.settings")}</span>}
           </span>
         </button>
         {!railCollapsed && (
           <div className="rf-rail-meta">
-            <div>RustyFox 桌面邮件</div>
-            <div>快捷键：{SCHEME_LABELS[shortcutScheme]}</div>
+            <div>{t("sidebar.footerTitle")}</div>
+            <div>{t("sidebar.footerShortcuts", { scheme: getSchemeLabel(shortcutScheme, lang) })}</div>
           </div>
         )}
       </div>

@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n } from "../i18n";
 import type {
   Account,
   ComposeAttachment,
@@ -95,7 +96,7 @@ function formatAttachSize(bytes?: number): string {
   return formatSize(bytes);
 }
 
-function readFileAsBase64(file: File): Promise<string> {
+function readFileAsBase64(file: File, readErrMsg = "Failed to read file"): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -103,7 +104,7 @@ function readFileAsBase64(file: File): Promise<string> {
       const commaIdx = result.indexOf(",");
       resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
     };
-    reader.onerror = () => reject(reader.error ?? new Error("读取文件失败"));
+    reader.onerror = () => reject(reader.error ?? new Error(readErrMsg));
     reader.readAsDataURL(file);
   });
 }
@@ -141,6 +142,7 @@ export function ComposeTab({
   onChange,
   onSent,
 }: ComposeTabProps) {
+  const { t } = useI18n();
   const [sending, setSending] = useState(false);
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
@@ -220,11 +222,11 @@ export function ComposeTab({
     const added: ComposeAttachment[] = [];
     for (const file of files) {
       if (file.size > MAX_ATTACHMENT_BYTES) {
-        toast.error(`附件「${file.name}」超过 25 MB 限制，已跳过`);
+        toast.error(t("compose.attachTooLarge", { name: file.name }));
         continue;
       }
       try {
-        const base64 = await readFileAsBase64(file);
+        const base64 = await readFileAsBase64(file, t("compose.readFileFailed"));
         added.push({
           id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
           filename: file.name || "attachment.bin",
@@ -234,7 +236,7 @@ export function ComposeTab({
           is_inline: false,
         });
       } catch (err) {
-        toast.error(`读取附件「${file.name}」失败：${String(err)}`);
+        toast.error(t("compose.readAttachFailed", { name: file.name, err: String(err) }));
       }
     }
     if (added.length > 0) {
@@ -248,14 +250,14 @@ export function ComposeTab({
 
   const handlePasteInlineImage = async (file: File) => {
     if (file.size > MAX_ATTACHMENT_BYTES) {
-      toast.error("粘贴的图片超过 25 MB 限制");
+      toast.error(t("compose.imageTooLarge"));
       return;
     }
     try {
       const mime = file.type || "image/png";
       const ext = mime.split("/")[1]?.replace(/[^a-z0-9]/gi, "") || "png";
       const filename = file.name && file.name !== "image.png" ? file.name : `paste_${Date.now()}.${ext}`;
-      const base64 = await readFileAsBase64(file);
+      const base64 = await readFileAsBase64(file, t("compose.readFileFailed"));
       const cid = `inline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}@rustyfox.local`;
       const dataUri = `data:${mime};base64,${base64}`;
       const newAtt: ComposeAttachment = {
@@ -281,9 +283,9 @@ export function ComposeTab({
           attrs: { src: dataUri, alt: filename, "data-cid": cid },
         })
         .run();
-      toast.success(`已粘贴内嵌图片：${filename}`);
+      toast.success(t("compose.imagePasted", { name: filename }));
     } catch (err) {
-      toast.error(`粘贴图片失败：${String(err)}`);
+      toast.error(t("compose.pasteImageFailed", { err: String(err) }));
     }
   };
 
@@ -431,7 +433,7 @@ export function ComposeTab({
 
   const handleSaveDraft = async () => {
     if (!data.accountId || !canSendAccount) {
-      toast.error("请先添加或选择有效的 IMAP 发件账户");
+      toast.error(t("compose.noValidImap"));
       return;
     }
     const capturedSeq = editSeqRef.current;
@@ -460,9 +462,9 @@ export function ComposeTab({
       if (data.attachments.length > 0) {
         await syncStagedAttachments(saved.id);
       }
-      toast.success("草稿与附件已保存至草稿箱");
+      toast.success(t("compose.draftSaved"));
     } catch (err) {
-      toast.error(`保存草稿失败：${String(err)}`);
+      toast.error(t("compose.saveDraftFailed", { err: String(err) }));
     }
   };
 
@@ -484,12 +486,12 @@ export function ComposeTab({
     clearUndoTimers();
     const snap = flushPendingRecipients();
     if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
-      toast.error("请先添加或选择有效的 IMAP 发件账户");
+      toast.error(t("compose.noValidImap"));
       return;
     }
     const toList = parseEmailList(snap.to);
     if (toList.length === 0) {
-      toast.error("请填写至少一个收件人");
+      toast.error(t("compose.needRecipient"));
       return;
     }
     const ccList = parseEmailList(snap.cc);
@@ -503,7 +505,7 @@ export function ComposeTab({
         to: toList,
         cc: ccList,
         bcc: bccList,
-        subject: snap.subject || "(无主题)",
+        subject: snap.subject || t("common.noSubject"),
         text_body: snap.textBody,
         html_body: htmlForSend,
         in_reply_to: snap.inReplyTo ?? null,
@@ -520,28 +522,30 @@ export function ComposeTab({
         })),
         draft_id: snap.draftId ?? null,
       });
-      toast.success(res.mode === "demo" || res.mode === "demo-local" ? "演示模式：邮件已模拟发送" : "邮件已发送");
+      toast.success(
+        res.mode === "demo" || res.mode === "demo-local" ? t("compose.demoSent") : t("compose.sent"),
+      );
       if (res.warning) {
         toast.warning(res.warning);
       }
       onSent(tabId);
     } catch (err) {
-      toast.error(`发送失败：${String(err)}`);
+      toast.error(t("compose.sendFailed", { err: String(err) }));
     } finally {
       setSending(false);
     }
-  }, [clearUndoTimers, flushPendingRecipients, onSent, sendableAccounts, tabId]);
+  }, [clearUndoTimers, flushPendingRecipients, onSent, sendableAccounts, tabId, t]);
 
   const handleSend = () => {
     if (sending || undoCountdown !== null) return;
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
-      toast.error("请先添加或选择有效的 IMAP 发件账户");
+      toast.error(t("compose.noValidImap"));
       return;
     }
     const toList = parseEmailList(snap.to);
     if (toList.length === 0) {
-      toast.error("请填写至少一个收件人");
+      toast.error(t("compose.needRecipient"));
       return;
     }
     if (undoSendSecs <= 0) {
@@ -559,16 +563,19 @@ export function ComposeTab({
     undoTimerRef.current = window.setTimeout(() => {
       void executeSendNow();
     }, undoSendSecs * 1000);
-    undoToastIdRef.current = toast(`将在 ${undoSendSecs} 秒后发送「${data.subject || "(无主题)"}」`, {
-      duration: undoSendSecs * 1000 + 400,
-      action: {
-        label: "撤销发送",
-        onClick: () => {
-          clearUndoTimers();
-          toast.info("已撤销发送，可继续编辑邮件");
+    undoToastIdRef.current = toast(
+      t("compose.undoScheduled", { secs: undoSendSecs, subject: data.subject || t("common.noSubject") }),
+      {
+        duration: undoSendSecs * 1000 + 400,
+        action: {
+          label: t("compose.undoSend"),
+          onClick: () => {
+            clearUndoTimers();
+            toast.info(t("compose.sendCancelled"));
+          },
         },
       },
-    });
+    );
   };
 
   const regularAttachments = data.attachments.filter((a) => !a.is_inline);
@@ -629,17 +636,17 @@ export function ComposeTab({
                 className="rf-btn-danger"
                 onClick={() => {
                   clearUndoTimers();
-                  toast.info("已撤销发送，可继续编辑邮件");
+                  toast.info(t("compose.sendCancelled"));
                 }}
               >
-                撤销发送（{undoCountdown}s）
+                {t("compose.undoCountdown", { secs: undoCountdown })}
               </button>
               <button
                 type="button"
                 className="rf-btn-primary"
                 onClick={() => void executeSendNow()}
               >
-                立即发送
+                {t("reading.sendNow")}
               </button>
             </>
           ) : (
@@ -650,7 +657,7 @@ export function ComposeTab({
               onClick={handleSend}
             >
               <Send size={13} strokeWidth={1.75} />
-              <span>{sending ? "发送中..." : "发送 (Ctrl+Enter)"}</span>
+              <span>{sending ? t("reading.sending") : t("compose.sendWithShortcut")}</span>
             </button>
           )}
           <button
@@ -660,56 +667,56 @@ export function ComposeTab({
             onClick={() => void handleSaveDraft()}
           >
             <Save size={13} strokeWidth={1.75} />
-            <span>存草稿 (Ctrl+S)</span>
+            <span>{t("compose.saveDraftWithShortcut")}</span>
           </button>
           <button
             type="button"
             className="rf-btn-secondary"
             disabled={undoCountdown !== null}
             onClick={() => fileInputRef.current?.click()}
-            title="添加附件 (Ctrl+Shift+A)"
+            title={t("compose.addAttachTip")}
           >
             <Paperclip size={13} strokeWidth={1.75} />
-            <span>添加附件</span>
+            <span>{t("compose.addAttach")}</span>
           </button>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <PenLine size={12} style={{ color: "var(--ink-tertiary)" }} />
             <select
               className="rf-input"
-              aria-label="选择邮件签名"
+              aria-label={t("compose.selectSigAria")}
               disabled={undoCountdown !== null}
               style={{ height: 28, fontSize: 12, padding: "0 8px", minWidth: 120 }}
               value={data.signatureId ?? ""}
               onChange={(e) => handleApplySignature(e.target.value || null)}
             >
-              <option value="">无签名</option>
+              <option value="">{t("compose.noSig")}</option>
               {availableSignatures.map((s) => (
                 <option key={s.id} value={s.id}>
-                  签名：{s.name}
+                  {t("compose.sigOption", { name: s.name })}
                 </option>
               ))}
             </select>
           </div>
           {data.dirty ? (
             <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-              未保存改动
+              {t("titlebar.dirtyLabel")}
             </span>
           ) : (
             lastAutoSavedAt && (
               <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                已自动保存 {lastAutoSavedAt}
+                {t("compose.autoSavedAt", { time: lastAutoSavedAt })}
               </span>
             )
           )}
         </div>
         <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-          支持粘贴截图 · 拖拽附件
+          {t("compose.pasteDropHint")}
         </span>
       </div>
 
       <div className="rf-compose-fields">
         <div className="rf-compose-row">
-          <span className="rf-compose-label">发件账户</span>
+          <span className="rf-compose-label">{t("compose.fromAccount")}</span>
           <select
             className="rf-compose-select"
             disabled={undoCountdown !== null}
@@ -718,7 +725,7 @@ export function ComposeTab({
           >
             {sendableAccounts.length === 0 ? (
               <option value="" disabled>
-                暂无可发信的 IMAP 账户
+                {t("compose.noSendableAccount")}
               </option>
             ) : (
               sendableAccounts.map((a) => (
@@ -730,37 +737,37 @@ export function ComposeTab({
           </select>
         </div>
         <div className="rf-compose-row">
-          <span className="rf-compose-label">收件人</span>
+          <span className="rf-compose-label">{t("compose.toLabel")}</span>
           <RecipientInput
             ref={toInputRef}
-            ariaLabel="收件人"
+            ariaLabel={t("compose.toLabel")}
             value={data.to}
-            placeholder="输入姓名或邮箱自动联想，回车确认..."
+            placeholder={t("compose.toPlaceholder")}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, to: next, dirty: true }))}
           />
         </div>
         <div className="rf-compose-row">
-          <span className="rf-compose-label">抄送</span>
+          <span className="rf-compose-label">{t("compose.ccLabel")}</span>
           <RecipientInput
             ref={ccInputRef}
-            ariaLabel="抄送"
+            ariaLabel={t("compose.ccLabel")}
             value={data.cc}
-            placeholder="可选（Cc）"
+            placeholder={t("compose.ccPlaceholder")}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, cc: next, dirty: true }))}
           />
         </div>
         <div className="rf-compose-row">
-          <span className="rf-compose-label">密送</span>
+          <span className="rf-compose-label">{t("compose.bccLabel")}</span>
           <RecipientInput
             ref={bccInputRef}
-            ariaLabel="密送"
+            ariaLabel={t("compose.bccLabel")}
             value={data.bcc}
-            placeholder="可选（Bcc）"
+            placeholder={t("compose.bccPlaceholder")}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, bcc: next, dirty: true }))}
           />
         </div>
         <div className="rf-compose-row">
-          <span className="rf-compose-label">主题</span>
+          <span className="rf-compose-label">{t("compose.subjectLabel")}</span>
           <input
             className="rf-compose-input"
             disabled={undoCountdown !== null}
@@ -768,10 +775,10 @@ export function ComposeTab({
             onChange={(e) =>
               emitDirtyChange(
                 (prev) => ({ ...prev, subject: e.target.value, dirty: true }),
-                e.target.value || "新邮件",
+                e.target.value || t("tab.newCompose"),
               )
             }
-            placeholder="邮件主题"
+            placeholder={t("compose.subjectPlaceholder")}
           />
         </div>
       </div>
@@ -791,7 +798,7 @@ export function ComposeTab({
                 type="button"
                 className="rf-icon-btn"
                 style={{ width: 18, height: 18 }}
-                title="移除附件"
+                title={t("compose.removeAttachTip")}
                 onClick={() =>
                   emitDirtyChange((prev) => ({
                     ...prev,
@@ -805,9 +812,9 @@ export function ComposeTab({
             </span>
           ))}
           {inlineAttachments.map((att) => (
-            <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }} title="正文内嵌图片（发信时自动以 cid: 发送）">
+            <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }} title={t("compose.inlineChipTip")}>
               <ImageIcon size={12} strokeWidth={1.7} />
-              <span>内嵌：{att.filename}</span>
+              <span>{t("compose.inlinePrefix", { name: att.filename })}</span>
               {att.size_bytes !== undefined && att.size_bytes > 0 && (
                 <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
                   {formatAttachSize(att.size_bytes)}
@@ -817,7 +824,7 @@ export function ComposeTab({
                 type="button"
                 className="rf-icon-btn"
                 style={{ width: 18, height: 18 }}
-                title="移除内嵌图片"
+                title={t("compose.removeInlineTip")}
                 onClick={() => {
                   if (editor && att.content_id) {
                     const doc = new DOMParser().parseFromString(editor.getHTML(), "text/html");
@@ -845,7 +852,7 @@ export function ComposeTab({
           type="button"
           className={`rf-icon-btn${editor?.isActive("bold") ? " active" : ""}`}
           onClick={() => editor?.chain().focus().toggleBold().run()}
-          title="加粗"
+          title={t("compose.fmtBold")}
         >
           <Bold size={13} />
         </button>
@@ -853,7 +860,7 @@ export function ComposeTab({
           type="button"
           className={`rf-icon-btn${editor?.isActive("italic") ? " active" : ""}`}
           onClick={() => editor?.chain().focus().toggleItalic().run()}
-          title="斜体"
+          title={t("compose.fmtItalic")}
         >
           <Italic size={13} />
         </button>
@@ -861,7 +868,7 @@ export function ComposeTab({
           type="button"
           className={`rf-icon-btn${editor?.isActive("bulletList") ? " active" : ""}`}
           onClick={() => editor?.chain().focus().toggleBulletList().run()}
-          title="无序列表"
+          title={t("compose.fmtBulletList")}
         >
           <List size={13} />
         </button>
@@ -869,7 +876,7 @@ export function ComposeTab({
           type="button"
           className={`rf-icon-btn${editor?.isActive("orderedList") ? " active" : ""}`}
           onClick={() => editor?.chain().focus().toggleOrderedList().run()}
-          title="有序列表"
+          title={t("compose.fmtOrderedList")}
         >
           <ListOrdered size={13} />
         </button>
@@ -877,7 +884,7 @@ export function ComposeTab({
           type="button"
           className={`rf-icon-btn${editor?.isActive("blockquote") ? " active" : ""}`}
           onClick={() => editor?.chain().focus().toggleBlockquote().run()}
-          title="引用块"
+          title={t("compose.fmtQuote")}
         >
           <Quote size={13} />
         </button>
@@ -885,14 +892,14 @@ export function ComposeTab({
           type="button"
           className={`rf-icon-btn${editor?.isActive("code") ? " active" : ""}`}
           onClick={() => editor?.chain().focus().toggleCode().run()}
-          title="行内代码"
+          title={t("compose.fmtCode")}
         >
           <Code size={13} />
         </button>
-        <button type="button" className="rf-icon-btn" onClick={() => editor?.chain().focus().undo().run()} title="撤销">
+        <button type="button" className="rf-icon-btn" onClick={() => editor?.chain().focus().undo().run()} title={t("compose.fmtUndo")}>
           <Undo2 size={13} />
         </button>
-        <button type="button" className="rf-icon-btn" onClick={() => editor?.chain().focus().redo().run()} title="重做">
+        <button type="button" className="rf-icon-btn" onClick={() => editor?.chain().focus().redo().run()} title={t("compose.fmtRedo")}>
           <Redo2 size={13} />
         </button>
       </div>
@@ -929,10 +936,17 @@ export function ComposeTab({
 
       <ConfirmDialog
         open={confirmSendOpen}
-        title="确认发送此邮件？"
-        description={`将发送至 ${data.to.trim() || "(未填收件人)"} · 主题「${data.subject.trim() || "(无主题)"}」`}
-        cancelLabel="继续编辑"
-        confirmLabel={undoSendSecs > 0 ? `发送（${undoSendSecs}s 内可撤回）` : "立即发送"}
+        title={t("compose.confirmSendTitle")}
+        description={t("compose.confirmSendDesc", {
+          to: data.to.trim() || t("list.noRecipients"),
+          subject: data.subject.trim() || t("common.noSubject"),
+        })}
+        cancelLabel={t("compose.keepEditing")}
+        confirmLabel={
+          undoSendSecs > 0
+            ? t("compose.sendWithUndo", { secs: undoSendSecs })
+            : t("reading.sendNow")
+        }
         onCancel={() => setConfirmSendOpen(false)}
         onConfirm={() => {
           setConfirmSendOpen(false);

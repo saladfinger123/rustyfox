@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, isTauriRuntime } from "../api";
+import { resolveLanguage } from "../i18n";
 import type {
   AccentMode,
   ComposeAutoSaveSecs,
   DensityMode,
+  LanguagePreference,
   MailSortBy,
   MarkReadOnSelectMode,
   PaneLayout,
+  ResolvedLanguage,
   ResolvedTheme,
   ShortcutScheme,
   ThemePreference,
@@ -72,6 +75,18 @@ function readDefaultSendAccountId(): string | null {
 }
 
 export function useSettings() {
+  const [languagePref, setLanguagePref] = useState<LanguagePreference>(() => {
+    const qp = getPreviewQueryParam("lang")?.toLowerCase();
+    if (qp === "en" || qp === "en-us") return "en-US";
+    if (qp === "zh" || qp === "zh-cn") return "zh-CN";
+    if (qp === "system") return "system";
+    return readStored("rf.language", ["system", "zh-CN", "en-US"] as const, "system");
+  });
+  const [systemLang, setSystemLang] = useState<string>(() =>
+    typeof navigator !== "undefined" ? navigator.language || navigator.languages?.[0] || "zh-CN" : "zh-CN",
+  );
+  const resolvedLanguage: ResolvedLanguage = resolveLanguage(languagePref, systemLang);
+
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const qp = getPreviewQueryParam("theme");
     if (qp === "light" || qp === "dark" || qp === "system") return qp;
@@ -131,20 +146,31 @@ export function useSettings() {
     readBooleanStored("rf.autoCheckUpdates", true),
   );
 
-  // Listen to OS dark/light theme changes
+  // Listen to OS dark/light theme & language changes
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = (e: MediaQueryListEvent) => setSystemDark(e.matches);
     mq.addEventListener("change", listener);
-    return () => mq.removeEventListener("change", listener);
+    const onLangChange = () => {
+      if (typeof navigator !== "undefined") {
+        setSystemLang(navigator.language || navigator.languages?.[0] || "zh-CN");
+      }
+    };
+    window.addEventListener("languagechange", onLangChange);
+    return () => {
+      mq.removeEventListener("change", listener);
+      window.removeEventListener("languagechange", onLangChange);
+    };
   }, []);
 
-  // Apply root attributes + persist all rf.* localStorage keys + sync native window theme
+  // Apply root attributes + persist all rf.* localStorage keys + sync native window theme & locale
   useEffect(() => {
+    document.documentElement.lang = resolvedLanguage;
     document.documentElement.setAttribute("data-theme", resolvedTheme);
     document.documentElement.setAttribute("data-accent", accent);
     document.documentElement.setAttribute("data-density", density);
     try {
+      localStorage.setItem("rf.language", languagePref);
       localStorage.setItem("rf.themePref", themePref);
       localStorage.setItem("rf.accent", accent);
       localStorage.setItem("rf.density", density);
@@ -171,7 +197,10 @@ export function useSettings() {
     }
     void api.setWindowTheme(resolvedTheme === "dark").catch(() => {});
     void api.setAppBehaviorPrefs(closeToTray, desktopNotifications).catch(() => {});
+    void api.setAppLanguage(resolvedLanguage).catch(() => {});
   }, [
+    resolvedLanguage,
+    languagePref,
     resolvedTheme,
     themePref,
     accent,
@@ -200,6 +229,10 @@ export function useSettings() {
     setFontSizeState((s) => Math.max(12, Math.min(20, s + delta)));
   }, []);
 
+  const cycleLanguage = useCallback(() => {
+    setLanguagePref((cur) => (cur === "system" ? "zh-CN" : cur === "zh-CN" ? "en-US" : "system"));
+  }, []);
+
   const cycleTheme = useCallback(() => {
     setThemePref((cur) => (cur === "system" ? "light" : cur === "light" ? "dark" : "system"));
   }, []);
@@ -225,6 +258,7 @@ export function useSettings() {
   }, []);
 
   const resetPreferences = useCallback(() => {
+    setLanguagePref("system");
     setThemePref("system");
     setAccent("blue");
     setDensity("comfortable");
@@ -245,6 +279,8 @@ export function useSettings() {
   }, []);
 
   return {
+    languagePref,
+    resolvedLanguage,
     themePref,
     resolvedTheme,
     strokeW,
@@ -264,6 +300,7 @@ export function useSettings() {
     desktopNotifications,
     autoCheckUpdates,
     defaultSendAccountId,
+    setLanguagePref,
     setThemePref,
     setAccent,
     setDensity,
@@ -283,6 +320,7 @@ export function useSettings() {
     setAutoCheckUpdates,
     setDefaultSendAccountId,
     zoomFont,
+    cycleLanguage,
     cycleTheme,
     toggleDensity,
     toggleAccent,

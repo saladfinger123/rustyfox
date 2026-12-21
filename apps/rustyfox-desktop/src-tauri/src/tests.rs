@@ -88,9 +88,12 @@ use crate::{
         let huge_preview = build_attachment_preview("big.pdf".into(), "application/pdf".into(), &huge);
         assert_eq!(huge_preview.kind, "unsupported");
 
-        assert_eq!(format_tray_tooltip(0), "RustyFox · 全部已读");
-        assert_eq!(format_tray_tooltip(7), "RustyFox · 7 封未读");
-        assert!(format_new_mail_notification(&[]).is_none());
+        assert_eq!(format_tray_tooltip(0, true), "RustyFox · 全部已读");
+        assert_eq!(format_tray_tooltip(7, true), "RustyFox · 7 封未读");
+        assert_eq!(format_tray_tooltip(0, false), "RustyFox · All read");
+        assert_eq!(format_tray_tooltip(7, false), "RustyFox · 7 unread");
+        assert!(format_new_mail_notification(&[], true).is_none());
+        assert!(format_new_mail_notification(&[], false).is_none());
 
         let sample_hdr = |id: &str, name: Option<&str>, subj: &str, snippet: &str| MessageHeader {
             id: id.into(),
@@ -115,7 +118,7 @@ use crate::{
             eml_rel_path: "Mail/a1/INBOX/2026-12/m.eml".into(),
             content_sha256: "sha".into(),
         };
-        let (t1, b1) = format_new_mail_notification(&[sample_hdr("m1", Some("周明"), "发票核对", "请查看附件")]).unwrap();
+        let (t1, b1) = format_new_mail_notification(&[sample_hdr("m1", Some("周明"), "发票核对", "请查看附件")], true).unwrap();
         assert_eq!(t1, "周明");
         assert!(b1.contains("发票核对") && b1.contains("请查看附件"));
 
@@ -123,10 +126,18 @@ use crate::{
             sample_hdr("m1", Some("周明"), "发票核对", ""),
             sample_hdr("m2", None, "会议纪要", ""),
             sample_hdr("m3", Some("李雷"), "项目进度", ""),
-        ])
+        ], true)
         .unwrap();
         assert_eq!(t2, "RustyFox · 收到 3 封新邮件");
         assert!(b2.contains("周明: 发票核对") && b2.contains("alice@example.com: 会议纪要"));
+
+        let (t2_en, b2_en) = format_new_mail_notification(&[
+            sample_hdr("m1", Some("Alice"), "", ""),
+            sample_hdr("m2", None, "Budget", ""),
+        ], false)
+        .unwrap();
+        assert_eq!(t2_en, "RustyFox · 2 new messages");
+        assert!(b2_en.contains("Alice: (No Subject)") && b2_en.contains("alice@example.com: Budget"));
 
         #[cfg(target_os = "windows")]
         {
@@ -284,6 +295,7 @@ use crate::{
         assert!(generated.contains("getMessageRawSource"));
         assert!(generated.contains("takePendingMailto"));
         assert!(generated.contains("pickDialogPath"));
+        assert!(generated.contains("setAppLanguage"));
         assert!(!generated.contains("mockCommands"));
     }
 
@@ -328,5 +340,60 @@ use crate::{
             "rustyfox-mcp.exe"
         );
         assert_eq!(resolve_mcp_stdio_command_from_exe(None), "rustyfox-mcp.exe");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_state_tracks_sync_dirty_and_full_reconcile_interval() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Mutex, atomic::AtomicBool};
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("rustyfox_state_sync_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pool = rustyfox_storage::StoragePool::for_data_dir(&root);
+        let state = crate::state::AppState {
+            data_dir: root.clone(),
+            policy_path: root.join("mcp_policy.toml"),
+            db_pool: pool,
+            demo_mode: false,
+            mica_applied: false,
+            mica_status: String::new(),
+            decorum_status: String::new(),
+            mcp_bearer_token: "t".repeat(32),
+            mcp_token_warning: None,
+            mcp_endpoint: Mutex::new(String::new()),
+            mcp_running: Mutex::new(false),
+            mcp_event_bus: rustyfox_mcp_core::McpEventBus::default(),
+            idle_handles: Mutex::new(HashMap::new()),
+            desktop_notifications: AtomicBool::new(false),
+            locale_is_zh: AtomicBool::new(true),
+            last_notified_message: Mutex::new(None),
+            pending_mailto: Mutex::new(None),
+            pending_update: Mutex::new(None),
+            approved_read_paths: Mutex::new(HashSet::new()),
+            approved_write_paths: Mutex::new(HashSet::new()),
+            sync_locks: Mutex::new(HashMap::new()),
+            last_full_reconcile: Mutex::new(HashMap::new()),
+            sync_dirty: Mutex::new(HashSet::new()),
+        };
+
+        assert!(!state.take_sync_dirty("acc1"));
+        state.mark_sync_dirty("acc1");
+        assert!(state.take_sync_dirty("acc1"));
+        assert!(!state.take_sync_dirty("acc1"));
+
+        assert!(state.should_run_full_reconcile("acc1", Duration::from_secs(1800)));
+        state.record_full_reconcile("acc1");
+        assert!(!state.should_run_full_reconcile("acc1", Duration::from_secs(1800)));
+
+        // Simulate expired full reconcile timestamp.
+        state
+            .last_full_reconcile
+            .lock()
+            .unwrap()
+            .insert("acc1".into(), Instant::now() - Duration::from_secs(1900));
+        assert!(state.should_run_full_reconcile("acc1", Duration::from_secs(1800)));
+
         let _ = std::fs::remove_dir_all(&root);
     }

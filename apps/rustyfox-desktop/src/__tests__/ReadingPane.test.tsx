@@ -224,12 +224,14 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           text_body: "promo",
           sanitized_html: '<p>Promo <img src="https://evil.com/pixel.png" /></p>',
           attachments: [],
+          body_loaded: true,
         },
         {
           header: { ...base.header, id: "m_trusted", from_addr: "colleague@company.com" },
           text_body: "reply",
           sanitized_html: '<p>Hi <img src="https://trusted.example.com/ok.png" /></p>',
           attachments: [],
+          body_loaded: true,
         },
       ],
     };
@@ -266,5 +268,88 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     // Clicking "总是信任此发件人" must trust the blocked sender, NOT the already-trusted selected sender
     fireEvent.click(screen.getByText("总是信任此发件人"));
     expect(onTrustSender).toHaveBeenCalledWith("tracker@evil.com");
+  });
+
+  it("lazy-loads collapsed thread item body only when expanded", async () => {
+    const lazyCalls: string[] = [];
+    const base = sampleDetail();
+    mockIPC((cmd, args) => {
+      if (cmd === "get_thread_item_body") {
+        const messageId = (args as { messageId?: string; message_id?: string }).messageId ?? (args as { message_id?: string }).message_id ?? "";
+        lazyCalls.push(messageId);
+        return {
+          header: { ...base.header, id: messageId, is_read: true, from_name: "历史发件人", snippet: "历史摘要" },
+          text_body: "懒加载历史正文内容",
+          sanitized_html: "<p>懒加载历史正文内容</p>",
+          attachments: [],
+          body_loaded: true,
+        };
+      }
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+
+    const convDetail: RenderedMessage = {
+      ...base,
+      header: { ...base.header, id: "m_latest", is_read: true },
+      sanitized_html: "<p>最新一封正文</p>",
+      thread: [
+        {
+          header: {
+            ...base.header,
+            id: "m_older_collapsed",
+            is_read: true,
+            from_name: "历史发件人",
+            snippet: "历史摘要",
+            has_attachment: true,
+          },
+          text_body: "",
+          sanitized_html: null,
+          attachments: [],
+          body_loaded: false,
+        },
+        {
+          header: { ...base.header, id: "m_latest", is_read: true, from_name: "当前发件人" },
+          text_body: "最新一封正文",
+          sanitized_html: "<p>最新一封正文</p>",
+          attachments: [],
+          body_loaded: true,
+        },
+      ],
+    };
+
+    render(
+      <ReadingPane
+        detail={convDetail}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        conversationMode
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // Older collapsed card should NOT trigger get_thread_item_body on initial render.
+    expect(screen.getByText("历史摘要")).toBeTruthy();
+    expect(lazyCalls).toEqual([]);
+
+    // Expanding the collapsed card triggers get_thread_item_body once.
+    fireEvent.click(screen.getByText("历史发件人"));
+    await waitFor(() => expect(lazyCalls).toEqual(["m_older_collapsed"]));
+    await waitFor(() => {
+      const cardIframe = screen.getAllByTitle(/邮件/)[0] as HTMLIFrameElement;
+      expect(cardIframe.getAttribute("srcdoc")).toContain("懒加载历史正文内容");
+    });
   });
 });

@@ -101,6 +101,8 @@ export interface ImportProgress {
 }
 
 export type ThemePreference = "system" | "light" | "dark";
+export type LanguagePreference = "system" | "zh-CN" | "en-US";
+export type ResolvedLanguage = "zh-CN" | "en-US";
 export type ResolvedTheme = "light" | "dark";
 export type AccentMode = "blue" | "copper";
 export type DensityMode = "compact" | "comfortable";

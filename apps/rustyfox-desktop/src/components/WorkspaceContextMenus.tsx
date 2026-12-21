@@ -1,3 +1,4 @@
+import { useI18n } from "../i18n";
 import type { Account, Folder, FolderRole, LabelWithCounts, MessageHeader } from "../types";
 import type { FolderNameModalState } from "./WorkspaceModals";
 
@@ -74,6 +75,7 @@ export function WorkspaceContextMenus({
   onRequestDeleteFolder,
   onRequestEmptyTrash,
 }: WorkspaceContextMenusProps) {
+  const { t } = useI18n();
   return (
     <>
       {/* Tab Right-Click Context Menu */}
@@ -94,7 +96,7 @@ export function WorkspaceContextMenus({
               onDismissTabMenu();
             }}
           >
-            <span>关闭当前标签</span>
+            <span>{t("ctx.closeCurrentTab")}</span>
             <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>Ctrl+W</span>
           </button>
           <button
@@ -106,7 +108,7 @@ export function WorkspaceContextMenus({
               onDismissTabMenu();
             }}
           >
-            <span>关闭其他标签</span>
+            <span>{t("ctx.closeOtherTabs")}</span>
           </button>
           <button
             type="button"
@@ -117,7 +119,7 @@ export function WorkspaceContextMenus({
               onDismissTabMenu();
             }}
           >
-            <span>关闭右侧标签</span>
+            <span>{t("ctx.closeTabsToRight")}</span>
           </button>
         </div>
       )}
@@ -139,7 +141,7 @@ export function WorkspaceContextMenus({
               onDismissMailMenu();
             }}
           >
-            <span>在新标签页中打开</span>
+            <span>{t("ctx.openInNewTab")}</span>
           </button>
           <button
             type="button"
@@ -150,7 +152,7 @@ export function WorkspaceContextMenus({
               onDismissMailMenu();
             }}
           >
-            <span>查看原始源码</span>
+            <span>{t("ctx.viewRawSource")}</span>
             <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>Ctrl+Alt+U</span>
           </button>
           <button
@@ -162,7 +164,7 @@ export function WorkspaceContextMenus({
               onDismissMailMenu();
             }}
           >
-            <span>{mailContextMenu.msg.is_read ? "标为未读" : "标为已读"}</span>
+            <span>{mailContextMenu.msg.is_read ? t("ctx.markUnread") : t("ctx.markRead")}</span>
           </button>
           <button
             type="button"
@@ -173,7 +175,7 @@ export function WorkspaceContextMenus({
               onDismissMailMenu();
             }}
           >
-            <span>{mailContextMenu.msg.is_starred ? "取消星标" : "加星标"}</span>
+            <span>{mailContextMenu.msg.is_starred ? t("ctx.unstar") : t("ctx.star")}</span>
           </button>
           <div className="rf-popover-sep" />
           {labels.slice(0, 5).map((lbl) => {
@@ -191,7 +193,11 @@ export function WorkspaceContextMenus({
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <span className="rf-label-dot" style={{ background: lbl.color }} />
-                  <span>{has ? `移除「${lbl.name}」` : `贴标「${lbl.name}」`}</span>
+                  <span>
+                    {has
+                      ? t("ctx.removeLabel", { name: lbl.name })
+                      : t("ctx.addLabel", { name: lbl.name })}
+                  </span>
                 </span>
               </button>
             );
@@ -209,8 +215,8 @@ export function WorkspaceContextMenus({
           >
             <span>
               {mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1
-                ? `归档整个会话 (${mailContextMenu.threadIds.length})`
-                : "归档"}
+                ? t("ctx.archiveThread", { count: mailContextMenu.threadIds.length })
+                : t("ctx.archive")}
             </span>
           </button>
           <button
@@ -223,7 +229,7 @@ export function WorkspaceContextMenus({
               onDismissMailMenu();
             }}
           >
-            <span>标为垃圾邮件（移入 Junk）</span>
+            <span>{t("ctx.markSpam")}</span>
           </button>
           <button
             type="button"
@@ -235,7 +241,7 @@ export function WorkspaceContextMenus({
               void onRejectSender(msg);
             }}
           >
-            <span>拒收此发件人（建规则并移入垃圾邮件）</span>
+            <span>{t("ctx.rejectSender")}</span>
           </button>
           <button
             type="button"
@@ -249,8 +255,8 @@ export function WorkspaceContextMenus({
           >
             <span>
               {mailContextMenu.threadIds && mailContextMenu.threadIds.length > 1
-                ? `删除整个会话 (${mailContextMenu.threadIds.length})`
-                : "移至已删除"}
+                ? t("ctx.deleteThread", { count: mailContextMenu.threadIds.length })
+                : t("ctx.moveToTrash")}
             </span>
           </button>
           {activeFolderRole === "trash" && (
@@ -266,7 +272,7 @@ export function WorkspaceContextMenus({
                 onDismissMailMenu();
               }}
             >
-              <span>彻底删除</span>
+              <span>{t("ctx.permDelete")}</span>
             </button>
           )}
         </div>
@@ -296,7 +302,7 @@ export function WorkspaceContextMenus({
             }}
           >
             <span>
-              {folderContextMenu.folder.role === "custom" ? "在此目录下新建子文件夹" : "新建文件夹"}
+              {folderContextMenu.folder.role === "custom" ? t("ctx.newSubfolder") : t("ctx.newFolder")}
             </span>
           </button>
           <button
@@ -309,7 +315,7 @@ export function WorkspaceContextMenus({
               void onMarkFolderAllRead(fid);
             }}
           >
-            <span>全部标为已读</span>
+            <span>{t("ctx.markAllRead")}</span>
           </button>
           {folderContextMenu.folder.role === "custom" && (
             <>
@@ -325,7 +331,7 @@ export function WorkspaceContextMenus({
                   onOpenFolderNameModal({ mode: "rename", folder: fld, value: leaf });
                 }}
               >
-                <span>重命名文件夹</span>
+                <span>{t("ctx.renameFolder")}</span>
               </button>
               <button
                 type="button"
@@ -337,7 +343,7 @@ export function WorkspaceContextMenus({
                   onRequestDeleteFolder(fld);
                 }}
               >
-                <span>删除文件夹</span>
+                <span>{t("ctx.deleteFolder")}</span>
               </button>
             </>
           )}
@@ -354,7 +360,7 @@ export function WorkspaceContextMenus({
                   onRequestEmptyTrash(fld);
                 }}
               >
-                <span>清空已删除</span>
+                <span>{t("ctx.emptyTrash")}</span>
               </button>
             </>
           )}

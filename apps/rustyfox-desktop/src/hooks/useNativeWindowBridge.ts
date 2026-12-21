@@ -3,7 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
-import type { Account, Folder, ShellStatus, WorkspaceTab } from "../types";
+import { translate } from "../i18n";
+import type { Account, Folder, ResolvedLanguage, ShellStatus, WorkspaceTab } from "../types";
 import { escapeHtmlInline } from "../utils/mail";
 
 export interface UseNativeWindowBridgeParams {
@@ -12,6 +13,7 @@ export interface UseNativeWindowBridgeParams {
   allFolders: Folder[];
   tabsRef: MutableRefObject<WorkspaceTab[]>;
   closeToTray: boolean;
+  lang?: ResolvedLanguage;
   onOpenComposeTab: (prefill?: {
     to?: string;
     cc?: string;
@@ -37,6 +39,7 @@ export function useNativeWindowBridge({
   allFolders,
   tabsRef,
   closeToTray,
+  lang = "zh-CN",
   onOpenComposeTab,
   onSyncActive,
   onRefreshShellAndAccounts,
@@ -51,6 +54,9 @@ export function useNativeWindowBridge({
 
   const closeToTrayRef = useRef(closeToTray);
   closeToTrayRef.current = closeToTray;
+
+  const langRef = useRef<ResolvedLanguage>(lang);
+  langRef.current = lang;
 
   const openComposeTabRef = useRef(onOpenComposeTab);
   openComposeTabRef.current = onOpenComposeTab;
@@ -164,7 +170,7 @@ export function useNativeWindowBridge({
           openComposeTabRef.current();
         } else if (action === "sync_all") {
           syncAllAccountsRef.current();
-          toast.info("正在后台同步全部 IMAP 账户...");
+          toast.info(translate(langRef.current, "bridge.syncingAll"));
         } else if (action === "quit") {
           const hasDirty = tabsRef.current.some((t) => t.kind === "compose" && t.compose.dirty);
           if (hasDirty) {
@@ -203,7 +209,7 @@ export function useNativeWindowBridge({
         toast(p.title, {
           description: p.body,
           action: {
-            label: "查看",
+            label: translate(langRef.current, "bridge.viewAction"),
             onClick: () => jumpToMessageTargetRef.current(p),
           },
         });

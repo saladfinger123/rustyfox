@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Database, FolderInput, FolderOpen, HardDriveDownload, MailPlus, Pencil, PlugZap, Server, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
+import { localizeFolderName, localizePreset, translate, useI18n } from "../i18n";
 import type { Account, Folder, ImapConnectionTestResult, ImportProgress, ImportStats, ProviderPreset } from "../types";
 
 interface AccountsAndArchiveTabProps {
@@ -24,6 +25,7 @@ export function AccountsAndArchiveTab({
   onDataChanged,
   onSignatureSaved,
 }: AccountsAndArchiveTabProps) {
+  const { t, lang } = useI18n();
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -46,7 +48,7 @@ export function AccountsAndArchiveTab({
   const [busy, setBusy] = useState(false);
 
   const [mboxSource, setMboxSource] = useState("");
-  const [archiveName, setArchiveName] = useState("Thunderbird 离线归档");
+  const [archiveName, setArchiveName] = useState(() => translate(lang, "acct.defaultArchiveName"));
   const [mergeAccountId, setMergeAccountId] = useState("");
   const [exportFolderId, setExportFolderId] = useState("");
   const [exportDestPath, setExportDestPath] = useState("");
@@ -163,7 +165,7 @@ export function AccountsAndArchiveTab({
 
   const handleTestConnection = async () => {
     if (!email.includes("@")) {
-      toast.error("请输入有效的邮箱地址");
+      toast.error(t("acct.invalidEmail"));
       return;
     }
     setTestingConn(true);
@@ -180,7 +182,7 @@ export function AccountsAndArchiveTab({
         send_imap_id: sendImapId,
       });
       setTestResult(res);
-      toast.success(`IMAP 连接测试成功（发现 ${res.folder_count} 个文件夹）`);
+      toast.success(t("acct.testSuccess", { count: res.folder_count }));
     } catch (err) {
       const msg = String(err);
       setTestError(msg);
@@ -207,11 +209,11 @@ export function AccountsAndArchiveTab({
           send_imap_id: editingAccount.kind === "imap" ? sendImapId : undefined,
           auto_append_sent: editingAccount.kind === "imap" ? autoAppendSent : undefined,
         });
-        toast.success(`已更新账户 ${updated.email}`);
+        toast.success(t("acct.updated", { email: updated.email }));
         resetAccountForm();
         onDataChanged();
       } catch (err) {
-        toast.error(`更新账户失败：${String(err)}`);
+        toast.error(t("acct.updateFailed", { err: String(err) }));
       } finally {
         setBusy(false);
       }
@@ -219,7 +221,7 @@ export function AccountsAndArchiveTab({
     }
 
     if (!email.includes("@")) {
-      toast.error("请输入有效的邮箱地址");
+      toast.error(t("acct.invalidEmail"));
       return;
     }
     setBusy(true);
@@ -237,11 +239,11 @@ export function AccountsAndArchiveTab({
         send_imap_id: sendImapId,
         auto_append_sent: autoAppendSent,
       });
-      toast.success(`已添加 IMAP/SMTP 账户 ${acct.email}`);
+      toast.success(t("acct.added", { email: acct.email }));
       resetAccountForm();
       onDataChanged();
     } catch (err) {
-      toast.error(`添加账户失败：${String(err)}`);
+      toast.error(t("acct.addFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -254,8 +256,8 @@ export function AccountsAndArchiveTab({
       await api.deleteAccount(deleteTarget.id, deleteLocalEmls);
       toast.success(
         deleteLocalEmls
-          ? `已删除账户 ${deleteTarget.email} 及本地邮件目录`
-          : `已移除账户 ${deleteTarget.email}（保留本地邮件文件）`,
+          ? t("acct.deletedWithFiles", { email: deleteTarget.email })
+          : t("acct.deletedKeepFiles", { email: deleteTarget.email }),
       );
       if (editingAccount?.id === deleteTarget.id) {
         resetAccountForm();
@@ -264,7 +266,7 @@ export function AccountsAndArchiveTab({
       setDeleteLocalEmls(false);
       onDataChanged();
     } catch (err) {
-      toast.error(`删除账户失败：${String(err)}`);
+      toast.error(t("acct.deleteFailed", { err: String(err) }));
     } finally {
       setDeletingAcct(false);
     }
@@ -272,7 +274,7 @@ export function AccountsAndArchiveTab({
 
   const handleImportMbox = async () => {
     if (!mboxSource.trim()) {
-      toast.error("请先选择或填写 Thunderbird mbox 文件 / 目录路径");
+      toast.error(t("acct.needMboxPath"));
       return;
     }
     setBusy(true);
@@ -280,10 +282,15 @@ export function AccountsAndArchiveTab({
     try {
       const stats = await api.importMbox(mboxSource, archiveName, mergeAccountId || undefined);
       setLastStats(stats);
-      toast.success(`流式导入完成：新增 ${stats.imported} 封，跳过已删 ${stats.skipped_expunged} 封`);
+      toast.success(
+        t("acct.importMboxDone", {
+          imported: stats.imported,
+          skipped: stats.skipped_expunged,
+        }),
+      );
       onDataChanged();
     } catch (err) {
-      toast.error(`导入 mbox 失败：${String(err)}`);
+      toast.error(t("acct.importMboxFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -291,7 +298,7 @@ export function AccountsAndArchiveTab({
 
   const handleImportEml = async () => {
     if (!mboxSource.trim()) {
-      toast.error("请先选择或填写标准邮件目录路径");
+      toast.error(t("acct.needEmlPath"));
       return;
     }
     setBusy(true);
@@ -299,10 +306,10 @@ export function AccountsAndArchiveTab({
     try {
       const stats = await api.importEml(mboxSource, archiveName, mergeAccountId || undefined);
       setLastStats(stats);
-      toast.success(`已导入 ${stats.imported} 封邮件`);
+      toast.success(t("acct.importEmlDone", { imported: stats.imported }));
       onDataChanged();
     } catch (err) {
-      toast.error(`导入邮件目录失败：${String(err)}`);
+      toast.error(t("acct.importEmlFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -313,10 +320,10 @@ export function AccountsAndArchiveTab({
     try {
       const stats = await api.rebuildIndex();
       setLastStats(stats);
-      toast.success(`已重建邮件全文索引（共 ${stats.imported} 封）`);
+      toast.success(t("acct.rebuildDone", { imported: stats.imported }));
       onDataChanged();
     } catch (err) {
-      toast.error(`重建索引失败：${String(err)}`);
+      toast.error(t("mailbox.indexRebuildFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
@@ -324,28 +331,29 @@ export function AccountsAndArchiveTab({
 
   const handleExportMbox = async () => {
     if (!exportFolderId || !exportDestPath.trim()) {
-      toast.error("请选择文件夹并填写目标 mbox 文件路径");
+      toast.error(t("acct.needExportTarget"));
       return;
     }
     setBusy(true);
     try {
       const count = await api.exportMbox(exportFolderId, exportDestPath);
-      toast.success(`已无损导出 ${count} 封邮件至 ${exportDestPath}`);
+      toast.success(t("acct.exportMboxDone", { count, path: exportDestPath }));
     } catch (err) {
-      toast.error(`导出 mbox 失败：${String(err)}`);
+      toast.error(t("acct.exportMboxFailed", { err: String(err) }));
     } finally {
       setBusy(false);
     }
   };
 
   const imapAccounts = accounts.filter((a) => a.kind === "imap");
+  const localizedPreset = matchedPreset ? localizePreset(matchedPreset, lang) : null;
 
   return (
     <div className="rf-page-tab">
       <div className="rf-page-header">
         <div className="rf-page-title">
           <Server size={15} strokeWidth={1.75} />
-          <span>账户配置与开放归档管理</span>
+          <span>{t("acct.headerTitle")}</span>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
           <button
@@ -354,7 +362,7 @@ export function AccountsAndArchiveTab({
             onClick={() => onChangeSection("accounts")}
           >
             <MailPlus size={13} />
-            <span>IMAP / SMTP 账户</span>
+            <span>{t("acct.tabAccounts")}</span>
           </button>
           <button
             type="button"
@@ -362,7 +370,7 @@ export function AccountsAndArchiveTab({
             onClick={() => onChangeSection("archive")}
           >
             <FolderInput size={13} />
-            <span>Thunderbird / .eml 归档</span>
+            <span>{t("acct.tabArchive")}</span>
           </button>
         </div>
       </div>
@@ -374,17 +382,17 @@ export function AccountsAndArchiveTab({
               <div className="rf-section-heading">
                 <span>
                   {editingAccount
-                    ? `编辑账户：${editingAccount.email}`
-                    : "新增 IMAP + SMTP 账户（纯 TLS，不含 POP3）"}
+                    ? t("acct.editTitle", { email: editingAccount.email })
+                    : t("acct.addTitle")}
                 </span>
                 {editingAccount && (
                   <button type="button" className="rf-btn-secondary" onClick={resetAccountForm}>
-                    取消编辑
+                    {t("contacts.cancelEdit")}
                   </button>
                 )}
               </div>
               <div className="rf-field">
-                <label>邮箱地址（自动匹配 QQ 邮箱、163/126、Gmail、iCloud、Outlook 等预设）</label>
+                <label>{t("acct.emailLabel")}</label>
                 <input
                   className="rf-input"
                   value={email}
@@ -393,7 +401,7 @@ export function AccountsAndArchiveTab({
                   placeholder="name@qq.com / name@163.com / name@gmail.com"
                 />
               </div>
-              {matchedPreset && !editingAccount && (
+              {localizedPreset && !editingAccount && (
                 <div
                   style={{
                     fontSize: 11.5,
@@ -404,42 +412,42 @@ export function AccountsAndArchiveTab({
                     background: "var(--surface-1)",
                   }}
                 >
-                  <strong>已匹配预设：{matchedPreset.label}</strong>
-                  <div style={{ marginTop: 2 }}>{matchedPreset.auth_hint}</div>
+                  <strong>{t("acct.matchedPresetPrefix", { label: localizedPreset.label })}</strong>
+                  <div style={{ marginTop: 2 }}>{localizedPreset.auth_hint}</div>
                 </div>
               )}
               <div className="rf-field">
-                <label>显示名称</label>
+                <label>{t("acct.displayNameLabel")}</label>
                 <input
                   className="rf-input"
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
-                  placeholder="可选，默认取邮箱前缀"
+                  placeholder={t("acct.displayNamePlaceholder")}
                 />
               </div>
               {(!editingAccount || editingAccount.kind === "imap") && (
                 <>
                   <div className="rf-field">
-                    <label>客户端授权码 / 应用密码（加密存入 Windows 凭据管理器）</label>
+                    <label>{t("acct.passwordLabel")}</label>
                     <input
                       type="password"
                       className="rf-input"
                       value={password}
                       onChange={(e) => setPassword(e.target.value)}
-                      placeholder={editingAccount ? "留空则保留当前已保存授权码" : "16 位授权码或 App Password"}
+                      placeholder={editingAccount ? t("acct.passwordKeepHint") : t("acct.passwordPlaceholder")}
                     />
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 116px", gap: 8 }}>
                     <div className="rf-field">
-                      <label>IMAP 服务器</label>
+                      <label>{t("acct.imapHost")}</label>
                       <input className="rf-input mono" value={imapHost} onChange={(e) => setImapHost(e.target.value)} placeholder="imap.qq.com" />
                     </div>
                     <div className="rf-field">
-                      <label>端口</label>
+                      <label>{t("acct.port")}</label>
                       <input type="number" className="rf-input mono tabular" value={imapPort} onChange={(e) => setImapPort(Number(e.target.value) || 993)} />
                     </div>
                     <div className="rf-field">
-                      <label>TLS 模式</label>
+                      <label>{t("acct.tlsMode")}</label>
                       <select
                         className="rf-input"
                         value={imapTls}
@@ -452,15 +460,15 @@ export function AccountsAndArchiveTab({
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 80px 116px", gap: 8 }}>
                     <div className="rf-field">
-                      <label>SMTP 服务器</label>
+                      <label>{t("acct.smtpHost")}</label>
                       <input className="rf-input mono" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} placeholder="smtp.qq.com" />
                     </div>
                     <div className="rf-field">
-                      <label>端口</label>
+                      <label>{t("acct.port")}</label>
                       <input type="number" className="rf-input mono tabular" value={smtpPort} onChange={(e) => setSmtpPort(Number(e.target.value) || 465)} />
                     </div>
                     <div className="rf-field">
-                      <label>TLS 模式</label>
+                      <label>{t("acct.tlsMode")}</label>
                       <select
                         className="rf-input"
                         value={smtpTls}
@@ -472,11 +480,11 @@ export function AccountsAndArchiveTab({
                     </div>
                   </div>
                   <label className="rf-toggle-row">
-                    <span>发送 RFC 2971 IMAP ID 握手（网易 163/126/yeah 必需）</span>
+                    <span>{t("acct.sendImapId")}</span>
                     <input type="checkbox" checked={sendImapId} onChange={(e) => setSendImapId(e.target.checked)} />
                   </label>
                   <label className="rf-toggle-row">
-                    <span>发信后自动写入已发送（Gmail 需关闭以避免重复）</span>
+                    <span>{t("acct.autoAppendSent")}</span>
                     <input type="checkbox" checked={autoAppendSent} onChange={(e) => setAutoAppendSent(e.target.checked)} />
                   </label>
                 </>
@@ -494,13 +502,18 @@ export function AccountsAndArchiveTab({
                   }}
                 >
                   <div>
-                    <strong>连接正常</strong> · 发现 {testResult.folder_count} 个目录 · IDLE{" "}
-                    {testResult.idle_supported ? "支持" : "不支持"} · RFC 2971 ID{" "}
-                    {testResult.id_handshake_sent ? "已握手" : "未触发"}
+                    <strong>{t("acct.testOk")}</strong> ·{" "}
+                    {t("acct.testSummary", {
+                      folders: testResult.folder_count,
+                      idle: testResult.idle_supported ? t("acct.supported") : t("acct.unsupported"),
+                      rfcId: testResult.id_handshake_sent ? t("acct.idSent") : t("acct.idNotTriggered"),
+                    })}
                   </div>
                   {testResult.sample_folders.length > 0 && (
                     <div style={{ marginTop: 3, fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                      目录示例：{testResult.sample_folders.join("、")}
+                      {t("acct.sampleFolders", {
+                        folders: testResult.sample_folders.join(t("reading.keywordSep")),
+                      })}
                     </div>
                   )}
                 </div>
@@ -529,7 +542,7 @@ export function AccountsAndArchiveTab({
                     onClick={() => void handleTestConnection()}
                   >
                     <PlugZap size={13} />
-                    <span>{testingConn ? "测试中..." : "测试连接"}</span>
+                    <span>{testingConn ? t("acct.testingConn") : t("acct.testConnBtn")}</span>
                   </button>
                 )}
                 <button
@@ -538,31 +551,33 @@ export function AccountsAndArchiveTab({
                   disabled={busy || testingConn}
                   onClick={() => void handleSaveAccount()}
                 >
-                  {busy ? "保存中..." : editingAccount ? "保存修改" : "保存账户"}
+                  {busy ? t("common.saving") : editingAccount ? t("acct.saveChanges") : t("acct.saveAccount")}
                 </button>
               </div>
             </div>
 
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>已配置账户（共 {accounts.length} 个）</span>
+                <span>{t("acct.configuredList", { count: accounts.length })}</span>
               </div>
               {accounts.map((a) => (
                 <div key={a.id} className="rf-rule-row">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                       <strong>{a.display_name}</strong>
-                      <span className="rf-badge-tag">{a.kind === "local_archive" ? "本地归档" : "IMAP+SMTP"}</span>
+                      <span className="rf-badge-tag">
+                        {a.kind === "local_archive" ? t("reading.localArchiveTag") : "IMAP+SMTP"}
+                      </span>
                     </div>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                       <button
                         type="button"
                         className="rf-btn-secondary"
                         onClick={() => startEditAccount(a)}
-                        title="编辑账户"
+                        title={t("acct.editAccountTip")}
                       >
                         <Pencil size={12} />
-                        <span>编辑</span>
+                        <span>{t("common.edit")}</span>
                       </button>
                       <button
                         type="button"
@@ -571,10 +586,10 @@ export function AccountsAndArchiveTab({
                           setDeleteTarget(a);
                           setDeleteLocalEmls(false);
                         }}
-                        title="删除账户"
+                        title={t("acct.deleteAccountTip")}
                       >
                         <Trash2 size={12} />
-                        <span>删除</span>
+                        <span>{t("common.delete")}</span>
                       </button>
                     </div>
                   </div>
@@ -587,7 +602,9 @@ export function AccountsAndArchiveTab({
                         IMAP {a.imap_host}:{a.imap_port} · SMTP {a.smtp_host}:{a.smtp_port}
                       </div>
                       <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
-                        <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>发件签名</label>
+                        <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                          {t("acct.sendSigLabel")}
+                        </label>
                         <textarea
                           className="rf-input"
                           rows={2}
@@ -599,7 +616,7 @@ export function AccountsAndArchiveTab({
                               [a.id]: e.target.value,
                             }))
                           }
-                          placeholder="可选：新建或回复邮件时自动附加的纯文本签名"
+                          placeholder={t("acct.sendSigPlaceholder")}
                         />
                         <div style={{ display: "flex", justifyContent: "flex-end" }}>
                           <button
@@ -612,18 +629,18 @@ export function AccountsAndArchiveTab({
                               void api
                                 .setAccountSignature(a.id, text)
                                 .then(() => {
-                                  toast.success("签名已保存");
+                                  toast.success(t("acct.sigSaved"));
                                   onSignatureSaved();
                                 })
                                 .catch((err) => {
-                                  toast.error(`保存签名失败：${String(err)}`);
+                                  toast.error(t("acct.saveSigFailed", { err: String(err) }));
                                 })
                                 .finally(() => {
                                   setSavingSigId(null);
                                 });
                             }}
                           >
-                            {savingSigId === a.id ? "保存中..." : "保存签名"}
+                            {savingSigId === a.id ? t("common.saving") : t("acct.saveSigBtn")}
                           </button>
                         </div>
                       </div>
@@ -637,20 +654,20 @@ export function AccountsAndArchiveTab({
           <div className="rf-page-grid">
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>Thunderbird mbox / 标准邮件目录流式导入</span>
+                <span>{t("acct.importHeading")}</span>
               </div>
               <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                支持 20 GB 以上大型归档逐行流式读取，自动保留子目录层级并跳过 Thunderbird 已删残留邮件；导入过程分段提交以保障数据安全。
+                {t("acct.importDesc")}
               </div>
               <div className="rf-field">
-                <label>源路径（单个 mbox 文件、Thunderbird Mail 目录或邮件文件夹）</label>
+                <label>{t("acct.sourcePathLabel")}</label>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <input
                     className="rf-input mono"
                     style={{ flex: 1, minWidth: 220 }}
                     value={mboxSource}
                     readOnly
-                    placeholder="请点击右侧按钮选择 mbox 文件或邮件目录..."
+                    placeholder={t("acct.sourcePathPlaceholder")}
                   />
                   <button
                     type="button"
@@ -663,7 +680,7 @@ export function AccountsAndArchiveTab({
                     }}
                   >
                     <FolderOpen size={13} />
-                    <span>选择文件</span>
+                    <span>{t("acct.chooseFile")}</span>
                   </button>
                   <button
                     type="button"
@@ -676,83 +693,98 @@ export function AccountsAndArchiveTab({
                     }}
                   >
                     <FolderOpen size={13} />
-                    <span>选择目录</span>
+                    <span>{t("acct.chooseDir")}</span>
                   </button>
                 </div>
               </div>
               <div className="rf-field">
-                <label>导入目标</label>
+                <label>{t("acct.importTargetLabel")}</label>
                 <select className="rf-input" value={mergeAccountId} onChange={(e) => setMergeAccountId(e.target.value)}>
-                  <option value="">新建/追加到独立本地归档账户（与在线 IMAP 隔离）</option>
+                  <option value="">{t("acct.newLocalArchiveOption")}</option>
                   {imapAccounts.map((a) => (
                     <option key={a.id} value={a.id}>
-                      按邮件唯一标识去重合并至：{a.email}
+                      {t("acct.mergeIntoImapOption", { email: a.email })}
                     </option>
                   ))}
                 </select>
               </div>
               {!mergeAccountId && (
                 <div className="rf-field">
-                  <label>本地归档账户名称</label>
+                  <label>{t("acct.localArchiveNameLabel")}</label>
                   <input className="rf-input" value={archiveName} onChange={(e) => setArchiveName(e.target.value)} />
                 </div>
               )}
               <div style={{ display: "flex", gap: 8 }}>
                 <button type="button" className="rf-btn-primary" disabled={busy} onClick={() => void handleImportMbox()}>
                   <FolderInput size={13} />
-                  <span>流式导入 mbox</span>
+                  <span>{t("acct.importMboxBtn")}</span>
                 </button>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleImportEml()}>
-                  <span>导入邮件目录</span>
+                  <span>{t("acct.importEmlBtn")}</span>
                 </button>
               </div>
               {importProgress && !importProgress.done && (
                 <div className="rf-rule-row" role="status" aria-live="polite" style={{ fontSize: 12 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
-                    <strong>正在导入：{importProgress.current_folder || "准备中"}</strong>
-                    <span className="mono tabular">已导入 {importProgress.imported} 封</span>
+                    <strong>
+                      {t("acct.importingFolder", {
+                        folder: importProgress.current_folder || t("acct.preparing"),
+                      })}
+                    </strong>
+                    <span className="mono tabular">
+                      {t("acct.importedCount", { count: importProgress.imported })}
+                    </span>
                   </div>
                   <div style={{ color: "var(--ink-secondary)" }}>
-                    目录数 {importProgress.folders_touched} · 跳过重复 {importProgress.skipped_duplicates} · 跳过已删{" "}
-                    {importProgress.skipped_expunged} · 异常 {importProgress.errors}
+                    {t("acct.importProgressStats", {
+                      folders: importProgress.folders_touched,
+                      dups: importProgress.skipped_duplicates,
+                      expunged: importProgress.skipped_expunged,
+                      errors: importProgress.errors,
+                    })}
                   </div>
                 </div>
               )}
               {lastStats && (
                 <div className="rf-code-block">
-                  导入完成：目录 {lastStats.folders_touched} 个 · 新增 {lastStats.imported} 封 · 跳过已删{" "}
-                  {lastStats.skipped_expunged} 封 · 跳过重复 {lastStats.skipped_duplicates} 封 · 异常 {lastStats.errors}
+                  {t("acct.importStatsSummary", {
+                    folders: lastStats.folders_touched,
+                    imported: lastStats.imported,
+                    expunged: lastStats.skipped_expunged,
+                    dups: lastStats.skipped_duplicates,
+                    errors: lastStats.errors,
+                  })}
                 </div>
               )}
             </div>
 
             <div className="rf-section-box">
               <div className="rf-section-heading">
-                <span>开放归档导出与索引重建</span>
+                <span>{t("acct.exportHeading")}</span>
               </div>
               <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
-                所有邮件均以开放标准格式存盘，可随时无损导出为通用归档文件或重新扫描重建全文索引。
+                {t("acct.exportDesc")}
               </div>
               <div className="rf-field">
-                <label>选择导出文件夹</label>
+                <label>{t("acct.exportFolderLabel")}</label>
                 <select className="rf-input" value={exportFolderId} onChange={(e) => setExportFolderId(e.target.value)}>
-                  <option value="">请选择文件夹...</option>
+                  <option value="">{t("acct.chooseFolderPlaceholder")}</option>
                   {folders.map((f) => (
                     <option key={f.id} value={f.id}>
-                      {f.display_name} ({f.imap_name})
+                      {localizeFolderName(f.role, f.display_name, lang)} ({f.imap_name})
                     </option>
                   ))}
                 </select>
               </div>
               <div className="rf-field">
-                <label>导出保存路径</label>
+                <label>{t("acct.exportDestLabel")}</label>
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     className="rf-input mono"
                     style={{ flex: 1 }}
                     value={exportDestPath}
                     readOnly
-                    placeholder="请点击右侧按钮选择导出保存位置..."
+                    placeholder={t("acct.exportDestPlaceholder")}
                   />
                   <button
                     type="button"
@@ -765,18 +797,18 @@ export function AccountsAndArchiveTab({
                     }}
                   >
                     <FolderOpen size={13} />
-                    <span>选择保存位置</span>
+                    <span>{t("acct.chooseSavePath")}</span>
                   </button>
                 </div>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleExportMbox()}>
                   <HardDriveDownload size={13} />
-                  <span>导出归档</span>
+                  <span>{t("acct.exportArchiveBtn")}</span>
                 </button>
                 <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleRebuildIndex()}>
                   <Database size={13} />
-                  <span>重建全文索引</span>
+                  <span>{t("acct.rebuildFtsBtn")}</span>
                 </button>
               </div>
             </div>
@@ -793,13 +825,13 @@ export function AccountsAndArchiveTab({
         >
           <div className="rf-modal-box" onClick={(e) => e.stopPropagation()}>
             <strong id="rf-del-acct-title" style={{ fontSize: 14 }}>
-              确认删除账户「{deleteTarget.email}」？
+              {t("acct.deleteAccountModalTitle", { email: deleteTarget.email })}
             </strong>
             <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
-              将移除该账户配置、凭据管理器中的密码及本地索引记录；不会影响远端邮箱服务器上的邮件。
+              {t("acct.deleteAccountModalDesc")}
             </div>
             <label className="rf-toggle-row" style={{ padding: "8px 0" }}>
-              <span style={{ fontSize: 12 }}>同时删除本地磁盘上的 .eml 邮件目录（不可恢复）</span>
+              <span style={{ fontSize: 12 }}>{t("acct.deleteLocalEmlsCheck")}</span>
               <input
                 type="checkbox"
                 checked={deleteLocalEmls}
@@ -814,7 +846,7 @@ export function AccountsAndArchiveTab({
                 disabled={deletingAcct}
                 onClick={() => setDeleteTarget(null)}
               >
-                取消
+                {t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -822,7 +854,7 @@ export function AccountsAndArchiveTab({
                 disabled={deletingAcct}
                 onClick={() => void handleConfirmDeleteAccount()}
               >
-                {deletingAcct ? "删除中..." : "确认删除"}
+                {deletingAcct ? t("common.deleting") : t("modal.confirmDelete")}
               </button>
             </div>
           </div>

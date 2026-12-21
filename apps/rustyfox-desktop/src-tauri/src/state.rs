@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 
 use rustyfox_core::{
@@ -9,7 +10,7 @@ use rustyfox_core::{
     model::{AttachmentMeta, Label, MessageHeader, ThreadSummary},
 };
 use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
-use rustyfox_storage::{EmlStore, PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
+use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -37,12 +38,15 @@ pub(crate) struct AppState {
     pub(crate) mcp_event_bus: McpEventBus,
     pub(crate) idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     pub(crate) desktop_notifications: AtomicBool,
+    pub(crate) locale_is_zh: AtomicBool,
     pub(crate) last_notified_message: Mutex<Option<NewMailTarget>>,
     pub(crate) pending_mailto: Mutex<Option<MailtoPayload>>,
     pub(crate) pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
     pub(crate) approved_read_paths: Mutex<HashSet<String>>,
     pub(crate) approved_write_paths: Mutex<HashSet<String>>,
     pub(crate) sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
+    pub(crate) sync_dirty: Mutex<HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -63,12 +67,16 @@ pub(crate) struct NewMailArrivedEvent {
 }
 
 impl AppState {
-    pub(crate) fn open_store(&self) -> Result<PooledStorage, String> {
-        self.db_pool.get().map_err(|e| e.to_string())
+    pub(crate) fn is_zh(&self) -> bool {
+        self.locale_is_zh.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn eml_store(&self) -> Result<EmlStore, String> {
-        EmlStore::new(&self.data_dir).map_err(|e| e.to_string())
+    pub(crate) fn tr<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
+        if self.is_zh() { zh } else { en }
+    }
+
+    pub(crate) fn open_store(&self) -> Result<PooledStorage, String> {
+        self.db_pool.get().map_err(|e| e.to_string())
     }
 
     pub(crate) fn account_sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -77,6 +85,35 @@ impl AppState {
             .entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    pub(crate) fn mark_sync_dirty(&self, account_id: &str) {
+        let mut guard = self.sync_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(account_id.to_string());
+    }
+
+    pub(crate) fn take_sync_dirty(&self, account_id: &str) -> bool {
+        let mut guard = self.sync_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(account_id)
+    }
+
+    pub(crate) fn should_run_full_reconcile(&self, account_id: &str, interval: Duration) -> bool {
+        let guard = self
+            .last_full_reconcile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match guard.get(account_id) {
+            Some(last) => last.elapsed() >= interval,
+            None => true,
+        }
+    }
+
+    pub(crate) fn record_full_reconcile(&self, account_id: &str) {
+        let mut guard = self
+            .last_full_reconcile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(account_id.to_string(), Instant::now());
     }
 
     pub(crate) fn approve_read_path(&self, path: &Path) -> Result<PathBuf, String> {
@@ -94,7 +131,12 @@ impl AppState {
     pub(crate) fn approve_write_path(&self, path: &Path) -> Result<PathBuf, String> {
         let norm = normalize_external_path(path)?;
         if is_forbidden_write_target(&norm, &self.data_dir, &self.policy_path) {
-            return Err("安全策略禁止写入 RustyFox 内部数据或策略目录".to_string());
+            return Err(self
+                .tr(
+                    "安全策略禁止写入 RustyFox 内部数据或策略目录",
+                    "Security policy blocks writing inside RustyFox data or policy directory",
+                )
+                .to_string());
         }
         let key = path_guard_key(&norm);
         if let Ok(mut guard) = self.approved_write_paths.lock() {
@@ -109,7 +151,9 @@ impl AppState {
     pub(crate) fn take_approved_read_path(&self, raw: &str) -> Result<PathBuf, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("读取路径不能为空".to_string());
+            return Err(self
+                .tr("读取路径不能为空", "Read path cannot be empty")
+                .to_string());
         }
         let norm = normalize_external_path(Path::new(trimmed))?;
         let key = path_guard_key(&norm);
@@ -119,7 +163,12 @@ impl AppState {
             .map(|mut g| g.remove(&key))
             .unwrap_or(false);
         if !allowed {
-            return Err("请先通过系统文件选择器选择要读取的路径".to_string());
+            return Err(self
+                .tr(
+                    "请先通过系统文件选择器选择要读取的路径",
+                    "Select a file or folder via the system picker first",
+                )
+                .to_string());
         }
         Ok(norm)
     }
@@ -127,11 +176,18 @@ impl AppState {
     pub(crate) fn take_approved_write_path(&self, raw: &str) -> Result<PathBuf, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err("保存路径不能为空".to_string());
+            return Err(self
+                .tr("保存路径不能为空", "Destination path cannot be empty")
+                .to_string());
         }
         let norm = normalize_external_path(Path::new(trimmed))?;
         if is_forbidden_write_target(&norm, &self.data_dir, &self.policy_path) {
-            return Err("安全策略禁止写入 RustyFox 内部数据或策略目录".to_string());
+            return Err(self
+                .tr(
+                    "安全策略禁止写入 RustyFox 内部数据或策略目录",
+                    "Security policy blocks writing inside RustyFox data or policy directory",
+                )
+                .to_string());
         }
         let key = path_guard_key(&norm);
         let allowed = self
@@ -140,7 +196,12 @@ impl AppState {
             .map(|mut g| g.remove(&key))
             .unwrap_or(false);
         if !allowed {
-            return Err("请先通过系统保存对话框选择导出路径".to_string());
+            return Err(self
+                .tr(
+                    "请先通过系统保存对话框选择导出路径",
+                    "Select a destination via the system save dialog first",
+                )
+                .to_string());
         }
         Ok(norm)
     }
@@ -248,6 +309,7 @@ pub(crate) struct ThreadItem {
     pub(crate) text_body: String,
     pub(crate) sanitized_html: Option<String>,
     pub(crate) attachments: Vec<AttachmentMeta>,
+    pub(crate) body_loaded: bool,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

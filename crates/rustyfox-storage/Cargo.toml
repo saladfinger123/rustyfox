@@ -24,3 +24,7 @@ proptest.workspace = true
 [[bench]]
 name = "storage_bench"
 harness = false
+
+[[bench]]
+name = "scale_50k_bench"
+harness = false

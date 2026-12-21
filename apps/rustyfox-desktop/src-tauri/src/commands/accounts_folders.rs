@@ -29,12 +29,17 @@ pub(crate) fn lookup_preset(email: String) -> Option<ProviderPreset> {
 }
 
 #[tauri::command]
-pub(crate) fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
-    let store = state.open_store()?;
-    store.list_accounts().map_err(|e| e.to_string())
+pub(crate) async fn list_accounts(state: State<'_, AppState>) -> Result<Vec<Account>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_accounts().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-fn parse_tls_mode_opt(raw: Option<&str>, fallback: TlsMode) -> Result<TlsMode, String> {
+fn parse_tls_mode_opt(raw: Option<&str>, fallback: TlsMode, is_zh: bool) -> Result<TlsMode, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => Ok(fallback),
         Some(v) if v.eq_ignore_ascii_case("start_tls") || v.eq_ignore_ascii_case("starttls") => {
@@ -43,20 +48,35 @@ fn parse_tls_mode_opt(raw: Option<&str>, fallback: TlsMode) -> Result<TlsMode, S
         Some(v) if v.eq_ignore_ascii_case("implicit_tls") || v.eq_ignore_ascii_case("ssl") => {
             Ok(TlsMode::ImplicitTls)
         }
-        Some(other) => Err(format!("不支持的 TLS 模式: {other}")),
+        Some(other) => Err(format!(
+            "{}: {other}",
+            if is_zh { "不支持的 TLS 模式" } else { "Unsupported TLS mode" }
+        )),
     }
 }
 
+#[cfg(test)]
 pub(crate) fn validate_folder_leaf_name(raw: &str) -> Result<String, String> {
+    validate_folder_leaf_name_with_locale(raw, true)
+}
+
+pub(crate) fn validate_folder_leaf_name_with_locale(raw: &str, is_zh: bool) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("文件夹名称不能为空".into());
+        return Err(if is_zh { "文件夹名称不能为空" } else { "Folder name cannot be empty" }.into());
     }
     if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
-        return Err("文件夹名称不能包含 ..".into());
+        return Err(if is_zh { "文件夹名称不能包含 .." } else { "Folder name cannot contain '..'" }.into());
     }
     if trimmed.contains(['/', '\\', '*', '%']) || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err("文件夹名称不能包含路径分隔符、通配符或控制字符".into());
+        return Err(
+            if is_zh {
+                "文件夹名称不能包含路径分隔符、通配符或控制字符"
+            } else {
+                "Folder name cannot contain path separators, wildcards, or control characters"
+            }
+            .into(),
+        );
     }
     Ok(trimmed.to_string())
 }
@@ -66,16 +86,17 @@ pub(crate) async fn test_imap_connection(
     state: State<'_, AppState>,
     input: TestImapConnectionInput,
 ) -> Result<ImapConnectionTestResult, String> {
+    let is_zh = state.is_zh();
     let email = input.email.trim().to_string();
     if !email.contains('@') {
-        return Err("请输入有效的邮箱地址".into());
+        return Err(state.tr("请输入有效的邮箱地址", "Please enter a valid email address").into());
     }
     let preset = lookup_preset_by_email(&email);
     let imap_host = input
         .imap_host
         .filter(|s| !s.trim().is_empty())
         .or_else(|| preset.map(|p| p.imap_host.to_string()))
-        .ok_or_else(|| "请填写 IMAP 服务器地址".to_string())?;
+        .ok_or_else(|| state.tr("请填写 IMAP 服务器地址", "Please enter the IMAP server host").to_string())?;
     let imap_port = input
         .imap_port
         .or_else(|| preset.map(|p| p.imap_port))
@@ -83,6 +104,7 @@ pub(crate) async fn test_imap_connection(
     let imap_tls = parse_tls_mode_opt(
         input.imap_tls.as_deref(),
         preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
+        is_zh,
     )?;
     let send_imap_id = input
         .send_imap_id
@@ -90,31 +112,33 @@ pub(crate) async fn test_imap_connection(
         .unwrap_or(false);
 
     if state.demo_mode {
+        let sample_folders = if is_zh {
+            vec!["收件箱".into(), "已发送".into(), "草稿箱".into(), "归档".into(), "已删除".into()]
+        } else {
+            vec!["INBOX".into(), "Sent".into(), "Drafts".into(), "Archive".into(), "Trash".into()]
+        };
         return Ok(ImapConnectionTestResult {
             ok: true,
             idle_supported: true,
             id_handshake_sent: send_imap_id,
             folder_count: 5,
             capabilities: vec!["IMAP4rev1".into(), "IDLE".into(), "ID".into(), "MOVE".into()],
-            sample_folders: vec![
-                "收件箱".into(),
-                "已发送".into(),
-                "草稿箱".into(),
-                "归档".into(),
-                "已删除".into(),
-            ],
+            sample_folders,
         });
     }
 
+    let pw_err = state
+        .tr("请填写客户端授权码 / 应用密码", "Please enter the app password or authorization code")
+        .to_string();
     let password = match input.password.filter(|p| !p.trim().is_empty()) {
         Some(p) => p,
         None => {
             if let Some(ref aid) = input.account_id {
                 WindowsCredentialStore
                     .get(&format!("account:{aid}"))
-                    .map_err(|_| "请填写客户端授权码 / 应用密码".to_string())?
+                    .map_err(|_| pw_err.clone())?
             } else {
-                return Err("请填写客户端授权码 / 应用密码".into());
+                return Err(pw_err);
             }
         }
     };
@@ -139,7 +163,12 @@ pub(crate) async fn test_imap_connection(
 
     let report = probe_imap_tls(&temp_acct, &password)
         .await
-        .map_err(|e| format!("IMAP 连接测试失败: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                state.tr("IMAP 连接测试失败", "IMAP connection test failed")
+            )
+        })?;
     let sample_folders = report
         .folders
         .iter()
@@ -157,26 +186,27 @@ pub(crate) async fn test_imap_connection(
 }
 
 #[tauri::command]
-pub(crate) fn add_imap_account(
+pub(crate) async fn add_imap_account(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     input: AddImapAccountInput,
 ) -> Result<Account, String> {
+    let is_zh = state.is_zh();
     let email = input.email.trim().to_string();
     if !email.contains('@') {
-        return Err("请输入有效的邮箱地址".into());
+        return Err(state.tr("请输入有效的邮箱地址", "Please enter a valid email address").into());
     }
     let preset = lookup_preset_by_email(&email);
     let imap_host = input
         .imap_host
         .filter(|s| !s.trim().is_empty())
         .or_else(|| preset.map(|p| p.imap_host.to_string()))
-        .ok_or_else(|| "请填写 IMAP 服务器地址".to_string())?;
+        .ok_or_else(|| state.tr("请填写 IMAP 服务器地址", "Please enter the IMAP server host").to_string())?;
     let smtp_host = input
         .smtp_host
         .filter(|s| !s.trim().is_empty())
         .or_else(|| preset.map(|p| p.smtp_host.to_string()))
-        .ok_or_else(|| "请填写 SMTP 服务器地址".to_string())?;
+        .ok_or_else(|| state.tr("请填写 SMTP 服务器地址", "Please enter the SMTP server host").to_string())?;
     let imap_port = input
         .imap_port
         .or_else(|| preset.map(|p| p.imap_port))
@@ -188,10 +218,12 @@ pub(crate) fn add_imap_account(
     let imap_tls = parse_tls_mode_opt(
         input.imap_tls.as_deref(),
         preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
+        is_zh,
     )?;
     let smtp_tls = parse_tls_mode_opt(
         input.smtp_tls.as_deref(),
         preset.map(|p| p.smtp_tls).unwrap_or(TlsMode::ImplicitTls),
+        is_zh,
     )?;
 
     let account = Account {
@@ -220,94 +252,145 @@ pub(crate) fn add_imap_account(
             .unwrap_or(true),
     };
 
-    let store = state.open_store()?;
-    store.upsert_account(&account).map_err(|e| e.to_string())?;
-    for (imap_name, display_name, role) in [
-        ("INBOX", "收件箱", FolderRole::Inbox),
-        ("Sent", "已发送", FolderRole::Sent),
-        ("Drafts", "草稿箱", FolderRole::Drafts),
-        ("Archive", "归档", FolderRole::Archive),
-        ("Trash", "已删除", FolderRole::Trash),
-    ] {
-        let mut fld = store
-            .get_or_create_folder(&account.id, imap_name, role)
+    let pool = state.db_pool.clone();
+    let password = input.password;
+    let pw_err_prefix = state
+        .tr(
+            "无法保存授权码到 Windows 凭据管理器",
+            "Failed to save password to Windows Credential Manager",
+        )
+        .to_string();
+    let has_password = !password.is_empty();
+    let acct_for_blocking = account.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .upsert_account(&acct_for_blocking)
             .map_err(|e| e.to_string())?;
-        fld.display_name = display_name.to_string();
-        store.upsert_folder(&fld).map_err(|e| e.to_string())?;
-    }
-
-    if !input.password.is_empty() {
-        WindowsCredentialStore
-            .set(&format!("account:{}", account.id), &input.password)
-            .map_err(|e| format!("无法保存授权码到 Windows 凭据管理器: {e}"))?;
-        if !state.demo_mode {
-            crate::tray_idle::spawn_idle_for_account(
-                app,
-                state.data_dir.clone(),
-                &state.idle_handles,
-                account.clone(),
-            );
+        let default_folders = if is_zh {
+            [
+                ("INBOX", "收件箱", FolderRole::Inbox),
+                ("Sent", "已发送", FolderRole::Sent),
+                ("Drafts", "草稿箱", FolderRole::Drafts),
+                ("Archive", "归档", FolderRole::Archive),
+                ("Trash", "已删除", FolderRole::Trash),
+            ]
+        } else {
+            [
+                ("INBOX", "INBOX", FolderRole::Inbox),
+                ("Sent", "Sent", FolderRole::Sent),
+                ("Drafts", "Drafts", FolderRole::Drafts),
+                ("Archive", "Archive", FolderRole::Archive),
+                ("Trash", "Trash", FolderRole::Trash),
+            ]
+        };
+        for (imap_name, display_name, role) in default_folders {
+            let mut fld = store
+                .get_or_create_folder(&acct_for_blocking.id, imap_name, role)
+                .map_err(|e| e.to_string())?;
+            fld.display_name = display_name.to_string();
+            store.upsert_folder(&fld).map_err(|e| e.to_string())?;
         }
+        if has_password {
+            WindowsCredentialStore
+                .set(&format!("account:{}", acct_for_blocking.id), &password)
+                .map_err(|e| format!("{pw_err_prefix}: {e}"))?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if has_password && !state.demo_mode {
+        crate::tray_idle::spawn_idle_for_account(
+            app,
+            state.data_dir.clone(),
+            &state.idle_handles,
+            account.clone(),
+        );
     }
 
     Ok(account)
 }
 
 #[tauri::command]
-pub(crate) fn update_imap_account(
+pub(crate) async fn update_imap_account(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     input: UpdateImapAccountInput,
 ) -> Result<Account, String> {
-    let store = state.open_store()?;
-    let mut acct = store
-        .get_account(&input.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("账户不存在: {}", input.id))?;
+    let is_zh = state.is_zh();
+    let pool = state.db_pool.clone();
+    let acct = tokio::task::spawn_blocking(move || -> Result<Account, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let mut acct = store
+            .get_account(&input.id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                format!(
+                    "{}: {}",
+                    if is_zh { "账户不存在" } else { "Account not found" },
+                    input.id
+                )
+            })?;
 
-    let display = input.display_name.trim();
-    if !display.is_empty() {
-        acct.display_name = display.to_string();
-    }
+        let display = input.display_name.trim();
+        if !display.is_empty() {
+            acct.display_name = display.to_string();
+        }
 
-    if acct.kind == AccountKind::Imap {
-        if let Some(ref host) = input.imap_host
-            && !host.trim().is_empty()
+        if acct.kind == AccountKind::Imap {
+            if let Some(ref host) = input.imap_host
+                && !host.trim().is_empty()
+            {
+                acct.imap_host = host.trim().to_string();
+            }
+            if let Some(port) = input.imap_port {
+                acct.imap_port = port;
+            }
+            acct.imap_tls = parse_tls_mode_opt(input.imap_tls.as_deref(), acct.imap_tls, is_zh)?;
+
+            if let Some(ref host) = input.smtp_host
+                && !host.trim().is_empty()
+            {
+                acct.smtp_host = host.trim().to_string();
+            }
+            if let Some(port) = input.smtp_port {
+                acct.smtp_port = port;
+            }
+            acct.smtp_tls = parse_tls_mode_opt(input.smtp_tls.as_deref(), acct.smtp_tls, is_zh)?;
+
+            if let Some(v) = input.send_imap_id {
+                acct.send_imap_id = v;
+            }
+            if let Some(v) = input.auto_append_sent {
+                acct.auto_append_sent = v;
+            }
+        }
+
+        if let Some(ref pw) = input.password
+            && !pw.trim().is_empty()
         {
-            acct.imap_host = host.trim().to_string();
+            WindowsCredentialStore
+                .set(&format!("account:{}", acct.id), pw.trim())
+                .map_err(|e| {
+                    format!(
+                        "{}: {e}",
+                        if is_zh {
+                            "无法保存授权码到 Windows 凭据管理器"
+                        } else {
+                            "Failed to save password to Windows Credential Manager"
+                        }
+                    )
+                })?;
         }
-        if let Some(port) = input.imap_port {
-            acct.imap_port = port;
-        }
-        acct.imap_tls = parse_tls_mode_opt(input.imap_tls.as_deref(), acct.imap_tls)?;
 
-        if let Some(ref host) = input.smtp_host
-            && !host.trim().is_empty()
-        {
-            acct.smtp_host = host.trim().to_string();
-        }
-        if let Some(port) = input.smtp_port {
-            acct.smtp_port = port;
-        }
-        acct.smtp_tls = parse_tls_mode_opt(input.smtp_tls.as_deref(), acct.smtp_tls)?;
+        store.upsert_account(&acct).map_err(|e| e.to_string())?;
+        Ok(acct)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-        if let Some(v) = input.send_imap_id {
-            acct.send_imap_id = v;
-        }
-        if let Some(v) = input.auto_append_sent {
-            acct.auto_append_sent = v;
-        }
-    }
-
-    if let Some(ref pw) = input.password
-        && !pw.trim().is_empty()
-    {
-        WindowsCredentialStore
-            .set(&format!("account:{}", acct.id), pw.trim())
-            .map_err(|e| format!("无法保存授权码到 Windows 凭据管理器: {e}"))?;
-    }
-
-    store.upsert_account(&acct).map_err(|e| e.to_string())?;
     if !state.demo_mode && acct.kind == AccountKind::Imap {
         crate::tray_idle::spawn_idle_for_account(
             app,
@@ -344,9 +427,14 @@ pub(crate) async fn delete_account(
 }
 
 #[tauri::command]
-pub(crate) fn list_folders(state: State<'_, AppState>, account_id: String) -> Result<Vec<Folder>, String> {
-    let store = state.open_store()?;
-    store.list_folders(&account_id).map_err(|e| e.to_string())
+pub(crate) async fn list_folders(state: State<'_, AppState>, account_id: String) -> Result<Vec<Folder>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_folders(&account_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -356,7 +444,8 @@ pub(crate) async fn create_folder(
     name: String,
     parent_folder_id: Option<String>,
 ) -> Result<Folder, String> {
-    let leaf = validate_folder_leaf_name(&name)?;
+    let is_zh = state.is_zh();
+    let leaf = validate_folder_leaf_name_with_locale(&name, is_zh)?;
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let aid = account_id.clone();
@@ -368,15 +457,22 @@ pub(crate) async fn create_folder(
             let acct = store
                 .get_account(&aid)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("账户不存在: {aid}"))?;
+                .ok_or_else(|| format!("{}: {aid}", if is_zh { "账户不存在" } else { "Account not found" }))?;
             let encoded_leaf = encode_mutf7_folder(&leaf);
             let (disp, imap) = if let Some(pid) = parent_id.as_deref().filter(|s| !s.is_empty()) {
                 let parent = store
                     .get_folder(pid)
                     .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("父文件夹不存在: {pid}"))?;
+                    .ok_or_else(|| format!("{}: {pid}", if is_zh { "父文件夹不存在" } else { "Parent folder not found" }))?;
                 if parent.account_id != acct.id {
-                    return Err("父文件夹不属于当前账户".into());
+                    return Err(
+                        if is_zh {
+                            "父文件夹不属于当前账户"
+                        } else {
+                            "Parent folder does not belong to this account"
+                        }
+                        .into(),
+                    );
                 }
                 (
                     format!("{}/{leaf}", parent.display_name),
@@ -384,7 +480,14 @@ pub(crate) async fn create_folder(
                 )
             } else {
                 if leaf.eq_ignore_ascii_case("INBOX") {
-                    return Err("INBOX 为系统保留目录名称".into());
+                    return Err(
+                        if is_zh {
+                            "INBOX 为系统保留目录名称"
+                        } else {
+                            "INBOX is a reserved system folder name"
+                        }
+                        .into(),
+                    );
                 }
                 (leaf.clone(), encoded_leaf)
             };
@@ -392,7 +495,7 @@ pub(crate) async fn create_folder(
             if existing.iter().any(|f| {
                 f.imap_name.eq_ignore_ascii_case(&imap) || f.display_name.eq_ignore_ascii_case(&disp)
             }) {
-                return Err(format!("同名文件夹已存在：{disp}"));
+                return Err(format!("{}: {disp}", if is_zh { "同名文件夹已存在" } else { "Folder already exists" }));
             }
             Ok((acct, disp, imap))
         })
@@ -406,7 +509,7 @@ pub(crate) async fn create_folder(
         if !pw.is_empty() {
             imap_create_folder(&acct, &pw, &imap_name)
                 .await
-                .map_err(|e| format!("远端创建文件夹失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", if is_zh { "远端创建文件夹失败" } else { "Remote folder creation failed" }))?;
         }
     }
 
@@ -431,7 +534,8 @@ pub(crate) async fn rename_folder(
     folder_id: String,
     new_name: String,
 ) -> Result<Folder, String> {
-    let leaf = validate_folder_leaf_name(&new_name)?;
+    let is_zh = state.is_zh();
+    let leaf = validate_folder_leaf_name_with_locale(&new_name, is_zh)?;
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
@@ -442,14 +546,21 @@ pub(crate) async fn rename_folder(
             let folder = store
                 .get_folder(&fid)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+                .ok_or_else(|| format!("{}: {fid}", if is_zh { "文件夹不存在" } else { "Folder not found" }))?;
             if folder.role != FolderRole::Custom {
-                return Err("系统内置文件夹不允许重命名".into());
+                return Err(
+                    if is_zh {
+                        "系统内置文件夹不允许重命名"
+                    } else {
+                        "Built-in system folders cannot be renamed"
+                    }
+                    .into(),
+                );
             }
             let acct = store
                 .get_account(&folder.account_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+                .ok_or_else(|| format!("{}: {}", if is_zh { "账户不存在" } else { "Account not found" }, folder.account_id))?;
 
             let encoded_leaf = encode_mutf7_folder(&leaf);
             let new_disp = match folder.display_name.rsplit_once('/') {
@@ -460,7 +571,14 @@ pub(crate) async fn rename_folder(
                 Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}/{encoded_leaf}"),
                 _ => {
                     if leaf.eq_ignore_ascii_case("INBOX") {
-                        return Err("INBOX 为系统保留目录名称".into());
+                        return Err(
+                            if is_zh {
+                                "INBOX 为系统保留目录名称"
+                            } else {
+                                "INBOX is a reserved system folder name"
+                            }
+                            .into(),
+                        );
                     }
                     encoded_leaf
                 }
@@ -471,7 +589,7 @@ pub(crate) async fn rename_folder(
                     && (f.imap_name.eq_ignore_ascii_case(&new_imap)
                         || f.display_name.eq_ignore_ascii_case(&new_disp))
             }) {
-                return Err(format!("目标名称的文件夹已存在：{new_disp}"));
+                return Err(format!("{}: {new_disp}", if is_zh { "目标名称的文件夹已存在" } else { "Target folder name already exists" }));
             }
             Ok((acct, folder, new_imap, new_disp))
         })
@@ -489,7 +607,7 @@ pub(crate) async fn rename_folder(
         if !pw.is_empty() {
             imap_rename_folder(&acct, &pw, &old_folder.imap_name, &new_imap)
                 .await
-                .map_err(|e| format!("远端重命名文件夹失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", if is_zh { "远端重命名文件夹失败" } else { "Remote folder rename failed" }))?;
         }
     }
 
@@ -506,6 +624,7 @@ pub(crate) async fn rename_folder(
 
 #[tauri::command]
 pub(crate) async fn delete_folder(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
+    let is_zh = state.is_zh();
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
@@ -515,14 +634,21 @@ pub(crate) async fn delete_folder(state: State<'_, AppState>, folder_id: String)
         let folder = store
             .get_folder(&fid)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+            .ok_or_else(|| format!("{}: {fid}", if is_zh { "文件夹不存在" } else { "Folder not found" }))?;
         if folder.role != FolderRole::Custom {
-            return Err("系统内置文件夹不允许删除".into());
+            return Err(
+                if is_zh {
+                    "系统内置文件夹不允许删除"
+                } else {
+                    "Built-in system folders cannot be deleted"
+                }
+                .into(),
+            );
         }
         let acct = store
             .get_account(&folder.account_id)
             .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+            .ok_or_else(|| format!("{}: {}", if is_zh { "账户不存在" } else { "Account not found" }, folder.account_id))?;
         Ok((acct, folder))
     })
     .await
@@ -535,7 +661,7 @@ pub(crate) async fn delete_folder(state: State<'_, AppState>, folder_id: String)
         if !pw.is_empty() {
             imap_delete_folder(&acct, &pw, &folder.imap_name)
                 .await
-                .map_err(|e| format!("远端删除文件夹失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", if is_zh { "远端删除文件夹失败" } else { "Remote folder deletion failed" }))?;
         }
     }
 
@@ -553,6 +679,7 @@ pub(crate) async fn mark_folder_all_read(
     state: State<'_, AppState>,
     folder_id: String,
 ) -> Result<usize, String> {
+    let is_zh = state.is_zh();
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
@@ -563,11 +690,11 @@ pub(crate) async fn mark_folder_all_read(
             let folder = store
                 .get_folder(&fid)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+                .ok_or_else(|| format!("{}: {fid}", if is_zh { "文件夹不存在" } else { "Folder not found" }))?;
             let acct = store
                 .get_account(&folder.account_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+                .ok_or_else(|| format!("{}: {}", if is_zh { "账户不存在" } else { "Account not found" }, folder.account_id))?;
             let (updated, uids) = store
                 .mark_folder_all_read(&fid)
                 .map_err(|e| e.to_string())?;
@@ -612,6 +739,7 @@ pub(crate) async fn mark_folder_all_read(
 
 #[tauri::command]
 pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: String) -> Result<usize, String> {
+    let is_zh = state.is_zh();
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
     let fid = folder_id.clone();
@@ -622,11 +750,11 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
             let folder = store
                 .get_folder(&fid)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("文件夹不存在: {fid}"))?;
+                .ok_or_else(|| format!("{}: {fid}", if is_zh { "文件夹不存在" } else { "Folder not found" }))?;
             let acct = store
                 .get_account(&folder.account_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("账户不存在: {}", folder.account_id))?;
+                .ok_or_else(|| format!("{}: {}", if is_zh { "账户不存在" } else { "Account not found" }, folder.account_id))?;
             let (deleted, uids) = store
                 .empty_trash_folder(&fid)
                 .map_err(|e| e.to_string())?;
@@ -673,6 +801,7 @@ pub(crate) async fn move_messages_to_folder(
     message_ids: Vec<String>,
     target_folder_id: String,
 ) -> Result<usize, String> {
+    let is_zh = state.is_zh();
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
@@ -683,7 +812,12 @@ pub(crate) async fn move_messages_to_folder(
             let target = store
                 .get_folder(&target_folder_id)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| format!("目标文件夹不存在: {target_folder_id}"))?;
+                .ok_or_else(|| {
+                    format!(
+                        "{}: {target_folder_id}",
+                        if is_zh { "目标文件夹不存在" } else { "Target folder not found" }
+                    )
+                })?;
             let mut moved = 0usize;
             let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 

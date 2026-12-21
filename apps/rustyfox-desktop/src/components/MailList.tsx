@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useI18n, type TranslateFn } from "../i18n";
 import type {
   ComposeData,
   DensityMode,
@@ -84,17 +85,17 @@ type DisplayRow =
   | { kind: "thread_child"; id: string; msg: MessageHeader; threadId: string }
   | { kind: "message"; id: string; msg: MessageHeader; itemIndex: number };
 
-function dateGroupLabel(ts: number): string {
+function dateGroupInfo(ts: number, t: TranslateFn): { key: string; label: string } {
   const now = new Date();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfYesterday = startOfToday - 86_400_000;
   const dayOfWeek = (now.getDay() + 6) % 7; // Monday = 0
   const startOfWeek = startOfToday - dayOfWeek * 86_400_000;
   const ms = ts * 1000;
-  if (ms >= startOfToday) return "今天";
-  if (ms >= startOfYesterday) return "昨天";
-  if (ms >= startOfWeek) return "本周";
-  return "更早";
+  if (ms >= startOfToday) return { key: "today", label: t("list.today") };
+  if (ms >= startOfYesterday) return { key: "yesterday", label: t("list.yesterday") };
+  if (ms >= startOfWeek) return { key: "thisWeek", label: t("list.thisWeek") };
+  return { key: "earlier", label: t("list.earlier") };
 }
 
 export function MailList({
@@ -142,6 +143,7 @@ export function MailList({
   onLoadMore,
   onRetryMessages,
 }: MailListProps) {
+  const { t } = useI18n();
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const lastAnchorIndexRef = useRef<number | null>(null);
   const [expandedThreads, setExpandedThreads] = useState<Record<string, MessageHeader[]>>({});
@@ -162,23 +164,23 @@ export function MailList({
     const rows: DisplayRow[] = [];
     let lastGroup = "";
     if (conversationMode) {
-      threads.forEach((t, idx) => {
+      threads.forEach((thr, idx) => {
         if (showDateGroups) {
-          const grp = dateGroupLabel(t.latest_message.date_ts);
-          if (grp !== lastGroup) {
-            lastGroup = grp;
-            rows.push({ kind: "group", id: `grp_${grp}_${idx}`, label: grp });
+          const grp = dateGroupInfo(thr.latest_message.date_ts, t);
+          if (grp.key !== lastGroup) {
+            lastGroup = grp.key;
+            rows.push({ kind: "group", id: `grp_${grp.key}_${idx}`, label: grp.label });
           }
         }
-        rows.push({ kind: "thread", id: `thr_${t.thread_id}`, thread: t, itemIndex: idx });
-        const children = expandedThreads[t.thread_id];
+        rows.push({ kind: "thread", id: `thr_${thr.thread_id}`, thread: thr, itemIndex: idx });
+        const children = expandedThreads[thr.thread_id];
         if (children && children.length > 0) {
           for (const child of children) {
             rows.push({
               kind: "thread_child",
-              id: `ch_${t.thread_id}_${child.id}`,
+              id: `ch_${thr.thread_id}_${child.id}`,
               msg: child,
-              threadId: t.thread_id,
+              threadId: thr.thread_id,
             });
           }
         }
@@ -188,16 +190,16 @@ export function MailList({
 
     messages.forEach((m, idx) => {
       if (showDateGroups) {
-        const grp = dateGroupLabel(m.date_ts);
-        if (grp !== lastGroup) {
-          lastGroup = grp;
-          rows.push({ kind: "group", id: `grp_${grp}_${idx}`, label: grp });
+        const grp = dateGroupInfo(m.date_ts, t);
+        if (grp.key !== lastGroup) {
+          lastGroup = grp.key;
+          rows.push({ kind: "group", id: `grp_${grp.key}_${idx}`, label: grp.label });
         }
       }
       rows.push({ kind: "message", id: m.id, msg: m, itemIndex: idx });
     });
     return rows;
-  }, [isDraftsView, drafts, conversationMode, threads, messages, showDateGroups, expandedThreads]);
+  }, [isDraftsView, drafts, conversationMode, threads, messages, showDateGroups, expandedThreads, t]);
 
   const rowEstimate = density === "compact" ? 46 : 74;
 
@@ -261,11 +263,11 @@ export function MailList({
       const children = await api.listThreadHeaders(threadId);
       setExpandedThreads((prev) => ({ ...prev, [threadId]: children }));
     } catch (err) {
-      toast.error(`展开会话子邮件失败：${String(err)}`);
+      toast.error(t("list.expandThreadFailed", { err: String(err) }));
     } finally {
       setLoadingThreadId((cur) => (cur === threadId ? null : cur));
     }
-  }, [expandedThreads]);
+  }, [expandedThreads, t]);
 
   const handleCheckboxRangeClick = useCallback(
     (itemIndex: number, idsForRow: string[], shiftKey: boolean) => {
@@ -308,18 +310,18 @@ export function MailList({
       : messages.map((m) => m.id);
     if (allIds.length === 0) return;
     onSetCheckedIds(new Set(allIds));
-    toast.success(`已全选当前列表 ${allIds.length} 封邮件`);
-  }, [isDraftsView, conversationMode, threads, messages, onSetCheckedIds]);
+    toast.success(t("list.selectedAll", { count: allIds.length }));
+  }, [isDraftsView, conversationMode, threads, messages, onSetCheckedIds, t]);
 
   const rawItemCount = isDraftsView ? drafts.length : conversationMode ? threads.length : messages.length;
 
   return (
     <section
       className="rf-list-pane"
-      aria-label="邮件列表"
+      aria-label={t("list.paneAria")}
       onKeyDown={(e) => {
-        const t = e.target as HTMLElement | null;
-        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) {
+        const tgt = e.target as HTMLElement | null;
+        if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.tagName === "SELECT" || tgt.isContentEditable)) {
           return;
         }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
@@ -335,12 +337,12 @@ export function MailList({
           </strong>
           <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", flexShrink: 0 }}>
             {isDraftsView
-              ? `${drafts.length} 份`
+              ? t("list.countDrafts", { count: drafts.length })
               : rawItemCount < totalMessages
                 ? `${rawItemCount}/${totalMessages}`
                 : conversationMode
-                  ? `${totalMessages} 会话`
-                  : `${totalMessages} 封`}
+                  ? t("list.countThreads", { count: totalMessages })
+                  : t("list.countMessages", { count: totalMessages })}
           </span>
         </div>
 
@@ -351,24 +353,24 @@ export function MailList({
               className={`rf-chip${conversationMode ? " active" : ""}`}
               aria-pressed={conversationMode}
               onClick={onToggleConversationMode}
-              title={conversationMode ? "当前为会话聚合模式，点击切回单封列表" : "切换为会话聚合模式"}
+              title={conversationMode ? t("list.convTooltipOn") : t("list.convTooltipOff")}
               style={{ display: "inline-flex", alignItems: "center", gap: 3, height: 22 }}
             >
               <MessagesSquare size={11} />
-              <span>{conversationMode ? "会话" : "单封"}</span>
+              <span>{conversationMode ? t("list.convLabel") : t("list.singleLabel")}</span>
             </button>
             <select
               className="rf-list-sort-select"
               value={mailSort}
               onChange={(e) => onSetMailSort(e.target.value as MailSortBy)}
-              aria-label="邮件列表排序"
-              title="排序方式"
+              aria-label={t("list.sortAria")}
+              title={t("list.sortTitle")}
             >
-              <option value="date_desc">最新优先</option>
-              <option value="date_asc">最早优先</option>
-              <option value="from_asc">按发件人</option>
-              <option value="subject_asc">按主题</option>
-              <option value="size_desc">按大小</option>
+              <option value="date_desc">{t("list.sortDateDesc")}</option>
+              <option value="date_asc">{t("list.sortDateAsc")}</option>
+              <option value="from_asc">{t("list.sortFromAsc")}</option>
+              <option value="subject_asc">{t("list.sortSubjectAsc")}</option>
+              <option value="size_desc">{t("list.sortSizeDesc")}</option>
             </select>
           </div>
         )}
@@ -382,7 +384,7 @@ export function MailList({
             aria-pressed={searchInput.includes("is:unread")}
             onClick={() => onToggleOperatorChip("is:unread")}
           >
-            未读
+            {t("list.chipUnread")}
           </button>
           <button
             type="button"
@@ -390,7 +392,7 @@ export function MailList({
             aria-pressed={searchInput.includes("has:attachment")}
             onClick={() => onToggleOperatorChip("has:attachment")}
           >
-            含附件
+            {t("list.chipHasAttach")}
           </button>
           <button
             type="button"
@@ -398,7 +400,7 @@ export function MailList({
             aria-pressed={searchInput.includes("is:starred")}
             onClick={() => onToggleOperatorChip("is:starred")}
           >
-            星标
+            {t("list.chipStarred")}
           </button>
         </div>
       )}
@@ -406,38 +408,38 @@ export function MailList({
       {checkedIds.size > 0 && !isDraftsView && (
         <div className="rf-bulk-bar" style={{ flexWrap: "wrap", gap: 4 }}>
           <span className="tabular" style={{ fontSize: 11.5 }}>
-            已选 {checkedIds.size} 封
+            {t("list.selectedCount", { count: checkedIds.size })}
           </span>
           <div style={{ display: "flex", gap: 4, position: "relative", flexWrap: "wrap" }}>
             <button
               type="button"
               className="rf-btn-secondary"
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-              title="批量标为已读"
+              title={t("list.bulkMarkReadTip")}
               onClick={() => void onBulkSetFlags(Array.from(checkedIds), true, undefined)}
             >
               <MailOpen size={11} />
-              <span>已读</span>
+              <span>{t("list.bulkReadBtn")}</span>
             </button>
             <button
               type="button"
               className="rf-btn-secondary"
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-              title="批量标为未读"
+              title={t("list.bulkMarkUnreadTip")}
               onClick={() => void onBulkSetFlags(Array.from(checkedIds), false, undefined)}
             >
               <Mail size={11} />
-              <span>未读</span>
+              <span>{t("list.bulkUnreadBtn")}</span>
             </button>
             <button
               type="button"
               className="rf-btn-secondary"
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-              title="批量加星标"
+              title={t("list.bulkStarTip")}
               onClick={() => void onBulkSetFlags(Array.from(checkedIds), undefined, true)}
             >
               <Star size={11} />
-              <span>星标</span>
+              <span>{t("list.bulkStarBtn")}</span>
             </button>
             <button
               type="button"
@@ -450,7 +452,7 @@ export function MailList({
               }}
             >
               <Tag size={11} />
-              <span>贴标</span>
+              <span>{t("list.bulkLabelBtn")}</span>
             </button>
             {bulkLabelMenuOpen && (
               <div
@@ -484,17 +486,17 @@ export function MailList({
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
               onClick={() => void onMoveRole(Array.from(checkedIds), "archive")}
             >
-              归档
+              {t("ctx.archive")}
             </button>
             <button
               type="button"
               className="rf-btn-secondary"
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-              title="移至垃圾邮件"
+              title={t("list.bulkJunkTip")}
               onClick={() => void onMoveRole(Array.from(checkedIds), "junk")}
             >
               <ShieldAlert size={11} />
-              <span>垃圾</span>
+              <span>{t("list.bulkJunkBtn")}</span>
             </button>
             <button
               type="button"
@@ -502,7 +504,7 @@ export function MailList({
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
               onClick={() => void onMoveRole(Array.from(checkedIds), "trash")}
             >
-              删除
+              {t("common.delete")}
             </button>
             <button
               type="button"
@@ -510,7 +512,7 @@ export function MailList({
               style={{ height: 22, padding: "0 6px", fontSize: 11 }}
               onClick={onClearChecked}
             >
-              取消
+              {t("common.cancel")}
             </button>
           </div>
         </div>
@@ -518,25 +520,27 @@ export function MailList({
 
       {loadingMessages && rawItemCount === 0 ? (
         <div className="rf-empty-state" role="status" aria-live="polite">
-          <div>正在加载邮件列表...</div>
+          <div>{t("list.loading")}</div>
         </div>
       ) : messagesError && rawItemCount === 0 ? (
         <div className="rf-empty-state" role="alert">
-          <div style={{ color: "var(--status-danger)" }}>加载邮件列表失败：{messagesError}</div>
+          <div style={{ color: "var(--status-danger)" }}>
+            {t("mailbox.loadListFailed", { err: messagesError })}
+          </div>
           <button type="button" className="rf-btn-secondary" onClick={() => void onRetryMessages()}>
-            重试
+            {t("common.retry")}
           </button>
         </div>
       ) : rawItemCount === 0 ? (
         <div className="rf-empty-state">
-          <div>{isDraftsView ? "草稿箱为空" : "当前视图暂无邮件"}</div>
+          <div>{isDraftsView ? t("list.draftsEmpty") : t("list.emptyView")}</div>
           <div style={{ display: "flex", gap: 8 }}>
             <button
               type="button"
               className="rf-btn-primary"
               onClick={() => (isDraftsView ? onOpenCompose() : onOpenSingletonTab("accounts_archive", "accounts"))}
             >
-              {isDraftsView ? "新建邮件" : "添加邮箱账户"}
+              {isDraftsView ? t("list.newMail") : t("list.addAccount")}
             </button>
             {!isDraftsView && (
               <button
@@ -544,7 +548,7 @@ export function MailList({
                 className="rf-btn-secondary"
                 onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
               >
-                导入邮件归档
+                {t("list.importArchive")}
               </button>
             )}
           </div>
@@ -590,7 +594,7 @@ export function MailList({
                     htmlBody: d.html_body || `<p>${d.text_body}</p>`,
                     textBody: d.text_body,
                     inReplyTo: d.in_reply_to,
-                    title: d.subject || "未命名草稿",
+                    title: d.subject || t("common.unnamedDraft"),
                   });
                 };
                 return (
@@ -611,7 +615,9 @@ export function MailList({
                     }}
                   >
                     <div className="rf-mail-top">
-                      <span className="rf-mail-sender">[草稿] {d.to_addrs || "(未填收件人)"}</span>
+                      <span className="rf-mail-sender">
+                        {t("list.draftTag", { to: d.to_addrs || t("list.noRecipients") })}
+                      </span>
                       <div className="rf-mail-time">
                         <span className="rf-mail-time-text tabular mono">{formatShortDate(d.updated_at)}</span>
                         <span className="rf-row-actions" onClick={(e) => e.stopPropagation()}>
@@ -620,15 +626,15 @@ export function MailList({
                             className="rf-icon-btn"
                             style={{ width: 22, height: 22 }}
                             onClick={() => void onDeleteDraft(d.id)}
-                            aria-label="删除草稿"
-                            title="删除草稿"
+                            aria-label={t("list.deleteDraft")}
+                            title={t("list.deleteDraft")}
                           >
                             <Trash2 size={12} />
                           </button>
                         </span>
                       </div>
                     </div>
-                    <div className="rf-mail-subject">{d.subject || "(无主题)"}</div>
+                    <div className="rf-mail-subject">{d.subject || t("common.noSubject")}</div>
                     <div className="rf-mail-snippet">{d.text_body}</div>
                   </div>
                 );
@@ -654,7 +660,7 @@ export function MailList({
                   >
                     <div className="rf-mail-top">
                       <div className="rf-mail-sender-wrap">
-                        {!m.is_read && <span className="rf-unread-dot" aria-label="未读" />}
+                        {!m.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
                         <span className="rf-mail-sender" style={{ fontSize: 12 }}>
                           {m.from_name || m.from_addr}
                         </span>
@@ -672,14 +678,14 @@ export function MailList({
               }
 
               if (row.kind === "thread") {
-                const t = row.thread;
-                const m = t.latest_message;
-                const isSelected = t.message_ids.includes(selectedId ?? "");
-                const isChecked = t.message_ids.every((id) => checkedIds.has(id));
+                const thr = row.thread;
+                const m = thr.latest_message;
+                const isSelected = thr.message_ids.includes(selectedId ?? "");
+                const isChecked = thr.message_ids.every((id) => checkedIds.has(id));
                 const msgLabels = labelsByMsg[m.id] ?? [];
-                const isExpanded = Boolean(expandedThreads[t.thread_id]);
+                const isExpanded = Boolean(expandedThreads[thr.thread_id]);
                 const participantsText =
-                  t.participants.length > 0 ? t.participants.join(", ") : m.from_name || m.from_addr;
+                  thr.participants.length > 0 ? thr.participants.join(", ") : m.from_name || m.from_addr;
 
                 return (
                   <div
@@ -688,13 +694,13 @@ export function MailList({
                     aria-selected={isSelected}
                     tabIndex={0}
                     draggable
-                    className={`rf-mail-row${isSelected ? " selected" : ""}${t.unread_count > 0 ? " unread" : ""}`}
+                    className={`rf-mail-row${isSelected ? " selected" : ""}${thr.unread_count > 0 ? " unread" : ""}`}
                     style={{ height: `${vRow.size}px`, transform: `translateY(${vRow.start}px)` }}
                     onDragStart={(e) => {
                       const ids =
                         isChecked && checkedIds.size > 0
                           ? Array.from(checkedIds)
-                          : t.message_ids;
+                          : thr.message_ids;
                       e.dataTransfer.effectAllowed = "move";
                       e.dataTransfer.setData("text/plain", ids.join(","));
                       onDragStartMessages?.({
@@ -707,7 +713,7 @@ export function MailList({
                     onClick={(e) => {
                       if (e.shiftKey) {
                         e.preventDefault();
-                        handleCheckboxRangeClick(row.itemIndex, t.message_ids, true);
+                        handleCheckboxRangeClick(row.itemIndex, thr.message_ids, true);
                         return;
                       }
                       lastAnchorIndexRef.current = row.itemIndex;
@@ -716,7 +722,7 @@ export function MailList({
                     onDoubleClick={() => onOpenMessageTab(m.id, m.subject)}
                     onContextMenu={(e) => {
                       e.preventDefault();
-                      onOpenMailContextMenu(m, e.clientX, e.clientY, t.message_ids);
+                      onOpenMailContextMenu(m, e.clientX, e.clientY, thr.message_ids);
                     }}
                   >
                     <div className="rf-mail-top">
@@ -726,39 +732,39 @@ export function MailList({
                           checked={isChecked}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleCheckboxRangeClick(row.itemIndex, t.message_ids, e.shiftKey);
+                            handleCheckboxRangeClick(row.itemIndex, thr.message_ids, e.shiftKey);
                           }}
                           onChange={() => {}}
-                          aria-label={`选择会话 ${m.subject}`}
+                          aria-label={t("list.selectThreadAria", { subject: m.subject })}
                         />
-                        {t.thread_count > 1 && (
+                        {thr.thread_count > 1 && (
                           <button
                             type="button"
                             className="rf-icon-btn"
                             style={{ width: 16, height: 16 }}
                             onClick={(e) => {
                               e.stopPropagation();
-                              void handleToggleThreadExpand(t.thread_id);
+                              void handleToggleThreadExpand(thr.thread_id);
                             }}
-                            title={isExpanded ? "收起会话子邮件" : "展开会话子邮件"}
-                            aria-label={isExpanded ? "收起会话子邮件" : "展开会话子邮件"}
+                            title={isExpanded ? t("list.collapseThread") : t("list.expandThread")}
+                            aria-label={isExpanded ? t("list.collapseThread") : t("list.expandThread")}
                           >
                             {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
                           </button>
                         )}
-                        {t.unread_count > 0 && <span className="rf-unread-dot" aria-label="未读" />}
+                        {thr.unread_count > 0 && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
                         <span className="rf-mail-sender">{participantsText}</span>
-                        {t.thread_count > 1 && (
-                          <span className="rf-thread-count-badge mono tabular" title={`共 ${t.thread_count} 封邮件`}>
-                            {loadingThreadId === t.thread_id ? "…" : t.thread_count}
+                        {thr.thread_count > 1 && (
+                          <span className="rf-thread-count-badge mono tabular" title={t("list.threadCountTitle", { count: thr.thread_count })}>
+                            {loadingThreadId === thr.thread_id ? "…" : thr.thread_count}
                           </span>
                         )}
                       </div>
 
                       <div className="rf-mail-time">
                         <span className="rf-mail-time-text tabular mono">
-                          {t.has_attachment && <Paperclip size={11} style={{ marginRight: 3 }} />}
-                          {t.any_starred && <Star size={11} fill="#d97706" color="#d97706" style={{ marginRight: 3 }} />}
+                          {thr.has_attachment && <Paperclip size={11} style={{ marginRight: 3 }} />}
+                          {thr.any_starred && <Star size={11} fill="#d97706" color="#d97706" style={{ marginRight: 3 }} />}
                           {formatShortDate(m.date_ts)}
                         </span>
                         <span className="rf-row-actions" onClick={(e) => e.stopPropagation()}>
@@ -766,19 +772,19 @@ export function MailList({
                             type="button"
                             className="rf-icon-btn"
                             style={{ width: 22, height: 22 }}
-                            onClick={() => void onBulkSetFlags(t.message_ids, undefined, !t.any_starred)}
-                            aria-label={t.any_starred ? "取消星标" : "加星标"}
-                            title="整串星标"
+                            onClick={() => void onBulkSetFlags(thr.message_ids, undefined, !thr.any_starred)}
+                            aria-label={thr.any_starred ? t("ctx.unstar") : t("ctx.star")}
+                            title={t("list.starThreadTitle")}
                           >
-                            <Star size={12} fill={t.any_starred ? "#d97706" : "none"} />
+                            <Star size={12} fill={thr.any_starred ? "#d97706" : "none"} />
                           </button>
                           <button
                             type="button"
                             className="rf-icon-btn"
                             style={{ width: 22, height: 22 }}
-                            onClick={() => void onMoveRole(t.message_ids, "archive")}
-                            aria-label="归档整个会话"
-                            title="归档整个会话 (E)"
+                            onClick={() => void onMoveRole(thr.message_ids, "archive")}
+                            aria-label={t("list.archiveThreadAria")}
+                            title={t("list.archiveThreadTip")}
                           >
                             <Archive size={12} />
                           </button>
@@ -786,9 +792,9 @@ export function MailList({
                             type="button"
                             className="rf-icon-btn"
                             style={{ width: 22, height: 22 }}
-                            onClick={() => void onMoveRole(t.message_ids, "trash")}
-                            aria-label="删除整个会话"
-                            title="删除整个会话 (Del)"
+                            onClick={() => void onMoveRole(thr.message_ids, "trash")}
+                            aria-label={t("list.deleteThreadAria")}
+                            title={t("list.deleteThreadTip")}
                           >
                             <Trash2 size={12} />
                           </button>
@@ -886,9 +892,9 @@ export function MailList({
                           handleCheckboxRangeClick(row.itemIndex, [m.id], e.shiftKey);
                         }}
                         onChange={() => {}}
-                        aria-label={`选择 ${m.subject}`}
+                        aria-label={t("list.selectMsgAria", { subject: m.subject })}
                       />
-                      {!m.is_read && <span className="rf-unread-dot" aria-label="未读" />}
+                      {!m.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
                       <span className="rf-mail-sender">{m.from_name || m.from_addr}</span>
                     </div>
 
@@ -904,8 +910,8 @@ export function MailList({
                           className="rf-icon-btn"
                           style={{ width: 22, height: 22 }}
                           onClick={() => void onToggleStar(m.id, !m.is_starred)}
-                          aria-label={m.is_starred ? "取消星标" : "加星标"}
-                          title="星标 (S)"
+                          aria-label={m.is_starred ? t("ctx.unstar") : t("ctx.star")}
+                          title={t("list.starKeyTip")}
                         >
                           <Star size={12} fill={m.is_starred ? "#d97706" : "none"} />
                         </button>
@@ -914,8 +920,8 @@ export function MailList({
                           className="rf-icon-btn"
                           style={{ width: 22, height: 22 }}
                           onClick={() => void onMoveRole([m.id], "archive")}
-                          aria-label="归档"
-                          title="归档 (E)"
+                          aria-label={t("ctx.archive")}
+                          title={t("list.archiveKeyTip")}
                         >
                           <Archive size={12} />
                         </button>
@@ -924,8 +930,8 @@ export function MailList({
                           className="rf-icon-btn"
                           style={{ width: 22, height: 22 }}
                           onClick={() => void onMoveRole([m.id], "trash")}
-                          aria-label="删除"
-                          title="删除 (Del)"
+                          aria-label={t("common.delete")}
+                          title={t("list.deleteKeyTip")}
                         >
                           <Trash2 size={12} />
                         </button>
@@ -958,7 +964,9 @@ export function MailList({
                 disabled={loadingMore}
                 onClick={() => void onLoadMore()}
               >
-                {loadingMore ? "加载中..." : `加载更多（已显示 ${rawItemCount} / ${totalMessages}）`}
+                {loadingMore
+                  ? t("common.loading")
+                  : t("list.loadMore", { shown: rawItemCount, total: totalMessages })}
               </button>
             </div>
           )}

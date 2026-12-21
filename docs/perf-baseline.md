@@ -95,3 +95,68 @@ Applied schema migration [`0005_threading_and_search_indexes.sql`](../crates/rus
 | `search_cjk_2char_like_fallback` (`"发票"`) | `972.2 µs` | `1.007 ms` | `1.089 ms` | +3.6% (noise) | 675 | `14.15 KB` |
 | `search_threads_page_conversation_mode` | `1.561 ms` | `1.615 ms` | `1.713 ms` | +3.5% (noise) | 3,364 | `179.3 KB` |
 | `list_attachments_center_filtered` | `313.3 µs` | `323.0 µs` | `375.2 µs` | +3.1% (noise) | 472 | `11.63 KB` |
+
+---
+
+## 7. 50,000-Message Synthetic Scale Baseline
+
+Command: `.\scripts\cargo-arm64.ps1 bench -p rustyfox-storage --bench scale_50k_bench --target aarch64-pc-windows-msvc '--' --sample-count 10` ([`scale_50k_bench.rs`](../crates/rustyfox-storage/benches/scale_50k_bench.rs))
+
+### Fixture Profile & File Sizes
+- **Dataset**: 50,000 synthetic messages across `INBOX` (40,000), `Archive` (6,000), `Sent` (3,500), and `Trash` (500); 3-year timestamp span; 520+ senders; 10% unread (5,000), 1% starred (500), 5 labels (`7,143` message-label rows), 20% with attachments (`15,000` attachment rows); tiered body sizes (70% ~1–2 KB, 25% ~8–16 KB, 5% ~32–64 KB text + HTML); includes 3 legacy 200-message repeated-subject threads (`thr_legacy_200_0`..`2`).
+- **Build Wall Time**: `29.41s` (batched 2,000 rows/tx).
+- **On-Disk Footprint**: `rustyfox.db = 1751.28 MiB`, `rustyfox.db-wal = 0.00 MiB`.
+
+### Measured Latency & Allocations (`divan`, `sample_count = 10`)
+
+| Benchmark | Fastest | Median | Mean | Slowest | Heap Allocs / Iter | Alloc Bytes / Iter |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `inbox_page_offset_0` | `186.4 ms` | `193.5 ms` | `195.1 ms` | `212.4 ms` | 1,541 | `41.81 KB` |
+| `inbox_page_offset_5000` | `195 ms` | `202.9 ms` | `203.4 ms` | `210.4 ms` | 1,541 | `41.79 KB` |
+| `inbox_page_offset_20000` | `262 ms` | `270.5 ms` | `279.4 ms` | `331.2 ms` | 1,541 | `41.87 KB` |
+| `inbox_sort_size_desc` | `288.6 ms` | `299.8 ms` | `300.6 ms` | `322 ms` | 1,316 | `28.7 KB` |
+| `inbox_sort_from_asc` | `295 ms` | `321.3 ms` | `319.2 ms` | `344.3 ms` | 1,559 | `42.81 KB` |
+| `special_view_unread` | `2.189 ms` | `2.975 ms` | `4.453 ms` | `18.39 ms` | 1,466 | `37.45 KB` |
+| `special_view_starred` | `114 ms` | `162.4 ms` | `159.1 ms` | `181.8 ms` | 1,316 | `29.07 KB` |
+| `search_threads_page_inbox_offset_0` | `544.5 ms` | `570.4 ms` | `569.9 ms` | `589 ms` | 9,531 | `466.8 KB` |
+| `search_cjk_1char_like` (`"税"`) | `262.1 ms` | `279.9 ms` | `278.7 ms` | `296.8 ms` | 1,547 | `42.25 KB` |
+| `search_cjk_2char_like` (`"发票"`) | `266.1 ms` | `292.1 ms` | `290.1 ms` | `302.8 ms` | 1,547 | `42.24 KB` |
+| `search_cjk_3plus_fts5` (`"财务报表"`) | `409.1 ms` | `418.4 ms` | `417.6 ms` | `427.2 ms` | 1,548 | `42.46 KB` |
+| `search_negative_exclude` (`"发票 -垃圾"`) | `505.4 ms` | `524.3 ms` | `527.1 ms` | `554.7 ms` | 1,557 | `42.62 KB` |
+| `thread_200_list_headers` | `232.6 µs` | `251.9 µs` | `266.7 µs` | `406.6 µs` | 2,602 | `56.58 KB` |
+| `thread_200_get_messages_full` | `2.509 ms` | `3.173 ms` | `3.294 ms` | `4.731 ms` | 3,682 | `2.735 MB` |
+| `list_attachments_center_page_0` | `327.9 ms` | `354 ms` | `353.1 ms` | `381.7 ms` | 914.2 | `19.4 KB` |
+| `suggest_contacts_prefix` | `2.067 ms` | `2.842 ms` | `2.932 ms` | `3.965 ms` | 31,049 | `1.796 MB` |
+| `list_labels_with_counts` | `3.965 ms` | `4.92 ms` | `7.34 ms` | `28.96 ms` | 16 | `565 B` |
+| `get_labels_for_100_messages` | `190.1 µs` | `193.6 µs` | `213 µs` | `357.8 µs` | 79 | `8.177 KB` |
+| `batch_flag_update_500_msgs` | `2.233 ms` | `2.368 ms` | `4.077 ms` | `17.61 ms` | — | — |
+| `concurrent_mixed_read_write` (`t=1`) | `184.2 ms` | `190.7 ms` | `191.5 ms` | `209.1 ms` | 1,541 | `41.84 KB` |
+| `concurrent_mixed_read_write` (`t=2`) | `267.7 ms` | `293.7 ms` | `294 ms` | `316.5 ms` | 1,541 | `41.88 KB` |
+| `concurrent_mixed_read_write` (`t=4`) | `378.3 ms` | `429.9 ms` | `429.7 ms` | `478.3 ms` | 1,542 | `41.92 KB` |
+
+*(Note: `concurrent_mixed_read_write` `t=4` ran 12 samples/iters per `divan` adaptive scheduling; `batch_flag_update_500_msgs` did not emit separate `alloc` counters because it is dominated by SQLite C-heap transactions.)*
+
+### `EXPLAIN QUERY PLAN` Findings
+- `inbox_page_date_desc`: `SEARCH messages USING INDEX idx_messages_folder_date (folder_id=?) | USE TEMP B-TREE FOR LAST TERM OF ORDER BY` — `idx_messages_folder_date(folder_id, date_ts DESC)` lacks `account_id` and `id DESC`, so `COUNT(*)` + sorted paging still probe 40,000 rows and allocate a temporary B-tree for tie-breaking.
+- `inbox_sort_size_desc`: `SEARCH messages USING INDEX idx_messages_folder_date (folder_id=?) | USE TEMP B-TREE FOR ORDER BY` — sorts 40,000 rows in temp B-tree because no `(folder_id, size_bytes DESC, date_ts DESC)` index exists.
+- `special_view_unread`: `SCAN messages USING INDEX idx_messages_folder_unread | USE TEMP B-TREE FOR ORDER BY` — covering partial index kept `special_view_unread` at `2.975 ms`.
+- `special_view_starred`: `SCAN messages USING INDEX idx_messages_date_desc | USE TEMP B-TREE FOR LAST TERM OF ORDER BY` — missing partial `is_starred = 1` index causes a 50,000-row index walk + table probes (`162.4 ms`).
+- `search_threads_page_inbox`: `SEARCH messages USING INDEX idx_messages_acct_norm_subject (account_id=?) | USE TEMP B-TREE FOR GROUP BY | USE TEMP B-TREE FOR ORDER BY` — planner picks `(account_id, norm_subject, ...)` on `account_id='acct_50k'`, then full-scans all 40,000 INBOX threads and builds two temp B-trees (`570.4 ms`).
+- `search_cjk_1char_like`: `SCAN messages USING INDEX idx_messages_date_desc` (`279.9 ms`, `LIKE` reads inline/overflow `search_norm`).
+- `search_cjk_3plus_fts5`: `SCAN f VIRTUAL TABLE INDEX 0:M6 | SEARCH m USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR ORDER BY` (`418.4 ms` on the high-frequency synthetic term `"财务报表"` matching most of the 50k rows).
+- `list_attachments_center`: `SCAN a | SEARCH m USING INDEX sqlite_autoindex_messages_1 (id=?) | USE TEMP B-TREE FOR ORDER BY` — scans all 15,000 rows of `attachments` and joins `messages` per row to sort by `date_ts` (`354 ms`).
+
+### Data-Backed P1 / P2 Priority Decisions
+1. **Promote to top P1 (immediate ROI from measured latencies)**:
+   - Add covering/partial indexes in `v7` migration:
+     - `(account_id, folder_id, date_ts DESC, id DESC)` (eliminates `account_id` table lookup on `COUNT(*)` and `TEMP B-TREE` on `inbox_page_offset_0`, currently `193.5 ms`).
+     - `(account_id, folder_id, size_bytes DESC, date_ts DESC)` & `(folder_id, date_ts DESC)` improvements (cuts `inbox_sort_size_desc`, currently `299.8 ms`).
+     - Partial `idx_messages_starred(date_ts DESC, id DESC) WHERE is_starred = 1` (cuts `special_view_starred` from `162.4 ms` down to `special_view_unread`'s ~`3 ms` range).
+   - Redundant `(account_id, date_ts DESC)` columns + composite index on `attachments` (eliminates `SCAN a` + 15k join + `TEMP B-TREE` in `list_attachments_center`, currently `354 ms`).
+   - Replace per-page `SELECT COUNT(*)` or cache exact folder counts in `folders` (so `offset = 0` avoids counting 40k rows on every refresh).
+2. **Promote to P2 based on measured scale pain**:
+   - **Materialized `folder_threads` summary table (or incremental thread aggregate)**: `search_threads_page_inbox_offset_0` is the single slowest read at **`570.4 ms`** with **`9,531` allocs / `466.8 KB`**.
+   - **Split `search_norm` + `db = 1751.28 MiB` footprint reduction**: storing duplicated `text_body` in `messages.search_norm` alongside `message_bodies` and `messages_fts` pushed the 50k SQLite DB to **`1.75 GiB`** and amplified index/table scan pressure (`inbox_page_offset_0` at `193.5 ms` vs `storage_bench` 2k baseline).
+3. **Defer / keep low priority (measured already fast)**:
+   - `get_labels_for_100_messages` (`193.6 µs`), `batch_flag_update_500_msgs` (`2.368 ms`), and `thread_200_list_headers` (`251.9 µs` vs `3.173 ms` eager full load, already mitigated by P0-4/P0-5).
+   - `suggest_contacts_prefix` runs in `2.842 ms` (though `1.796 MB` / `31k` allocs per keystroke warrants a small P1 sender-cache table or debouncing).

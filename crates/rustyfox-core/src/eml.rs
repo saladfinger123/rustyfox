@@ -3,7 +3,6 @@ use mail_parser::{Address, HeaderValue, MessageParser, MimeHeaders};
 use crate::{
     mime::{decode_bytes_with_charset, decode_rfc2047_header, sanitize_windows_filename},
     model::{AttachmentMeta, MessageDetail, MessageHeader},
-    threading::normalize_subject,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -186,20 +185,13 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             });
         }
 
-        let norm_subj = normalize_subject(&subject);
         let thread_id = references
             .first()
             .map(String::as_str)
             .or(in_reply_to.as_deref())
             .or(rfc_message_id.as_deref())
             .map(|m| format!("thr_{m}"))
-            .unwrap_or_else(|| {
-                if norm_subj.is_empty() {
-                    format!("thr_{}", params.id)
-                } else {
-                    format!("thr_subj_{}", norm_subj.to_lowercase())
-                }
-            });
+            .unwrap_or_else(|| format!("thr_{}", params.id));
 
         let header = MessageHeader {
             id: params.id,

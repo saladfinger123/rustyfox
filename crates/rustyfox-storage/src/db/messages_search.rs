@@ -15,6 +15,9 @@ use super::{
     row_to_message_header,
 };
 
+pub const SUBJECT_THREAD_WINDOW_SECS: i64 = 30 * 86_400;
+pub const MAX_THREAD_MESSAGES: usize = 100;
+
 impl StorageStore {
     /// Check whether a message already exists in this account/folder using
     /// `rfc_message_id` first, then `(folder_id, subject, date_ts)` fallback.
@@ -58,6 +61,15 @@ impl StorageStore {
         Ok(())
     }
 
+    fn thread_has_capacity(&self, thread_id: &str) -> Result<bool, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT COUNT(*) FROM messages WHERE thread_id = ?1")?;
+        let count: i64 = stmt.query_row(params![thread_id], |r| r.get(0))?;
+        Ok(count < MAX_THREAD_MESSAGES as i64)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn resolve_thread_id(
         &self,
         account_id: &str,
@@ -65,6 +77,7 @@ impl StorageStore {
         in_reply_to: Option<&str>,
         references: &[String],
         subject: &str,
+        date_ts: i64,
         fallback_thread_id: &str,
     ) -> Result<String, StorageError> {
         if let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty()) {
@@ -76,6 +89,7 @@ impl StorageStore {
             if let Some(tid) = stmt
                 .query_row(params![account_id, irt], |r| r.get::<_, String>(0))
                 .optional()?
+                && self.thread_has_capacity(&tid)?
             {
                 return Ok(tid);
             }
@@ -95,6 +109,7 @@ impl StorageStore {
                 if let Some(tid) = stmt
                     .query_row(params![account_id, trimmed], |r| r.get::<_, String>(0))
                     .optional()?
+                    && self.thread_has_capacity(&tid)?
                 {
                     return Ok(tid);
                 }
@@ -110,21 +125,28 @@ impl StorageStore {
             if let Some(tid) = stmt
                 .query_row(params![account_id, mid], |r| r.get::<_, String>(0))
                 .optional()?
+                && self.thread_has_capacity(&tid)?
             {
                 return Ok(tid);
             }
         }
 
         let norm = normalize_subject(subject).to_lowercase();
-        if !norm.is_empty() {
+        if !norm.is_empty() && date_ts > 0 {
+            let min_ts = date_ts.saturating_sub(SUBJECT_THREAD_WINDOW_SECS);
+            let max_ts = date_ts.saturating_add(SUBJECT_THREAD_WINDOW_SECS);
             let mut stmt = self.conn.prepare_cached(
                 "SELECT thread_id FROM messages
                  WHERE account_id = ?1 AND norm_subject = ?2
-                 ORDER BY date_ts ASC LIMIT 1",
+                   AND date_ts >= ?3 AND date_ts <= ?4
+                 ORDER BY date_ts DESC LIMIT 1",
             )?;
             if let Some(tid) = stmt
-                .query_row(params![account_id, norm], |r| r.get::<_, String>(0))
+                .query_row(params![account_id, norm, min_ts, max_ts], |r| {
+                    r.get::<_, String>(0)
+                })
                 .optional()?
+                && self.thread_has_capacity(&tid)?
             {
                 return Ok(tid);
             }
@@ -163,6 +185,7 @@ impl StorageStore {
             h.in_reply_to.as_deref(),
             &h.references,
             &h.subject,
+            h.date_ts,
             &h.thread_id,
         )?;
         let norm_subject = normalize_subject(&h.subject).to_lowercase();
