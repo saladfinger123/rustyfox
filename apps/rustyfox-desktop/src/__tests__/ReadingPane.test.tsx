@@ -37,6 +37,7 @@ function sampleDetail(overrides?: Partial<RenderedMessage>): RenderedMessage {
       size_bytes: 1024,
       eml_rel_path: "Mail/acc1/INBOX/2026-12/msg_rp_1.eml",
       content_sha256: "sha_rp",
+      sync_state: "full",
     },
     text_body: "你好，请核对增值税发票。",
     sanitized_html:
@@ -413,6 +414,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           size_bytes: 512,
           content_id: "<sig@rf>",
           part_index: 0,
+          imap_section: null,
+          is_cached: true,
         },
         {
           id: "att_pdf",
@@ -422,6 +425,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           size_bytes: 2048,
           content_id: null,
           part_index: 1,
+          imap_section: null,
+          is_cached: true,
         },
       ],
     });
@@ -461,5 +466,135 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       bcc: undefined,
       body: "Hello",
     });
+  });
+
+  it("renders headers_only & body_only hydration banners and opens attachment on double click", async () => {
+    const hydrateCalls: Array<{ messageId: string; downloadFull: boolean }> = [];
+    const openedAttachments: Array<{ messageId: string; partIndex: number; filename: string }> = [];
+    const previewCalls: number[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "read_attachment_preview") {
+        previewCalls.push(1);
+        return {
+          filename: "report.pdf",
+          content_type: "application/pdf",
+          size_bytes: 2048,
+          kind: "unsupported",
+          data_uri: null,
+          text_content: null,
+          message: null,
+        };
+      }
+      if (cmd === "open_attachment_with_system_app") {
+        const a = args as { messageId: string; partIndex: number; filename: string };
+        openedAttachments.push(a);
+        return `C:\\cache\\${a.filename}`;
+      }
+      return null;
+    });
+
+    const onHydrateMessage = vi.fn(async (messageId: string, downloadFull: boolean) => {
+      hydrateCalls.push({ messageId, downloadFull });
+    });
+
+    const headersOnly = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_hdr_only",
+        sync_state: "headers_only",
+        eml_rel_path: "",
+      },
+      text_body: "",
+      sanitized_html: null,
+    });
+
+    const { rerender } = render(
+      <ReadingPane
+        detail={headersOnly}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onHydrateMessage={onHydrateMessage}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "下载正文" }));
+    await waitFor(() =>
+      expect(hydrateCalls).toContainEqual({ messageId: "msg_hdr_only", downloadFull: false }),
+    );
+
+    const bodyOnlyWithUncached = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_body_only",
+        sync_state: "body_only",
+        eml_rel_path: "",
+      },
+      attachments: [
+        {
+          id: "att_uncached",
+          message_id: "msg_body_only",
+          filename: "report.pdf",
+          content_type: "application/pdf",
+          size_bytes: 2048,
+          content_id: null,
+          part_index: 0,
+          imap_section: "2",
+          is_cached: false,
+        },
+      ],
+    });
+
+    rerender(
+      <ReadingPane
+        detail={bodyOnlyWithUncached}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onHydrateMessage={onHydrateMessage}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "下载完整原件 (.eml)" }));
+    await waitFor(() =>
+      expect(hydrateCalls).toContainEqual({ messageId: "msg_body_only", downloadFull: true }),
+    );
+
+    const chip = screen.getByText("report.pdf").closest("button")!;
+    fireEvent.click(chip);
+    fireEvent.doubleClick(chip);
+
+    await waitFor(() =>
+      expect(openedAttachments).toEqual([
+        { messageId: "msg_body_only", partIndex: 0, filename: "report.pdf" },
+      ]),
+    );
+    expect(previewCalls.length).toBe(0);
   });
 });

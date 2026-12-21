@@ -307,7 +307,6 @@ pub(crate) fn quit_app(app: tauri::AppHandle) {
     app.exit(0);
 }
 
-const FULL_RECONCILE_INTERVAL: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_DIRTY_RERUNS: usize = 3;
 
 pub(crate) fn spawn_idle_for_account(
@@ -347,11 +346,31 @@ pub(crate) fn spawn_idle_for_account(
                 };
                 for _ in 0..=MAX_DIRTY_RERUNS {
                     let st = app2.state::<AppState>();
-                    let mode = if st.should_run_full_reconcile(&aid, FULL_RECONCILE_INTERVAL) {
+                    let pool_pol = st.db_pool.clone();
+                    let aid_pol = aid.clone();
+                    let policy = tokio::task::spawn_blocking(move || {
+                        pool_pol
+                            .get()
+                            .ok()
+                            .and_then(|s| s.get_account_sync_policy(&aid_pol).ok())
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid));
+                    if !policy.auto_sync_enabled {
+                        break;
+                    }
+                    let mode = if policy.sync_interval_mins > 0
+                        && st.should_run_full_reconcile(
+                            &aid,
+                            Duration::from_secs(u64::from(policy.sync_interval_mins) * 60),
+                        ) {
                         SyncMode::Full
                     } else {
                         SyncMode::IncrementalInbox
                     };
+                    let max_per_folder = policy.max_messages_per_folder as usize;
                     let dir_bg = dir2.clone();
                     let aid_bg = aid.clone();
                     let pool_bg = st.db_pool.clone();
@@ -362,7 +381,12 @@ pub(crate) fn spawn_idle_for_account(
                         let pw = WindowsCredentialStore.get(&format!("account:{}", acct.id)).ok()?;
                         let rt = tokio::runtime::Handle::current();
                         rt.block_on(sync_account_imap_with_mode(
-                            &store, &eml_store, &acct, &pw, 100, mode,
+                            &store,
+                            &eml_store,
+                            &acct,
+                            &pw,
+                            max_per_folder,
+                            mode,
                         ))
                         .ok()
                     })

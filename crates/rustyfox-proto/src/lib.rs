@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod autoconfig;
+pub mod bodystructure;
 pub mod idle;
 pub mod imap;
 pub mod remote_img;

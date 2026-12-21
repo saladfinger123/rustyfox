@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountSyncPolicy,
   AttachmentCenterPage,
   AttachmentKindFilter,
   AttachmentPreviewPayload,
@@ -7,6 +8,7 @@ import type {
   AuditLogEntry,
   Contact,
   ContactSuggestion,
+  DiscoveredMailConfig,
   Draft,
   DraftAttachmentView,
   FilterAction,
@@ -278,6 +280,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 184320,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797758000_demo_m1.eml",
       content_sha256: "sha_demo_1",
+      sync_state: "full",
     },
     text_body: "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。",
     sanitized_html:
@@ -288,8 +291,8 @@ const previewDetails: Record<string, RenderedMessage> = {
       `<tr><td>ARM64 适配与验收支持</td><td align="right">¥42,000.00</td><td align="right">¥2,520.00</td></tr></table>` +
       `<p>参考对账入口：<a href="https://example.com/invoice-check">打开对账页面</a>（外链由系统默认浏览器打开，远程追踪像素已被严格 CSP 拦截）。</p></div>`,
     attachments: [
-      { id: "att_1", message_id: "demo_m1", filename: "2026预算清单.csv", content_type: "text/csv", size_bytes: 94, content_id: null, part_index: 0 },
-      { id: "att_2", message_id: "demo_m1", filename: "增值税发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 45, content_id: null, part_index: 1 },
+      { id: "att_1", message_id: "demo_m1", filename: "2026预算清单.csv", content_type: "text/csv", size_bytes: 94, content_id: null, part_index: 0, imap_section: null, is_cached: true },
+      { id: "att_2", message_id: "demo_m1", filename: "增值税发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 45, content_id: null, part_index: 1, imap_section: null, is_cached: true },
     ],
     labels: [],
     thread: [],
@@ -318,6 +321,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 6400,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797742000_demo_m2.eml",
       content_sha256: "sha_demo_2",
+      sync_state: "full",
     },
     text_body: "团队好，本次架构评审确认 IMAP+SMTP 单轨、标准 .eml 目录树存储与 MCP 审计日志。",
     sanitized_html:
@@ -354,6 +358,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 2800,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797752000_demo_m3.eml",
       content_sha256: "sha_demo_3",
+      sync_state: "full",
     },
     text_body: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。",
     sanitized_html:
@@ -387,6 +392,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 1900,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797660000_demo_m4.eml",
       content_sha256: "sha_demo_4",
+      sync_state: "full",
     },
     text_body: "All three Windows ARM64 binaries passed PE 0xAA64 header verification and clippy -D warnings.",
     sanitized_html: null,
@@ -418,6 +424,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 4200,
       eml_rel_path: "Mail/demo_archive_tb/2025/项目合同/2025-06/1750000000_demo_m5.eml",
       content_sha256: "sha_demo_5",
+      sync_state: "full",
     },
     text_body: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，保留原始 RFC 5322 .eml 文件，可随时导出为标准 mbox 或重建索引。",
     sanitized_html: null,
@@ -449,6 +456,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 9800,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797650000_demo_m6.eml",
       content_sha256: "sha_demo_6",
+      sync_state: "full",
     },
     text_body: "Week 51 Engineering Digest: Review Q4 release readiness and open portal https://example.com/portal.",
     sanitized_html:
@@ -460,7 +468,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       `<blockquote class="rf-quote" style="border-left:2px solid #94a3b8;padding-left:10px;color:#475569;">Previous weekly summary archived cleanly.</blockquote></div>` +
       `</div>`,
     attachments: [
-      { id: "att_6", message_id: "demo_m6", filename: "architecture-diagram.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0 },
+      { id: "att_6", message_id: "demo_m6", filename: "architecture-diagram.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0, imap_section: null, is_cached: true },
     ],
     labels: [],
     thread: [],
@@ -489,6 +497,7 @@ const previewDetails: Record<string, RenderedMessage> = {
       size_bytes: 1450,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797640000_demo_m7.eml",
       content_sha256: "sha_demo_7",
+      sync_state: "full",
     },
     text_body:
       "运维状态正常。\n\n详见发布文档：https://example.com/docs/arm64。\n" +
@@ -500,10 +509,104 @@ const previewDetails: Record<string, RenderedMessage> = {
     thread: [],
     reply_to: null,
   },
+  demo_m8: {
+    header: {
+      id: "demo_m8",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 107,
+      rfc_message_id: "<demo8@partner.cn>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_8",
+      subject: "Q4 云资源扩容报价单（仅缓存正文）",
+      from_name: "云架构组",
+      from_addr: "cloud-ops@partner.cn",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "",
+      date_ts: 1797635000,
+      snippet: "正文已按「仅正文」策略缓存至本地；点击或双击附件时将按需拉取。",
+      is_read: true,
+      is_starred: false,
+      has_attachment: true,
+      size_bytes: 2680000,
+      eml_rel_path: "",
+      content_sha256: "",
+      sync_state: "body_only",
+    },
+    text_body: "已整理 Q4 云资源扩容报价汇总。当前仅正文在本地，附件将在点击或双击打开时从服务器按需拉取。",
+    sanitized_html:
+      "<div><p>已整理 <strong>Q4 云资源扩容报价汇总</strong>。当前处于 <code>body_only</code> 状态，点击下方按钮可补全完整 <code>.eml</code>。</p></div>",
+    attachments: [
+      { id: "att_8", message_id: "demo_m8", filename: "Q4扩容预算明细_2.5MB.pdf", content_type: "application/pdf", size_bytes: 2580000, content_id: null, part_index: 0, imap_section: "2", is_cached: false },
+    ],
+    labels: [],
+    thread: [],
+    reply_to: null,
+  },
+  demo_m9: {
+    header: {
+      id: "demo_m9",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 108,
+      rfc_message_id: "<demo9@partner.cn>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_9",
+      subject: "月度安全合规巡检汇总（仅标题）",
+      from_name: "安全中心",
+      from_addr: "security@partner.cn",
+      to_addrs: "demo@rustyfox.local",
+      cc_addrs: "",
+      date_ts: 1797630000,
+      snippet: "仅同步信头与摘要，打开或点击按钮即可从云端下载正文。",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 48000,
+      eml_rel_path: "",
+      content_sha256: "",
+      sync_state: "headers_only",
+    },
+    text_body: "",
+    sanitized_html: null,
+    attachments: [],
+    labels: [],
+    thread: [],
+    reply_to: null,
+  },
 };
 
 let previewTrustedSenders: string[] = [];
 const previewSignatures: Record<string, string> = {};
+
+function makeDefaultPreviewPolicy(accountId: string): AccountSyncPolicy {
+  return {
+    account_id: accountId,
+    auto_sync_enabled: true,
+    time_window: "all",
+    since_date: null,
+    download_scope: "full",
+    max_auto_download_mb: 0,
+    download_inline_images_kb: 512,
+    sync_junk_and_trash: true,
+    excluded_folders: [],
+    max_messages_per_folder: 500,
+    hydrate_on_open: "auto_body",
+    retention_policy: "keep_local",
+    sync_interval_mins: 30,
+  };
+}
+
+const previewSyncPolicies: Record<string, AccountSyncPolicy> = {
+  demo_acc_1: {
+    ...makeDefaultPreviewPolicy("demo_acc_1"),
+    time_window: "days30",
+    download_scope: "body_only",
+    max_auto_download_mb: 10,
+  },
+};
 
 const previewAudits: AuditLogEntry[] = [
   { id: 2, ts: 1797758900, transport: "stdio", tool_name: "send_email", account_id: "demo_acc_1", args_digest: "to=finance@partner.cn", allowed: false, outcome: "denied", detail: "policy denied: permissions.allow_send = false" },
@@ -562,6 +665,44 @@ export const previewApi = {
     return PREVIEW_PRESETS.find((p) => p.domains.includes(domain)) ?? null;
   },
 
+  async discoverMailConfig(email: string): Promise<DiscoveredMailConfig> {
+    const clean = email.trim();
+    const domain = (clean.split("@")[1] ?? "").toLowerCase();
+    const preset = PREVIEW_PRESETS.find((p) => p.domains.includes(domain));
+    if (preset) {
+      return {
+        email: clean,
+        domain,
+        source: "preset",
+        provider_label: preset.label,
+        imap_host: preset.imap_host,
+        imap_port: preset.imap_port,
+        imap_tls: preset.imap_tls,
+        smtp_host: preset.smtp_host,
+        smtp_port: preset.smtp_port,
+        smtp_tls: preset.smtp_tls,
+        send_imap_id: preset.send_imap_id,
+        auto_append_sent: preset.auto_append_sent,
+        auth_hint: preset.auth_hint,
+      };
+    }
+    return {
+      email: clean,
+      domain,
+      source: "host_probe",
+      provider_label: null,
+      imap_host: `imap.${domain}`,
+      imap_port: 993,
+      imap_tls: "implicit_tls",
+      smtp_host: `smtp.${domain}`,
+      smtp_port: 465,
+      smtp_tls: "implicit_tls",
+      send_imap_id: false,
+      auto_append_sent: true,
+      auth_hint: null,
+    };
+  },
+
   async listAccounts(): Promise<Account[]> {
     return [...previewAccounts];
   },
@@ -574,7 +715,13 @@ export const previewApi = {
     imap_port?: number;
     imap_tls?: string;
     send_imap_id?: boolean;
+    smtp_host?: string;
+    smtp_port?: number;
+    smtp_tls?: string;
+    try_smtp_fallback?: boolean;
   }): Promise<ImapConnectionTestResult> {
+    const smtpTested = Boolean(input.smtp_host?.trim());
+    const resolvedTls = input.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
     return {
       ok: true,
       idle_supported: true,
@@ -582,6 +729,11 @@ export const previewApi = {
       folder_count: 5,
       capabilities: ["IMAP4rev1", "IDLE", "ID", "MOVE"],
       sample_folders: ["收件箱", "已发送", "草稿箱", "归档", "已删除"],
+      smtp_tested: smtpTested,
+      smtp_ok: smtpTested,
+      smtp_error: null,
+      resolved_smtp_port: smtpTested ? (input.smtp_port ?? 465) : null,
+      resolved_smtp_tls: smtpTested ? resolvedTls : null,
     };
   },
 
@@ -597,6 +749,7 @@ export const previewApi = {
     smtp_tls?: string;
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
+    sync_policy?: AccountSyncPolicy | null;
   }): Promise<Account> {
     const acct: Account = {
       id: `acc_${Date.now()}`,
@@ -614,6 +767,11 @@ export const previewApi = {
       auto_append_sent: input.auto_append_sent ?? true,
     };
     previewAccounts.push(acct);
+    if (input.sync_policy) {
+      previewSyncPolicies[acct.id] = { ...input.sync_policy, account_id: acct.id };
+    } else {
+      previewSyncPolicies[acct.id] = makeDefaultPreviewPolicy(acct.id);
+    }
     const baseId = acct.id;
     previewFolders.push(
       { id: `${baseId}_inbox`, account_id: acct.id, imap_name: "INBOX", display_name: "收件箱", role: "inbox", uid_validity: 1, last_uid: 0, unread_count: 0 },
@@ -637,6 +795,7 @@ export const previewApi = {
     smtp_tls?: string;
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
+    sync_policy?: AccountSyncPolicy | null;
   }): Promise<Account> {
     const idx = previewAccounts.findIndex((a) => a.id === input.id);
     if (idx < 0) throw new Error(`账户不存在: ${input.id}`);
@@ -654,6 +813,44 @@ export const previewApi = {
       auto_append_sent: input.auto_append_sent ?? cur.auto_append_sent,
     };
     previewAccounts[idx] = updated;
+    if (input.sync_policy) {
+      previewSyncPolicies[updated.id] = { ...input.sync_policy, account_id: updated.id };
+    }
+    return updated;
+  },
+
+  async getAccountSyncPolicy(accountId: string): Promise<AccountSyncPolicy> {
+    return previewSyncPolicies[accountId] ?? makeDefaultPreviewPolicy(accountId);
+  },
+
+  async saveAccountSyncPolicy(policy: AccountSyncPolicy): Promise<AccountSyncPolicy> {
+    previewSyncPolicies[policy.account_id] = { ...policy };
+    return previewSyncPolicies[policy.account_id];
+  },
+
+  async hydrateMessageContent(messageId: string, downloadFull: boolean): Promise<RenderedMessage> {
+    const item = previewDetails[messageId];
+    if (!item) throw new Error(`Message not found: ${messageId}`);
+    const nextState = downloadFull ? "full" : item.header.sync_state === "full" ? "full" : "body_only";
+    const updated: RenderedMessage = {
+      ...item,
+      header: {
+        ...item.header,
+        sync_state: nextState,
+        eml_rel_path:
+          nextState === "full"
+            ? item.header.eml_rel_path || `Mail/${item.header.account_id}/INBOX/2026-12/${item.header.id}.eml`
+            : item.header.eml_rel_path,
+      },
+      text_body: item.text_body || `已按需从云端加载正文：${item.header.subject}`,
+      sanitized_html:
+        item.sanitized_html ?? `<p><strong>${item.header.subject}</strong></p><p>已按需从云端加载正文内容。</p>`,
+      attachments:
+        nextState === "full"
+          ? item.attachments.map((a) => ({ ...a, is_cached: true }))
+          : item.attachments,
+    };
+    previewDetails[messageId] = updated;
     return updated;
   },
 
@@ -1600,7 +1797,7 @@ export const previewApi = {
 
   async checkForUpdate(): Promise<UpdateCheckResult> {
     return {
-      current_version: "0.1.0",
+      current_version: "0.1.1",
       available: false,
       version: null,
       date: null,
@@ -1609,6 +1806,21 @@ export const previewApi = {
   },
 
   async installPendingUpdate(): Promise<void> {
+  },
+
+  async syncFolderOlder(accountId: string, _folderId: string, _limit?: number | null): Promise<SyncSummary> {
+    return { account_id: accountId, folders_synced: 1, messages_fetched: 0, filters_matched: 0, newly_fetched_inbox_ids: [] };
+  },
+
+  async openAttachmentWithSystemApp(
+    messageId: string,
+    _partIndex: number,
+    filename: string,
+  ): Promise<string> {
+    if (/\.(exe|bat|cmd|ps1|vbs|js|msi|lnk)$/i.test(filename)) {
+      throw new Error(`出于安全原因，禁止直接系统打开可执行脚本附件：${filename}`);
+    }
+    return `%LOCALAPPDATA%\\RustyFox\\AttachmentCache\\${messageId}\\${filename}`;
   },
 };
 

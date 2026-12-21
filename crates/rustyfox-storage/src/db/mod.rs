@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, params};
-use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader, TlsMode};
+use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader, MessageSyncState, TlsMode};
 use thiserror::Error;
 
 use crate::eml_store::EmlStore;
@@ -27,6 +27,7 @@ const MIGRATION_0003: &str = include_str!("../../migrations/0003_phase2_sync_and
 const MIGRATION_0004: &str = include_str!("../../migrations/0004_signatures_contacts_draft_atts.sql");
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_threading_and_search_indexes.sql");
 const MIGRATION_0006: &str = include_str!("../../migrations/0006_perf_indexes.sql");
+const MIGRATION_0007: &str = include_str!("../../migrations/0007_account_sync_policy.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -78,7 +79,7 @@ impl StorageStore {
             conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 6 {
+        if version < 7 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -179,6 +180,10 @@ impl StorageStore {
                     conn.execute_batch(MIGRATION_0006)?;
                     conn.execute_batch("PRAGMA user_version = 6;")?;
                 }
+                if cur < 7 {
+                    conn.execute_batch(MIGRATION_0007)?;
+                    conn.execute_batch("PRAGMA user_version = 7;")?;
+                }
                 Ok(())
             })();
             match migrate {
@@ -261,7 +266,24 @@ pub(super) fn row_to_message_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<M
         size_bytes: r.get::<_, i64>(18)?.max(0) as u64,
         eml_rel_path: r.get(19)?,
         content_sha256: r.get(20)?,
+        sync_state: str_to_sync_state(&r.get::<_, String>(21)?),
     })
+}
+
+pub(super) fn sync_state_to_str(s: MessageSyncState) -> &'static str {
+    match s {
+        MessageSyncState::HeadersOnly => "headers_only",
+        MessageSyncState::BodyOnly => "body_only",
+        MessageSyncState::Full => "full",
+    }
+}
+
+pub(super) fn str_to_sync_state(s: &str) -> MessageSyncState {
+    match s {
+        "headers_only" => MessageSyncState::HeadersOnly,
+        "body_only" => MessageSyncState::BodyOnly,
+        _ => MessageSyncState::Full,
+    }
 }
 
 pub(super) fn like_contains(term: &str) -> String {

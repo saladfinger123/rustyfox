@@ -2,7 +2,7 @@ use mail_parser::{Address, Encoding, HeaderValue, MessageParser, MessagePart, Mi
 
 use crate::{
     mime::{decode_bytes_with_charset, decode_rfc2047_header, sanitize_windows_filename},
-    model::{AttachmentMeta, MessageDetail, MessageHeader},
+    model::{AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState},
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -267,6 +267,8 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
                 size_bytes: att.contents().len() as u64,
                 content_id,
                 part_index: idx,
+                imap_section: None,
+                is_cached: true,
             });
         }
 
@@ -300,6 +302,7 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             size_bytes: raw_eml.len() as u64,
             eml_rel_path: params.eml_rel_path,
             content_sha256: params.content_sha256,
+            sync_state: MessageSyncState::Full,
         };
 
         return MessageDetail {
@@ -336,10 +339,118 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             size_bytes: raw_eml.len() as u64,
             eml_rel_path: params.eml_rel_path,
             content_sha256: params.content_sha256,
+            sync_state: MessageSyncState::Full,
         },
         text_body: fallback_text,
         html_body: None,
         attachments: vec![],
+    }
+}
+
+/// Parse RFC 5322 header bytes (e.g. IMAP `BODY.PEEK[HEADER]`) into a lightweight `MessageDetail`
+/// with `sync_state = MessageSyncState::HeadersOnly` and externally supplied `BODYSTRUCTURE` attachments.
+pub fn parse_header_only_bytes(
+    raw_header: &[u8],
+    params: ParseEmlParams<'_>,
+    size_bytes: u64,
+    attachments: Vec<AttachmentMeta>,
+) -> MessageDetail {
+    let mut header_only_eml = Vec::with_capacity(raw_header.len() + 4);
+    header_only_eml.extend_from_slice(raw_header);
+    if !raw_header.ends_with(b"\r\n\r\n") && !raw_header.ends_with(b"\n\n") {
+        header_only_eml.extend_from_slice(b"\r\n\r\n");
+    }
+
+    let parser = MessageParser::default();
+    if let Some(msg) = parser.parse(&header_only_eml) {
+        let subject = msg
+            .subject()
+            .map(decode_rfc2047_header)
+            .unwrap_or_default();
+        let (from_name, from_addr) = extract_first_sender(msg.from());
+        let to_addrs = format_addresses(msg.all_to());
+        let cc_addrs = format_addresses(msg.all_cc());
+        let date_ts = msg.date().map(|d| d.to_timestamp()).unwrap_or(0);
+        let rfc_message_id = msg.message_id().and_then(normalize_msg_id_token);
+        let in_reply_to = match msg.in_reply_to() {
+            HeaderValue::Text(s) => normalize_msg_id_token(s),
+            HeaderValue::TextList(l) => l.iter().find_map(|s| normalize_msg_id_token(s)),
+            _ => None,
+        };
+        let references = extract_references(msg.references());
+        let has_regular_attachment = attachments
+            .iter()
+            .any(|a| a.content_id.as_deref().is_none_or(|c| c.trim().is_empty()));
+        let thread_id = references
+            .first()
+            .map(String::as_str)
+            .or(in_reply_to.as_deref())
+            .or(rfc_message_id.as_deref())
+            .map(|m| format!("thr_{m}"))
+            .unwrap_or_else(|| format!("thr_{}", params.id));
+
+        return MessageDetail {
+            header: MessageHeader {
+                id: params.id,
+                account_id: params.account_id.to_string(),
+                folder_id: params.folder_id.to_string(),
+                imap_uid: params.imap_uid,
+                rfc_message_id,
+                in_reply_to,
+                references,
+                thread_id,
+                subject,
+                from_name,
+                from_addr,
+                to_addrs,
+                cc_addrs,
+                date_ts,
+                snippet: String::new(),
+                is_read: params.is_read,
+                is_starred: params.is_starred,
+                has_attachment: has_regular_attachment,
+                size_bytes,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                sync_state: MessageSyncState::HeadersOnly,
+            },
+            text_body: String::new(),
+            html_body: None,
+            attachments,
+        };
+    }
+
+    let has_regular_attachment = attachments
+        .iter()
+        .any(|a| a.content_id.as_deref().is_none_or(|c| c.trim().is_empty()));
+    MessageDetail {
+        header: MessageHeader {
+            id: params.id.clone(),
+            account_id: params.account_id.to_string(),
+            folder_id: params.folder_id.to_string(),
+            imap_uid: params.imap_uid,
+            rfc_message_id: None,
+            in_reply_to: None,
+            references: vec![],
+            thread_id: format!("thr_{}", params.id),
+            subject: "(未解析主题)".to_string(),
+            from_name: None,
+            from_addr: String::new(),
+            to_addrs: String::new(),
+            cc_addrs: String::new(),
+            date_ts: 0,
+            snippet: String::new(),
+            is_read: params.is_read,
+            is_starred: params.is_starred,
+            has_attachment: has_regular_attachment,
+            size_bytes,
+            eml_rel_path: String::new(),
+            content_sha256: String::new(),
+            sync_state: MessageSyncState::HeadersOnly,
+        },
+        text_body: String::new(),
+        html_body: None,
+        attachments,
     }
 }
 
@@ -386,7 +497,7 @@ pub fn extract_reply_to(raw_eml: &[u8]) -> Option<String> {
     }
 }
 
-fn strip_html_tags_for_text(html: &str) -> String {
+pub fn strip_html_tags_for_text(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut cleaned = String::with_capacity(html.len());
     let mut cursor = 0usize;
@@ -570,6 +681,45 @@ mod tests {
             "<style>.hidden{color:red;}</style><p>Hello &amp; World</p><script>bad()</script>",
         );
         assert_eq!(stripped, "Hello & World");
+    }
+
+    #[test]
+    fn parses_header_only_bytes_with_external_attachments() {
+        let raw_hdr = b"From: =?UTF-8?B?5ZGo5piO?= <fin@partner.cn>\r\nTo: me@example.com\r\nSubject: =?UTF-8?B?5Y+R56Wo5qC45a+5?=\r\nDate: Mon, 21 Dec 2026 10:00:00 +0800\r\nMessage-ID: <h1@partner.cn>\r\n";
+        let atts = vec![AttachmentMeta {
+            id: "a1".into(),
+            message_id: "m_hdr".into(),
+            filename: "report.pdf".into(),
+            content_type: "application/pdf".into(),
+            size_bytes: 2048,
+            content_id: None,
+            part_index: 0,
+            imap_section: Some("2".into()),
+            is_cached: false,
+        }];
+        let detail = parse_header_only_bytes(
+            raw_hdr,
+            ParseEmlParams {
+                id: "m_hdr".into(),
+                account_id: "acc1",
+                folder_id: "fld1",
+                imap_uid: Some(42),
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                is_read: false,
+                is_starred: false,
+            },
+            10_240,
+            atts,
+        );
+        assert_eq!(detail.header.sync_state, MessageSyncState::HeadersOnly);
+        assert_eq!(detail.header.from_name.as_deref(), Some("周明"));
+        assert_eq!(detail.header.subject, "发票核对");
+        assert_eq!(detail.header.size_bytes, 10_240);
+        assert!(detail.header.has_attachment);
+        assert!(detail.text_body.is_empty());
+        assert_eq!(detail.attachments[0].imap_section.as_deref(), Some("2"));
+        assert!(!detail.attachments[0].is_cached);
     }
 
     proptest::proptest! {

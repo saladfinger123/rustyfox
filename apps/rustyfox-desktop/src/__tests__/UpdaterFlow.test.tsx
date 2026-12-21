@@ -104,9 +104,10 @@ describe("SettingsTab online updater flow", () => {
   it("renders release notes, streams update-progress events, and guards dirty compose tabs before install", async () => {
     mockWindows("main");
     let installCalls = 0;
+    const opened: string[] = [];
 
     mockIPC(
-      (cmd) => {
+      (cmd, args) => {
         if (cmd === "check_for_update") {
           return {
             current_version: "0.0.2",
@@ -120,6 +121,10 @@ describe("SettingsTab online updater flow", () => {
           installCalls += 1;
           return new Promise<null>(() => {});
         }
+        if (cmd === "open_external_url") {
+          opened.push((args as { url: string }).url);
+          return null;
+        }
         return null;
       },
       { shouldMockEvents: true },
@@ -131,12 +136,19 @@ describe("SettingsTab online updater flow", () => {
     expect(await screen.findByText(/发现新版本/)).toBeTruthy();
     expect(screen.getByText("修复若干问题")).toBeTruthy();
 
+    fireEvent.click(screen.getByRole("button", { name: "浏览器下载" }));
+    await waitFor(() =>
+      expect(opened).toEqual(["https://github.com/saladfinger123/rustyfox/releases/tag/v0.0.3"]),
+    );
+
     fireEvent.click(screen.getByRole("button", { name: "下载并安装" }));
     expect(await screen.findByText("确认安装更新并重启？")).toBeTruthy();
     expect(installCalls).toBe(0);
 
     fireEvent.click(screen.getByRole("button", { name: "继续安装更新" }));
     await waitFor(() => expect(installCalls).toBe(1));
+    expect(await screen.findByText("正在连接更新服务器...")).toBeTruthy();
+    expect(screen.getByRole("progressbar")).toBeTruthy();
 
     await act(async () => {
       await emit("update-progress", {

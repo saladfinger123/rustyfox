@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { commands } from "./bindings";
 import type {
   Account,
+  AccountSyncPolicy,
   AttachmentCenterPage,
   AttachmentKindFilter,
   AttachmentPreviewPayload,
@@ -10,6 +11,7 @@ import type {
   AuditLogEntry,
   Contact,
   ContactSuggestion,
+  DiscoveredMailConfig,
   Draft,
   DraftAttachmentView,
   FilterAction,
@@ -88,6 +90,11 @@ export const api = {
     return (await getPreviewApi()).lookupPreset(email);
   },
 
+  async discoverMailConfig(email: string): Promise<DiscoveredMailConfig> {
+    if (isTauriRuntime()) return commands.discoverMailConfig(email);
+    return (await getPreviewApi()).discoverMailConfig(email);
+  },
+
   async listAccounts(): Promise<Account[]> {
     if (isTauriRuntime()) return commands.listAccounts();
     return (await getPreviewApi()).listAccounts();
@@ -101,6 +108,10 @@ export const api = {
     imap_port?: number;
     imap_tls?: string;
     send_imap_id?: boolean;
+    smtp_host?: string;
+    smtp_port?: number;
+    smtp_tls?: string;
+    try_smtp_fallback?: boolean;
   }): Promise<ImapConnectionTestResult> {
     if (isTauriRuntime()) return commands.testImapConnection(input);
     return (await getPreviewApi()).testImapConnection(input);
@@ -118,6 +129,7 @@ export const api = {
     smtp_tls?: string;
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
+    sync_policy?: AccountSyncPolicy | null;
   }): Promise<Account> {
     if (isTauriRuntime()) return commands.addImapAccount(input);
     return (await getPreviewApi()).addImapAccount(input);
@@ -135,9 +147,20 @@ export const api = {
     smtp_tls?: string;
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
+    sync_policy?: AccountSyncPolicy | null;
   }): Promise<Account> {
     if (isTauriRuntime()) return commands.updateImapAccount(input);
     return (await getPreviewApi()).updateImapAccount(input);
+  },
+
+  async getAccountSyncPolicy(accountId: string): Promise<AccountSyncPolicy> {
+    if (isTauriRuntime()) return commands.getAccountSyncPolicy(accountId);
+    return (await getPreviewApi()).getAccountSyncPolicy(accountId);
+  },
+
+  async saveAccountSyncPolicy(policy: AccountSyncPolicy): Promise<AccountSyncPolicy> {
+    if (isTauriRuntime()) return commands.saveAccountSyncPolicy(policy);
+    return (await getPreviewApi()).saveAccountSyncPolicy(policy);
   },
 
   async deleteAccount(accountId: string, deleteLocalEmls = false): Promise<boolean> {
@@ -235,6 +258,11 @@ export const api = {
   async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
     if (isTauriRuntime()) return commands.getMessageDetail(messageId);
     return (await getPreviewApi()).getMessageDetail(messageId);
+  },
+
+  async hydrateMessageContent(messageId: string, downloadFull: boolean): Promise<RenderedMessage> {
+    if (isTauriRuntime()) return commands.hydrateMessageContent(messageId, downloadFull);
+    return (await getPreviewApi()).hydrateMessageContent(messageId, downloadFull);
   },
 
   async getThreadItemBody(messageId: string): Promise<ThreadItem | null> {
@@ -703,5 +731,19 @@ export const api = {
     if (isTauriRuntime()) {
       await commands.installPendingUpdate();
     }
+  },
+
+  async syncFolderOlder(accountId: string, folderId: string, limit?: number | null): Promise<SyncSummary> {
+    if (isTauriRuntime()) return commands.syncFolderOlderUi(accountId, folderId, limit ?? null);
+    return (await getPreviewApi()).syncFolderOlder(accountId, folderId, limit ?? null);
+  },
+
+  async openAttachmentWithSystemApp(
+    messageId: string,
+    partIndex: number,
+    filename: string,
+  ): Promise<string> {
+    if (isTauriRuntime()) return commands.openAttachmentWithSystemApp(messageId, partIndex, filename);
+    return (await getPreviewApi()).openAttachmentWithSystemApp(messageId, partIndex, filename);
   },
 };

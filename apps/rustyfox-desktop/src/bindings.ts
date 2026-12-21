@@ -16,8 +16,11 @@ export const commands = {
 	takePendingMailto: (options?: InvokeOptions) => __TAURI_INVOKE<MailtoPayload | null>("take_pending_mailto", undefined, options),
 	listPresets: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderPreset[]>("list_presets", undefined, options),
 	lookupPreset: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<ProviderPreset | null>("lookup_preset", { email }, options),
+	discoverMailConfig: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredMailConfig_Serialize>("discover_mail_config", { email }, options),
 	listAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<Account[]>("list_accounts", undefined, options),
-	testImapConnection: (input: TestImapConnectionInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ImapConnectionTestResult>("test_imap_connection", { input }, options),
+	getAccountSyncPolicy: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<AccountSyncPolicy_Serialize>("get_account_sync_policy", { accountId }, options),
+	saveAccountSyncPolicy: (policy: AccountSyncPolicy_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<AccountSyncPolicy_Serialize>("save_account_sync_policy", { policy }, options),
+	testImapConnection: (input: TestImapConnectionInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<ImapConnectionTestResult_Serialize>("test_imap_connection", { input }, options),
 	addImapAccount: (input: AddImapAccountInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Account>("add_imap_account", { input }, options),
 	updateImapAccount: (input: UpdateImapAccountInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Account>("update_imap_account", { input }, options),
 	deleteAccount: (accountId: string, deleteLocalEmls: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_account", { accountId, deleteLocalEmls }, options),
@@ -31,6 +34,7 @@ export const commands = {
 	listThreadHeaders: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<MessageHeader_Serialize[]>("list_thread_headers", { threadId }, options),
 	listAttachmentsCenter: (query: string | null, kind: string | null, accountId: string | null, sortBy: string | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentCenterPage_Serialize>("list_attachments_center", { query, kind, accountId, sortBy, limit, offset }, options),
 	getMessageDetail: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize | null>("get_message_detail", { messageId }, options),
+	hydrateMessageContent: (messageId: string, downloadFull: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize>("hydrate_message_content", { messageId, downloadFull }, options),
 	getThreadItemBody: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadItem_Serialize | null>("get_thread_item_body", { messageId }, options),
 	getMessageRawSource: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("get_message_raw_source", { messageId }, options),
 	exportMessageEml: (messageId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_message_eml", { messageId, destPath }, options),
@@ -56,6 +60,7 @@ export const commands = {
 	listDraftAttachments: (draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<DraftAttachmentView_Serialize[]>("list_draft_attachments", { draftId }, options),
 	sendEmailUi: (input: SendEmailInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("send_email_ui", { input }, options),
 	syncAccountUi: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_account_ui", { accountId }, options),
+	syncFolderOlderUi: (accountId: string, folderId: string, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_older_ui", { accountId, folderId, limit }, options),
 	importMboxUi: (sourcePath: string, archiveName: string, mergeAccountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("import_mbox_ui", { sourcePath, archiveName, mergeAccountId }, options),
 	importEmlUi: (sourceDir: string, archiveName: string, mergeAccountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("import_eml_ui", { sourceDir, archiveName, mergeAccountId }, options),
 	exportMboxUi: (folderId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("export_mbox_ui", { folderId, destPath }, options),
@@ -64,6 +69,7 @@ export const commands = {
 	extractAttachmentToDownloads: (messageId: string, partIndex: number, filename: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_attachment_to_downloads", { messageId, partIndex, filename }, options),
 	extractAttachmentToPath: (messageId: string, partIndex: number, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_attachment_to_path", { messageId, partIndex, destPath }, options),
 	extractAllAttachmentsToDir: (messageId: string, destDir: string, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("extract_all_attachments_to_dir", { messageId, destDir }, options),
+	openAttachmentWithSystemApp: (messageId: string, partIndex: number, filename: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_attachment_with_system_app", { messageId, partIndex, filename }, options),
 	readAttachmentPreview: (messageId: string, partIndex: number, binaryTransfer: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentPreviewPayload_Serialize>("read_attachment_preview", { messageId, partIndex, binaryTransfer }, options),
 	readAttachmentBinary: (messageId: string, partIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("read_attachment_binary", { messageId, partIndex }, options),
 	fetchRemoteImages: (urls: string[], options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: string }>("fetch_remote_images", { urls }, options),
@@ -150,6 +156,40 @@ export type Account = {
 
 export type AccountKind = "imap" | "local_archive";
 
+export type AccountSyncPolicy = AccountSyncPolicy_Serialize | AccountSyncPolicy_Deserialize;
+
+export type AccountSyncPolicy_Deserialize = {
+	account_id: string,
+	auto_sync_enabled?: boolean,
+	time_window?: SyncTimeWindow,
+	since_date?: string | null,
+	download_scope?: SyncDownloadScope,
+	max_auto_download_mb?: number,
+	download_inline_images_kb?: number,
+	sync_junk_and_trash?: boolean,
+	excluded_folders?: string[],
+	max_messages_per_folder?: number,
+	hydrate_on_open?: HydrateOnOpen,
+	retention_policy?: RetentionPolicy,
+	sync_interval_mins?: number,
+};
+
+export type AccountSyncPolicy_Serialize = {
+	account_id: string,
+	auto_sync_enabled: boolean,
+	time_window: SyncTimeWindow,
+	since_date: string | null,
+	download_scope: SyncDownloadScope,
+	max_auto_download_mb: number,
+	download_inline_images_kb: number,
+	sync_junk_and_trash: boolean,
+	excluded_folders: string[],
+	max_messages_per_folder: number,
+	hydrate_on_open: HydrateOnOpen,
+	retention_policy: RetentionPolicy,
+	sync_interval_mins: number,
+};
+
 export type AddImapAccountInput = AddImapAccountInput_Serialize | AddImapAccountInput_Deserialize;
 
 export type AddImapAccountInput_Deserialize = {
@@ -164,6 +204,7 @@ export type AddImapAccountInput_Deserialize = {
 	smtp_tls?: string | null,
 	send_imap_id?: boolean | null,
 	auto_append_sent?: boolean | null,
+	sync_policy?: AccountSyncPolicy_Deserialize | null,
 };
 
 export type AddImapAccountInput_Serialize = {
@@ -178,6 +219,7 @@ export type AddImapAccountInput_Serialize = {
 	smtp_tls: string | null,
 	send_imap_id: boolean | null,
 	auto_append_sent: boolean | null,
+	sync_policy: AccountSyncPolicy_Serialize | null,
 };
 
 export type AttachmentCenterItem = AttachmentCenterItem_Serialize | AttachmentCenterItem_Deserialize;
@@ -241,6 +283,10 @@ export type AttachmentMeta_Deserialize = {
 	content_id?: string | null,
 	/**  Zero-based attachment index inside the SSOT `.eml` file (extracted on-demand, zero blob duplication). */
 	part_index: number,
+	/**  IMAP MIME section number (e.g. `"2"` or `"1.2"`) when attachment is not yet cached locally. */
+	imap_section?: string | null,
+	/**  Whether the attachment bytes are cached locally inside `eml_rel_path`. */
+	is_cached?: boolean,
 };
 
 export type AttachmentMeta_Serialize = {
@@ -252,6 +298,10 @@ export type AttachmentMeta_Serialize = {
 	content_id: string | null,
 	/**  Zero-based attachment index inside the SSOT `.eml` file (extracted on-demand, zero blob duplication). */
 	part_index: number,
+	/**  IMAP MIME section number (e.g. `"2"` or `"1.2"`) when attachment is not yet cached locally. */
+	imap_section: string | null,
+	/**  Whether the attachment bytes are cached locally inside `eml_rel_path`. */
+	is_cached: boolean,
 };
 
 export type AttachmentPreviewPayload = AttachmentPreviewPayload_Serialize | AttachmentPreviewPayload_Deserialize;
@@ -341,6 +391,42 @@ export type ContactSuggestion = {
 	last_used_at: number,
 	is_saved_contact: boolean,
 };
+
+export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize | DiscoveredMailConfig_Deserialize;
+
+export type DiscoveredMailConfig_Deserialize = {
+	email: string,
+	domain: string,
+	source: DiscoverySource,
+	provider_label?: string | null,
+	imap_host: string,
+	imap_port: number,
+	imap_tls: TlsMode,
+	smtp_host: string,
+	smtp_port: number,
+	smtp_tls: TlsMode,
+	send_imap_id: boolean,
+	auto_append_sent: boolean,
+	auth_hint?: string | null,
+};
+
+export type DiscoveredMailConfig_Serialize = {
+	email: string,
+	domain: string,
+	source: DiscoverySource,
+	provider_label: string | null,
+	imap_host: string,
+	imap_port: number,
+	imap_tls: TlsMode,
+	smtp_host: string,
+	smtp_port: number,
+	smtp_tls: TlsMode,
+	send_imap_id: boolean,
+	auto_append_sent: boolean,
+	auth_hint: string | null,
+};
+
+export type DiscoverySource = "preset" | "autoconfig_domain" | "ispdb" | "dns_srv" | "dns_mx" | "host_probe";
 
 export type Draft = Draft_Serialize | Draft_Deserialize;
 
@@ -571,13 +657,36 @@ export type Folder_Serialize = {
 	unread_count: number,
 };
 
-export type ImapConnectionTestResult = {
+export type HydrateOnOpen = "auto_body" | "auto_full" | "manual";
+
+export type ImapConnectionTestResult = ImapConnectionTestResult_Serialize | ImapConnectionTestResult_Deserialize;
+
+export type ImapConnectionTestResult_Deserialize = {
 	ok: boolean,
 	idle_supported: boolean,
 	id_handshake_sent: boolean,
 	folder_count: number,
 	capabilities: string[],
 	sample_folders: string[],
+	smtp_tested: boolean,
+	smtp_ok: boolean,
+	smtp_error?: string | null,
+	resolved_smtp_port?: number | null,
+	resolved_smtp_tls?: TlsMode | null,
+};
+
+export type ImapConnectionTestResult_Serialize = {
+	ok: boolean,
+	idle_supported: boolean,
+	id_handshake_sent: boolean,
+	folder_count: number,
+	capabilities: string[],
+	sample_folders: string[],
+	smtp_tested: boolean,
+	smtp_ok: boolean,
+	smtp_error: string | null,
+	resolved_smtp_port: number | null,
+	resolved_smtp_tls: TlsMode | null,
 };
 
 export type ImportStats = {
@@ -748,6 +857,7 @@ export type MessageHeader_Deserialize = {
 	eml_rel_path: string,
 	/**  SHA-256 hex digest of raw `.eml` bytes. */
 	content_sha256: string,
+	sync_state?: MessageSyncState,
 };
 
 export type MessageHeader_Serialize = {
@@ -775,6 +885,7 @@ export type MessageHeader_Serialize = {
 	eml_rel_path: string,
 	/**  SHA-256 hex digest of raw `.eml` bytes. */
 	content_sha256: string,
+	sync_state: MessageSyncState,
 };
 
 export type MessageListPage = MessageListPage_Serialize | MessageListPage_Deserialize;
@@ -794,6 +905,8 @@ export type MessageListPage_Serialize = {
 	offset: number,
 	has_more: boolean,
 };
+
+export type MessageSyncState = "headers_only" | "body_only" | "full";
 
 export type ProviderPreset = {
 	label: string,
@@ -835,6 +948,8 @@ export type RestoreFolderItem = {
 	message_id: string,
 	folder_id: string,
 };
+
+export type RetentionPolicy = "keep_local" | "prune_to_headers" | "prune_local";
 
 export type SendAttachmentInput = SendAttachmentInput_Serialize | SendAttachmentInput_Deserialize;
 
@@ -967,6 +1082,8 @@ export type Signature_Serialize = {
 	updated_at: number,
 };
 
+export type SyncDownloadScope = "headers_only" | "body_only" | "full";
+
 export type SyncSummary = SyncSummary_Serialize | SyncSummary_Deserialize;
 
 export type SyncSummary_Deserialize = {
@@ -985,6 +1102,8 @@ export type SyncSummary_Serialize = {
 	newly_fetched_inbox_ids: string[],
 };
 
+export type SyncTimeWindow = "all" | "days7" | "days30" | "days90" | "days180" | "days365" | "since_date" | "new_only";
+
 export type TestImapConnectionInput = TestImapConnectionInput_Serialize | TestImapConnectionInput_Deserialize;
 
 export type TestImapConnectionInput_Deserialize = {
@@ -995,6 +1114,10 @@ export type TestImapConnectionInput_Deserialize = {
 	imap_port?: number | null,
 	imap_tls?: string | null,
 	send_imap_id?: boolean | null,
+	smtp_host?: string | null,
+	smtp_port?: number | null,
+	smtp_tls?: string | null,
+	try_smtp_fallback?: boolean | null,
 };
 
 export type TestImapConnectionInput_Serialize = {
@@ -1005,6 +1128,10 @@ export type TestImapConnectionInput_Serialize = {
 	imap_port: number | null,
 	imap_tls: string | null,
 	send_imap_id: boolean | null,
+	smtp_host: string | null,
+	smtp_port: number | null,
+	smtp_tls: string | null,
+	try_smtp_fallback: boolean | null,
 };
 
 export type ThreadItem = ThreadItem_Serialize | ThreadItem_Deserialize;
@@ -1083,6 +1210,7 @@ export type UpdateImapAccountInput_Deserialize = {
 	smtp_tls?: string | null,
 	send_imap_id?: boolean | null,
 	auto_append_sent?: boolean | null,
+	sync_policy?: AccountSyncPolicy_Deserialize | null,
 };
 
 export type UpdateImapAccountInput_Serialize = {
@@ -1097,6 +1225,7 @@ export type UpdateImapAccountInput_Serialize = {
 	smtp_tls: string | null,
 	send_imap_id: boolean | null,
 	auto_append_sent: boolean | null,
+	sync_policy: AccountSyncPolicy_Serialize | null,
 };
 
 export type VcardImportResult = {

@@ -1,11 +1,42 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Database, FolderInput, FolderOpen, HardDriveDownload, MailPlus, Pencil, PlugZap, Server, Trash2 } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Database,
+  Eye,
+  EyeOff,
+  FolderInput,
+  FolderOpen,
+  HardDriveDownload,
+  Loader2,
+  MailPlus,
+  Pencil,
+  PlugZap,
+  RefreshCw,
+  Server,
+  Trash2,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
 import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import { localizeFolderName, localizePreset, translate, useI18n } from "../i18n";
-import type { Account, Folder, ImapConnectionTestResult, ImportProgress, ImportStats, ProviderPreset } from "../types";
+import type {
+  Account,
+  AccountSyncPolicy,
+  DiscoveredMailConfig,
+  DiscoverySource,
+  Folder,
+  HydrateOnOpen,
+  ImapConnectionTestResult,
+  ImportProgress,
+  ImportStats,
+  ProviderPreset,
+  RetentionPolicy,
+  SyncDownloadScope,
+  SyncTimeWindow,
+} from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { isValidRecipientEntry } from "./RecipientInput";
 
@@ -14,9 +45,58 @@ interface AccountsAndArchiveTabProps {
   accounts: Account[];
   folders: Folder[];
   signatures: Record<string, string>;
+  syncPolicies?: Record<string, AccountSyncPolicy>;
   onChangeSection: (section: "accounts" | "archive") => void;
   onDataChanged: () => void;
   onSignatureSaved: () => void;
+  onPolicySaved?: () => void;
+}
+
+function makeDefaultSyncPolicy(accountId = ""): AccountSyncPolicy {
+  return {
+    account_id: accountId,
+    auto_sync_enabled: true,
+    time_window: "all",
+    since_date: null,
+    download_scope: "full",
+    max_auto_download_mb: 0,
+    download_inline_images_kb: 512,
+    sync_junk_and_trash: true,
+    excluded_folders: [],
+    max_messages_per_folder: 500,
+    hydrate_on_open: "auto_body",
+    retention_policy: "keep_local",
+    sync_interval_mins: 30,
+  };
+}
+
+type SyncPresetId = "skip" | "light" | "balanced" | "full" | "headers" | "custom";
+
+function detectSyncPreset(p: AccountSyncPolicy): SyncPresetId {
+  if (!p.auto_sync_enabled && p.time_window === "new_only") return "skip";
+  if (p.auto_sync_enabled && p.time_window === "days30" && p.download_scope === "body_only") {
+    return "light";
+  }
+  if (
+    p.auto_sync_enabled &&
+    p.time_window === "days90" &&
+    p.download_scope === "full" &&
+    p.max_auto_download_mb === 10
+  ) {
+    return "balanced";
+  }
+  if (
+    p.auto_sync_enabled &&
+    p.time_window === "all" &&
+    p.download_scope === "full" &&
+    p.max_auto_download_mb === 0
+  ) {
+    return "full";
+  }
+  if (p.auto_sync_enabled && p.time_window === "days30" && p.download_scope === "headers_only") {
+    return "headers";
+  }
+  return "custom";
 }
 
 export function AccountsAndArchiveTab({
@@ -24,9 +104,11 @@ export function AccountsAndArchiveTab({
   accounts,
   folders,
   signatures,
+  syncPolicies,
   onChangeSection,
   onDataChanged,
   onSignatureSaved,
+  onPolicySaved,
 }: AccountsAndArchiveTabProps) {
   const { t, lang } = useI18n();
   const [email, setEmail] = useState("");
@@ -41,6 +123,11 @@ export function AccountsAndArchiveTab({
   const [sendImapId, setSendImapId] = useState(false);
   const [autoAppendSent, setAutoAppendSent] = useState(true);
   const [matchedPreset, setMatchedPreset] = useState<ProviderPreset | null>(null);
+  const [discoveredConfig, setDiscoveredConfig] = useState<DiscoveredMailConfig | null>(null);
+  const [manualExpanded, setManualExpanded] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [autoStage, setAutoStage] = useState<null | "discovering" | "verifying" | "saving">(null);
+  const [detecting, setDetecting] = useState(false);
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
   const [testingConn, setTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<ImapConnectionTestResult | null>(null);
@@ -51,6 +138,7 @@ export function AccountsAndArchiveTab({
   const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const presetSeqRef = useRef(0);
+  const manualTouchedRef = useRef(false);
   const deleteDialogRef = useRef<HTMLDivElement | null>(null);
   const deletePrevFocusRef = useRef<HTMLElement | null>(null);
   const lastDeleteTargetRef = useRef<Account | null>(null);
@@ -67,6 +155,10 @@ export function AccountsAndArchiveTab({
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [sigDrafts, setSigDrafts] = useState<Record<string, string>>({});
   const [savingSigId, setSavingSigId] = useState<string | null>(null);
+  const [syncPolicyDraft, setSyncPolicyDraft] = useState<AccountSyncPolicy>(() => makeDefaultSyncPolicy(""));
+  const [syncAdvancedOpen, setSyncAdvancedOpen] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const editPolicySeqRef = useRef(0);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -146,6 +238,7 @@ export function AccountsAndArchiveTab({
     setEmail("");
     setDisplayName("");
     setPassword("");
+    setShowPassword(false);
     setImapHost("");
     setImapPortDraft("993");
     setImapTls("implicit_tls");
@@ -155,8 +248,16 @@ export function AccountsAndArchiveTab({
     setSendImapId(false);
     setAutoAppendSent(true);
     setMatchedPreset(null);
+    setDiscoveredConfig(null);
+    setManualExpanded(false);
+    setAutoStage(null);
+    setDetecting(false);
+    manualTouchedRef.current = false;
     setTestResult(null);
     setTestError(null);
+    editPolicySeqRef.current += 1;
+    setSyncPolicyDraft(makeDefaultSyncPolicy(""));
+    setSyncAdvancedOpen(false);
   };
 
   const startEditAccount = (acct: Account) => {
@@ -164,6 +265,7 @@ export function AccountsAndArchiveTab({
     setEmail(acct.email);
     setDisplayName(acct.display_name);
     setPassword("");
+    setShowPassword(false);
     setImapHost(acct.imap_host);
     setImapPortDraft(String(acct.imap_port || 993));
     setImapTls(acct.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
@@ -173,31 +275,134 @@ export function AccountsAndArchiveTab({
     setSendImapId(acct.send_imap_id);
     setAutoAppendSent(acct.auto_append_sent);
     setMatchedPreset(null);
+    setDiscoveredConfig(null);
+    setManualExpanded(true);
+    setAutoStage(null);
+    setDetecting(false);
+    manualTouchedRef.current = true;
     setTestResult(null);
     setTestError(null);
+    setSyncAdvancedOpen(false);
+    if (acct.kind === "imap") {
+      setSyncPolicyDraft(syncPolicies?.[acct.id] ?? makeDefaultSyncPolicy(acct.id));
+      const seq = ++editPolicySeqRef.current;
+      void api
+        .getAccountSyncPolicy(acct.id)
+        .then((p) => {
+          if (editPolicySeqRef.current === seq) {
+            setSyncPolicyDraft(p);
+          }
+        })
+        .catch(() => {
+          // keep fallback draft on transient fetch error
+        });
+    } else {
+      setSyncPolicyDraft(makeDefaultSyncPolicy(acct.id));
+    }
   };
 
+  const applyDiscoveredConfig = (cfg: DiscoveredMailConfig) => {
+    setDiscoveredConfig(cfg);
+    setImapHost(cfg.imap_host);
+    setImapPortDraft(String(cfg.imap_port));
+    setImapTls(cfg.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
+    setSmtpHost(cfg.smtp_host);
+    setSmtpPortDraft(String(cfg.smtp_port));
+    setSmtpTls(cfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
+    setSendImapId(cfg.send_imap_id);
+    setAutoAppendSent(cfg.auto_append_sent);
+  };
+
+  const sourceLabel = (src: DiscoverySource): string => {
+    switch (src) {
+      case "preset":
+        return t("acct.sourcePreset");
+      case "autoconfig_domain":
+        return t("acct.sourceAutoconfigDomain");
+      case "ispdb":
+        return t("acct.sourceIspdb");
+      case "dns_srv":
+        return t("acct.sourceDnsSrv");
+      case "dns_mx":
+        return t("acct.sourceDnsMx");
+      case "host_probe":
+        return t("acct.sourceHostProbe");
+    }
+  };
+
+  const tlsDisplay = (mode: "implicit_tls" | "start_tls"): string =>
+    mode === "start_tls" ? "STARTTLS" : "SSL/TLS";
+
   const handleEmailChange = async (val: string) => {
+    const prevDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
+    const nextDomain = val.trim().split("@")[1]?.toLowerCase() ?? "";
     setEmail(val);
     setTestResult(null);
     setTestError(null);
     const seq = ++presetSeqRef.current;
+    if (!manualTouchedRef.current && prevDomain !== nextDomain) {
+      setDiscoveredConfig(null);
+      setImapHost("");
+      setImapPortDraft("993");
+      setImapTls("implicit_tls");
+      setSmtpHost("");
+      setSmtpPortDraft("465");
+      setSmtpTls("implicit_tls");
+      setSendImapId(false);
+      setAutoAppendSent(true);
+    }
     if (val.includes("@")) {
       const preset = await api.lookupPreset(val);
       if (presetSeqRef.current !== seq) return;
       setMatchedPreset(preset);
-      if (preset) {
-        setImapHost(preset.imap_host);
-        setImapPortDraft(String(preset.imap_port));
-        setImapTls(preset.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
-        setSmtpHost(preset.smtp_host);
-        setSmtpPortDraft(String(preset.smtp_port));
-        setSmtpTls(preset.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
-        setSendImapId(preset.send_imap_id);
-        setAutoAppendSent(preset.auto_append_sent);
+      if (preset && !manualTouchedRef.current) {
+        applyDiscoveredConfig({
+          email: val.trim(),
+          domain: nextDomain,
+          source: "preset",
+          provider_label: preset.label,
+          imap_host: preset.imap_host,
+          imap_port: preset.imap_port,
+          imap_tls: preset.imap_tls,
+          smtp_host: preset.smtp_host,
+          smtp_port: preset.smtp_port,
+          smtp_tls: preset.smtp_tls,
+          send_imap_id: preset.send_imap_id,
+          auto_append_sent: preset.auto_append_sent,
+          auth_hint: preset.auth_hint,
+        });
       }
     } else {
       setMatchedPreset(null);
+      if (!manualTouchedRef.current) {
+        setDiscoveredConfig(null);
+      }
+    }
+  };
+
+  const handleDetectServers = async (silentOnSuccess = false) => {
+    const cleanEmail = email.trim();
+    if (!isValidRecipientEntry(cleanEmail)) {
+      if (!silentOnSuccess) toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    setDetecting(true);
+    setTestError(null);
+    try {
+      const cfg = await api.discoverMailConfig(cleanEmail);
+      manualTouchedRef.current = false;
+      applyDiscoveredConfig(cfg);
+      if (!silentOnSuccess) {
+        toast.success(t("acct.detectSuccess", { source: sourceLabel(cfg.source) }));
+      }
+    } catch (err) {
+      if (!silentOnSuccess) {
+        const msg = String(err) || t("acct.detectFailedFallback");
+        setTestError(msg);
+        toast.error(msg);
+      }
+    } finally {
+      setDetecting(false);
     }
   };
 
@@ -207,7 +412,8 @@ export function AccountsAndArchiveTab({
       return;
     }
     const parsedImapPort = parseStrictPort(imapPortDraft);
-    if (parsedImapPort === null) {
+    const parsedSmtpPort = parseStrictPort(smtpPortDraft);
+    if (parsedImapPort === null || parsedSmtpPort === null) {
       toast.error(t("acct.invalidPort"));
       return;
     }
@@ -223,15 +429,153 @@ export function AccountsAndArchiveTab({
         imap_port: parsedImapPort,
         imap_tls: imapTls,
         send_imap_id: sendImapId,
+        smtp_host: smtpHost.trim() || undefined,
+        smtp_port: parsedSmtpPort,
+        smtp_tls: smtpTls,
+        try_smtp_fallback: false,
       });
       setTestResult(res);
-      toast.success(t("acct.testSuccess", { count: res.folder_count }));
+      if (res.smtp_tested && !res.smtp_ok) {
+        const msg = res.smtp_error ?? t("acct.smtpFailed", { err: t("common.unknownError") });
+        setTestError(msg);
+        toast.error(msg);
+      } else {
+        toast.success(t("acct.testSuccess", { count: res.folder_count }));
+      }
     } catch (err) {
       const msg = String(err);
       setTestError(msg);
       toast.error(msg);
     } finally {
       setTestingConn(false);
+    }
+  };
+
+  const handleAutoSetupAndAdd = async () => {
+    const cleanEmail = email.trim();
+    if (!isValidRecipientEntry(cleanEmail)) {
+      toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    if (!password.trim()) {
+      toast.error(t("acct.needPassword"));
+      return;
+    }
+
+    setBusy(true);
+    setTestResult(null);
+    setTestError(null);
+
+    try {
+      let activeCfg = discoveredConfig;
+      const needsDiscover =
+        !activeCfg ||
+        activeCfg.email.toLowerCase() !== cleanEmail.toLowerCase() ||
+        !imapHost.trim() ||
+        !smtpHost.trim();
+
+      let curImapHost = imapHost.trim();
+      let curImapPort = parseStrictPort(imapPortDraft) ?? 993;
+      let curImapTls: "implicit_tls" | "start_tls" = imapTls;
+      let curSmtpHost = smtpHost.trim();
+      let curSmtpPort = parseStrictPort(smtpPortDraft) ?? 465;
+      let curSmtpTls: "implicit_tls" | "start_tls" = smtpTls;
+      let curSendImapId = sendImapId;
+      let curAutoAppendSent = autoAppendSent;
+
+      if (needsDiscover) {
+        setAutoStage("discovering");
+        try {
+          activeCfg = await api.discoverMailConfig(cleanEmail);
+          manualTouchedRef.current = false;
+          applyDiscoveredConfig(activeCfg);
+          curImapHost = activeCfg.imap_host;
+          curImapPort = activeCfg.imap_port;
+          curImapTls = activeCfg.imap_tls === "start_tls" ? "start_tls" : "implicit_tls";
+          curSmtpHost = activeCfg.smtp_host;
+          curSmtpPort = activeCfg.smtp_port;
+          curSmtpTls = activeCfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
+          curSendImapId = activeCfg.send_imap_id;
+          curAutoAppendSent = activeCfg.auto_append_sent;
+        } catch (err) {
+          const msg = String(err);
+          setTestError(msg);
+          setManualExpanded(true);
+          toast.error(msg);
+          return;
+        }
+      }
+
+      setAutoStage("verifying");
+      let verifyRes: ImapConnectionTestResult;
+      try {
+        verifyRes = await api.testImapConnection({
+          account_id: null,
+          email: cleanEmail,
+          password,
+          imap_host: curImapHost,
+          imap_port: curImapPort,
+          imap_tls: curImapTls,
+          send_imap_id: curSendImapId,
+          smtp_host: curSmtpHost,
+          smtp_port: curSmtpPort,
+          smtp_tls: curSmtpTls,
+          try_smtp_fallback: true,
+        });
+      } catch (err) {
+        const msg = String(err);
+        setTestError(`${msg} (${t("acct.verifyFailedExpandHint")})`);
+        setManualExpanded(true);
+        toast.error(msg);
+        return;
+      }
+
+      if (verifyRes.resolved_smtp_port && verifyRes.resolved_smtp_tls) {
+        const nextSmtpTls = verifyRes.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
+        if (verifyRes.resolved_smtp_port !== curSmtpPort || nextSmtpTls !== curSmtpTls) {
+          curSmtpPort = verifyRes.resolved_smtp_port;
+          curSmtpTls = nextSmtpTls;
+          setSmtpPortDraft(String(curSmtpPort));
+          setSmtpTls(curSmtpTls);
+          toast.info(t("acct.smtpFallbackSwitched", { port: curSmtpPort, tls: tlsDisplay(curSmtpTls) }));
+        }
+      }
+
+      setTestResult(verifyRes);
+      if (verifyRes.smtp_tested && !verifyRes.smtp_ok) {
+        const msg = verifyRes.smtp_error ?? t("acct.smtpFailed", { err: t("common.unknownError") });
+        setTestError(`${msg} (${t("acct.verifyFailedExpandHint")})`);
+        setManualExpanded(true);
+        toast.error(msg);
+        return;
+      }
+
+      setAutoStage("saving");
+      const acct = await api.addImapAccount({
+        email: cleanEmail,
+        display_name: displayName.trim() || cleanEmail.split("@")[0],
+        password,
+        imap_host: curImapHost,
+        imap_port: curImapPort,
+        imap_tls: curImapTls,
+        smtp_host: curSmtpHost,
+        smtp_port: curSmtpPort,
+        smtp_tls: curSmtpTls,
+        send_imap_id: curSendImapId,
+        auto_append_sent: curAutoAppendSent,
+        sync_policy: syncPolicyDraft,
+      });
+      toast.success(t("acct.autoAddedVerified", { email: acct.email }));
+      resetAccountForm();
+      onPolicySaved?.();
+      onDataChanged();
+    } catch (err) {
+      const msg = t("acct.addFailed", { err: String(err) });
+      setTestError(msg);
+      toast.error(msg);
+    } finally {
+      setAutoStage(null);
+      setBusy(false);
     }
   };
 
@@ -258,9 +602,11 @@ export function AccountsAndArchiveTab({
           smtp_tls: isImap ? smtpTls : undefined,
           send_imap_id: isImap ? sendImapId : undefined,
           auto_append_sent: isImap ? autoAppendSent : undefined,
+          sync_policy: isImap ? { ...syncPolicyDraft, account_id: editingAccount.id } : undefined,
         });
         toast.success(t("acct.updated", { email: updated.email }));
         resetAccountForm();
+        onPolicySaved?.();
         onDataChanged();
       } catch (err) {
         toast.error(t("acct.updateFailed", { err: String(err) }));
@@ -299,9 +645,11 @@ export function AccountsAndArchiveTab({
         smtp_tls: smtpTls,
         send_imap_id: sendImapId,
         auto_append_sent: autoAppendSent,
+        sync_policy: syncPolicyDraft,
       });
       toast.success(t("acct.added", { email: acct.email }));
       resetAccountForm();
+      onPolicySaved?.();
       onDataChanged();
     } catch (err) {
       toast.error(t("acct.addFailed", { err: String(err) }));
@@ -410,6 +758,12 @@ export function AccountsAndArchiveTab({
 
   const imapAccounts = accounts.filter((a) => a.kind === "imap");
   const localizedPreset = matchedPreset ? localizePreset(matchedPreset, lang) : null;
+  const activeDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
+  const effectiveLabel =
+    localizedPreset?.label ?? discoveredConfig?.provider_label ?? null;
+  const effectiveAuthHint =
+    localizedPreset?.auth_hint ?? discoveredConfig?.auth_hint ?? null;
+  const showManualSection = editingAccount ? editingAccount.kind === "imap" : manualExpanded;
 
   return (
     <div className="rf-page-tab">
@@ -454,29 +808,56 @@ export function AccountsAndArchiveTab({
                   </button>
                 )}
               </div>
+              {!editingAccount && (
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                  {t("acct.addSubtitle")}
+                </div>
+              )}
               <div className="rf-field">
                 <label>{t("acct.emailLabel")}</label>
                 <input
+                  type="email"
                   className="rf-input"
                   value={email}
-                  disabled={Boolean(editingAccount)}
+                  disabled={Boolean(editingAccount) || busy}
                   onChange={(e) => void handleEmailChange(e.target.value)}
-                  placeholder="name@qq.com / name@163.com / name@gmail.com"
+                  placeholder={t("acct.emailPlaceholder")}
                 />
               </div>
-              {localizedPreset && !editingAccount && (
-                <div
-                  style={{
-                    fontSize: 11.5,
-                    color: "var(--ink-secondary)",
-                    padding: "7px 10px",
-                    border: "1px solid var(--border-hairline)",
-                    borderRadius: 5,
-                    background: "var(--surface-1)",
-                  }}
-                >
-                  <strong>{t("acct.matchedPresetPrefix", { label: localizedPreset.label })}</strong>
-                  <div style={{ marginTop: 2 }}>{localizedPreset.auth_hint}</div>
+              {(!editingAccount || editingAccount.kind === "imap") && (
+                <div className="rf-field">
+                  <label>{t("acct.passwordLabel")}</label>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type={showPassword ? "text" : "password"}
+                      className="rf-input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={password}
+                      disabled={busy}
+                      onChange={(e) => setPassword(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !busy && !testingConn) {
+                          e.preventDefault();
+                          if (editingAccount || manualExpanded) {
+                            void handleSaveAccount();
+                          } else {
+                            void handleAutoSetupAndAdd();
+                          }
+                        }
+                      }}
+                      placeholder={editingAccount ? t("acct.passwordKeepHint") : t("acct.passwordPlaceholder")}
+                    />
+                    <button
+                      type="button"
+                      className="rf-btn-secondary"
+                      aria-label={showPassword ? t("acct.hidePassword") : t("acct.showPassword")}
+                      title={showPassword ? t("acct.hidePassword") : t("acct.showPassword")}
+                      onClick={() => setShowPassword((v) => !v)}
+                      style={{ padding: "0 8px", flexShrink: 0 }}
+                    >
+                      {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                  </div>
                 </div>
               )}
               <div className="rf-field">
@@ -484,26 +865,119 @@ export function AccountsAndArchiveTab({
                 <input
                   className="rf-input"
                   value={displayName}
+                  disabled={busy}
                   onChange={(e) => setDisplayName(e.target.value)}
                   placeholder={t("acct.displayNamePlaceholder")}
                 />
               </div>
-              {(!editingAccount || editingAccount.kind === "imap") && (
-                <>
-                  <div className="rf-field">
-                    <label>{t("acct.passwordLabel")}</label>
-                    <input
-                      type="password"
-                      className="rf-input"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={editingAccount ? t("acct.passwordKeepHint") : t("acct.passwordPlaceholder")}
-                    />
+              {!editingAccount && discoveredConfig && (
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: "var(--ink-secondary)",
+                    padding: "8px 10px",
+                    border: "1px solid var(--edge)",
+                    borderRadius: 4,
+                    background: "var(--surface-1)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 4,
+                  }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span style={{ color: "var(--ink-primary)", fontWeight: 600 }}>
+                        {effectiveLabel
+                          ? t("acct.matchedPresetPrefix", { label: effectiveLabel })
+                          : t("acct.detectedSummary", { source: sourceLabel(discoveredConfig.source) })}
+                      </span>
+                      <span className="rf-badge-tag">{sourceLabel(discoveredConfig.source)}</span>
+                    </div>
+                    {!manualExpanded && (
+                      <button
+                        type="button"
+                        className="rf-btn-secondary"
+                        style={{ height: 22, padding: "0 8px", fontSize: 11 }}
+                        onClick={() => setManualExpanded(true)}
+                      >
+                        {t("acct.modifyServersBtn")}
+                      </button>
+                    )}
                   </div>
+                  {imapHost.trim() && smtpHost.trim() && (
+                    <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                      IMAP {imapHost}:{imapPortDraft} ({tlsDisplay(imapTls)}) · SMTP {smtpHost}:{smtpPortDraft} ({tlsDisplay(smtpTls)})
+                    </div>
+                  )}
+                  {effectiveAuthHint && (
+                    <div style={{ lineHeight: 1.45 }}>{effectiveAuthHint}</div>
+                  )}
+                </div>
+              )}
+              {!editingAccount && (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    paddingTop: 2,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    style={{ fontSize: 11.5 }}
+                    aria-expanded={manualExpanded}
+                    onClick={() => {
+                      const next = !manualExpanded;
+                      setManualExpanded(next);
+                      if (next && !imapHost.trim() && !smtpHost.trim() && isValidRecipientEntry(email.trim())) {
+                        void handleDetectServers(true);
+                      }
+                    }}
+                  >
+                    {manualExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>{manualExpanded ? t("acct.manualToggleClose") : t("acct.manualToggleOpen")}</span>
+                  </button>
+                  {manualExpanded && (
+                    <button
+                      type="button"
+                      className="rf-btn-secondary"
+                      style={{ fontSize: 11.5 }}
+                      disabled={detecting || busy}
+                      onClick={() => void handleDetectServers(false)}
+                    >
+                      <RefreshCw size={12} className={detecting ? "spin" : undefined} />
+                      <span>{detecting ? t("acct.detectingServers") : t("acct.detectServersBtn")}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {showManualSection && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    padding: editingAccount ? 0 : "10px",
+                    border: editingAccount ? "none" : "1px solid var(--edge)",
+                    borderRadius: 4,
+                    background: editingAccount ? "transparent" : "var(--surface-1)",
+                  }}
+                >
                   <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 78px 112px", gap: 8 }}>
                     <div className="rf-field" style={{ minWidth: 0 }}>
                       <label>{t("acct.imapHost")}</label>
-                      <input className="rf-input mono" value={imapHost} onChange={(e) => setImapHost(e.target.value)} placeholder="imap.qq.com" />
+                      <input
+                        className="rf-input mono"
+                        value={imapHost}
+                        onChange={(e) => {
+                          manualTouchedRef.current = true;
+                          setImapHost(e.target.value);
+                        }}
+                        placeholder="imap.qq.com"
+                      />
                     </div>
                     <div className="rf-field">
                       <label>{t("acct.port")}</label>
@@ -513,7 +987,10 @@ export function AccountsAndArchiveTab({
                         max={65535}
                         className="rf-input mono tabular"
                         value={imapPortDraft}
-                        onChange={(e) => setImapPortDraft(e.target.value)}
+                        onChange={(e) => {
+                          manualTouchedRef.current = true;
+                          setImapPortDraft(e.target.value);
+                        }}
                       />
                     </div>
                     <div className="rf-field">
@@ -521,7 +998,10 @@ export function AccountsAndArchiveTab({
                       <select
                         className="rf-input"
                         value={imapTls}
-                        onChange={(e) => setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls")}
+                        onChange={(e) => {
+                          manualTouchedRef.current = true;
+                          setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+                        }}
                       >
                         <option value="implicit_tls">SSL/TLS</option>
                         <option value="start_tls">STARTTLS</option>
@@ -531,7 +1011,15 @@ export function AccountsAndArchiveTab({
                   <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 78px 112px", gap: 8 }}>
                     <div className="rf-field" style={{ minWidth: 0 }}>
                       <label>{t("acct.smtpHost")}</label>
-                      <input className="rf-input mono" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} placeholder="smtp.qq.com" />
+                      <input
+                        className="rf-input mono"
+                        value={smtpHost}
+                        onChange={(e) => {
+                          manualTouchedRef.current = true;
+                          setSmtpHost(e.target.value);
+                        }}
+                        placeholder="smtp.qq.com"
+                      />
                     </div>
                     <div className="rf-field">
                       <label>{t("acct.port")}</label>
@@ -541,7 +1029,10 @@ export function AccountsAndArchiveTab({
                         max={65535}
                         className="rf-input mono tabular"
                         value={smtpPortDraft}
-                        onChange={(e) => setSmtpPortDraft(e.target.value)}
+                        onChange={(e) => {
+                          manualTouchedRef.current = true;
+                          setSmtpPortDraft(e.target.value);
+                        }}
                       />
                     </div>
                     <div className="rf-field">
@@ -549,7 +1040,10 @@ export function AccountsAndArchiveTab({
                       <select
                         className="rf-input"
                         value={smtpTls}
-                        onChange={(e) => setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls")}
+                        onChange={(e) => {
+                          manualTouchedRef.current = true;
+                          setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+                        }}
                       >
                         <option value="implicit_tls">SSL/TLS</option>
                         <option value="start_tls">STARTTLS</option>
@@ -564,7 +1058,432 @@ export function AccountsAndArchiveTab({
                     <span>{t("acct.autoAppendSent")}</span>
                     <input type="checkbox" checked={autoAppendSent} onChange={(e) => setAutoAppendSent(e.target.checked)} />
                   </label>
-                </>
+                </div>
+              )}
+
+              {(!editingAccount || editingAccount.kind === "imap") && (() => {
+                const activePreset = detectSyncPreset(syncPolicyDraft);
+                const applyPreset = (id: Exclude<SyncPresetId, "custom">) => {
+                  setSyncPolicyDraft((prev) => {
+                    const base = { ...prev };
+                    if (id === "skip") {
+                      return {
+                        ...base,
+                        auto_sync_enabled: false,
+                        time_window: "new_only",
+                        since_date: null,
+                        download_scope: "full",
+                      };
+                    }
+                    if (id === "light") {
+                      return {
+                        ...base,
+                        auto_sync_enabled: true,
+                        time_window: "days30",
+                        since_date: null,
+                        download_scope: "body_only",
+                        max_auto_download_mb: 10,
+                      };
+                    }
+                    if (id === "balanced") {
+                      return {
+                        ...base,
+                        auto_sync_enabled: true,
+                        time_window: "days90",
+                        since_date: null,
+                        download_scope: "full",
+                        max_auto_download_mb: 10,
+                      };
+                    }
+                    if (id === "headers") {
+                      return {
+                        ...base,
+                        auto_sync_enabled: true,
+                        time_window: "days30",
+                        since_date: null,
+                        download_scope: "headers_only",
+                        hydrate_on_open: "auto_body",
+                      };
+                    }
+                    return {
+                      ...base,
+                      auto_sync_enabled: true,
+                      time_window: "all",
+                      since_date: null,
+                      download_scope: "full",
+                      max_auto_download_mb: 0,
+                    };
+                  });
+                };
+                const presets: { id: Exclude<SyncPresetId, "custom">; label: string; desc: string }[] = [
+                  { id: "skip", label: t("accounts.syncPresetSkipLabel"), desc: t("accounts.syncPresetSkipDesc") },
+                  { id: "light", label: t("accounts.syncPresetLightLabel"), desc: t("accounts.syncPresetLightDesc") },
+                  { id: "balanced", label: t("accounts.syncPresetBalancedLabel"), desc: t("accounts.syncPresetBalancedDesc") },
+                  { id: "full", label: t("accounts.syncPresetFullLabel"), desc: t("accounts.syncPresetFullDesc") },
+                  { id: "headers", label: t("accounts.syncPresetHeadersLabel"), desc: t("accounts.syncPresetHeadersDesc") },
+                ];
+                const acctFolders = editingAccount
+                  ? folders.filter((f) => f.account_id === editingAccount.id)
+                  : [];
+                return (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                      padding: "10px 12px",
+                      border: "1px solid var(--edge)",
+                      borderRadius: 4,
+                      background: "var(--surface-1)",
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <div>
+                        <strong style={{ fontSize: 12.5 }}>{t("accounts.syncPolicyTitle")}</strong>
+                        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                          {t("accounts.syncPolicyDesc")}
+                        </div>
+                      </div>
+                      {editingAccount && (
+                        <button
+                          type="button"
+                          className="rf-btn-secondary"
+                          style={{ height: 26, fontSize: 11.5 }}
+                          disabled={savingPolicy}
+                          onClick={() => {
+                            setSavingPolicy(true);
+                            void api
+                              .saveAccountSyncPolicy({ ...syncPolicyDraft, account_id: editingAccount.id })
+                              .then((saved) => {
+                                setSyncPolicyDraft(saved);
+                                onPolicySaved?.();
+                                toast.success(t("accounts.syncPolicySaved"));
+                              })
+                              .catch((err) => {
+                                toast.error(t("accounts.syncPolicySaveFailed", { err: String(err) }));
+                              })
+                              .finally(() => setSavingPolicy(false));
+                          }}
+                        >
+                          {savingPolicy ? t("common.saving") : t("accounts.syncPolicySaveBtn")}
+                        </button>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {presets.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`rf-chip${activePreset === p.id ? " active" : ""}`}
+                          aria-pressed={activePreset === p.id}
+                          title={p.desc}
+                          onClick={() => applyPreset(p.id)}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                    {activePreset !== "custom" && (
+                      <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                        {presets.find((p) => p.id === activePreset)?.desc}
+                      </div>
+                    )}
+
+                    <label className="rf-toggle-row">
+                      <span>{t("accounts.syncAutoEnabled")}</span>
+                      <input
+                        type="checkbox"
+                        checked={syncPolicyDraft.auto_sync_enabled}
+                        onChange={(e) =>
+                          setSyncPolicyDraft((prev) => ({ ...prev, auto_sync_enabled: e.target.checked }))
+                        }
+                      />
+                    </label>
+                    {!syncPolicyDraft.auto_sync_enabled && (
+                      <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        {t("accounts.syncAutoDisabledHint")}
+                      </div>
+                    )}
+
+                    <div className="rf-field-grid">
+                      <div className="rf-field">
+                        <label>{t("accounts.syncTimeWindowLabel")}</label>
+                        <select
+                          className="rf-input"
+                          value={syncPolicyDraft.time_window}
+                          onChange={(e) => {
+                            const tw = e.target.value as SyncTimeWindow;
+                            setSyncPolicyDraft((prev) => ({
+                              ...prev,
+                              time_window: tw,
+                              since_date:
+                                tw === "since_date"
+                                  ? prev.since_date || new Date().toISOString().slice(0, 10)
+                                  : null,
+                            }));
+                          }}
+                        >
+                          <option value="all">{t("accounts.syncWindowAll")}</option>
+                          <option value="days7">{t("accounts.syncWindowDays7")}</option>
+                          <option value="days30">{t("accounts.syncWindowDays30")}</option>
+                          <option value="days90">{t("accounts.syncWindowDays90")}</option>
+                          <option value="days180">{t("accounts.syncWindowDays180")}</option>
+                          <option value="days365">{t("accounts.syncWindowDays365")}</option>
+                          <option value="since_date">{t("accounts.syncWindowSinceDate")}</option>
+                          <option value="new_only">{t("accounts.syncWindowNewOnly")}</option>
+                        </select>
+                      </div>
+
+                      <div className="rf-field">
+                        <label>{t("accounts.syncDownloadScopeLabel")}</label>
+                        <select
+                          className="rf-input"
+                          value={syncPolicyDraft.download_scope}
+                          onChange={(e) =>
+                            setSyncPolicyDraft((prev) => ({
+                              ...prev,
+                              download_scope: e.target.value as SyncDownloadScope,
+                            }))
+                          }
+                        >
+                          <option value="headers_only">{t("accounts.syncScopeHeadersOnly")}</option>
+                          <option value="body_only">{t("accounts.syncScopeBodyOnly")}</option>
+                          <option value="full">{t("accounts.syncScopeFull")}</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    {syncPolicyDraft.time_window === "since_date" && (
+                      <div className="rf-field">
+                        <label>{t("accounts.syncSinceDateLabel")}</label>
+                        <input
+                          className="rf-input"
+                          type="date"
+                          value={syncPolicyDraft.since_date ?? ""}
+                          onChange={(e) =>
+                            setSyncPolicyDraft((prev) => ({ ...prev, since_date: e.target.value || null }))
+                          }
+                        />
+                      </div>
+                    )}
+
+                    <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                      {syncPolicyDraft.download_scope === "headers_only"
+                        ? t("accounts.syncScopeHeadersDesc")
+                        : syncPolicyDraft.download_scope === "body_only"
+                          ? t("accounts.syncScopeBodyDesc")
+                          : t("accounts.syncScopeFullDesc")}
+                    </div>
+
+                    <div>
+                      <button
+                        type="button"
+                        className="rf-nav-item"
+                        style={{ height: 24, padding: "0 2px", fontSize: 12 }}
+                        onClick={() => setSyncAdvancedOpen((v) => !v)}
+                      >
+                        <span className="rf-nav-left">
+                          {syncAdvancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          <span>
+                            {syncAdvancedOpen
+                              ? t("accounts.syncAdvancedToggleHide")
+                              : t("accounts.syncAdvancedToggleShow")}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+
+                    {syncAdvancedOpen && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 4, borderTop: "1px solid var(--edge)" }}>
+                        <div className="rf-field-grid">
+                          <div className="rf-field">
+                            <label>{t("accounts.syncMaxDownloadMbLabel")}</label>
+                            <input
+                              className="rf-input mono tabular"
+                              type="number"
+                              min={0}
+                              value={syncPolicyDraft.max_auto_download_mb}
+                              onChange={(e) =>
+                                setSyncPolicyDraft((prev) => ({
+                                  ...prev,
+                                  max_auto_download_mb: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                                }))
+                              }
+                            />
+                            <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                              {t("accounts.syncMaxDownloadMbHint")}
+                            </span>
+                          </div>
+                          <div className="rf-field">
+                            <label>{t("accounts.syncInlineKbLabel")}</label>
+                            <input
+                              className="rf-input mono tabular"
+                              type="number"
+                              min={0}
+                              value={syncPolicyDraft.download_inline_images_kb}
+                              onChange={(e) =>
+                                setSyncPolicyDraft((prev) => ({
+                                  ...prev,
+                                  download_inline_images_kb: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                                }))
+                              }
+                            />
+                            <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                              {t("accounts.syncInlineKbHint")}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="rf-field-grid">
+                          <div className="rf-field">
+                            <label>{t("accounts.syncHydrateOnOpenLabel")}</label>
+                            <select
+                              className="rf-input"
+                              value={syncPolicyDraft.hydrate_on_open}
+                              onChange={(e) =>
+                                setSyncPolicyDraft((prev) => ({
+                                  ...prev,
+                                  hydrate_on_open: e.target.value as HydrateOnOpen,
+                                }))
+                              }
+                            >
+                              <option value="auto_body">{t("accounts.syncHydrateAutoBody")}</option>
+                              <option value="auto_full">{t("accounts.syncHydrateAutoFull")}</option>
+                              <option value="manual">{t("accounts.syncHydrateManual")}</option>
+                            </select>
+                          </div>
+                          <div className="rf-field">
+                            <label>{t("accounts.syncRetentionLabel")}</label>
+                            <select
+                              className="rf-input"
+                              value={syncPolicyDraft.retention_policy}
+                              onChange={(e) =>
+                                setSyncPolicyDraft((prev) => ({
+                                  ...prev,
+                                  retention_policy: e.target.value as RetentionPolicy,
+                                }))
+                              }
+                            >
+                              <option value="keep_local">{t("accounts.syncRetentionKeepLocal")}</option>
+                              <option value="prune_to_headers">{t("accounts.syncRetentionPruneToHeaders")}</option>
+                              <option value="prune_local">{t("accounts.syncRetentionPruneLocal")}</option>
+                            </select>
+                          </div>
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+                          {t("accounts.syncRetentionSafetyNote")}
+                        </div>
+
+                        <div className="rf-field-grid">
+                          <div className="rf-field">
+                            <label>{t("accounts.syncMaxPerFolderLabel")}</label>
+                            <input
+                              className="rf-input mono tabular"
+                              type="number"
+                              min={10}
+                              value={syncPolicyDraft.max_messages_per_folder}
+                              onChange={(e) =>
+                                setSyncPolicyDraft((prev) => ({
+                                  ...prev,
+                                  max_messages_per_folder: Math.max(10, Number.parseInt(e.target.value, 10) || 10),
+                                }))
+                              }
+                            />
+                          </div>
+                          <div className="rf-field">
+                            <label>{t("accounts.syncIntervalMinsLabel")}</label>
+                            <input
+                              className="rf-input mono tabular"
+                              type="number"
+                              min={0}
+                              value={syncPolicyDraft.sync_interval_mins}
+                              onChange={(e) =>
+                                setSyncPolicyDraft((prev) => ({
+                                  ...prev,
+                                  sync_interval_mins: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                                }))
+                              }
+                            />
+                            <span style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                              {t("accounts.syncIntervalMinsHint")}
+                            </span>
+                          </div>
+                        </div>
+
+                        <label className="rf-toggle-row">
+                          <span>{t("accounts.syncJunkTrashLabel")}</span>
+                          <input
+                            type="checkbox"
+                            checked={syncPolicyDraft.sync_junk_and_trash}
+                            onChange={(e) =>
+                              setSyncPolicyDraft((prev) => ({ ...prev, sync_junk_and_trash: e.target.checked }))
+                            }
+                          />
+                        </label>
+
+                        <div className="rf-field">
+                          <label>{t("accounts.syncExcludedFoldersLabel")}</label>
+                          {acctFolders.length === 0 ? (
+                            <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                              {t("accounts.syncExcludedFoldersEmpty")}
+                            </div>
+                          ) : (
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                              {acctFolders.map((f) => {
+                                const excluded = syncPolicyDraft.excluded_folders.includes(f.imap_name);
+                                return (
+                                  <label key={f.id} style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={excluded}
+                                      onChange={(e) => {
+                                        const check = e.target.checked;
+                                        setSyncPolicyDraft((prev) => ({
+                                          ...prev,
+                                          excluded_folders: check
+                                            ? Array.from(new Set([...prev.excluded_folders, f.imap_name]))
+                                            : prev.excluded_folders.filter((n) => n !== f.imap_name),
+                                        }));
+                                      }}
+                                    />
+                                    <span>{localizeFolderName(f.role, f.display_name, lang)}</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+              {autoStage && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12,
+                    padding: "8px 10px",
+                    border: "1px solid var(--edge)",
+                    borderRadius: 4,
+                    background: "var(--surface-1)",
+                    color: "var(--ink-primary)",
+                  }}
+                >
+                  <Loader2 size={13} className="spin" />
+                  <span>
+                    {autoStage === "discovering"
+                      ? t("acct.stageDiscovering", { domain: activeDomain || email.trim() })
+                      : autoStage === "verifying"
+                        ? t("acct.stageVerifying")
+                        : t("acct.stageSaving")}
+                  </span>
+                </div>
               )}
               {testResult && (
                 <div
@@ -586,6 +1505,19 @@ export function AccountsAndArchiveTab({
                       rfcId: testResult.id_handshake_sent ? t("acct.idSent") : t("acct.idNotTriggered"),
                     })}
                   </div>
+                  {testResult.smtp_tested && testResult.smtp_ok && (
+                    <div style={{ marginTop: 3, fontSize: 11.5, color: "var(--ink-secondary)", display: "flex", alignItems: "center", gap: 4 }}>
+                      <Check size={12} />
+                      <span>
+                        {t("acct.smtpOk", {
+                          port: testResult.resolved_smtp_port ?? smtpPortDraft,
+                          tls: tlsDisplay(
+                            testResult.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
+                          ),
+                        })}
+                      </span>
+                    </div>
+                  )}
                   {testResult.sample_folders.length > 0 && (
                     <div style={{ marginTop: 3, fontSize: 11.5, color: "var(--ink-secondary)" }}>
                       {t("acct.sampleFolders", {
@@ -611,25 +1543,39 @@ export function AccountsAndArchiveTab({
                 </div>
               )}
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                {(!editingAccount || editingAccount.kind === "imap") && (
+                {!editingAccount && !manualExpanded ? (
                   <button
                     type="button"
-                    className="rf-btn-secondary"
-                    disabled={testingConn || busy}
-                    onClick={() => void handleTestConnection()}
+                    className="rf-btn-primary"
+                    disabled={busy || testingConn || detecting}
+                    onClick={() => void handleAutoSetupAndAdd()}
                   >
-                    <PlugZap size={13} />
-                    <span>{testingConn ? t("acct.testingConn") : t("acct.testConnBtn")}</span>
+                    {busy && <Loader2 size={13} className="spin" />}
+                    <span>{busy ? t("common.processing") : t("acct.autoSetupBtn")}</span>
                   </button>
+                ) : (
+                  <>
+                    {(!editingAccount || editingAccount.kind === "imap") && (
+                      <button
+                        type="button"
+                        className="rf-btn-secondary"
+                        disabled={testingConn || busy}
+                        onClick={() => void handleTestConnection()}
+                      >
+                        <PlugZap size={13} />
+                        <span>{testingConn ? t("acct.testingConn") : t("acct.testConnBtn")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="rf-btn-primary"
+                      disabled={busy || testingConn}
+                      onClick={() => void handleSaveAccount()}
+                    >
+                      {busy ? t("common.saving") : editingAccount ? t("acct.saveChanges") : t("acct.saveAccount")}
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  className="rf-btn-primary"
-                  disabled={busy || testingConn}
-                  onClick={() => void handleSaveAccount()}
-                >
-                  {busy ? t("common.saving") : editingAccount ? t("acct.saveChanges") : t("acct.saveAccount")}
-                </button>
               </div>
             </div>
 
@@ -647,6 +1593,34 @@ export function AccountsAndArchiveTab({
                       <span className="rf-badge-tag">
                         {a.kind === "local_archive" ? t("reading.localArchiveTag") : "IMAP+SMTP"}
                       </span>
+                      {a.kind === "imap" && syncPolicies?.[a.id] && (() => {
+                        const sp = syncPolicies[a.id];
+                        const winMap: Record<SyncTimeWindow, string> = {
+                          all: t("accounts.syncWindowAll"),
+                          days7: t("accounts.syncWindowDays7"),
+                          days30: t("accounts.syncWindowDays30"),
+                          days90: t("accounts.syncWindowDays90"),
+                          days180: t("accounts.syncWindowDays180"),
+                          days365: t("accounts.syncWindowDays365"),
+                          since_date: sp.since_date || t("accounts.syncWindowSinceDate"),
+                          new_only: t("accounts.syncWindowNewOnly"),
+                        };
+                        const scopeMap: Record<SyncDownloadScope, string> = {
+                          headers_only: t("accounts.syncScopeHeadersOnly"),
+                          body_only: t("accounts.syncScopeBodyOnly"),
+                          full: t("accounts.syncScopeFull"),
+                        };
+                        return (
+                          <span className="rf-badge-tag">
+                            {!sp.auto_sync_enabled
+                              ? t("accounts.syncBadgeDisabled")
+                              : t("accounts.syncBadgeSummary", {
+                                  window: winMap[sp.time_window],
+                                  scope: scopeMap[sp.download_scope],
+                                })}
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
                       <button

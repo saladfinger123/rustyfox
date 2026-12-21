@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type React from "react";
-import { Download, FileText, Image as ImageIcon, X, ZoomIn, ZoomOut } from "lucide-react";
+import { Download, ExternalLink, FileText, Image as ImageIcon, X, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
 import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
@@ -184,6 +184,15 @@ export function AttachmentPreviewModal({
     }
   };
 
+  const handleOpenSystem = async () => {
+    if (!messageId || partIndex === null) return;
+    try {
+      await api.openAttachmentWithSystemApp(messageId, partIndex, payload?.filename || displayFilename);
+    } catch (err) {
+      toast.error(t("reading.openAttachmentFailed", { err: String(err) }));
+    }
+  };
+
   return (
     <div
       className="rf-modal-backdrop"
@@ -252,6 +261,10 @@ export function AttachmentPreviewModal({
                 </button>
               </>
             )}
+            <button type="button" className="rf-btn-secondary" onClick={() => void handleOpenSystem()}>
+              <ExternalLink size={12} />
+              <span>{t("attachModal.openSystemBtn")}</span>
+            </button>
             <button type="button" className="rf-btn-secondary" onClick={() => void handleSaveAs()}>
               <Download size={12} />
               <span>{t("preview.saveAsEllipsis")}</span>

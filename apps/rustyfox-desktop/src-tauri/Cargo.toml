@@ -1,6 +1,6 @@
 [package]
 name = "rustyfox"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -20,6 +20,9 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 base64 = "0.22"
 chrono = "0.4"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "stream"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rustyfox-core = { path = "../../../crates/rustyfox-core" }
 rustyfox-mcp-core = { path = "../../../crates/rustyfox-mcp-core" }
 rustyfox-proto = { path = "../../../crates/rustyfox-proto" }
@@ -37,7 +40,7 @@ tauri-plugin-mcp-bridge = { version = "0.13", optional = true }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
 tauri-plugin-window-state = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }

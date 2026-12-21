@@ -50,7 +50,10 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             tray_idle::take_pending_mailto,
             commands::accounts_folders::list_presets,
             commands::accounts_folders::lookup_preset,
+            commands::accounts_folders::discover_mail_config,
             commands::accounts_folders::list_accounts,
+            commands::accounts_folders::get_account_sync_policy,
+            commands::accounts_folders::save_account_sync_policy,
             commands::accounts_folders::test_imap_connection,
             commands::accounts_folders::add_imap_account,
             commands::accounts_folders::update_imap_account,
@@ -65,6 +68,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::messages::list_thread_headers,
             commands::messages::list_attachments_center,
             commands::messages::get_message_detail,
+            commands::messages::hydrate_message_content,
             commands::messages::get_thread_item_body,
             commands::messages::get_message_raw_source,
             commands::messages::export_message_eml,
@@ -90,6 +94,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::list_draft_attachments,
             commands::compose_sync::send_email_ui,
             commands::compose_sync::sync_account_ui,
+            commands::compose_sync::sync_folder_older_ui,
             commands::compose_sync::import_mbox_ui,
             commands::compose_sync::import_eml_ui,
             commands::compose_sync::export_mbox_ui,
@@ -98,6 +103,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::attachments::extract_attachment_to_downloads,
             commands::attachments::extract_attachment_to_path,
             commands::attachments::extract_all_attachments_to_dir,
+            commands::attachments::open_attachment_with_system_app,
             commands::attachments::read_attachment_preview,
             commands::attachments::read_attachment_binary,
             commands::messages::fetch_remote_images,
@@ -338,7 +344,12 @@ pub fn run() {
             {
                 let st = app.state::<AppState>();
                 for acct in accounts {
-                    if acct.kind == AccountKind::Imap {
+                    if acct.kind == AccountKind::Imap
+                        && store
+                            .get_account_sync_policy(&acct.id)
+                            .map(|p| p.auto_sync_enabled)
+                            .unwrap_or(true)
+                    {
                         spawn_idle_for_account(
                             app.handle().clone(),
                             data_dir.clone(),

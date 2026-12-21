@@ -1,6 +1,6 @@
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use rustyfox_core::model::{Account, Folder, FolderRole};
+use rustyfox_core::model::{Account, AccountSyncPolicy, Folder, FolderRole, SyncTimeWindow};
 
 use super::{
     StorageError, StorageStore, kind_to_str, role_to_str, row_to_account, str_to_role, tls_to_str,
@@ -65,6 +65,77 @@ impl StorageStore {
         )?;
         let rows = stmt.query_map([], row_to_account)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_account_sync_policy(
+        &self,
+        account_id: &str,
+    ) -> Result<AccountSyncPolicy, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT policy_json FROM account_sync_policies WHERE account_id = ?1",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(params![account_id], |r| r.get(0))
+            .optional()?;
+        match raw {
+            Some(json) => {
+                let mut parsed: AccountSyncPolicy = serde_json::from_str(&json)
+                    .unwrap_or_else(|_| AccountSyncPolicy::default_for_account(account_id));
+                parsed.account_id = account_id.to_string();
+                Ok(parsed)
+            }
+            None => Ok(AccountSyncPolicy::default_for_account(account_id)),
+        }
+    }
+
+    pub fn upsert_account_sync_policy(
+        &self,
+        policy: &AccountSyncPolicy,
+    ) -> Result<AccountSyncPolicy, StorageError> {
+        let mut clean = policy.clone();
+        if clean.account_id.trim().is_empty() {
+            return Err(StorageError::InvalidInput("account_id cannot be empty".into()));
+        }
+        if clean.time_window == SyncTimeWindow::SinceDate {
+            let date_ok = clean
+                .since_date
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_ok());
+            if !date_ok {
+                return Err(StorageError::InvalidInput(
+                    "since_date must be formatted as YYYY-MM-DD".into(),
+                ));
+            }
+            clean.since_date = clean.since_date.map(|s| s.trim().to_string());
+        } else {
+            clean.since_date = clean
+                .since_date
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        clean.max_auto_download_mb = clean.max_auto_download_mb.min(500);
+        clean.download_inline_images_kb = clean.download_inline_images_kb.min(10 * 1024);
+        clean.max_messages_per_folder = clean.max_messages_per_folder.min(10_000);
+        clean.sync_interval_mins = clean.sync_interval_mins.min(1_440);
+        clean.excluded_folders = clean
+            .excluded_folders
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let json = serde_json::to_string(&clean)?;
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO account_sync_policies (account_id, policy_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(account_id) DO UPDATE SET
+                policy_json = excluded.policy_json,
+                updated_at = excluded.updated_at",
+            params![clean.account_id, json, now],
+        )?;
+        Ok(clean)
     }
 
     pub fn delete_account(

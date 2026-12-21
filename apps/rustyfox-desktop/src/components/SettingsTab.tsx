@@ -255,8 +255,10 @@ export function SettingsTab({
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(initialUpdateInfo);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateSpeedBps, setUpdateSpeedBps] = useState<number>(0);
   const [confirmUpdateRestartOpen, setConfirmUpdateRestartOpen] = useState(false);
   const lastTriggerRef = useRef(0);
+  const speedTrackerRef = useRef({ startedAt: 0, lastAt: 0, lastBytes: 0, speedBps: 0 });
 
   useEffect(() => {
     if (initialUpdateInfo) {
@@ -271,7 +273,34 @@ export function SettingsTab({
     let unlisten: (() => void) | undefined;
     void listen<UpdateProgressEvent>("update-progress", (evt) => {
       if (!cancelled && evt.payload) {
-        setUpdateProgress(evt.payload);
+        const payload = evt.payload;
+        setUpdateProgress(payload);
+        if (payload.stage === "downloading") {
+          const now = Date.now();
+          const tr = speedTrackerRef.current;
+          if (tr.startedAt === 0 || payload.downloaded < tr.lastBytes) {
+            tr.startedAt = now;
+            tr.lastAt = now;
+            tr.lastBytes = payload.downloaded;
+            tr.speedBps = 0;
+          } else {
+            const dtMs = now - tr.lastAt;
+            const dBytes = payload.downloaded - tr.lastBytes;
+            if (dtMs >= 250 && dBytes >= 0) {
+              const instantBps = (dBytes * 1000) / dtMs;
+              tr.speedBps = tr.speedBps > 0 ? tr.speedBps * 0.6 + instantBps * 0.4 : instantBps;
+              tr.lastAt = now;
+              tr.lastBytes = payload.downloaded;
+              setUpdateSpeedBps(tr.speedBps);
+            } else if (tr.speedBps === 0 && payload.downloaded > 0 && now - tr.startedAt >= 200) {
+              const avgBps = (payload.downloaded * 1000) / (now - tr.startedAt);
+              tr.speedBps = avgBps;
+              setUpdateSpeedBps(avgBps);
+            }
+          }
+        } else {
+          setUpdateSpeedBps(0);
+        }
       }
     })
       .then((fn) => {
@@ -318,6 +347,8 @@ export function SettingsTab({
     setInstallingUpdate(true);
     setUpdateError(null);
     setUpdateProgress(null);
+    setUpdateSpeedBps(0);
+    speedTrackerRef.current = { startedAt: Date.now(), lastAt: Date.now(), lastBytes: 0, speedBps: 0 };
     try {
       await api.installPendingUpdate();
     } catch (err) {
@@ -1408,44 +1439,113 @@ export function SettingsTab({
                             background: "var(--surface-0)",
                           }}
                         >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                             <span style={{ fontSize: 12.5, fontWeight: 600 }}>
                               {t("settings.newVersionLabel")} <span className="mono">v{updateInfo.version}</span>
                             </span>
-                            <button
-                              type="button"
-                              className="rf-btn-primary"
-                              disabled={installingUpdate || checkingUpdate}
-                              onClick={() => {
-                                if (hasDirtyComposeTabs) {
-                                  setConfirmUpdateRestartOpen(true);
-                                } else {
-                                  void performInstallUpdate();
-                                }
-                              }}
-                            >
-                              <Download size={12} />
-                              <span>{installingUpdate ? t("settings.updatingBtn") : t("settings.downloadInstallBtn")}</span>
-                            </button>
-                          </div>
-                          {updateInfo.notes && (
-                            <div style={{ fontSize: 12, color: "var(--ink-secondary)", whiteSpace: "pre-wrap" }}>
-                              {updateInfo.notes}
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="rf-btn-secondary"
+                                onClick={() => {
+                                  void api
+                                    .openExternalUrl(
+                                      `https://github.com/saladfinger123/rustyfox/releases/tag/v${updateInfo.version}`,
+                                    )
+                                    .catch((err) => toast.error(t("settings.openBrowserFailed", { err: String(err) })));
+                                }}
+                              >
+                                <ExternalLink size={12} />
+                                <span>{t("settings.manualDownloadBtn")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="rf-btn-primary"
+                                disabled={installingUpdate || checkingUpdate}
+                                onClick={() => {
+                                  if (hasDirtyComposeTabs) {
+                                    setConfirmUpdateRestartOpen(true);
+                                  } else {
+                                    void performInstallUpdate();
+                                  }
+                                }}
+                              >
+                                <Download size={12} />
+                                <span>{installingUpdate ? t("settings.updatingBtn") : t("settings.downloadInstallBtn")}</span>
+                              </button>
                             </div>
-                          )}
-                          {updateProgress && (
-                            <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                              {updateProgress.stage === "installing"
+                          </div>
+                          {(installingUpdate || updateProgress) && (() => {
+                            const pct =
+                              updateProgress?.stage === "installing"
+                                ? 100
+                                : updateProgress?.total && updateProgress.total > 0
+                                  ? Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100))
+                                  : 0;
+                            const speedText =
+                              updateSpeedBps >= 1024 * 1024
+                                ? `${(updateSpeedBps / (1024 * 1024)).toFixed(2)} MB/s`
+                                : updateSpeedBps > 0
+                                  ? `${Math.round(updateSpeedBps / 1024)} KB/s`
+                                  : "";
+                            const statusText =
+                              updateProgress?.stage === "installing"
                                 ? t("settings.updateInstalling")
-                                : updateProgress.total
-                                  ? t("settings.updateProgressPercent", {
-                                      pct: Math.min(100, Math.round((updateProgress.downloaded / updateProgress.total) * 100)),
+                                : updateProgress?.total
+                                  ? `${t("settings.updateProgressPercent", {
+                                      pct,
                                       downloaded: Math.round(updateProgress.downloaded / 1024),
                                       total: Math.round(updateProgress.total / 1024),
-                                    })
-                                  : t("settings.updateProgressBytes", {
-                                      downloaded: Math.round(updateProgress.downloaded / 1024),
-                                    })}
+                                    })}${speedText ? ` · ${speedText}` : ""}`
+                                  : updateProgress && updateProgress.downloaded > 0
+                                    ? `${t("settings.updateProgressBytes", {
+                                        downloaded: Math.round(updateProgress.downloaded / 1024),
+                                      })}${speedText ? ` · ${speedText}` : ""}`
+                                    : t("settings.updateConnecting");
+                            return (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                                <div
+                                  role="progressbar"
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  aria-valuenow={pct}
+                                  style={{
+                                    height: 6,
+                                    width: "100%",
+                                    borderRadius: 3,
+                                    background: "var(--surface-2)",
+                                    border: "1px solid var(--edge)",
+                                    overflow: "hidden",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      height: "100%",
+                                      width: `${pct}%`,
+                                      background: "var(--accent)",
+                                      transition: "width 120ms ease-out",
+                                    }}
+                                  />
+                                </div>
+                                <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                                  {statusText}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                          {updateInfo.notes && (
+                            <div
+                              style={{
+                                maxHeight: 160,
+                                overflowY: "auto",
+                                paddingTop: 8,
+                                borderTop: "1px solid var(--edge)",
+                                fontSize: 12,
+                                color: "var(--ink-secondary)",
+                                whiteSpace: "pre-wrap",
+                              }}
+                            >
+                              {updateInfo.notes}
                             </div>
                           )}
                         </div>

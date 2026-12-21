@@ -56,6 +56,121 @@ impl Account {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncTimeWindow {
+    #[default]
+    All,
+    Days7,
+    Days30,
+    Days90,
+    Days180,
+    Days365,
+    SinceDate,
+    NewOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncDownloadScope {
+    HeadersOnly,
+    BodyOnly,
+    #[default]
+    Full,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HydrateOnOpen {
+    #[default]
+    AutoBody,
+    AutoFull,
+    Manual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionPolicy {
+    #[default]
+    KeepLocal,
+    PruneToHeaders,
+    PruneLocal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageSyncState {
+    HeadersOnly,
+    BodyOnly,
+    #[default]
+    Full,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_inline_kb() -> u32 {
+    512
+}
+
+fn default_max_per_folder() -> u32 {
+    200
+}
+
+fn default_sync_interval() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct AccountSyncPolicy {
+    pub account_id: String,
+    #[serde(default = "default_true")]
+    pub auto_sync_enabled: bool,
+    #[serde(default)]
+    pub time_window: SyncTimeWindow,
+    #[serde(default)]
+    pub since_date: Option<String>,
+    #[serde(default)]
+    pub download_scope: SyncDownloadScope,
+    #[serde(default)]
+    pub max_auto_download_mb: u32,
+    #[serde(default = "default_inline_kb")]
+    pub download_inline_images_kb: u32,
+    #[serde(default = "default_true")]
+    pub sync_junk_and_trash: bool,
+    #[serde(default)]
+    pub excluded_folders: Vec<String>,
+    #[serde(default = "default_max_per_folder")]
+    pub max_messages_per_folder: u32,
+    #[serde(default)]
+    pub hydrate_on_open: HydrateOnOpen,
+    #[serde(default)]
+    pub retention_policy: RetentionPolicy,
+    #[serde(default = "default_sync_interval")]
+    pub sync_interval_mins: u32,
+}
+
+impl AccountSyncPolicy {
+    pub fn default_for_account(account_id: impl Into<String>) -> Self {
+        Self {
+            account_id: account_id.into(),
+            auto_sync_enabled: true,
+            time_window: SyncTimeWindow::All,
+            since_date: None,
+            download_scope: SyncDownloadScope::Full,
+            max_auto_download_mb: 0,
+            download_inline_images_kb: 512,
+            sync_junk_and_trash: true,
+            excluded_folders: Vec::new(),
+            max_messages_per_folder: 200,
+            hydrate_on_open: HydrateOnOpen::AutoBody,
+            retention_policy: RetentionPolicy::KeepLocal,
+            sync_interval_mins: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderRole {
@@ -98,6 +213,12 @@ pub struct AttachmentMeta {
     pub content_id: Option<String>,
     /// Zero-based attachment index inside the SSOT `.eml` file (extracted on-demand, zero blob duplication).
     pub part_index: usize,
+    /// IMAP MIME section number (e.g. `"2"` or `"1.2"`) when attachment is not yet cached locally.
+    #[serde(default)]
+    pub imap_section: Option<String>,
+    /// Whether the attachment bytes are cached locally inside `eml_rel_path`.
+    #[serde(default = "default_true")]
+    pub is_cached: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
@@ -126,6 +247,8 @@ pub struct MessageHeader {
     pub eml_rel_path: String,
     /// SHA-256 hex digest of raw `.eml` bytes.
     pub content_sha256: String,
+    #[serde(default)]
+    pub sync_state: MessageSyncState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]

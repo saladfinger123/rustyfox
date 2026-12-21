@@ -2,16 +2,17 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use rustyfox_core::{
-    eml::{extract_attachments_by_indices, extract_reply_to},
+    eml::{ParseEmlParams, extract_attachments_by_indices, extract_reply_to, parse_eml_bytes},
     html::{build_reply_quote, resolve_cid_images, sanitize_email_html},
     model::{
         Account, AccountKind, AttachmentCenterPage, FolderRole, MessageDetail, MessageHeader,
-        MessageSortBy,
+        MessageSortBy, MessageSyncState,
     },
 };
 use rustyfox_proto::{
     imap::{imap_delete_permanently, imap_move_messages, imap_set_flags},
     remote_img::fetch_remote_images_data_uris,
+    sync::hydrate_message_from_imap,
 };
 use rustyfox_storage::{EmlStore, SecretStore, WindowsCredentialStore};
 use tauri::State;
@@ -275,6 +276,153 @@ fn render_html_with_cids(
     Some(resolve_cid_images(&sanitized, &cid_map))
 }
 
+fn build_rendered_message_sync(
+    store: &rustyfox_storage::StorageStore,
+    eml_store: Option<&EmlStore>,
+    message_id: &str,
+) -> Result<Option<RenderedMessage>, String> {
+    let Some(detail) = store.get_message_detail(message_id).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let raw_main = (!detail.header.eml_rel_path.is_empty())
+        .then(|| {
+            eml_store
+                .as_ref()
+                .and_then(|es| es.read_eml(&detail.header.eml_rel_path).ok())
+        })
+        .flatten();
+    let reply_to = raw_main.as_deref().and_then(extract_reply_to);
+
+    let labels_map = store
+        .get_labels_for_messages(std::slice::from_ref(&detail.header.id))
+        .map_err(|e| e.to_string())?;
+    let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
+
+    let sanitized_html = render_html_with_cids(eml_store, &detail, raw_main.as_deref());
+    let headers = store
+        .list_thread_headers(&detail.header.thread_id)
+        .map_err(|e| e.to_string())?;
+    let thread = if headers.is_empty() {
+        vec![ThreadItem {
+            header: detail.header.clone(),
+            text_body: detail.text_body.clone(),
+            sanitized_html: sanitized_html.clone(),
+            attachments: detail.attachments.clone(),
+            body_loaded: true,
+        }]
+    } else {
+        headers
+            .into_iter()
+            .map(|header| {
+                if header.id == detail.header.id {
+                    ThreadItem {
+                        header,
+                        text_body: detail.text_body.clone(),
+                        sanitized_html: sanitized_html.clone(),
+                        attachments: detail.attachments.clone(),
+                        body_loaded: true,
+                    }
+                } else {
+                    ThreadItem {
+                        header,
+                        text_body: String::new(),
+                        sanitized_html: None,
+                        attachments: Vec::new(),
+                        body_loaded: false,
+                    }
+                }
+            })
+            .collect()
+    };
+
+    Ok(Some(RenderedMessage {
+        header: detail.header,
+        text_body: detail.text_body,
+        sanitized_html,
+        attachments: detail.attachments,
+        labels,
+        thread,
+        reply_to,
+    }))
+}
+
+pub(crate) async fn ensure_full_eml_for_message(
+    state: &AppState,
+    message_id: &str,
+) -> Result<(MessageDetail, Vec<u8>), String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let mid = message_id.to_string();
+    let is_zh = state.is_zh();
+    let (detail, acct_opt) = tokio::task::spawn_blocking(move || -> Result<(MessageDetail, Option<Account>), String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&mid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
+        let acct = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?;
+        Ok((detail, acct))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if detail.header.sync_state == MessageSyncState::Full && !detail.header.eml_rel_path.is_empty() {
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        if let Ok(raw) = eml_store.read_eml(&detail.header.eml_rel_path) {
+            return Ok((detail, raw));
+        }
+    }
+
+    if state.demo_mode {
+        return Err(state
+            .tr(
+                "演示邮件尚未包含完整本地 .eml 原件",
+                "Demo message does not include a full local .eml file yet",
+            )
+            .to_string());
+    }
+
+    let acct = acct_opt.ok_or_else(|| state.tr("找不到邮件所属账户", "Account not found").to_string())?;
+    if acct.kind != AccountKind::Imap || detail.header.imap_uid.is_none() {
+        return Err(state
+            .tr(
+                "该离线邮件未关联本地 .eml 文件",
+                "This offline message has no local .eml file",
+            )
+            .to_string());
+    }
+
+    let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    let password = WindowsCredentialStore
+        .get(&format!("account:{}", acct.id))
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+            )
+        })?;
+    let pool2 = state.db_pool.clone();
+    let data_dir2 = state.data_dir.clone();
+    let mid2 = message_id.to_string();
+    let updated = tokio::task::spawn_blocking(move || -> Result<MessageDetail, String> {
+        let rt = tokio::runtime::Handle::current();
+        let store = pool2.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir2).map_err(|e| e.to_string())?;
+        rt.block_on(hydrate_message_from_imap(
+            &store, &eml_store, &acct, &password, &mid2, true,
+        ))
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let eml_store = EmlStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    let raw = eml_store
+        .read_eml(&updated.header.eml_rel_path)
+        .map_err(|e| format!("{}: {e}", state.tr("读取 .eml 文件失败", "Failed to read .eml file")))?;
+    Ok((updated, raw))
+}
+
 #[tauri::command]
 pub(crate) async fn get_message_detail(
     state: State<'_, AppState>,
@@ -285,69 +433,164 @@ pub(crate) async fn get_message_detail(
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).ok();
-        let Some(detail) = store
-            .get_message_detail(&message_id)
+        build_rendered_message_sync(&store, eml_store.as_ref(), &message_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn hydrate_message_content(
+    state: State<'_, AppState>,
+    message_id: String,
+    download_full: bool,
+) -> Result<RenderedMessage, String> {
+    let is_zh = state.is_zh();
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let mid_c = message_id.clone();
+    let (detail, acct_opt) = tokio::task::spawn_blocking(move || -> Result<(MessageDetail, Option<Account>), String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&mid_c)
             .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
-        };
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
+        let acct = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?;
+        Ok((detail, acct))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
-        let raw_main = eml_store
-            .as_ref()
-            .and_then(|es| es.read_eml(&detail.header.eml_rel_path).ok());
-        let reply_to = raw_main.as_deref().and_then(extract_reply_to);
-
-        let labels_map = store
-            .get_labels_for_messages(std::slice::from_ref(&detail.header.id))
-            .map_err(|e| e.to_string())?;
-        let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
-
-        let sanitized_html = render_html_with_cids(eml_store.as_ref(), &detail, raw_main.as_deref());
-        let headers = store
-            .list_thread_headers(&detail.header.thread_id)
-            .map_err(|e| e.to_string())?;
-        let thread = if headers.is_empty() {
-            vec![ThreadItem {
-                header: detail.header.clone(),
-                text_body: detail.text_body.clone(),
-                sanitized_html: sanitized_html.clone(),
-                attachments: detail.attachments.clone(),
-                body_loaded: true,
-            }]
-        } else {
-            headers
-                .into_iter()
-                .map(|header| {
-                    if header.id == detail.header.id {
-                        ThreadItem {
-                            header,
-                            text_body: detail.text_body.clone(),
-                            sanitized_html: sanitized_html.clone(),
-                            attachments: detail.attachments.clone(),
-                            body_loaded: true,
-                        }
-                    } else {
-                        ThreadItem {
-                            header,
-                            text_body: String::new(),
-                            sanitized_html: None,
-                            attachments: Vec::new(),
-                            body_loaded: false,
-                        }
+    if state.demo_mode {
+        let pool_demo = state.db_pool.clone();
+        let data_demo = state.data_dir.clone();
+        let mid_demo = message_id.clone();
+        return tokio::task::spawn_blocking(move || -> Result<RenderedMessage, String> {
+            let store = pool_demo.get().map_err(|e| e.to_string())?;
+            let eml_store = EmlStore::new(&data_demo).map_err(|e| e.to_string())?;
+            if detail.header.sync_state == MessageSyncState::HeadersOnly {
+                let text = format!(
+                    "{}\n\n[演示模式] 已从云端按需补全该邮件正文内容。",
+                    detail.header.subject
+                );
+                let html = format!(
+                    "<p><strong>{}</strong></p><p>[演示模式] 已按需拉取正文，附件仍可单独点击加载。</p>",
+                    detail.header.subject
+                );
+                store
+                    .upgrade_message_to_body_only(&mid_demo, &text, Some(&html), &text, None)
+                    .map_err(|e| e.to_string())?;
+            }
+            if download_full {
+                let latest = store
+                    .get_message_detail(&mid_demo)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "Message not found".to_string())?;
+                let body_str = if latest.text_body.is_empty() {
+                    format!("Demo hydrated body for {}", latest.header.subject)
+                } else {
+                    latest.text_body.clone()
+                };
+                let raw = if latest.attachments.is_empty() {
+                    format!(
+                        "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+                        latest.header.from_name.as_deref().unwrap_or(""),
+                        latest.header.from_addr,
+                        latest.header.to_addrs,
+                        latest.header.subject,
+                        body_str
+                    )
+                    .into_bytes()
+                } else {
+                    let boundary = "----=_RustyFox_Demo_Hydrate_001";
+                    let mut mime = format!(
+                        "From: {} <{}>\r\nTo: {}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n\
+                         --{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+                        latest.header.from_name.as_deref().unwrap_or(""),
+                        latest.header.from_addr,
+                        latest.header.to_addrs,
+                        latest.header.subject,
+                        body_str
+                    );
+                    for att in &latest.attachments {
+                        mime.push_str(&format!(
+                            "--{boundary}\r\nContent-Type: {}; name=\"{}\"\r\nContent-Disposition: attachment; filename=\"{}\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQKJSBSdXN0eUZveCBEZW1vIEF0dGFjaG1lbnQKJSUVPRgo=\r\n",
+                            att.content_type, att.filename, att.filename
+                        ));
                     }
-                })
-                .collect()
-        };
+                    mime.push_str(&format!("--{boundary}--\r\n"));
+                    mime.into_bytes()
+                };
+                let (rel, sha) = eml_store
+                    .write_eml(&latest.header.account_id, "INBOX", latest.header.date_ts, &mid_demo, &raw)
+                    .map_err(|e| e.to_string())?;
+                let mut parsed = parse_eml_bytes(
+                    &raw,
+                    ParseEmlParams {
+                        id: mid_demo.clone(),
+                        account_id: &latest.header.account_id,
+                        folder_id: &latest.header.folder_id,
+                        imap_uid: latest.header.imap_uid,
+                        eml_rel_path: rel,
+                        content_sha256: sha,
+                        is_read: latest.header.is_read,
+                        is_starred: latest.header.is_starred,
+                    },
+                );
+                parsed.header.sync_state = MessageSyncState::Full;
+                store
+                    .upgrade_message_to_full(&mid_demo, &parsed)
+                    .map_err(|e| e.to_string())?;
+            }
+            build_rendered_message_sync(&store, Some(&eml_store), &mid_demo)?
+                .ok_or_else(|| "Message not found".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
 
-        Ok(Some(RenderedMessage {
-            header: detail.header,
-            text_body: detail.text_body,
-            sanitized_html,
-            attachments: detail.attachments,
-            labels,
-            thread,
-            reply_to,
-        }))
+    let needs_fetch = if download_full {
+        detail.header.sync_state != MessageSyncState::Full || detail.header.eml_rel_path.is_empty()
+    } else {
+        detail.header.sync_state == MessageSyncState::HeadersOnly
+    };
+    if !needs_fetch {
+        let pool_cur = state.db_pool.clone();
+        let data_cur = state.data_dir.clone();
+        let mid_cur = message_id.clone();
+        return tokio::task::spawn_blocking(move || {
+            let store = pool_cur.get().map_err(|e| e.to_string())?;
+            let eml_store = EmlStore::new(&data_cur).ok();
+            build_rendered_message_sync(&store, eml_store.as_ref(), &mid_cur)?
+                .ok_or_else(|| "Message not found".to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    let acct = acct_opt.ok_or_else(|| state.tr("找不到邮件所属账户", "Account not found").to_string())?;
+    let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    let password = WindowsCredentialStore
+        .get(&format!("account:{}", acct.id))
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+            )
+        })?;
+
+    let pool2 = state.db_pool.clone();
+    let mid2 = message_id.clone();
+    tokio::task::spawn_blocking(move || -> Result<RenderedMessage, String> {
+        let rt = tokio::runtime::Handle::current();
+        let store = pool2.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        rt.block_on(hydrate_message_from_imap(
+            &store, &eml_store, &acct, &password, &mid2, download_full,
+        ))
+        .map_err(|e| e.to_string())?;
+        build_rendered_message_sync(&store, Some(&eml_store), &mid2)?
+            .ok_or_else(|| "Message not found after hydration".to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -388,37 +631,23 @@ pub(crate) async fn get_message_raw_source(
     message_id: String,
 ) -> Result<tauri::ipc::Response, String> {
     const MAX_RAW_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-    let data_dir = state.data_dir.clone();
-    let pool = state.db_pool.clone();
     let is_zh = state.is_zh();
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("message not found: {message_id}"))?;
-        let raw = eml_store
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| e.to_string())?;
-        if raw.len() > MAX_RAW_SOURCE_BYTES {
-            let mut end = MAX_RAW_SOURCE_BYTES;
-            while end > 0 && (raw[end] & 0b1100_0000) == 0b1000_0000 {
-                end -= 1;
-            }
-            let mut out = String::from_utf8_lossy(&raw[..end]).into_owned();
-            out.push_str(if is_zh {
-                "\n\n--- [已截断：原始邮件超过 2 MB，仅显示前 2 MB 内容] ---"
-            } else {
-                "\n\n--- [Truncated: raw message exceeds 2 MB; showing first 2 MB] ---"
-            });
-            Ok(out.into_bytes())
-        } else {
-            Ok(String::from_utf8_lossy(&raw).into_owned().into_bytes())
+    let (_detail, raw) = ensure_full_eml_for_message(&state, &message_id).await?;
+    let bytes = if raw.len() > MAX_RAW_SOURCE_BYTES {
+        let mut end = MAX_RAW_SOURCE_BYTES;
+        while end > 0 && (raw[end] & 0b1100_0000) == 0b1000_0000 {
+            end -= 1;
         }
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+        let mut out = String::from_utf8_lossy(&raw[..end]).into_owned();
+        out.push_str(if is_zh {
+            "\n\n--- [已截断：原始邮件超过 2 MB，仅显示前 2 MB 内容] ---"
+        } else {
+            "\n\n--- [Truncated: raw message exceeds 2 MB; showing first 2 MB] ---"
+        });
+        out.into_bytes()
+    } else {
+        String::from_utf8_lossy(&raw).into_owned().into_bytes()
+    };
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -843,31 +1072,13 @@ pub(crate) async fn export_message_eml(
     dest_path: String,
 ) -> Result<String, String> {
     let approved_dest = state.take_approved_write_path(&dest_path)?;
-    let pool = state.db_pool.clone();
-    let data_dir = state.data_dir.clone();
-    let is_zh = state.is_zh();
-    tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| {
-                if is_zh { "找不到该邮件" } else { "Message not found" }.to_string()
-            })?;
-        let raw = rustyfox_storage::EmlStore::new(&data_dir)
-            .map_err(|e| e.to_string())?
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| {
-                format!(
-                    "{}: {e}",
-                    if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }
-                )
-            })?;
-        let saved = crate::commands::attachments::write_bytes_with_motw(&approved_dest, &raw)?;
-        Ok(saved.to_string_lossy().to_string())
+    let (_detail, raw) = ensure_full_eml_for_message(&state, &message_id).await?;
+    let saved = tokio::task::spawn_blocking(move || {
+        crate::commands::attachments::write_bytes_with_motw(&approved_dest, &raw)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    Ok(saved.to_string_lossy().to_string())
 }
 
 fn escape_plain_text_as_html(text: &str) -> String {

@@ -66,6 +66,7 @@ const MSG: MessageHeader = {
   size_bytes: 1200,
   eml_rel_path: "Mail/acc1/INBOX/2026-12/msg1.eml",
   content_sha256: "sha1",
+  sync_state: "full",
 };
 
 const LABELS: LabelWithCounts[] = [

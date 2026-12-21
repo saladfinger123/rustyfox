@@ -850,3 +850,82 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn get_message_reports_sync_state_and_extract_attachment_rejects_uncached() {
+        use rustyfox_core::model::{AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState};
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_sync_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        seed_two_accounts(&ctx);
+
+        let mut policy = McpPolicy::default();
+        policy.permissions.allow_read = true;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_body_only".into(),
+                    account_id: "acc1".into(),
+                    folder_id: "fld_acc1_inbox".into(),
+                    imap_uid: Some(99),
+                    rfc_message_id: Some("<bodyonly@example.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_bodyonly".into(),
+                    subject: "BodyOnly Item".into(),
+                    from_name: None,
+                    from_addr: "alice@qq.com".into(),
+                    to_addrs: "u1@qq.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_010,
+                    snippet: "Body only".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: true,
+                    size_bytes: 500_000,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                    sync_state: MessageSyncState::BodyOnly,
+                },
+                text_body: "Cached body".into(),
+                html_body: None,
+                attachments: vec![AttachmentMeta {
+                    id: "att_uncached".into(),
+                    message_id: "m_body_only".into(),
+                    filename: "contract.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size_bytes: 400_000,
+                    content_id: None,
+                    part_index: 0,
+                    imap_section: Some("2".into()),
+                    is_cached: false,
+                }],
+            })
+            .unwrap();
+
+        let res = call_tool(&ctx, 1, "get_message", json!({ "message_id": "m_body_only" })).await;
+        let payload: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["sync_state"], "body_only");
+        assert!(payload["notice"].as_str().unwrap().contains("body_only"));
+
+        let att_err = call_tool(
+            &ctx,
+            2,
+            "extract_attachment",
+            json!({ "message_id": "m_body_only", "part_index": 0 }),
+        )
+        .await;
+        assert_eq!(att_err["result"]["isError"], true);
+        assert!(att_err["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not cached locally"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

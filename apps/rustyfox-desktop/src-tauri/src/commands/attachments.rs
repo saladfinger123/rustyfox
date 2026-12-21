@@ -8,10 +8,13 @@ use base64::Engine;
 use rustyfox_core::{
     eml::extract_attachment_bytes,
     mime::{decode_bytes_with_charset, sanitize_windows_filename},
-    model::AttachmentMeta,
+    model::{AccountKind, AttachmentMeta},
 };
+use rustyfox_proto::sync::fetch_imap_attachment_section;
+use rustyfox_storage::{SecretStore, WindowsCredentialStore, eml_store::safe_id_dir_segment};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::state::{AppState, AttachmentPreviewPayload};
 
@@ -362,6 +365,166 @@ pub(crate) async fn pick_dialog_path(
     Ok(Some(approved.to_string_lossy().to_string()))
 }
 
+async fn resolve_attachment_bytes(
+    state: &AppState,
+    message_id: &str,
+    part_index: usize,
+) -> Result<(String, String, Vec<u8>), String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let mid = message_id.to_string();
+    let is_zh = state.is_zh();
+    enum LocalResolution {
+        Ready(String, String, Vec<u8>),
+        FetchSection {
+            acct: rustyfox_core::model::Account,
+            folder_imap: String,
+            uid: u32,
+            section: String,
+            filename: String,
+            content_type: String,
+        },
+        NeedsFullHydrate,
+    }
+
+    let step = tokio::task::spawn_blocking(move || -> Result<LocalResolution, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&mid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
+        let meta = detail.attachments.iter().find(|a| a.part_index == part_index);
+        if !detail.header.eml_rel_path.is_empty()
+            && let Ok(eml_store) = rustyfox_storage::EmlStore::new(&data_dir)
+            && let Ok(raw) = eml_store.read_eml(&detail.header.eml_rel_path)
+            && let Some((part_name, bytes)) = extract_attachment_bytes(&raw, part_index)
+        {
+            let fname = meta
+                .map(|m| m.filename.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(part_name);
+            let ct = meta
+                .map(|m| m.content_type.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            return Ok(LocalResolution::Ready(fname, ct, bytes));
+        }
+
+        if let Some(m) = meta
+            && let Some(ref sec) = m.imap_section
+            && !sec.trim().is_empty()
+            && let Some(uid) = detail.header.imap_uid
+            && let Some(acct) = store.get_account(&detail.header.account_id).map_err(|e| e.to_string())?
+            && acct.kind == AccountKind::Imap
+            && let Some(folder) = store.get_folder(&detail.header.folder_id).map_err(|e| e.to_string())?
+        {
+            return Ok(LocalResolution::FetchSection {
+                acct,
+                folder_imap: folder.imap_name,
+                uid,
+                section: sec.clone(),
+                filename: m.filename.clone(),
+                content_type: m.content_type.clone(),
+            });
+        }
+
+        Ok(LocalResolution::NeedsFullHydrate)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    match step {
+        LocalResolution::Ready(fname, ct, bytes) => Ok((fname, ct, bytes)),
+        LocalResolution::FetchSection {
+            acct,
+            folder_imap,
+            uid,
+            section,
+            filename,
+            content_type,
+        } => {
+            if state.demo_mode {
+                return Err(state
+                    .tr(
+                        "演示附件尚未缓存到本地，请点击「下载完整原件 (.eml)」",
+                        "Demo attachment is not cached locally yet; download full .eml first",
+                    )
+                    .to_string());
+            }
+            let password = WindowsCredentialStore
+                .get(&format!("account:{}", acct.id))
+                .map_err(|e| {
+                    format!(
+                        "{}: {e}",
+                        state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+                    )
+                })?;
+            let bytes = fetch_imap_attachment_section(&acct, &password, &folder_imap, uid, &section)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((filename, content_type, bytes))
+        }
+        LocalResolution::NeedsFullHydrate => {
+            let (detail, raw) =
+                crate::commands::messages::ensure_full_eml_for_message(state, message_id).await?;
+            let meta = detail.attachments.iter().find(|a| a.part_index == part_index);
+            let (part_name, bytes) = extract_attachment_bytes(&raw, part_index).ok_or_else(|| {
+                if is_zh {
+                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
+                } else {
+                    format!("Attachment part #{part_index} not found in .eml")
+                }
+            })?;
+            let fname = meta
+                .map(|m| m.filename.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(part_name);
+            let ct = meta
+                .map(|m| m.content_type.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            Ok((fname, ct, bytes))
+        }
+    }
+}
+
+pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
+    let clean = sanitize_windows_filename(filename);
+    let ext = clean
+        .rsplit('.')
+        .next()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "exe"
+            | "bat"
+            | "cmd"
+            | "com"
+            | "msi"
+            | "msp"
+            | "ps1"
+            | "psm1"
+            | "vbs"
+            | "vbe"
+            | "js"
+            | "jse"
+            | "wsf"
+            | "wsh"
+            | "scr"
+            | "pif"
+            | "hta"
+            | "reg"
+            | "lnk"
+            | "cpl"
+            | "msc"
+            | "jar"
+            | "dll"
+            | "sys"
+            | "inf"
+            | "url"
+            | "appref-ms"
+    )
+}
+
 #[tauri::command]
 pub(crate) async fn extract_attachment_to_downloads(
     state: State<'_, AppState>,
@@ -369,28 +532,9 @@ pub(crate) async fn extract_attachment_to_downloads(
     part_index: usize,
     filename: String,
 ) -> Result<String, String> {
-    let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
-    let is_zh = state.is_zh();
+    let (part_name, _ct, bytes) = resolve_attachment_bytes(&state, &message_id, part_index).await?;
     tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
-        let raw = rustyfox_storage::EmlStore::new(&data_dir)
-            .map_err(|e| e.to_string())?
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
-        let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| {
-                if is_zh {
-                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
-                } else {
-                    format!("Attachment part #{part_index} not found in .eml")
-                }
-            })?;
-
         let downloads = std::env::var("USERPROFILE")
             .map(|u| PathBuf::from(u).join("Downloads"))
             .unwrap_or_else(|_| data_dir.join("Downloads"));
@@ -414,27 +558,8 @@ pub(crate) async fn extract_attachment_to_path(
     dest_path: String,
 ) -> Result<String, String> {
     let approved_dest = state.take_approved_write_path(&dest_path)?;
-    let pool = state.db_pool.clone();
-    let data_dir = state.data_dir.clone();
-    let is_zh = state.is_zh();
+    let (_fname, _ct, bytes) = resolve_attachment_bytes(&state, &message_id, part_index).await?;
     tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
-        let raw = rustyfox_storage::EmlStore::new(&data_dir)
-            .map_err(|e| e.to_string())?
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
-        let (_, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| {
-                if is_zh {
-                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
-                } else {
-                    format!("Attachment part #{part_index} not found in .eml")
-                }
-            })?;
         let saved = write_bytes_with_motw(&approved_dest, &bytes)?;
         Ok(saved.to_string_lossy().to_string())
     })
@@ -449,20 +574,10 @@ pub(crate) async fn extract_all_attachments_to_dir(
     dest_dir: String,
 ) -> Result<Vec<String>, String> {
     let approved_dir = state.take_approved_write_path(&dest_dir)?;
-    let pool = state.db_pool.clone();
-    let data_dir = state.data_dir.clone();
     let is_zh = state.is_zh();
+    let (detail, raw) =
+        crate::commands::messages::ensure_full_eml_for_message(&state, &message_id).await?;
     tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
-        let raw = rustyfox_storage::EmlStore::new(&data_dir)
-            .map_err(|e| e.to_string())?
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
-
         let non_inline: Vec<&AttachmentMeta> = detail
             .attachments
             .iter()
@@ -501,55 +616,75 @@ pub(crate) async fn extract_all_attachments_to_dir(
 }
 
 #[tauri::command]
+pub(crate) async fn open_attachment_with_system_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    filename: String,
+) -> Result<String, String> {
+    let is_zh = state.is_zh();
+    let (resolved_name, _ct, bytes) =
+        resolve_attachment_bytes(&state, &message_id, part_index).await?;
+    let target_name = if filename.trim().is_empty() {
+        resolved_name
+    } else {
+        filename
+    };
+    if is_blocked_executable_attachment(&target_name) {
+        return Err(if is_zh {
+            format!(
+                "处于安全考虑，禁止直接双击运行可执行或脚本类附件（{target_name}），请使用「另存为…」保存后再手动检查"
+            )
+        } else {
+            format!(
+                "For security, executable or script attachments ({target_name}) cannot be opened directly; use Save As instead."
+            )
+        });
+    }
+
+    let safe_name = sanitize_windows_filename(&target_name);
+    let cache_dir = state
+        .data_dir
+        .join("AttachmentCache")
+        .join(safe_id_dir_segment(&message_id));
+    let dest_path = cache_dir.join(&safe_name);
+    let written = tokio::task::spawn_blocking(move || write_bytes_with_motw(&dest_path, &bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    let written_str = written.to_string_lossy().to_string();
+    app.opener()
+        .open_path(&written_str, None::<&str>)
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                if is_zh {
+                    "无法调用系统默认应用打开附件"
+                } else {
+                    "Failed to open attachment with system default app"
+                }
+            )
+        })?;
+    Ok(written_str)
+}
+
+#[tauri::command]
 pub(crate) async fn read_attachment_preview(
     state: State<'_, AppState>,
     message_id: String,
     part_index: usize,
     binary_transfer: Option<bool>,
 ) -> Result<AttachmentPreviewPayload, String> {
-    let pool = state.db_pool.clone();
-    let data_dir = state.data_dir.clone();
     let is_zh = state.is_zh();
-    tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
-        let meta = detail
-            .attachments
-            .iter()
-            .find(|a| a.part_index == part_index);
-        let raw = rustyfox_storage::EmlStore::new(&data_dir)
-            .map_err(|e| e.to_string())?
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
-        let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| {
-                if is_zh {
-                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
-                } else {
-                    format!("Attachment part #{part_index} not found in .eml")
-                }
-            })?;
-        let filename = meta
-            .map(|m| m.filename.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(part_name);
-        let content_type = meta
-            .map(|m| m.content_type.clone())
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        let payload = build_attachment_preview_with_locale(
-            filename,
-            content_type,
-            &bytes,
-            binary_transfer.unwrap_or(false),
-            is_zh,
-        );
-        Ok(payload)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    let (filename, content_type, bytes) =
+        resolve_attachment_bytes(&state, &message_id, part_index).await?;
+    Ok(build_attachment_preview_with_locale(
+        filename,
+        content_type,
+        &bytes,
+        binary_transfer.unwrap_or(false),
+        is_zh,
+    ))
 }
 
 #[cfg(test)]
@@ -603,42 +738,9 @@ pub(crate) async fn read_attachment_binary(
     message_id: String,
     part_index: usize,
 ) -> Result<tauri::ipc::Response, String> {
-    let pool = state.db_pool.clone();
-    let data_dir = state.data_dir.clone();
     let is_zh = state.is_zh();
-    let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let detail = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
-        let meta = detail
-            .attachments
-            .iter()
-            .find(|a| a.part_index == part_index);
-        let raw = rustyfox_storage::EmlStore::new(&data_dir)
-            .map_err(|e| e.to_string())?
-            .read_eml(&detail.header.eml_rel_path)
-            .map_err(|e| format!("{}: {e}", if is_zh { "读取 .eml 文件失败" } else { "Failed to read .eml file" }))?;
-        let (part_name, bytes) = extract_attachment_bytes(&raw, part_index)
-            .ok_or_else(|| {
-                if is_zh {
-                    format!("未在 .eml 中找到索引为 {part_index} 的附件")
-                } else {
-                    format!("Attachment part #{part_index} not found in .eml")
-                }
-            })?;
-        let filename = meta
-            .map(|m| m.filename.clone())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(part_name);
-        let content_type = meta
-            .map(|m| m.content_type.clone())
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        validate_binary_attachment_preview_with_locale(&filename, &content_type, bytes.len(), is_zh)?;
-        Ok(bytes)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
+    let (filename, content_type, bytes) =
+        resolve_attachment_bytes(&state, &message_id, part_index).await?;
+    validate_binary_attachment_preview_with_locale(&filename, &content_type, bytes.len(), is_zh)?;
     Ok(tauri::ipc::Response::new(bytes))
 }

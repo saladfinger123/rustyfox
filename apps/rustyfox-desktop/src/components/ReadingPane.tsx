@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Download,
   ExternalLink,
   Eye,
@@ -12,6 +13,7 @@ import {
   FileDown,
   FolderDown,
   Forward,
+  Loader2,
   MailOpen,
   Maximize2,
   Paperclip,
@@ -31,6 +33,7 @@ import { toast } from "sonner";
 import { api } from "../api";
 import { translate, useI18n } from "../i18n";
 import type {
+  AccountSyncPolicy,
   AttachmentMeta,
   LabelWithCounts,
   RenderedMessage,
@@ -64,6 +67,9 @@ interface ReadingPaneProps {
   highlightQuery?: string;
   isStandaloneTab?: boolean;
   labelMenuTrigger?: number;
+  syncPolicy?: AccountSyncPolicy | null;
+  hydratingId?: string | null;
+  onHydrateMessage?: (messageId: string, downloadFull: boolean) => Promise<RenderedMessage | null | void>;
   onZoom: (delta: number) => void;
   onSelectMessage: (id: string, isReadHint?: boolean) => void;
   onOpenInTab?: (id: string, subject: string) => void;
@@ -499,11 +505,25 @@ interface AttachmentStripProps {
 
 function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview }: AttachmentStripProps) {
   const { t } = useI18n();
+  const clickTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (clickTimerRef.current !== null) {
+        window.clearTimeout(clickTimerRef.current);
+      }
+    };
+  }, []);
   const visibleAttachments = useMemo(
     () => filterVisibleAttachments(attachments, htmlBody),
     [attachments, htmlBody],
   );
   if (visibleAttachments.length === 0) return null;
+
+  const handleOpenSystemApp = (att: AttachmentMeta) => {
+    void api
+      .openAttachmentWithSystemApp(messageId, att.part_index, att.filename)
+      .catch((err) => toast.error(t("reading.openAttachmentFailed", { err: String(err) })));
+  };
 
   const handleSaveAs = async (att: AttachmentMeta) => {
     try {
@@ -534,10 +554,35 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
           <button
             type="button"
             className="rf-attach-chip-main"
-            onClick={() => onPreview(messageId, att)}
-            title={t("reading.clickPreviewAttach")}
+            onClick={() => {
+              if (clickTimerRef.current !== null) {
+                window.clearTimeout(clickTimerRef.current);
+              }
+              clickTimerRef.current = window.setTimeout(() => {
+                clickTimerRef.current = null;
+                onPreview(messageId, att);
+              }, 220);
+            }}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              if (clickTimerRef.current !== null) {
+                window.clearTimeout(clickTimerRef.current);
+                clickTimerRef.current = null;
+              }
+              handleOpenSystemApp(att);
+            }}
+            title={
+              att.is_cached === false
+                ? `${t("reading.uncachedAttachmentTip")} · ${t("reading.openAttachmentSystemTip")}`
+                : t("reading.openAttachmentSystemTip")
+            }
           >
             <Paperclip size={12} strokeWidth={strokeW} />
+            {att.is_cached === false && (
+              <span title={t("reading.uncachedAttachmentTip")} style={{ display: "inline-flex", color: "var(--ink-tertiary)", flexShrink: 0 }}>
+                <Cloud size={11} />
+              </span>
+            )}
             <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               {att.filename}
             </span>
@@ -790,6 +835,9 @@ export function ReadingPane({
   highlightQuery = "",
   isStandaloneTab = false,
   labelMenuTrigger = 0,
+  syncPolicy = null,
+  hydratingId = null,
+  onHydrateMessage,
   onZoom,
   onSelectMessage,
   onOpenInTab,
@@ -823,6 +871,8 @@ export function ReadingPane({
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<{ messageId: string; att: AttachmentMeta } | null>(null);
+  const [localHydratingId, setLocalHydratingId] = useState<string | null>(null);
+  const autoHydratedIdsRef = useRef<Set<string>>(new Set());
   const draftTimerRef = useRef<number | null>(null);
   const hadQuickDraftRef = useRef(false);
   const quickEditedRef = useRef(false);
@@ -1043,6 +1093,39 @@ export function ReadingPane({
   const isSenderTrusted = useCallback(
     (addr: string | undefined) => Boolean(addr && trustedSet.has(addr.trim().toLowerCase())),
     [trustedSet],
+  );
+
+  const triggerHydrate = useCallback(
+    async (messageId: string, downloadFull: boolean) => {
+      if (onHydrateMessage) {
+        await onHydrateMessage(messageId, downloadFull);
+        return;
+      }
+      setLocalHydratingId(messageId);
+      try {
+        await api.hydrateMessageContent(messageId, downloadFull);
+        toast.success(t("reading.hydrateSuccess"));
+      } catch (err) {
+        toast.error(t("reading.hydrateFailed", { err: String(err) }));
+      } finally {
+        setLocalHydratingId((prev) => (prev === messageId ? null : prev));
+      }
+    },
+    [onHydrateMessage, t],
+  );
+
+  useEffect(() => {
+    const curId = detail?.header.id;
+    const syncState = detail?.header.sync_state;
+    if (!curId || syncState !== "headers_only") return;
+    if (!syncPolicy || syncPolicy.hydrate_on_open === "manual") return;
+    if (autoHydratedIdsRef.current.has(curId)) return;
+    autoHydratedIdsRef.current.add(curId);
+    void triggerHydrate(curId, syncPolicy.hydrate_on_open === "auto_full");
+  }, [detail?.header.id, detail?.header.sync_state, syncPolicy, triggerHydrate]);
+
+  const isHydratingCurrent = Boolean(
+    detail && (hydratingId === detail.header.id || localHydratingId === detail.header.id),
   );
 
   const remoteImageAnalysis = useMemo(() => {
@@ -1827,6 +1910,84 @@ export function ReadingPane({
                 </div>
               </button>
             ))}
+        </div>
+      )}
+
+      {detail.header.sync_state === "headers_only" && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "10px 16px",
+            background: "var(--surface-1)",
+            borderBottom: "1px solid var(--border-hairline)",
+            fontSize: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-secondary)" }}>
+            <Cloud size={15} strokeWidth={strokeW} />
+            <div>
+              <div style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
+                {t("reading.headersOnlyBannerTitle")}
+              </div>
+              <div style={{ fontSize: 11.5 }}>{t("reading.headersOnlyBannerDesc")}</div>
+            </div>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="rf-btn-primary"
+              disabled={isHydratingCurrent}
+              onClick={() => void triggerHydrate(detail.header.id, false)}
+            >
+              {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+              <span>{isHydratingCurrent ? t("reading.hydratingBtn") : t("reading.downloadBodyBtn")}</span>
+            </button>
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              disabled={isHydratingCurrent}
+              onClick={() => void triggerHydrate(detail.header.id, true)}
+            >
+              <FileDown size={12} />
+              <span>{t("reading.downloadFullEmlBtn")}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {detail.header.sync_state === "body_only" && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 16px",
+            background: "var(--surface-1)",
+            borderBottom: "1px solid var(--border-hairline)",
+            fontSize: 12,
+            color: "var(--ink-secondary)",
+            flexWrap: "wrap",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Cloud size={13} strokeWidth={strokeW} />
+            <span>{t("reading.bodyOnlyBanner")}</span>
+          </span>
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            disabled={isHydratingCurrent}
+            onClick={() => void triggerHydrate(detail.header.id, true)}
+          >
+            {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <FileDown size={12} />}
+            <span>{isHydratingCurrent ? t("reading.hydratingBtn") : t("reading.downloadFullEmlBtn")}</span>
+          </button>
         </div>
       )}
 

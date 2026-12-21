@@ -10,7 +10,7 @@ use rustyfox_core::{
 use rustyfox_proto::{
     imap::imap_append_message,
     smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
-    sync::{SyncMode, SyncSummary, sync_account_imap_with_mode},
+    sync::{SyncMode, SyncSummary, sync_account_imap_with_mode, sync_folder_older_messages},
 };
 use rustyfox_storage::{
     EmlStore, ImportOptions, ImportStats, SecretStore, WindowsCredentialStore, export_mbox_folder,
@@ -516,6 +516,13 @@ pub(crate) async fn sync_account_ui(
                 state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
             )
         })?;
+    let max_per_folder = {
+        let store = state.open_store()?;
+        store
+            .get_account_sync_policy(&account.id)
+            .map(|p| p.max_messages_per_folder as usize)
+            .unwrap_or(200)
+    };
     let data_dir = state.data_dir.clone();
     let dir_after = data_dir.clone();
     let pool = state.db_pool.clone();
@@ -530,7 +537,7 @@ pub(crate) async fn sync_account_ui(
             &eml_store,
             &acct_for_sync,
             &pw_for_sync,
-            100,
+            max_per_folder,
             SyncMode::Full,
         ))
         .map_err(|e| e.to_string())
@@ -556,7 +563,7 @@ pub(crate) async fn sync_account_ui(
                 &eml_store,
                 &acct_dirty,
                 &pw_dirty,
-                100,
+                max_per_folder,
                 SyncMode::IncrementalInbox,
             ))
             .map_err(|e| e.to_string())
@@ -583,6 +590,66 @@ pub(crate) async fn sync_account_ui(
             messages_fetched: summary.messages_fetched,
         });
     }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn sync_folder_older_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    folder_id: String,
+    limit: Option<u32>,
+) -> Result<SyncSummary, String> {
+    let account = {
+        let store = state.open_store()?;
+        store
+            .get_account(&account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}: {account_id}", state.tr("找不到账户", "Account not found")))?
+    };
+    if account.kind == AccountKind::LocalArchive || state.demo_mode {
+        return Ok(SyncSummary {
+            account_id,
+            folders_synced: 1,
+            messages_fetched: 0,
+            filters_matched: 0,
+            newly_fetched_inbox_ids: Vec::new(),
+        });
+    }
+    let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
+    let password = WindowsCredentialStore
+        .get(&format!("account:{}", account.id))
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+            )
+        })?;
+    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
+    let acct_c = account.clone();
+    let fid_c = folder_id.clone();
+    let batch_limit = limit.unwrap_or(50).clamp(1, 500) as usize;
+    let summary = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        rt.block_on(sync_folder_older_messages(
+            &store,
+            &eml_store,
+            &acct_c,
+            &password,
+            &fid_c,
+            batch_limit,
+        ))
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
+    crate::tray_idle::update_tray_tooltip(&app, unread);
     Ok(summary)
 }
 

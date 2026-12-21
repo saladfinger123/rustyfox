@@ -45,6 +45,11 @@ const ALL_PRESET_HOSTS: string[] = [
   "imap.gmail.com",
   "imap.mail.me.com",
   "outlook.office365.com",
+  "imap.mail.yahoo.com",
+  "imap.fastmail.com",
+  "imap.zoho.com",
+  "imap.zoho.com.cn",
+  "imap.sohu.com",
 ];
 
 const DEMO_STATUS: ShellStatus = {

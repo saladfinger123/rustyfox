@@ -9,7 +9,8 @@ use crate::{
         accounts_folders::validate_folder_leaf_name,
         attachments::{
             build_attachment_preview, build_attachment_preview_with_mode,
-            validate_binary_attachment_preview, write_attachment_safely, write_bytes_with_motw,
+            is_blocked_executable_attachment, validate_binary_attachment_preview,
+            write_attachment_safely, write_bytes_with_motw,
         },
         org_mcp::{resolve_mcp_stdio_command_from_exe, validate_external_http_url},
     },
@@ -128,6 +129,7 @@ use crate::{
             size_bytes: 128,
             eml_rel_path: "Mail/a1/INBOX/2026-12/m.eml".into(),
             content_sha256: "sha".into(),
+            sync_state: rustyfox_core::model::MessageSyncState::Full,
         };
         let (t1, b1) = format_new_mail_notification(&[sample_hdr("m1", Some("周明"), "发票核对", "请查看附件")], true).unwrap();
         assert_eq!(t1, "周明");
@@ -302,6 +304,7 @@ use crate::{
             .expect("tauri-specta should export valid TypeScript bindings");
         let generated = std::fs::read_to_string(&bindings_path).expect("bindings.ts readable");
         assert!(generated.contains("getShellStatus"));
+        assert!(generated.contains("discoverMailConfig"));
         assert!(generated.contains("readAttachmentBinary"));
         assert!(generated.contains("getMessageRawSource"));
         assert!(generated.contains("takePendingMailto"));
@@ -408,4 +411,40 @@ use crate::{
         assert!(state.should_run_full_reconcile("acc1", Duration::from_secs(1800)));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_attachment_blocks_executables_and_caches_with_motw() {
+        for dangerous in [
+            "setup.exe",
+            "SCRIPT.PS1",
+            "run.bat",
+            "invoice.pdf.lnk",
+            "payload.vbs",
+            "macro.js",
+            "installer.msi",
+        ] {
+            assert!(
+                is_blocked_executable_attachment(dangerous),
+                "{dangerous} must be blocked from direct system launch"
+            );
+        }
+        for safe in ["report.pdf", "budget.xlsx", "diagram.png", "notes.txt", "archive.zip"] {
+            assert!(
+                !is_blocked_executable_attachment(safe),
+                "{safe} should be allowed for system launch"
+            );
+        }
+
+        let cache_dir = std::env::temp_dir().join(format!("rustyfox_att_cache_{}", Uuid::new_v4().simple()));
+        let cached = write_bytes_with_motw(&cache_dir.join("msg_1").join("Q3报表.xlsx"), b"PK\x03\x04demo").unwrap();
+        assert!(cached.is_file());
+        #[cfg(target_os = "windows")]
+        {
+            let mut ads = cached.as_os_str().to_os_string();
+            ads.push(":Zone.Identifier");
+            let motw = std::fs::read_to_string(PathBuf::from(ads)).unwrap();
+            assert!(motw.contains("ZoneId=3"));
+        }
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }

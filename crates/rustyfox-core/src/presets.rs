@@ -175,6 +175,71 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         auto_append_sent: true,
         auth_hint: "Outlook / Microsoft 365 账户需使用支持的现代认证或应用密码。",
     },
+    ProviderPreset {
+        label: "Yahoo Mail",
+        domains: &["yahoo.com", "ymail.com", "rocketmail.com"],
+        imap_host: "imap.mail.yahoo.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.mail.yahoo.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        send_imap_id: false,
+        auto_append_sent: true,
+        auth_hint: "请在 Yahoo 账号安全设置中生成 App Password（应用专用密码）登录。",
+    },
+    ProviderPreset {
+        label: "Fastmail",
+        domains: &["fastmail.com", "fastmail.fm"],
+        imap_host: "imap.fastmail.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.fastmail.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        send_imap_id: false,
+        auto_append_sent: true,
+        auth_hint: "请在 Fastmail Settings -> Privacy & Security -> App Passwords 生成客户端专用密码。",
+    },
+    ProviderPreset {
+        label: "Zoho Mail",
+        domains: &["zoho.com", "zohomail.com"],
+        imap_host: "imap.zoho.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.zoho.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        send_imap_id: false,
+        auto_append_sent: true,
+        auth_hint: "请在 Zoho Mail 设置中启用 IMAP 访问；如开启两步验证请使用应用专用密码。",
+    },
+    ProviderPreset {
+        label: "Zoho Mail CN",
+        domains: &["zoho.com.cn"],
+        imap_host: "imap.zoho.com.cn",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.zoho.com.cn",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        send_imap_id: false,
+        auto_append_sent: true,
+        auth_hint: "请在 Zoho Mail 中国区设置中启用 IMAP；如开启两步验证请使用应用专用密码。",
+    },
+    ProviderPreset {
+        label: "Sohu Mail",
+        domains: &["sohu.com"],
+        imap_host: "imap.sohu.com",
+        imap_port: 993,
+        imap_tls: TlsMode::ImplicitTls,
+        smtp_host: "smtp.sohu.com",
+        smtp_port: 465,
+        smtp_tls: TlsMode::ImplicitTls,
+        send_imap_id: false,
+        auto_append_sent: true,
+        auth_hint: "请在搜狐邮箱设置中开启 IMAP/SMTP 服务并使用授权码或客户端密码。",
+    },
 ];
 
 pub fn lookup_preset_by_email(email: &str) -> Option<&'static ProviderPreset> {
@@ -199,6 +264,22 @@ mod tests {
 
         let gmail = lookup_preset_by_email("carol@gmail.com").expect("gmail preset");
         assert!(!gmail.auto_append_sent);
+
+        let yahoo = lookup_preset_by_email("dave@yahoo.com").expect("yahoo preset");
+        assert_eq!(yahoo.imap_host, "imap.mail.yahoo.com");
+        assert_eq!(yahoo.smtp_port, 465);
+
+        let fastmail = lookup_preset_by_email("erin@fastmail.com").expect("fastmail preset");
+        assert_eq!(fastmail.imap_host, "imap.fastmail.com");
+
+        let zoho = lookup_preset_by_email("frank@zoho.com").expect("zoho preset");
+        assert_eq!(zoho.imap_host, "imap.zoho.com");
+
+        let zoho_cn = lookup_preset_by_email("grace@zoho.com.cn").expect("zoho cn preset");
+        assert_eq!(zoho_cn.imap_host, "imap.zoho.com.cn");
+
+        let sohu = lookup_preset_by_email("henry@sohu.com").expect("sohu preset");
+        assert_eq!(sohu.imap_host, "imap.sohu.com");
 
         assert!(lookup_preset_by_email("user@exmail.qq.com").is_none());
     }

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.1.1] - 2026-12-21
+
+### Added
+- **Per-Account Custom Local Sync Policy (`AccountSyncPolicy`)**:
+  - Added 5 user-selectable sync presets for IMAP accounts in `AccountsAndArchiveTab.tsx`, including **「暂不拉取（已有本地邮件）」** (`auto_sync_enabled = false`, `time_window = new_only`), **Light Storage (30d · Body Only)**, **Balanced Daily (90d · Full ≤10 MB)**, **Full Backup**, and **Headers Only (Download on Open)**.
+  - Added configurable time windows (`all`, `days7`, `days30`, `days90`, `days180`, `days365`, `since_date`, `new_only`), 3 download depths (`headers_only`, `body_only`, `full`), inline `cid:` image auto-caching up to `download_inline_images_kb` (embedded safely as `data:` URIs), per-message auto-download cap (`max_auto_download_mb`), Junk/Trash sync toggle, per-folder `excluded_folders` exclusion, `hydrate_on_open` mode, `retention_policy` (always protecting starred and labeled messages and never deleting remote IMAP mail), per-folder message cap, background full-reconcile interval (`sync_interval_mins`), and a **Load Older Messages** folder footer action (`sync_folder_older_ui`).
+  - Extended SQLite schema to migration v7 (`0007_account_sync_policy.sql`), added recursive MIME `BODYSTRUCTURE` parser (`bodystructure.rs`), `parse_header_only_bytes` (preserving `.eml` SSOT for complete messages only), single-section IMAP attachment fetch (`BODY.PEEK[<section>]`), and MCP sync-state hints/uncached guards in `rustyfox-mcp-core`.
+- **Double-Click Attachment System Launch**:
+  - Single-click on an attachment chip previews in-app (with 220ms click debounce), while double-clicking an attachment chip or attachment center row launches the system default application (`open_attachment_with_system_app`) via `<data_dir>/AttachmentCache` with Windows `:Zone.Identifier` (Mark of the Web) ADS and executable/script extension blocking.
+  - Added an **Open with System App** button in `AttachmentPreviewModal.tsx` and `AttachmentsTab.tsx`.
+- **In-App Updater Acceleration & Progress Telemetry**:
+  - Enabled system-proxy detection and 6-way parallel HTTP Range installer download (`commands/updater.rs`) with automatic single-stream fallback on non-Range servers.
+  - Added live percentage progress bar, throughput speed readout, and fallback **Browser Download** button in `SettingsTab.tsx`.
+- **IMAP/SMTP Auto-Discovery & Expanded Provider Presets**:
+  - Added `crates/rustyfox-proto/src/autoconfig.rs` (Autoconfig/ISPDB/DNS SRV/MX/host probe), `probe_smtp_tls` with TLS fallback in `smtp.rs`, and 5 additional email provider presets (`Yahoo Mail`, `Fastmail`, `Zoho Mail`, `Zoho Mail (China)`, `Sohu Mail`) in `crates/rustyfox-core/src/presets.rs`.
+
 ## [0.1.0] - 2026-12-21
 
 ### Added

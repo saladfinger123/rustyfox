@@ -87,6 +87,11 @@ const PRESET_HOST_KEYS: Record<string, { labelKey: I18nKey; hintKey: I18nKey }> 
   "imap.gmail.com": { labelKey: "preset.gmail.label", hintKey: "preset.gmail.hint" },
   "imap.mail.me.com": { labelKey: "preset.icloud.label", hintKey: "preset.icloud.hint" },
   "outlook.office365.com": { labelKey: "preset.outlook.label", hintKey: "preset.outlook.hint" },
+  "imap.mail.yahoo.com": { labelKey: "preset.yahoo.label", hintKey: "preset.yahoo.hint" },
+  "imap.fastmail.com": { labelKey: "preset.fastmail.label", hintKey: "preset.fastmail.hint" },
+  "imap.zoho.com": { labelKey: "preset.zoho.label", hintKey: "preset.zoho.hint" },
+  "imap.zoho.com.cn": { labelKey: "preset.zohoCn.label", hintKey: "preset.zohoCn.hint" },
+  "imap.sohu.com": { labelKey: "preset.sohu.label", hintKey: "preset.sohu.hint" },
 };
 
 export function localizePreset(

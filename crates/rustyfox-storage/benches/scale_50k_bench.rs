@@ -247,6 +247,8 @@ impl Scale50kFixture {
                                 size_bytes: (16_384 + (i % 64) * 1024) as u64,
                                 content_id: None,
                                 part_index: p,
+                                imap_section: None,
+                                is_cached: true,
                             })
                             .collect()
                     } else {
@@ -289,6 +291,7 @@ impl Scale50kFixture {
                             size_bytes,
                             eml_rel_path: format!("Mail/acct_50k/{folder_id}/2026-12/{msg_id}.eml"),
                             content_sha256: format!("sha_{i:05}"),
+                            sync_state: rustyfox_core::model::MessageSyncState::Full,
                         },
                         text_body,
                         html_body,

@@ -4,6 +4,7 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Mail,
   MailOpen,
   MessagesSquare,
@@ -53,6 +54,8 @@ interface MailListProps {
   messagesError: string | null;
   loadingMore: boolean;
   loadMoreFailed?: boolean;
+  canLoadOlder?: boolean;
+  loadingOlder?: boolean;
   drafts: Draft[];
   labels: LabelWithCounts[];
   labelsByMsg: Record<string, Label[]>;
@@ -85,6 +88,7 @@ interface MailListProps {
   onDragStartMessages?: (payload: DragMessagesPayload) => void;
   onDragEndMessages?: () => void;
   onLoadMore: () => Promise<void>;
+  onLoadOlder?: () => Promise<void>;
   onRetryMessages: () => Promise<void>;
 }
 
@@ -126,6 +130,8 @@ export function MailList({
   messagesError,
   loadingMore,
   loadMoreFailed = false,
+  canLoadOlder = false,
+  loadingOlder = false,
   drafts,
   labels,
   labelsByMsg,
@@ -155,6 +161,7 @@ export function MailList({
   onDragStartMessages,
   onDragEndMessages,
   onLoadMore,
+  onLoadOlder,
   onRetryMessages,
 }: MailListProps) {
   const { t } = useI18n();
@@ -758,6 +765,11 @@ export function MailList({
                         </span>
                       </div>
                       <span className="rf-mail-time-text tabular mono">
+                        {m.sync_state === "headers_only" && (
+                          <span title={t("mailList.headersOnlyBadge")} style={{ display: "inline-flex", marginRight: 3, verticalAlign: "middle", color: "var(--ink-tertiary)" }}>
+                            <Cloud size={10} />
+                          </span>
+                        )}
                         {m.has_attachment && <Paperclip size={10} style={{ marginRight: 3 }} />}
                         {formatShortDate(m.date_ts)}
                       </span>
@@ -893,6 +905,11 @@ export function MailList({
 
                       <div className="rf-mail-time">
                         <span className="rf-mail-time-text tabular mono">
+                          {m.sync_state === "headers_only" && (
+                            <span title={t("mailList.headersOnlyBadge")} style={{ display: "inline-flex", marginRight: 3, verticalAlign: "middle", color: "var(--ink-tertiary)" }}>
+                              <Cloud size={11} />
+                            </span>
+                          )}
                           {thr.has_attachment && <Paperclip size={11} style={{ marginRight: 3 }} />}
                           {thr.any_starred && <Star size={11} fill="#d97706" color="#d97706" style={{ marginRight: 3 }} />}
                           {formatShortDate(m.date_ts)}
@@ -1037,6 +1054,11 @@ export function MailList({
 
                     <div className="rf-mail-time">
                       <span className="rf-mail-time-text tabular mono">
+                        {m.sync_state === "headers_only" && (
+                          <span title={t("mailList.headersOnlyBadge")} style={{ display: "inline-flex", marginRight: 3, verticalAlign: "middle", color: "var(--ink-tertiary)" }}>
+                            <Cloud size={11} />
+                          </span>
+                        )}
                         {m.has_attachment && <Paperclip size={11} style={{ marginRight: 3 }} />}
                         {m.is_starred && <Star size={11} fill="#d97706" color="#d97706" style={{ marginRight: 3 }} />}
                         {formatShortDate(m.date_ts)}
@@ -1104,6 +1126,19 @@ export function MailList({
                 {loadingMore
                   ? t("common.loading")
                   : t("list.loadMore", { shown: rawItemCount, total: totalMessages })}
+              </button>
+            </div>
+          )}
+          {!isDraftsView && canLoadOlder && onLoadOlder && (
+            <div style={{ display: "flex", justifyContent: "center", padding: "6px 0 12px" }}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={loadingOlder}
+                onClick={() => void onLoadOlder()}
+              >
+                <Cloud size={12} />
+                <span>{loadingOlder ? t("mailList.loadingOlderBtn") : t("mailList.loadOlderBtn")}</span>
               </button>
             </div>
           )}

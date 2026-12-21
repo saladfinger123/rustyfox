@@ -206,6 +206,7 @@ export function App() {
   }, []);
   const [tabs, setTabs] = useState<WorkspaceTab[]>(initialTabs.tabs);
   const [activeTabId, setActiveTabId] = useState<string>(initialTabs.activeId);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const activeTab = useMemo(() => tabs.find((t) => t.id === activeTabId) ?? tabs[0], [tabs, activeTabId]);
 
   // Keep built-in singleton tab titles synced with active UI language
@@ -1074,6 +1075,13 @@ export function App() {
             highlightQuery={mailbox.debouncedQuery}
             isStandaloneTab
             labelMenuTrigger={singleLabelMenuTrigger}
+            syncPolicy={
+              mailbox.tabDetails[activeTab.messageId]
+                ? (mailbox.syncPolicies[mailbox.tabDetails[activeTab.messageId].header.account_id] ?? null)
+                : null
+            }
+            hydratingId={mailbox.hydratingId}
+            onHydrateMessage={mailbox.hydrateMessage}
             onZoom={settings.zoomFont}
             onSelectMessage={(id) => {
               setTabs((prev) =>
@@ -1121,6 +1129,7 @@ export function App() {
             accounts={mailbox.accounts}
             folders={mailbox.allFolders}
             signatures={mailbox.signaturesByAccount}
+            syncPolicies={mailbox.syncPolicies}
             onChangeSection={(sec) =>
               setTabs((prev) =>
                 prev.map((t) => (t.id === activeTab.id && t.kind === "accounts_archive" ? { ...t, section: sec } : t)),
@@ -1131,6 +1140,7 @@ export function App() {
               void mailbox.refreshMessages();
             }}
             onSignatureSaved={() => void mailbox.refreshShellAndAccounts()}
+            onPolicySaved={() => void mailbox.refreshSyncPolicies()}
           />
         ) : activeTab.kind === "contacts" ? (
           <ContactsTab onComposeTo={(to) => openComposeTab({ to })} />
@@ -1284,6 +1294,14 @@ export function App() {
                   messagesError={mailbox.messagesError}
                   loadingMore={mailbox.loadingMore}
                   loadMoreFailed={mailbox.loadMoreFailed}
+                  canLoadOlder={Boolean(
+                    !mailbox.specialView &&
+                      !mailbox.debouncedQuery.trim() &&
+                      mailbox.activeFolder &&
+                      mailbox.accounts.find((a) => a.id === mailbox.activeFolder?.account_id)?.kind === "imap" &&
+                      (mailbox.syncPolicies[mailbox.activeFolder.account_id]?.time_window ?? "all") !== "all",
+                  )}
+                  loadingOlder={loadingOlder}
                   drafts={mailbox.drafts}
                   labels={mailbox.labels}
                   labelsByMsg={mailbox.labelsByMsg}
@@ -1326,6 +1344,20 @@ export function App() {
                   onDragStartMessages={setDraggingPayload}
                   onDragEndMessages={() => setDraggingPayload(null)}
                   onLoadMore={mailbox.loadMoreMessages}
+                  onLoadOlder={
+                    mailbox.activeFolder
+                      ? async () => {
+                          const fld = mailbox.activeFolder;
+                          if (!fld) return;
+                          setLoadingOlder(true);
+                          try {
+                            await mailbox.loadOlderInFolder(fld.account_id, fld.id);
+                          } finally {
+                            setLoadingOlder(false);
+                          }
+                        }
+                      : undefined
+                  }
                   onRetryMessages={mailbox.refreshMessages}
                 />
               </Panel>
@@ -1348,6 +1380,13 @@ export function App() {
                   conversationMode={settings.conversationMode}
                   highlightQuery={mailbox.debouncedQuery}
                   labelMenuTrigger={singleLabelMenuTrigger}
+                  syncPolicy={
+                    mailbox.detail
+                      ? (mailbox.syncPolicies[mailbox.detail.header.account_id] ?? null)
+                      : null
+                  }
+                  hydratingId={mailbox.hydratingId}
+                  onHydrateMessage={mailbox.hydrateMessage}
                   onZoom={settings.zoomFont}
                   onSelectMessage={(id, isReadHint) => selectMessageByUser(id, isReadHint)}
                   onOpenInTab={openMessageTab}

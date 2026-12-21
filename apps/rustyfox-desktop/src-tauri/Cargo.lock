@@ -2003,9 +2003,11 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -4114,10 +4116,13 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rustyfox"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "futures-util",
+ "reqwest",
+ "rustls",
  "rustyfox-core",
  "rustyfox-mcp-core",
  "rustyfox-proto",
@@ -4145,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ammonia",
  "encoding_rs",
@@ -4157,7 +4162,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-mcp-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4180,10 +4185,11 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
+ "chrono",
  "futures-util",
  "lettre",
  "rustls",
@@ -4202,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-storage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "keyring",
@@ -4821,6 +4827,27 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "system-configuration"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "501336eb7ba9e417300a6a0fa985721065467aa83a6dcf0422a8e43e4c0328fa"
+dependencies = [
+ "bitflags 2.13.2",
+ "core-foundation 0.10.1",
+ "system-configuration-sys",
+]
+
+[[package]]
+name = "system-configuration-sys"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e1d1b10ced5ca923a1fcb8d03e96b8d3268065d724548c0211415ff6ac6bac4"
+dependencies = [
+ "core-foundation-sys",
+ "libc",
 ]
 
 [[package]]

@@ -1,6 +1,7 @@
 import type {
   Account,
   AccountKind,
+  AccountSyncPolicy_Serialize,
   AttachmentCenterItem_Serialize,
   AttachmentCenterPage_Serialize,
   AttachmentMeta_Serialize,
@@ -8,6 +9,8 @@ import type {
   AuditLogEntry_Serialize,
   Contact,
   ContactSuggestion,
+  DiscoveredMailConfig_Serialize,
+  DiscoverySource,
   DraftAttachmentView_Serialize,
   Draft_Serialize,
   FilterAction,
@@ -20,7 +23,8 @@ import type {
   FilterRunReport,
   FolderRole,
   Folder_Serialize,
-  ImapConnectionTestResult,
+  HydrateOnOpen,
+  ImapConnectionTestResult_Serialize,
   ImportStats,
   Label,
   LabelWithCounts,
@@ -29,11 +33,15 @@ import type {
   McpSettingsSnapshot_Serialize,
   MessageHeader_Serialize,
   MessageListPage_Serialize,
+  MessageSyncState,
   ProviderPreset,
   RenderedMessage_Serialize,
+  RetentionPolicy,
   ShellStatus,
   Signature_Serialize,
+  SyncDownloadScope,
   SyncSummary_Serialize,
+  SyncTimeWindow,
   ThreadItem_Serialize,
   ThreadSummary_Serialize,
   TlsMode,
@@ -45,6 +53,7 @@ export type {
   AccountKind,
   Contact,
   ContactSuggestion,
+  DiscoverySource,
   FilterAction,
   FilterField,
   FilterMatchMode,
@@ -52,15 +61,23 @@ export type {
   FilterOp,
   FilterRunReport,
   FolderRole,
-  ImapConnectionTestResult,
+  HydrateOnOpen,
   ImportStats,
   Label,
   LabelWithCounts,
   MailtoPayload,
+  MessageSyncState,
   ProviderPreset,
+  RetentionPolicy,
   ShellStatus,
+  SyncDownloadScope,
+  SyncTimeWindow,
   TlsMode,
 };
+
+export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize;
+export type AccountSyncPolicy = AccountSyncPolicy_Serialize;
+export type ImapConnectionTestResult = ImapConnectionTestResult_Serialize;
 
 export type AttachmentCenterItem = AttachmentCenterItem_Serialize;
 export type AttachmentCenterPage = AttachmentCenterPage_Serialize;

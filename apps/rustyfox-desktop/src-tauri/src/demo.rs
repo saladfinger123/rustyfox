@@ -3,8 +3,8 @@ use std::path::Path;
 use rustyfox_core::{
     filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
     model::{
-        Account, AccountKind, AttachmentMeta, Draft, Folder, FolderRole, MessageDetail,
-        MessageHeader, TlsMode,
+        Account, AccountKind, AccountSyncPolicy, AttachmentMeta, Draft, Folder, FolderRole,
+        MessageDetail, MessageHeader, MessageSyncState, SyncDownloadScope, SyncTimeWindow, TlsMode,
     },
 };
 use rustyfox_storage::{EmlStore, McpAuditRecord, StorageStore};
@@ -153,6 +153,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                     size_bytes: 184_320,
                     eml_rel_path: String::new(),
                     content_sha256: String::new(),
+                    sync_state: MessageSyncState::Full,
                 },
                 text_body: "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。".into(),
                 html_body: Some(html_invoice.into()),
@@ -165,6 +166,8 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                         size_bytes: 94,
                         content_id: None,
                         part_index: 0,
+                        imap_section: None,
+                        is_cached: true,
                     },
                     AttachmentMeta {
                         id: "att_2".into(),
@@ -174,6 +177,8 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                         size_bytes: 45,
                         content_id: None,
                         part_index: 1,
+                        imap_section: None,
+                        is_cached: true,
                     },
                 ],
             },
@@ -206,6 +211,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                     size_bytes: 6_400,
                     eml_rel_path: String::new(),
                     content_sha256: String::new(),
+                    sync_state: MessageSyncState::Full,
                 },
                 text_body: "团队好，本次架构评审确认 IMAP+SMTP 单轨、标准 .eml 目录树存储与 MCP 审计日志。".into(),
                 html_body: Some(html_arch.into()),
@@ -238,6 +244,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                     size_bytes: 2_800,
                     eml_rel_path: String::new(),
                     content_sha256: String::new(),
+                    sync_state: MessageSyncState::Full,
                 },
                 text_body: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。".into(),
                 html_body: Some(html_reply.into()),
@@ -270,6 +277,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                     size_bytes: 1_900,
                     eml_rel_path: String::new(),
                     content_sha256: String::new(),
+                    sync_state: MessageSyncState::Full,
                 },
                 text_body: "All three Windows ARM64 binaries passed PE 0xAA64 header verification and clippy -D warnings.".into(),
                 html_body: None,
@@ -302,6 +310,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                     size_bytes: 4_200,
                     eml_rel_path: String::new(),
                     content_sha256: String::new(),
+                    sync_state: MessageSyncState::Full,
                 },
                 text_body: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，保留原始 RFC 5322 .eml 文件，可随时导出为标准 mbox 或重建索引。".into(),
                 html_body: None,
@@ -338,6 +347,91 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
         detail.header.content_sha256 = sha256;
         store.insert_message(&detail).map_err(|e| e.to_string())?;
     }
+
+    // Seed partial-sync demo messages (BodyOnly and HeadersOnly) without writing partial .eml files
+    store
+        .insert_message(&MessageDetail {
+            header: MessageHeader {
+                id: "demo_m6".into(),
+                account_id: "demo_acc_1".into(),
+                folder_id: "demo_inbox".into(),
+                imap_uid: Some(105),
+                rfc_message_id: Some("<demo6@partner.cn>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_demo_6".into(),
+                subject: "Q4 云资源扩容报价单（仅缓存正文）".into(),
+                from_name: Some("云架构组".into()),
+                from_addr: "cloud-ops@partner.cn".into(),
+                to_addrs: "demo@rustyfox.local".into(),
+                cc_addrs: String::new(),
+                date_ts: 1_797_640_000,
+                snippet: "正文已按「仅正文」策略缓存至本地；点击右侧云端附件或上方按钮可按需拉取原件。".into(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: true,
+                size_bytes: 2_680_000,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                sync_state: MessageSyncState::BodyOnly,
+            },
+            text_body: "你好，已整理 Q4 云资源扩容报价汇总。邮件正文已离线缓存，较大附件仅在查看或双击打开时按需拉取。".into(),
+            html_body: Some(
+                "<div><p>你好，</p><p>已整理 <strong>Q4 云资源扩容报价汇总</strong>。本封演示邮件处于 <code>body_only</code> 状态，附件尚未落盘，点击「下载完整原件 (.eml)」即可补全标准 .eml 文件。</p></div>"
+                    .into(),
+            ),
+            attachments: vec![AttachmentMeta {
+                id: "att_demo_6".into(),
+                message_id: "demo_m6".into(),
+                filename: "Q4扩容预算明细_2.5MB.pdf".into(),
+                content_type: "application/pdf".into(),
+                size_bytes: 2_580_000,
+                content_id: None,
+                part_index: 0,
+                imap_section: Some("2".into()),
+                is_cached: false,
+            }],
+        })
+        .map_err(|e| e.to_string())?;
+
+    store
+        .insert_message(&MessageDetail {
+            header: MessageHeader {
+                id: "demo_m7".into(),
+                account_id: "demo_acc_1".into(),
+                folder_id: "demo_inbox".into(),
+                imap_uid: Some(106),
+                rfc_message_id: Some("<demo7@partner.cn>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_demo_7".into(),
+                subject: "月度安全合规巡检汇总（仅标题）".into(),
+                from_name: Some("安全中心".into()),
+                from_addr: "security@partner.cn".into(),
+                to_addrs: "demo@rustyfox.local".into(),
+                cc_addrs: String::new(),
+                date_ts: 1_797_630_000,
+                snippet: "此封邮件仅同步了信头摘要，点击「下载正文」或启用自动拉取即可查看完整内容。".into(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 48_000,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                sync_state: MessageSyncState::HeadersOnly,
+            },
+            text_body: String::new(),
+            html_body: None,
+            attachments: vec![],
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut demo_policy = AccountSyncPolicy::default_for_account("demo_acc_1");
+    demo_policy.time_window = SyncTimeWindow::Days30;
+    demo_policy.download_scope = SyncDownloadScope::BodyOnly;
+    store
+        .upsert_account_sync_policy(&demo_policy)
+        .map_err(|e| e.to_string())?;
 
     // Demo colored labels & assignments
     let _ = store.upsert_label(Some("lbl_finance"), "财务发票", "#d97706");

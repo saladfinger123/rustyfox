@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
@@ -269,6 +271,56 @@ pub async fn send_email(
     Ok(raw_bytes)
 }
 
+const SMTP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Verify SMTP TLS connectivity and credentials via `NOOP` / `AUTH` without sending any message.
+pub async fn probe_smtp_tls(account: &Account, password: &str) -> Result<(), SmtpError> {
+    let host = account.smtp_host.trim();
+    if host.is_empty() {
+        return Err(SmtpError::Transport("SMTP server host is empty".into()));
+    }
+    let tls_params =
+        TlsParameters::new(host.to_string()).map_err(|e| SmtpError::Transport(e.to_string()))?;
+    let tls = match account.smtp_tls {
+        TlsMode::ImplicitTls => Tls::Wrapper(tls_params),
+        TlsMode::StartTls => Tls::Required(tls_params),
+    };
+    let creds = Credentials::new(account.username.clone(), password.to_string());
+    let transport: AsyncSmtpTransport<Tokio1Executor> =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+            .port(account.smtp_port)
+            .tls(tls)
+            .credentials(creds)
+            .timeout(Some(SMTP_PROBE_TIMEOUT))
+            .build();
+    match tokio::time::timeout(SMTP_PROBE_TIMEOUT, transport.test_connection()).await {
+        Err(_) => Err(SmtpError::Transport(format!(
+            "SMTP connection test timed out after {}s",
+            SMTP_PROBE_TIMEOUT.as_secs()
+        ))),
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(SmtpError::Transport(
+            "SMTP server rejected connection check".into(),
+        )),
+        Ok(Err(e)) => Err(SmtpError::Transport(e.to_string())),
+    }
+}
+
+#[cfg(test)]
+async fn probe_smtp_plaintext_sink(host: &str, port: u16) -> Result<(), SmtpError> {
+    let transport: AsyncSmtpTransport<Tokio1Executor> =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
+            .port(port)
+            .timeout(Some(SMTP_PROBE_TIMEOUT))
+            .build();
+    match tokio::time::timeout(SMTP_PROBE_TIMEOUT, transport.test_connection()).await {
+        Err(_) => Err(SmtpError::Transport("timeout".into())),
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(SmtpError::Transport("rejected".into())),
+        Ok(Err(e)) => Err(SmtpError::Transport(e.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -514,5 +566,22 @@ mod tests {
             SmtpError::Transport(msg) => assert!(msg.contains("550") || msg.contains("User unknown"), "got {msg}"),
             other => panic!("expected Transport error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn loopback_smtp_probe_succeeds_and_closed_port_fails() {
+        let (addr, _rx) = spawn_mock_smtp_server(None).await;
+        probe_smtp_plaintext_sink("127.0.0.1", addr.port())
+            .await
+            .expect("mock smtp NOOP should pass test_connection");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(probe_smtp_plaintext_sink("127.0.0.1", closed_port).await.is_err());
+
+        let mut empty_acct = Account::new_local_archive("a", "A");
+        empty_acct.smtp_host = String::new();
+        assert!(probe_smtp_tls(&empty_acct, "pw").await.is_err());
     }
 }

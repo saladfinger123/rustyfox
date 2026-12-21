@@ -176,6 +176,13 @@ pub(super) fn dispatch_sync_tool(
                 }
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
             };
+            let att_meta = detail.attachments.iter().find(|a| a.part_index == part_idx);
+            if detail.header.eml_rel_path.trim().is_empty() || att_meta.is_some_and(|a| !a.is_cached)
+            {
+                let msg = "Attachment is not cached locally under the account's sync policy. Download/hydrate the message in RustyFox first.";
+                super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "not_cached", msg)?;
+                return Ok(super::tool_err(msg));
+            }
             let Some((filename, bytes)) = eml_store
                 .extract_attachment(&detail.header.eml_rel_path, part_idx)
                 .map_err(|e| (-32000, e.to_string()))?

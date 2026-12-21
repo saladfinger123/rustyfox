@@ -7,7 +7,7 @@ use std::{
 
 use rustyfox_core::{
     filters::{FilterAction, FilterCondition, FilterMatchMode},
-    model::{AttachmentMeta, Label, MessageHeader, ThreadSummary},
+    model::{AccountSyncPolicy, AttachmentMeta, Label, MessageHeader, ThreadSummary},
 };
 use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
 use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
@@ -364,6 +364,8 @@ pub(crate) struct AddImapAccountInput {
     pub(crate) smtp_tls: Option<String>,
     pub(crate) send_imap_id: Option<bool>,
     pub(crate) auto_append_sent: Option<bool>,
+    #[serde(default)]
+    pub(crate) sync_policy: Option<AccountSyncPolicy>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]
@@ -375,6 +377,10 @@ pub(crate) struct TestImapConnectionInput {
     pub(crate) imap_port: Option<u16>,
     pub(crate) imap_tls: Option<String>,
     pub(crate) send_imap_id: Option<bool>,
+    pub(crate) smtp_host: Option<String>,
+    pub(crate) smtp_port: Option<u16>,
+    pub(crate) smtp_tls: Option<String>,
+    pub(crate) try_smtp_fallback: Option<bool>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]
@@ -385,6 +391,11 @@ pub(crate) struct ImapConnectionTestResult {
     pub(crate) folder_count: usize,
     pub(crate) capabilities: Vec<String>,
     pub(crate) sample_folders: Vec<String>,
+    pub(crate) smtp_tested: bool,
+    pub(crate) smtp_ok: bool,
+    pub(crate) smtp_error: Option<String>,
+    pub(crate) resolved_smtp_port: Option<u16>,
+    pub(crate) resolved_smtp_tls: Option<rustyfox_core::model::TlsMode>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]
@@ -400,6 +411,8 @@ pub(crate) struct UpdateImapAccountInput {
     pub(crate) smtp_tls: Option<String>,
     pub(crate) send_imap_id: Option<bool>,
     pub(crate) auto_append_sent: Option<bool>,
+    #[serde(default)]
+    pub(crate) sync_policy: Option<AccountSyncPolicy>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]

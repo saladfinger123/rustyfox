@@ -5,6 +5,7 @@ import { api, isTauriRuntime } from "../api";
 import { localizeFolderName, translate, type I18nKey } from "../i18n";
 import type {
   Account,
+  AccountSyncPolicy,
   Draft,
   Folder,
   Label,
@@ -15,6 +16,7 @@ import type {
   ResolvedLanguage,
   ShellStatus,
   Signature,
+  SyncSummary,
   ThreadSummary,
 } from "../types";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
@@ -95,7 +97,9 @@ export function useMailbox({
   const [detail, setDetail] = useState<RenderedMessage | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
+  const [hydratingId, setHydratingId] = useState<string | null>(null);
   const [tabDetails, setTabDetails] = useState<Record<string, RenderedMessage>>({});
+  const [syncPolicies, setSyncPolicies] = useState<Record<string, AccountSyncPolicy>>({});
   const [syncing, setSyncing] = useState(false);
 
   const shellReqSeqRef = useRef(0);
@@ -165,11 +169,26 @@ export function useMailbox({
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
       );
+      const policyPairs = await Promise.all(
+        accts
+          .filter((a) => a.kind === "imap")
+          .map(async (a) => {
+            try {
+              return [a.id, await api.getAccountSyncPolicy(a.id)] as const;
+            } catch {
+              return null;
+            }
+          }),
+      );
       if (shellReqSeqRef.current !== seq) return;
 
       const map: Record<string, Folder[]> = {};
       for (const [id, list] of folderPairs) {
         map[id] = list;
+      }
+      const policyMap: Record<string, AccountSyncPolicy> = {};
+      for (const pair of policyPairs) {
+        if (pair) policyMap[pair[0]] = pair[1];
       }
       setStatus(st);
       setAccounts(accts);
@@ -178,6 +197,7 @@ export function useMailbox({
       setSignaturesByAccount(sigs);
       setSignatures(namedSigs);
       setFoldersByAccount(map);
+      setSyncPolicies(policyMap);
 
       const curAcctId = activeAccountIdRef.current;
       const curFolderId = activeFolderIdRef.current;
@@ -1061,6 +1081,61 @@ export function useMailbox({
     }
   }, []);
 
+  const refreshSyncPolicies = useCallback(async () => {
+    try {
+      const pairs = await Promise.all(
+        accounts
+          .filter((a) => a.kind === "imap")
+          .map(async (a) => [a.id, await api.getAccountSyncPolicy(a.id)] as const),
+      );
+      const map: Record<string, AccountSyncPolicy> = {};
+      for (const [id, p] of pairs) {
+        map[id] = p;
+      }
+      setSyncPolicies(map);
+    } catch {
+      // ignore transient errors
+    }
+  }, [accounts]);
+
+  const hydrateMessage = useCallback(
+    async (messageId: string, downloadFull: boolean): Promise<RenderedMessage | null> => {
+      setHydratingId(messageId);
+      try {
+        const updated = await api.hydrateMessageContent(messageId, downloadFull);
+        setDetail((prev) => (prev?.header.id === messageId ? updated : prev));
+        setTabDetails((prev) => (messageId in prev ? { ...prev, [messageId]: updated } : prev));
+        setMessages((prev) => prev.map((m) => (m.id === messageId ? updated.header : m)));
+        return updated;
+      } catch (err) {
+        toast.error(t("reading.hydrateFailed", { err: String(err) }));
+        return null;
+      } finally {
+        setHydratingId((prev) => (prev === messageId ? null : prev));
+      }
+    },
+    [t],
+  );
+
+  const loadOlderInFolder = useCallback(
+    async (accountId: string, folderId: string): Promise<SyncSummary | null> => {
+      try {
+        const summary = await api.syncFolderOlder(accountId, folderId, 50);
+        if (summary.messages_fetched > 0) {
+          toast.success(t("mailList.loadOlderDone", { count: summary.messages_fetched }));
+        } else {
+          toast.info(t("mailList.loadOlderEmpty"));
+        }
+        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        return summary;
+      } catch (err) {
+        toast.error(t("mailList.loadOlderFailed", { err: String(err) }));
+        return null;
+      }
+    },
+    [refreshMessages, refreshShellAndAccounts, t],
+  );
+
   const evictTabDetails = useCallback((messageIds: string[]) => {
     if (messageIds.length === 0) return;
     for (const id of messageIds) {
@@ -1121,7 +1196,12 @@ export function useMailbox({
     detail,
     loadingDetail,
     detailError,
+    hydratingId,
     tabDetails,
+    syncPolicies,
+    refreshSyncPolicies,
+    hydrateMessage,
+    loadOlderInFolder,
     evictTabDetails,
     syncing,
     refreshShellAndAccounts,

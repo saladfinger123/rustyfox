@@ -8,6 +8,7 @@ import {
   FileSpreadsheet,
   FileText,
   Image as ImageIcon,
+  MailOpen,
   Paperclip,
   RefreshCw,
   Search,
@@ -260,7 +261,16 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                 <span>{t("attach.colActions")}</span>
               </div>
               {items.map((item) => (
-                <div key={item.id} className="rf-attach-center-row">
+                <div
+                  key={item.id}
+                  className="rf-attach-center-row"
+                  title={t("attachmentsTab.doubleClickHint")}
+                  onDoubleClick={() => {
+                    void api
+                      .openAttachmentWithSystemApp(item.message_id, item.part_index, item.filename)
+                      .catch((err) => toast.error(t("reading.openAttachmentFailed", { err: String(err) })));
+                  }}
+                >
                   <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <span style={{ color: "var(--ink-secondary)", flexShrink: 0 }}>{attachmentIcon(item)}</span>
                     <div style={{ minWidth: 0 }}>
@@ -339,13 +349,27 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                     </button>
                     <button
                       type="button"
+                      className="rf-btn-secondary"
+                      style={{ height: 24, padding: "0 7px", fontSize: 11 }}
+                      onClick={() => {
+                        void api
+                          .openAttachmentWithSystemApp(item.message_id, item.part_index, item.filename)
+                          .catch((err) => toast.error(t("reading.openAttachmentFailed", { err: String(err) })));
+                      }}
+                      title={t("attachmentsTab.doubleClickHint")}
+                    >
+                      <ExternalLink size={11} />
+                      <span>{t("attachmentsTab.openSystemBtn")}</span>
+                    </button>
+                    <button
+                      type="button"
                       className="rf-icon-btn"
                       style={{ width: 24, height: 24 }}
                       onClick={() => onLocateMessage(item)}
                       title={t("attach.locateMsg")}
                       aria-label={t("attach.locateMsg")}
                     >
-                      <ExternalLink size={12} />
+                      <MailOpen size={12} />
                     </button>
                   </div>
                 </div>

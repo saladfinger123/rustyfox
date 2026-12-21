@@ -1,13 +1,21 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
+use futures_util::StreamExt;
 use rustyfox_core::{
     mime::encode_mutf7_folder,
-    model::{Account, AccountKind, Folder, FolderRole, TlsMode},
+    model::{Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, TlsMode},
     presets::{PROVIDER_PRESETS, ProviderPreset, lookup_preset_by_email},
 };
-use rustyfox_proto::imap::{
-    imap_create_folder, imap_delete_folder, imap_delete_permanently, imap_move_messages,
-    imap_rename_folder, imap_set_flags, probe_imap_tls,
+use rustyfox_proto::{
+    autoconfig::{
+        DiscoveredMailConfig, DiscoverySource, apply_provider_heuristics,
+        discover_mail_config as run_mail_discovery, extract_email_domain,
+    },
+    imap::{
+        imap_create_folder, imap_delete_folder, imap_delete_permanently, imap_move_messages,
+        imap_rename_folder, imap_set_flags, probe_imap_tls,
+    },
+    smtp::probe_smtp_tls,
 };
 use rustyfox_storage::{SecretStore, WindowsCredentialStore};
 use tauri::State;
@@ -26,6 +34,127 @@ pub(crate) fn list_presets() -> Vec<ProviderPreset> {
 #[tauri::command]
 pub(crate) fn lookup_preset(email: String) -> Option<ProviderPreset> {
     lookup_preset_by_email(&email).cloned()
+}
+
+fn is_smtp_auth_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("535")
+        || lower.contains("534")
+        || lower.contains("530")
+        || lower.contains("auth")
+        || lower.contains("password")
+        || lower.contains("credential")
+}
+
+#[tauri::command]
+pub(crate) async fn discover_mail_config(
+    state: State<'_, AppState>,
+    email: String,
+) -> Result<DiscoveredMailConfig, String> {
+    let clean_email = email.trim().to_string();
+    let domain = extract_email_domain(&clean_email).map_err(|_| {
+        state
+            .tr("请输入有效的邮箱地址", "Please enter a valid email address")
+            .to_string()
+    })?;
+
+    if state.demo_mode {
+        if let Some(preset) = lookup_preset_by_email(&clean_email) {
+            return Ok(DiscoveredMailConfig {
+                email: clean_email,
+                domain,
+                source: DiscoverySource::Preset,
+                provider_label: Some(preset.label.to_string()),
+                imap_host: preset.imap_host.to_string(),
+                imap_port: preset.imap_port,
+                imap_tls: preset.imap_tls,
+                smtp_host: preset.smtp_host.to_string(),
+                smtp_port: preset.smtp_port,
+                smtp_tls: preset.smtp_tls,
+                send_imap_id: preset.send_imap_id,
+                auto_append_sent: preset.auto_append_sent,
+                auth_hint: Some(preset.auth_hint.to_string()),
+            });
+        }
+        let imap_host = format!("imap.{domain}");
+        let (send_imap_id, auto_append_sent) = apply_provider_heuristics(&imap_host);
+        return Ok(DiscoveredMailConfig {
+            email: clean_email,
+            domain: domain.clone(),
+            source: DiscoverySource::HostProbe,
+            provider_label: None,
+            imap_host,
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: format!("smtp.{domain}"),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            send_imap_id,
+            auto_append_sent,
+            auth_hint: None,
+        });
+    }
+
+    // rustls 0.23.49 deprecates ring's default_provider in favor of aws-lc-rs (PQ),
+    // but ring compiles cleanly on aarch64-pc-windows-msvc without CMake/Perl/NASM.
+    #[allow(deprecated)]
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .user_agent(concat!("RustyFox/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let fetch_https = |url: String| {
+        let client = client.clone();
+        async move {
+            const MAX_FETCH_BYTES: usize = 64 * 1024;
+            let resp = client
+                .get(&url)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/xml, application/dns-json, text/xml;q=0.9",
+                )
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let mut stream = resp.bytes_stream();
+            let mut buf = Vec::new();
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = chunk_res.ok()?;
+                let remaining = MAX_FETCH_BYTES.saturating_sub(buf.len());
+                if remaining == 0 {
+                    break;
+                }
+                if chunk.len() > remaining {
+                    buf.extend_from_slice(&chunk[..remaining]);
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        }
+    };
+
+    run_mail_discovery(&clean_email, fetch_https)
+        .await
+        .map_err(|_| {
+            state
+                .tr(
+                    "未能自动识别该域名的 IMAP / SMTP 服务器，请展开手动配置填写",
+                    "Could not auto-detect IMAP / SMTP servers for this domain. Please enter server details manually.",
+                )
+                .to_string()
+        })
 }
 
 #[tauri::command]
@@ -110,6 +239,22 @@ pub(crate) async fn test_imap_connection(
         .send_imap_id
         .or_else(|| preset.map(|p| p.send_imap_id))
         .unwrap_or(false);
+    let smtp_host = input
+        .smtp_host
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| preset.map(|p| p.smtp_host.to_string()))
+        .unwrap_or_default();
+    let smtp_port = input
+        .smtp_port
+        .or_else(|| preset.map(|p| p.smtp_port))
+        .unwrap_or(465);
+    let smtp_tls = parse_tls_mode_opt(
+        input.smtp_tls.as_deref(),
+        preset.map(|p| p.smtp_tls).unwrap_or(TlsMode::ImplicitTls),
+        is_zh,
+    )?;
+    let try_smtp_fallback = input.try_smtp_fallback.unwrap_or(false);
 
     if state.demo_mode {
         let sample_folders = if is_zh {
@@ -117,6 +262,7 @@ pub(crate) async fn test_imap_connection(
         } else {
             vec!["INBOX".into(), "Sent".into(), "Drafts".into(), "Archive".into(), "Trash".into()]
         };
+        let smtp_tested = !smtp_host.is_empty();
         return Ok(ImapConnectionTestResult {
             ok: true,
             idle_supported: true,
@@ -124,6 +270,11 @@ pub(crate) async fn test_imap_connection(
             folder_count: 5,
             capabilities: vec!["IMAP4rev1".into(), "IDLE".into(), "ID".into(), "MOVE".into()],
             sample_folders,
+            smtp_tested,
+            smtp_ok: smtp_tested,
+            smtp_error: None,
+            resolved_smtp_port: smtp_tested.then_some(smtp_port),
+            resolved_smtp_tls: smtp_tested.then_some(smtp_tls),
         });
     }
 
@@ -143,7 +294,7 @@ pub(crate) async fn test_imap_connection(
         }
     };
 
-    let temp_acct = Account {
+    let mut temp_acct = Account {
         id: input
             .account_id
             .unwrap_or_else(|| format!("probe_{}", Uuid::new_v4().simple())),
@@ -153,9 +304,9 @@ pub(crate) async fn test_imap_connection(
         imap_host,
         imap_port,
         imap_tls,
-        smtp_host: String::new(),
-        smtp_port: 465,
-        smtp_tls: TlsMode::ImplicitTls,
+        smtp_host: smtp_host.clone(),
+        smtp_port,
+        smtp_tls,
         username: email,
         send_imap_id,
         auto_append_sent: true,
@@ -175,6 +326,51 @@ pub(crate) async fn test_imap_connection(
         .take(8)
         .map(|f| f.display_name.clone())
         .collect();
+
+    let (smtp_tested, smtp_ok, smtp_error, resolved_smtp_port, resolved_smtp_tls) =
+        if smtp_host.is_empty() {
+            (false, false, None, None, None)
+        } else {
+            match probe_smtp_tls(&temp_acct, &password).await {
+                Ok(()) => (true, true, None, Some(smtp_port), Some(smtp_tls)),
+                Err(first_err) => {
+                    let first_msg = first_err.to_string();
+                    if try_smtp_fallback && !is_smtp_auth_error(&first_msg) {
+                        let (alt_port, alt_tls) = match (smtp_port, smtp_tls) {
+                            (465, TlsMode::ImplicitTls) => (587, TlsMode::StartTls),
+                            _ => (465, TlsMode::ImplicitTls),
+                        };
+                        temp_acct.smtp_port = alt_port;
+                        temp_acct.smtp_tls = alt_tls;
+                        match probe_smtp_tls(&temp_acct, &password).await {
+                            Ok(()) => (true, true, None, Some(alt_port), Some(alt_tls)),
+                            Err(second_err) => (
+                                true,
+                                false,
+                                Some(format!(
+                                    "{}: {first_msg} / {second_err}",
+                                    state.tr("SMTP 验证失败", "SMTP verification failed")
+                                )),
+                                None,
+                                None,
+                            ),
+                        }
+                    } else {
+                        (
+                            true,
+                            false,
+                            Some(format!(
+                                "{}: {first_msg}",
+                                state.tr("SMTP 验证失败", "SMTP verification failed")
+                            )),
+                            None,
+                            None,
+                        )
+                    }
+                }
+            }
+        };
+
     Ok(ImapConnectionTestResult {
         ok: true,
         idle_supported: report.idle_supported,
@@ -182,6 +378,11 @@ pub(crate) async fn test_imap_connection(
         folder_count: report.folders.len(),
         capabilities: report.capabilities,
         sample_folders,
+        smtp_tested,
+        smtp_ok,
+        smtp_error,
+        resolved_smtp_port,
+        resolved_smtp_tls,
     })
 }
 
@@ -262,11 +463,20 @@ pub(crate) async fn add_imap_account(
         .to_string();
     let has_password = !password.is_empty();
     let acct_for_blocking = account.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let sync_policy_opt = input.sync_policy;
+    let saved_policy = tokio::task::spawn_blocking(move || -> Result<AccountSyncPolicy, String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         store
             .upsert_account(&acct_for_blocking)
             .map_err(|e| e.to_string())?;
+        let policy = if let Some(mut pol) = sync_policy_opt {
+            pol.account_id = acct_for_blocking.id.clone();
+            store
+                .upsert_account_sync_policy(&pol)
+                .map_err(|e| e.to_string())?
+        } else {
+            AccountSyncPolicy::default_for_account(&acct_for_blocking.id)
+        };
         let default_folders = if is_zh {
             [
                 ("INBOX", "收件箱", FolderRole::Inbox),
@@ -296,12 +506,12 @@ pub(crate) async fn add_imap_account(
                 .set(&format!("account:{}", acct_for_blocking.id), &password)
                 .map_err(|e| format!("{pw_err_prefix}: {e}"))?;
         }
-        Ok(())
+        Ok(policy)
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    if has_password && !state.demo_mode {
+    if has_password && !state.demo_mode && saved_policy.auto_sync_enabled {
         crate::tray_idle::spawn_idle_for_account(
             app,
             state.data_dir.clone(),
@@ -321,7 +531,7 @@ pub(crate) async fn update_imap_account(
 ) -> Result<Account, String> {
     let is_zh = state.is_zh();
     let pool = state.db_pool.clone();
-    let acct = tokio::task::spawn_blocking(move || -> Result<Account, String> {
+    let (acct, policy) = tokio::task::spawn_blocking(move || -> Result<(Account, AccountSyncPolicy), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let mut acct = store
             .get_account(&input.id)
@@ -386,20 +596,91 @@ pub(crate) async fn update_imap_account(
         }
 
         store.upsert_account(&acct).map_err(|e| e.to_string())?;
-        Ok(acct)
+        let saved_policy = if let Some(mut pol) = input.sync_policy {
+            pol.account_id = acct.id.clone();
+            store
+                .upsert_account_sync_policy(&pol)
+                .map_err(|e| e.to_string())?
+        } else {
+            store
+                .get_account_sync_policy(&acct.id)
+                .map_err(|e| e.to_string())?
+        };
+        Ok((acct, saved_policy))
     })
     .await
     .map_err(|e| e.to_string())??;
 
     if !state.demo_mode && acct.kind == AccountKind::Imap {
-        crate::tray_idle::spawn_idle_for_account(
-            app,
-            state.data_dir.clone(),
-            &state.idle_handles,
-            acct.clone(),
-        );
+        if policy.auto_sync_enabled {
+            crate::tray_idle::spawn_idle_for_account(
+                app,
+                state.data_dir.clone(),
+                &state.idle_handles,
+                acct.clone(),
+            );
+        } else if let Ok(mut guard) = state.idle_handles.lock()
+            && let Some(tx) = guard.remove(&acct.id)
+        {
+            let _ = tx.send(true);
+        }
     }
     Ok(acct)
+}
+
+#[tauri::command]
+pub(crate) async fn get_account_sync_policy(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<AccountSyncPolicy, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .get_account_sync_policy(&account_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn save_account_sync_policy(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    policy: AccountSyncPolicy,
+) -> Result<AccountSyncPolicy, String> {
+    let pool = state.db_pool.clone();
+    let (saved, acct_opt) = tokio::task::spawn_blocking(move || -> Result<(AccountSyncPolicy, Option<Account>), String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let saved = store
+            .upsert_account_sync_policy(&policy)
+            .map_err(|e| e.to_string())?;
+        let acct = store.get_account(&saved.account_id).map_err(|e| e.to_string())?;
+        Ok((saved, acct))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if !state.demo_mode
+        && let Some(acct) = acct_opt
+        && acct.kind == AccountKind::Imap
+    {
+        if saved.auto_sync_enabled {
+            crate::tray_idle::spawn_idle_for_account(
+                app,
+                state.data_dir.clone(),
+                &state.idle_handles,
+                acct,
+            );
+        } else if let Ok(mut guard) = state.idle_handles.lock()
+            && let Some(tx) = guard.remove(&acct.id)
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    Ok(saved)
 }
 
 #[tauri::command]

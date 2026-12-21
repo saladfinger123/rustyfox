@@ -2,8 +2,9 @@ use rustyfox_core::{
     eml::{ParseEmlParams, parse_eml_bytes},
     filters::{FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule},
     model::{
-        Account, AccountKind, AttachmentMeta, Contact, Draft, DraftAttachmentMeta, Folder,
-        FolderRole, MessageDetail, MessageHeader, MessageSortBy, Signature, TlsMode,
+        Account, AccountKind, AccountSyncPolicy, AttachmentMeta, Contact, Draft, DraftAttachmentMeta,
+        Folder, FolderRole, MessageDetail, MessageHeader, MessageSortBy, MessageSyncState,
+        RetentionPolicy, Signature, SyncDownloadScope, SyncTimeWindow, TlsMode,
     },
 };
 use uuid::Uuid;
@@ -67,6 +68,7 @@ use crate::EmlStore;
                     size_bytes: 24_000,
                     eml_rel_path: "Mail/acc1/INBOX/2026-06/1782000000_m1.eml".into(),
                     content_sha256: "sha_m1".into(),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
                 },
                 text_body: "你好，请核对 2026预算 以及增值税发票金额。".into(),
                 html_body: None,
@@ -78,6 +80,8 @@ use crate::EmlStore;
                     size_bytes: 18_000,
                     content_id: None,
                     part_index: 0,
+                imap_section: None,
+                is_cached: true,
                 }],
             },
             MessageDetail {
@@ -103,6 +107,7 @@ use crate::EmlStore;
                     size_bytes: 5_200,
                     eml_rel_path: "Mail/acc1/INBOX/2026-06/1782100000_m2.eml".into(),
                     content_sha256: "sha_m2".into(),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
                 },
                 text_body: "RustyFox 在 Windows ARM64 原生运行良好，待确认 163 邮箱 ID 握手。".into(),
                 html_body: None,
@@ -168,6 +173,7 @@ use crate::EmlStore;
                 size_bytes: 100,
                 eml_rel_path: "Mail/acc1/INBOX/2026-06/1782200000_m3.eml".into(),
                 content_sha256: "sha_m3".into(),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
             },
             text_body: "测试多封 NULL imap_uid 共存".into(),
             html_body: None,
@@ -632,6 +638,7 @@ use crate::EmlStore;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn signatures_contacts_suggestions_and_draft_attachments_work_end_to_end() {
         use rustyfox_core::eml::{ParseEmlParams, parse_eml_bytes};
@@ -811,6 +818,7 @@ use crate::EmlStore;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn conversation_mode_sorting_attachments_center_and_new_filters_work() {
         let store = StorageStore::open_in_memory().unwrap();
@@ -853,6 +861,7 @@ use crate::EmlStore;
                 size_bytes,
                 eml_rel_path: format!("Mail/acc_m3/INBOX/2026-12/{id}.eml"),
                 content_sha256: format!("sha_{id}"),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
             },
             text_body: format!("body of {subject}"),
             html_body: None,
@@ -879,6 +888,8 @@ use crate::EmlStore;
                     size_bytes: 200_000,
                     content_id: None,
                     part_index: 0,
+                imap_section: None,
+                is_cached: true,
                 }],
             ))
             .unwrap();
@@ -902,6 +913,8 @@ use crate::EmlStore;
                     size_bytes: 80_000,
                     content_id: None,
                     part_index: 0,
+                imap_section: None,
+                is_cached: true,
                 }],
             ))
             .unwrap();
@@ -925,6 +938,8 @@ use crate::EmlStore;
                     size_bytes: 500_000,
                     content_id: None,
                     part_index: 0,
+                imap_section: None,
+                is_cached: true,
                 }],
             ))
             .unwrap();
@@ -1024,6 +1039,7 @@ use crate::EmlStore;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn migrates_v4_database_to_v5_backfilling_norm_subject_and_fts_rowid() {
         let dir = std::env::temp_dir().join(format!(
@@ -1088,7 +1104,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 6);
+        assert_eq!(ver, 7);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1139,6 +1155,7 @@ use crate::EmlStore;
                 size_bytes: 500,
                 eml_rel_path: "".into(),
                 content_sha256: "sha_leg2".into(),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
             },
             text_body: "新的审计批复文件已到达。".into(),
             html_body: None,
@@ -1164,6 +1181,7 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn query_plans_use_v5_threading_and_fts_rowid_indexes() {
@@ -1315,6 +1333,7 @@ use crate::EmlStore;
                 size_bytes: 512,
                 eml_rel_path: format!("Mail/acc_cap/INBOX/2026-12/{id}.eml"),
                 content_sha256: format!("sha_{id}"),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
             },
             text_body: "body".into(),
             html_body: None,
@@ -1486,6 +1505,7 @@ use crate::EmlStore;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn p2_contact_email_update_signature_scope_and_thread_page_isolation() {
         let dir = std::env::temp_dir().join(format!("rf_p2_db_{}", Uuid::new_v4().simple()));
@@ -1566,6 +1586,7 @@ use crate::EmlStore;
                         size_bytes: 256,
                         eml_rel_path: format!("Mail/{aid}/INBOX/2026-12/{mid}.eml"),
                         content_sha256: format!("sha_{mid}"),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
                     },
                     text_body: "shared body".into(),
                     html_body: None,
@@ -1581,4 +1602,164 @@ use crate::EmlStore;
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_policy_roundtrip_hydration_upgrades_and_starred_retention_protection() {
+        let store = seed_store();
+        let def = store.get_account_sync_policy("acc1").unwrap();
+        assert_eq!(def.time_window, SyncTimeWindow::All);
+        assert_eq!(def.download_scope, SyncDownloadScope::Full);
+        assert!(def.auto_sync_enabled);
+
+        let mut custom = AccountSyncPolicy::default_for_account("acc1");
+        custom.auto_sync_enabled = false;
+        custom.time_window = SyncTimeWindow::SinceDate;
+        custom.since_date = Some("2026-11-01".into());
+        custom.download_scope = SyncDownloadScope::BodyOnly;
+        custom.max_auto_download_mb = 15;
+        custom.excluded_folders = vec!["Archive/2020".into()];
+        let saved = store.upsert_account_sync_policy(&custom).unwrap();
+        assert_eq!(saved.since_date.as_deref(), Some("2026-11-01"));
+        assert!(!store.get_account_sync_policy("acc1").unwrap().auto_sync_enabled);
+
+        // Reject malformed since_date
+        let mut bad = custom.clone();
+        bad.since_date = Some("not-a-date".into());
+        assert!(store.upsert_account_sync_policy(&bad).is_err());
+
+        // Insert a headers_only message, add label, upgrade to body_only -> full preserving label & search
+        let hdr_msg = MessageDetail {
+            header: MessageHeader {
+                id: "m_hyd".into(),
+                account_id: "acc1".into(),
+                folder_id: "fld_inbox".into(),
+                imap_uid: Some(99),
+                rfc_message_id: Some("<m_hyd@partner.cn>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_hyd".into(),
+                subject: "项目交付评审通知".into(),
+                from_name: Some("项目办".into()),
+                from_addr: "pmo@partner.cn".into(),
+                to_addrs: "alice@qq.com".into(),
+                cc_addrs: String::new(),
+                date_ts: 1_700_000_000,
+                snippet: String::new(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: true,
+                size_bytes: 50_000,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                sync_state: MessageSyncState::HeadersOnly,
+            },
+            text_body: String::new(),
+            html_body: None,
+            attachments: vec![AttachmentMeta {
+                id: "att_hyd".into(),
+                message_id: "m_hyd".into(),
+                filename: "specs.pdf".into(),
+                content_type: "application/pdf".into(),
+                size_bytes: 40_000,
+                content_id: None,
+                part_index: 0,
+                imap_section: Some("2".into()),
+                is_cached: false,
+            }],
+        };
+        store.insert_message(&hdr_msg).unwrap();
+        let _lbl = store.upsert_label(None, "重要项目", "#2563eb").unwrap();
+        store.add_label_to_message("m_hyd", "重要项目").unwrap();
+
+        store
+            .upgrade_message_to_body_only(
+                "m_hyd",
+                "正文关键词：氢能管道图纸请审阅。",
+                Some("<p>正文关键词：氢能管道图纸请审阅。</p>"),
+                "正文关键词：氢能管道图纸请审阅。",
+                None,
+            )
+            .unwrap();
+        let after_body = store.get_message_detail("m_hyd").unwrap().unwrap();
+        assert_eq!(after_body.header.sync_state, MessageSyncState::BodyOnly);
+        assert!(!after_body.attachments[0].is_cached);
+        assert_eq!(store.search_messages("氢能管道", 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_labels_for_messages(&["m_hyd".into()])
+                .unwrap()
+                .get("m_hyd")
+                .map(|v| v.len()),
+            Some(1)
+        );
+
+        let mut full_detail = after_body.clone();
+        full_detail.header.eml_rel_path = "Mail/acc1/INBOX/2023-11/m_hyd.eml".into();
+        full_detail.header.content_sha256 = "sha_full_hyd".into();
+        full_detail.header.sync_state = MessageSyncState::Full;
+        full_detail.attachments[0].is_cached = true;
+        store.upgrade_message_to_full("m_hyd", &full_detail).unwrap();
+        let after_full = store.get_message_detail("m_hyd").unwrap().unwrap();
+        assert_eq!(after_full.header.sync_state, MessageSyncState::Full);
+        assert!(after_full.attachments[0].is_cached);
+        assert_eq!(
+            store
+                .get_labels_for_messages(&["m_hyd".into()])
+                .unwrap()
+                .get("m_hyd")
+                .map(|v| v.len()),
+            Some(1)
+        );
+
+        // Starred (m1) and labeled (m_hyd) expired messages must be protected by retention pruning,
+        // while an unstarred unlabeled expired IMAP message gets pruned cleanly.
+        let unstarred_old = MessageDetail {
+            header: MessageHeader {
+                id: "m_exp".into(),
+                account_id: "acc1".into(),
+                folder_id: "fld_inbox".into(),
+                imap_uid: Some(100),
+                rfc_message_id: None,
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_exp".into(),
+                subject: "Expired bulletin".into(),
+                from_name: None,
+                from_addr: "news@example.com".into(),
+                to_addrs: "alice@qq.com".into(),
+                cc_addrs: String::new(),
+                date_ts: 1_700_000_000,
+                snippet: "old text".into(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 512,
+                eml_rel_path: "Mail/acc1/INBOX/2023-11/m_exp.eml".into(),
+                content_sha256: "sha_exp".into(),
+                sync_state: MessageSyncState::Full,
+            },
+            text_body: "old text".into(),
+            html_body: None,
+            attachments: vec![],
+        };
+        store.insert_message(&unstarred_old).unwrap();
+
+        let pruned = store
+            .prune_expired_local_messages("acc1", 1_790_000_000, RetentionPolicy::PruneToHeaders)
+            .unwrap();
+        assert_eq!(pruned, vec!["Mail/acc1/INBOX/2023-11/m_exp.eml".to_string()]);
+        assert_eq!(
+            store.get_message_detail("m_exp").unwrap().unwrap().header.sync_state,
+            MessageSyncState::HeadersOnly
+        );
+        // Starred m1 and labeled m_hyd remain Full
+        assert_eq!(
+            store.get_message_detail("m1").unwrap().unwrap().header.sync_state,
+            MessageSyncState::Full
+        );
+        assert_eq!(
+            store.get_message_detail("m_hyd").unwrap().unwrap().header.sync_state,
+            MessageSyncState::Full
+        );
     }

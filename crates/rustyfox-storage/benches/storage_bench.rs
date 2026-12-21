@@ -74,6 +74,8 @@ impl BenchFixture {
                     size_bytes: 16_384,
                     content_id: None,
                     part_index: 0,
+                    imap_section: None,
+                    is_cached: true,
                 }]
             } else {
                 Vec::new()
@@ -101,6 +103,7 @@ impl BenchFixture {
                     size_bytes: 2048,
                     eml_rel_path: format!("acct_bench/INBOX/2026-12/{msg_id}.eml"),
                     content_sha256: format!("sha_{i:04}"),
+                    sync_state: rustyfox_core::model::MessageSyncState::Full,
                 },
                 text_body,
                 html_body: None,
