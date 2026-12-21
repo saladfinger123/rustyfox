@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountConnectionStatus_Serialize,
   AccountKind,
   AccountSyncPolicy_Serialize,
   AttachmentCenterItem_Serialize,
@@ -22,6 +23,7 @@ import type {
   FilterRule_Serialize,
   FilterRunReport,
   FolderRole,
+  FolderStats,
   Folder_Serialize,
   HydrateOnOpen,
   ImapConnectionTestResult_Serialize,
@@ -61,6 +63,7 @@ export type {
   FilterOp,
   FilterRunReport,
   FolderRole,
+  FolderStats,
   HydrateOnOpen,
   ImportStats,
   Label,
@@ -75,6 +78,7 @@ export type {
   TlsMode,
 };
 
+export type AccountConnectionStatus = AccountConnectionStatus_Serialize;
 export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize;
 export type AccountSyncPolicy = AccountSyncPolicy_Serialize;
 export type ImapConnectionTestResult = ImapConnectionTestResult_Serialize;
@@ -103,6 +107,12 @@ export type ThreadSummary = ThreadSummary_Serialize;
 export type UpdateCheckResult = UpdateCheckResult_Serialize;
 
 export type MailSortBy = "date_desc" | "date_asc" | "from_asc" | "subject_asc" | "size_desc";
+export type FolderSortMode = "default" | "name_asc" | "name_desc" | "unread_desc" | "manual";
+
+export type PinnedSidebarItem =
+  | { kind: "view"; id: "all" | "unread" | "starred" | "has_attachment" | "today" }
+  | { kind: "folder"; accountId: string; folderId: string }
+  | { kind: "label"; labelId: string; labelName: string };
 export type AttachmentKindFilter = "all" | "pdf" | "doc" | "sheet" | "image" | "archive" | "other";
 export type AttachmentSortBy = "date_desc" | "date_asc" | "size_desc" | "size_asc" | "name_asc";
 

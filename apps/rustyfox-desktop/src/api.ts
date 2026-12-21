@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { commands } from "./bindings";
 import type {
   Account,
+  AccountConnectionStatus,
   AccountSyncPolicy,
   AttachmentCenterPage,
   AttachmentKindFilter,
@@ -20,6 +21,7 @@ import type {
   FilterRule,
   FilterRunReport,
   Folder,
+  FolderStats,
   ImapConnectionTestResult,
   ImportStats,
   Label,
@@ -98,6 +100,11 @@ export const api = {
   async listAccounts(): Promise<Account[]> {
     if (isTauriRuntime()) return commands.listAccounts();
     return (await getPreviewApi()).listAccounts();
+  },
+
+  async listAccountStatuses(): Promise<AccountConnectionStatus[]> {
+    if (isTauriRuntime()) return commands.listAccountStatuses();
+    return (await getPreviewApi()).listAccountStatuses();
   },
 
   async testImapConnection(input: {
@@ -196,6 +203,19 @@ export const api = {
   async emptyTrashFolder(folderId: string): Promise<number> {
     if (isTauriRuntime()) return commands.emptyTrashFolder(folderId);
     return (await getPreviewApi()).emptyTrashFolder(folderId);
+  },
+
+  async getFolderStats(folderId: string): Promise<FolderStats> {
+    if (isTauriRuntime()) return commands.getFolderStats(folderId);
+    return (await getPreviewApi()).getFolderStats(folderId);
+  },
+
+  async openFolderDir(folderId: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.openFolderDir(folderId);
+      return;
+    }
+    await (await getPreviewApi()).openFolderDir(folderId);
   },
 
   async searchMessages(params: {
@@ -440,6 +460,11 @@ export const api = {
   async syncAccount(accountId: string): Promise<SyncSummary> {
     if (isTauriRuntime()) return commands.syncAccountUi(accountId);
     return (await getPreviewApi()).syncAccount(accountId);
+  },
+
+  async syncFolder(accountId: string, folderId: string, includeSubfolders = false): Promise<SyncSummary> {
+    if (isTauriRuntime()) return commands.syncFolderUi(accountId, folderId, includeSubfolders);
+    return (await getPreviewApi()).syncFolder(accountId, folderId, includeSubfolders);
   },
 
   async importMbox(sourcePath: string, archiveName: string, mergeAccountId?: string): Promise<ImportStats> {

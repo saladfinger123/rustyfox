@@ -8,9 +8,13 @@ use rustyfox_core::{
     model::{Account, AccountKind, Draft, DraftAttachmentMeta, FolderRole},
 };
 use rustyfox_proto::{
+    idle::is_auth_error_msg,
     imap::imap_append_message,
     smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
-    sync::{SyncMode, SyncSummary, sync_account_imap_with_mode, sync_folder_older_messages},
+    sync::{
+        SyncMode, SyncSummary, sync_account_imap_with_mode, sync_folder_older_messages,
+        sync_folders_imap,
+    },
 };
 use rustyfox_storage::{
     EmlStore, ImportOptions, ImportStats, SecretStore, WindowsCredentialStore, export_mbox_folder,
@@ -513,16 +517,26 @@ pub(crate) async fn sync_account_ui(
     }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
-    let password = WindowsCredentialStore
-        .get(&format!("account:{}", account.id))
-        .map_err(|e| {
-            format!(
+    state.begin_account_sync(&app, &account.id);
+    let password = match WindowsCredentialStore.get(&format!("account:{}", account.id)) {
+        Ok(pw) => pw,
+        Err(e) => {
+            let msg = format!(
                 "{}: {e}",
                 state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
-            )
-        })?;
+            );
+            state.finish_account_sync(&app, &account.id, None, Some(("auth_error", msg.clone())));
+            return Err(msg);
+        }
+    };
     let max_per_folder = {
-        let store = state.open_store()?;
+        let store = match state.open_store() {
+            Ok(s) => s,
+            Err(e) => {
+                state.finish_account_sync(&app, &account.id, None, Some(("error", e.clone())));
+                return Err(e);
+            }
+        };
         store
             .get_account_sync_policy(&account.id)
             .map(|p| p.max_messages_per_folder as usize)
@@ -533,7 +547,7 @@ pub(crate) async fn sync_account_ui(
     let pool = state.db_pool.clone();
     let acct_for_sync = account.clone();
     let pw_for_sync = password.clone();
-    let mut summary = tokio::task::spawn_blocking(move || {
+    let sync_res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
@@ -548,7 +562,20 @@ pub(crate) async fn sync_account_ui(
         .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())
+    .and_then(|inner| inner);
+    let mut summary = match sync_res {
+        Ok(s) => s,
+        Err(err) => {
+            let next_st = if is_auth_error_msg(&err) {
+                "auth_error"
+            } else {
+                "error"
+            };
+            state.finish_account_sync(&app, &account.id, None, Some((next_st, err.clone())));
+            return Err(err);
+        }
+    };
     state.record_full_reconcile(&account.id);
 
     for _ in 0..crate::tray_idle::MAX_DIRTY_RERUNS {
@@ -582,6 +609,121 @@ pub(crate) async fn sync_account_ui(
                 .extend(extra.newly_fetched_inbox_ids);
         }
     }
+    state.finish_account_sync(&app, &account.id, Some(Utc::now().timestamp()), None);
+
+    let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
+    crate::tray_idle::update_tray_tooltip(&app, unread);
+    if !summary.newly_fetched_inbox_ids.is_empty() {
+        crate::tray_idle::notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
+    }
+    if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
+        state.mcp_event_bus.publish(rustyfox_mcp_core::MailboxChangeEvent {
+            account_id: summary.account_id.clone(),
+            newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
+            messages_fetched: summary.messages_fetched,
+        });
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub(crate) async fn sync_folder_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    folder_id: String,
+    include_subfolders: bool,
+) -> Result<SyncSummary, String> {
+    let (account, target_ids, max_per_folder) = {
+        let store = state.open_store()?;
+        let account = store
+            .get_account(&account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("{}: {account_id}", state.tr("找不到账户", "Account not found")))?;
+        let root = store
+            .get_folder(&folder_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("folder not found: {folder_id}"))?;
+        if root.account_id != account.id {
+            return Err("folder does not belong to specified account".to_string());
+        }
+        let mut ids = vec![root.id.clone()];
+        if include_subfolders && root.role == FolderRole::Custom {
+            let prefix = format!("{}/", root.display_name);
+            for f in store.list_folders(&account.id).map_err(|e| e.to_string())? {
+                if f.id != root.id && f.role == FolderRole::Custom && f.display_name.starts_with(&prefix) {
+                    ids.push(f.id);
+                }
+            }
+        }
+        let max_pf = store
+            .get_account_sync_policy(&account.id)
+            .map(|p| p.max_messages_per_folder as usize)
+            .unwrap_or(200);
+        (account, ids, max_pf)
+    };
+    if account.kind == AccountKind::LocalArchive || state.demo_mode {
+        return Ok(SyncSummary {
+            account_id,
+            folders_synced: target_ids.len(),
+            messages_fetched: 0,
+            filters_matched: 0,
+            newly_fetched_inbox_ids: Vec::new(),
+        });
+    }
+
+    let _global_guard = state.global_storage_lock.read().await;
+    let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
+    state.begin_account_sync(&app, &account.id);
+
+    let password = match WindowsCredentialStore.get(&format!("account:{}", account.id)) {
+        Ok(pw) => pw,
+        Err(e) => {
+            let msg = format!(
+                "{}: {e}",
+                state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+            );
+            state.finish_account_sync(&app, &account.id, None, Some(("auth_error", msg.clone())));
+            return Err(msg);
+        }
+    };
+    let data_dir = state.data_dir.clone();
+    let dir_after = data_dir.clone();
+    let pool = state.db_pool.clone();
+    let acct_c = account.clone();
+    let sync_res = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Handle::current();
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        rt.block_on(sync_folders_imap(
+            &store,
+            &eml_store,
+            &acct_c,
+            &password,
+            max_per_folder,
+            &target_ids,
+        ))
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|inner| inner);
+
+    let summary = match sync_res {
+        Ok(s) => {
+            state.finish_account_sync(&app, &account.id, Some(Utc::now().timestamp()), None);
+            s
+        }
+        Err(err) => {
+            let next_st = if is_auth_error_msg(&err) {
+                "auth_error"
+            } else {
+                "error"
+            };
+            state.finish_account_sync(&app, &account.id, None, Some((next_st, err.clone())));
+            return Err(err);
+        }
+    };
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);

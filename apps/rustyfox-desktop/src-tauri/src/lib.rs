@@ -48,6 +48,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             tray_idle::send_test_notification,
             tray_idle::quit_app,
             tray_idle::take_pending_mailto,
+            tray_idle::list_account_statuses,
             commands::accounts_folders::list_presets,
             commands::accounts_folders::lookup_preset,
             commands::accounts_folders::discover_mail_config,
@@ -64,6 +65,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::accounts_folders::delete_folder,
             commands::accounts_folders::mark_folder_all_read,
             commands::accounts_folders::empty_trash_folder,
+            commands::accounts_folders::get_folder_stats,
+            commands::accounts_folders::open_folder_dir,
             commands::messages::search_messages,
             commands::messages::list_thread_headers,
             commands::messages::list_attachments_center,
@@ -94,6 +97,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::list_draft_attachments,
             commands::compose_sync::send_email_ui,
             commands::compose_sync::sync_account_ui,
+            commands::compose_sync::sync_folder_ui,
             commands::compose_sync::sync_folder_older_ui,
             commands::compose_sync::import_mbox_ui,
             commands::compose_sync::import_eml_ui,
@@ -243,6 +247,16 @@ pub fn run() {
             let mcp_event_bus = McpEventBus::default();
             let sync_locks = std::sync::Arc::new(Mutex::new(HashMap::new()));
             let global_storage_lock = std::sync::Arc::new(tokio::sync::RwLock::new(()));
+            let initial_statuses = if demo_mode {
+                let mut m = HashMap::new();
+                m.insert(
+                    "demo_acc_1".to_string(),
+                    state::AccountStatusEntry::new_connected(Some(chrono::Utc::now().timestamp())),
+                );
+                m
+            } else {
+                HashMap::new()
+            };
             app.manage(AppState {
                 data_dir: data_dir.clone(),
                 policy_path: policy_path.clone(),
@@ -269,6 +283,7 @@ pub fn run() {
                 global_storage_lock: std::sync::Arc::clone(&global_storage_lock),
                 last_full_reconcile: Mutex::new(HashMap::new()),
                 sync_dirty: Mutex::new(HashSet::new()),
+                account_statuses: Mutex::new(initial_statuses),
             });
 
             let deep_link_handle = app.handle().clone();

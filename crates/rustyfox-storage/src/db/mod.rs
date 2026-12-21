@@ -17,7 +17,7 @@ mod messages_search;
 #[cfg(test)]
 mod tests;
 
-pub use accounts_folders::RebuildMessageRow;
+pub use accounts_folders::{FolderStats, RebuildMessageRow};
 pub use drafts_imap::PendingImapOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
 pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};

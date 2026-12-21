@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.1.2] - 2026-12-21
+
+### Added
+- **Folder Sorting & Left Sidebar Workbench**:
+  - Added canonical SQL folder role ordering (`inbox` → `sent` → `drafts` → `archive` → `junk` → `trash` → `custom`), tree-aware sorting (`default`, `name_asc`, `name_desc`, `unread_desc`, `manual`), sort popover, drag-and-drop sibling reordering, and right-click Move Up / Move Down / Reset Order actions.
+  - Added resizable sidebar rail, persisted sidebar state (`localStorage`: width, collapsed accounts/parents, manual folder orders, account order, account colors, hidden folders, pinned favorites), collapsed account unread badges, hover-only sync button, per-account draft count badges, account quick-compose button, and compact collapsible footer.
+  - Added `has_attachment` and local-timezone `today` quick views, conditional folder filter box (`>= 12` folders), Hide/Restore Folder controls in `SettingsTab.tsx`, `.mbox` import/export actions in folder context menus, full label context menu with drag reordering, and modal focus-trap / scroll-lock / Escape handling fixes.
+  - Added 4 typed IPC commands (`94` total in `apps/rustyfox-desktop/src/bindings.ts`): `list_account_statuses` (`AccountConnectionStatus` with tightened auth-error matching and `IdleConnectionState::Error` emission), `get_folder_stats`, `open_folder_dir` (with `resolve_folder_storage_dir` fallback for localized folders), and `sync_folder_ui`.
+  - Added `Sidebar.test.tsx` and `SidebarMenusAndSettings.test.tsx` along with expanded Rust and frontend regression tests.
+- **Collapsible Reading Pane Header & Address Context Menus**:
+  - Added `MessageHeaderMeta.tsx` (`main`/`compact` variants, persisted `rf.headerExpanded`), clickable `mailto:` links, redundant `email <email>` deduplication in UI and `crates/rustyfox-core/src/eml.rs`, `Me` self badge, `To`/`Cc` duplicate indicator, `Reply-To` mismatch and display-name spoof warnings, inline recipient filter when unique recipients `>= 10`, and metadata row (size, clickable folder pill, `Message-ID` copy, local/UTC tooltip).
+  - Added address, row, and subject context menus supporting copy (email/full/domain/comma or semicolon list/all parties), compose, reply-only, global `from:`/`to:`/`cc:` search, deduped add-to-contacts (preserving existing `group_name`/`notes`), view in contacts (`ContactsTab.tsx` `initialSearch`), remote-image trust/untrust, reject sender, and copying subject / `Message-ID` / `.eml` path.
+
+### Fixed
+- **Inline Body/Signature Image Exclusion**:
+  - Replaced `render_html_with_cids` with `render_html_and_visible_attachments` (using public `percent_decode_cid` in `crates/rustyfox-core/src/html.rs`) so inlined `cid:` body/signature images are hidden from the Reading Pane attachment strip, thread attachment count badges, and Forward attachments while preserving SQLite `attachments` rows.
+  - Updated `list_attachments_center` in `crates/rustyfox-storage/src/db/messages_search.rs` to exclude all non-empty `content_id` image parts of any size (including `application/octet-stream` image extensions) while retaining regular image attachments and non-image CID parts.
+- **Sync, Storage, Protocol & Concurrency Hardening**:
+  - Added SQLite migrations `0008_folders_sync_init.sql` (`sync_initialized`) and `0009_pending_op_origin.sql` (pending operation origin), coalescing pending-op queue, DB-only local move helper, and retention exclusions.
+  - Hardened `rebuild_index` (`crates/rustyfox-storage/src/mbox.rs`) to preserve partial rows, flags, UIDs, and escaped account paths.
+  - Added `BODYSTRUCTURE` NIL fallback, per-folder sync error isolation, and P0 sync-loss guards (`tray_idle.rs`, `crates/rustyfox-proto/src/sync.rs`).
+  - Hardened partial-sync filters, retention slack, older-message sync, UID matching, writeback ordering, and `EXPUNGE` handling (`imap.rs`, `sync.rs`).
+  - Stabilized `IMAP IDLE` backoff and polling, blocked Exmail `qq.com` fallback in `autoconfig.rs`, loaded native TLS root certificates (`tls.rs`), and added SMTP timeouts (`smtp.rs`).
+  - Shared storage and sync locks across desktop and `rustyfox-mcp-core`, making IMAP writebacks atomic and post-commit.
+
 ## [0.1.1] - 2026-12-21
 
 ### Added

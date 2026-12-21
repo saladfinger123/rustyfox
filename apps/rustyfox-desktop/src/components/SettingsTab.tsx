@@ -24,11 +24,13 @@ import {
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
 import { useI18n, type I18nKey, type TranslateFn } from "../i18n";
+import { localizeFolderName } from "../i18n";
 import type {
   AccentMode,
   Account,
   ComposeAutoSaveSecs,
   DensityMode,
+  Folder,
   LabelWithCounts,
   LanguagePreference,
   MarkReadOnSelectMode,
@@ -49,6 +51,8 @@ interface SettingsTabProps {
   section?: SettingsSection;
   status: ShellStatus | null;
   accounts: Account[];
+  folders?: Folder[];
+  hiddenFolderIds?: Record<string, string[]>;
   signatures: Signature[];
   labels: LabelWithCounts[];
   trustedSenders: string[];
@@ -89,6 +93,8 @@ interface SettingsTabProps {
   onSetDesktopNotifications: (v: boolean) => void;
   onSetAutoCheckUpdates: (v: boolean) => void;
   onSetDefaultSendAccountId: (v: string | null) => void;
+  onUnhideFolder?: (accountId: string, folderId: string) => void;
+  onRestoreAllHiddenFolders?: () => void;
   onResetPreferences: () => void;
   onRefreshSignatures: () => Promise<void>;
   onTrustSender: (addr: string) => Promise<void>;
@@ -193,6 +199,8 @@ export function SettingsTab({
   section = "general",
   status,
   accounts,
+  folders = [],
+  hiddenFolderIds = {},
   signatures,
   labels,
   trustedSenders,
@@ -233,6 +241,8 @@ export function SettingsTab({
   onSetDesktopNotifications,
   onSetAutoCheckUpdates,
   onSetDefaultSendAccountId,
+  onUnhideFolder,
+  onRestoreAllHiddenFolders,
   onResetPreferences,
   onRefreshSignatures,
   onTrustSender,
@@ -240,7 +250,7 @@ export function SettingsTab({
   onRebuildIndex,
   onJumpToWorkspaceTab,
 }: SettingsTabProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [searchQuery, setSearchQuery] = useState("");
   const [shortcutFilter, setShortcutFilter] = useState("");
   const [senderFilter, setSenderFilter] = useState("");
@@ -429,6 +439,22 @@ export function SettingsTab({
   const showFontSizeRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwFontSize"));
   const showTrayRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwTray"));
   const showNotifyRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwNotify"));
+  const hiddenEntries = useMemo(() => {
+    const out: Array<{ account: Account; folder: Folder }> = [];
+    for (const acct of accounts) {
+      const ids = hiddenFolderIds[acct.id];
+      if (!ids || ids.length === 0) continue;
+      for (const fid of ids) {
+        const fld = folders.find((f) => f.id === fid);
+        if (fld) out.push({ account: acct, folder: fld });
+      }
+    }
+    return out;
+  }, [accounts, folders, hiddenFolderIds]);
+  const showHiddenFoldersRow =
+    (hiddenEntries.length > 0 || isSearching) &&
+    (isSearching || section === "general") &&
+    matchesKeyword(t("settings.kwHiddenFolders"));
 
   const showMarkReadRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwMarkRead"));
   const showCollapseQuotesRow = (isSearching || section === "reading_compose") && matchesKeyword(t("settings.kwCollapseQuotes"));
@@ -467,7 +493,8 @@ export function SettingsTab({
     showLayoutRow ||
     showFontSizeRow ||
     showTrayRow ||
-    showNotifyRow;
+    showNotifyRow ||
+    showHiddenFoldersRow;
   const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
   const anySignaturesVisible = showSignaturesSection;
   const anyPrivacyVisible = showTrustedSendersRow || showSecurityNotesRow;
@@ -834,6 +861,63 @@ export function SettingsTab({
                       <div className="rf-font-preview" style={{ fontSize }}>
                         {t("settings.fontPreview")}
                       </div>
+                    </div>
+                  )}
+
+                  {showHiddenFoldersRow && (
+                    <div className="rf-setting-row vertical">
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                        <div className="rf-setting-info">
+                          <span className="rf-setting-title">{t("settings.hiddenFoldersTitle")}</span>
+                          <span className="rf-setting-desc">{t("settings.hiddenFoldersDesc")}</span>
+                        </div>
+                        {hiddenEntries.length > 0 && onRestoreAllHiddenFolders && (
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            onClick={onRestoreAllHiddenFolders}
+                          >
+                            {t("settings.restoreAllFoldersBtn")}
+                          </button>
+                        )}
+                      </div>
+                      {hiddenEntries.length === 0 ? (
+                        <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                          {t("settings.hiddenFoldersEmpty")}
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                          {hiddenEntries.map(({ account: acct, folder: fld }) => (
+                            <div
+                              key={`${acct.id}:${fld.id}`}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 12,
+                                padding: "5px 8px",
+                                border: "1px solid var(--border-hairline)",
+                                borderRadius: "var(--radius-control)",
+                                background: "var(--surface-1)",
+                                fontSize: 12,
+                              }}
+                            >
+                              <span>
+                                {acct.display_name} / {localizeFolderName(fld.role, fld.display_name, lang)}
+                              </span>
+                              {onUnhideFolder && (
+                                <button
+                                  type="button"
+                                  className="rf-btn-secondary"
+                                  onClick={() => onUnhideFolder(acct.id, fld.id)}
+                                >
+                                  {t("settings.restoreFolderBtn")}
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

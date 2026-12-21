@@ -17,6 +17,19 @@ pub struct RebuildMessageRow {
     pub sync_state: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct FolderStats {
+    pub folder_id: String,
+    pub account_id: String,
+    pub display_name: String,
+    pub imap_name: String,
+    pub message_count: u64,
+    pub unread_count: u64,
+    pub total_size_bytes: u64,
+    pub disk_size_bytes: u64,
+    pub storage_path: String,
+}
+
 impl StorageStore {
     pub fn upsert_account(&self, acct: &Account) -> Result<(), StorageError> {
         let now = Utc::now().timestamp();
@@ -486,7 +499,20 @@ impl StorageStore {
     pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
-             FROM folders WHERE account_id = ?1 ORDER BY display_name ASC",
+             FROM folders
+             WHERE account_id = ?1
+             ORDER BY
+               CASE role
+                 WHEN 'inbox' THEN 0
+                 WHEN 'sent' THEN 1
+                 WHEN 'drafts' THEN 2
+                 WHEN 'archive' THEN 3
+                 WHEN 'junk' THEN 4
+                 WHEN 'trash' THEN 5
+                 ELSE 6
+               END ASC,
+               LOWER(display_name) ASC,
+               id ASC",
         )?;
         let rows = stmt.query_map(params![account_id], |r| {
             Ok(Folder {
@@ -837,5 +863,111 @@ impl StorageStore {
              );",
         )?;
         Ok(())
+    }
+
+    fn resolve_folder_storage_dir(
+        eml_store: &crate::EmlStore,
+        folder: &Folder,
+        rel_paths: &[String],
+    ) -> Result<std::path::PathBuf, StorageError> {
+        let mail_root = eml_store.mail_root();
+        let display = folder.display_name.trim();
+        if !display.is_empty()
+            && let Ok(dir) = eml_store.folder_dir(&folder.account_id, display)
+            && dir.is_dir()
+        {
+            return Ok(dir);
+        }
+        let imap = folder.imap_name.trim();
+        if !imap.is_empty()
+            && let Ok(dir) = eml_store.folder_dir(&folder.account_id, imap)
+            && dir.is_dir()
+        {
+            return Ok(dir);
+        }
+        for rel in rel_paths {
+            if let Ok(full) = eml_store.resolve_mail_path(rel)
+                && let Some(folder_dir) = full.parent().and_then(|p| p.parent())
+                && folder_dir != mail_root
+                && folder_dir.starts_with(&mail_root)
+                && folder_dir.is_dir()
+            {
+                return Ok(folder_dir.to_path_buf());
+            }
+        }
+        let fallback_seg = if !display.is_empty() { display } else { imap };
+        eml_store.folder_dir(&folder.account_id, fallback_seg)
+    }
+
+    pub fn resolve_folder_dir(
+        &self,
+        folder_id: &str,
+        eml_store: &crate::EmlStore,
+    ) -> Result<std::path::PathBuf, StorageError> {
+        let folder = self.get_folder(folder_id)?.ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ))
+        })?;
+        let mut stmt = self.conn.prepare(
+            "SELECT eml_rel_path FROM messages WHERE folder_id = ?1 AND eml_rel_path != '' LIMIT 16",
+        )?;
+        let rels = stmt
+            .query_map(params![folder_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::resolve_folder_storage_dir(eml_store, &folder, &rels)
+    }
+
+    pub fn get_folder_stats(&self, folder_id: &str) -> Result<FolderStats, StorageError> {
+        let folder = self.get_folder(folder_id)?.ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("folder not found: {folder_id}"),
+            ))
+        })?;
+        let (message_count, unread_count, total_size_bytes): (i64, i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN is_read = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(size_bytes), 0)
+             FROM messages
+             WHERE folder_id = ?1",
+            params![folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+
+        let (storage_path, disk_size_bytes) = if let Some(eml_store) = self.eml_store() {
+            let mut stmt = self.conn.prepare(
+                "SELECT eml_rel_path FROM messages WHERE folder_id = ?1 AND eml_rel_path != ''",
+            )?;
+            let rels = stmt
+                .query_map(params![folder_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let dir = Self::resolve_folder_storage_dir(&eml_store, &folder, &rels)?;
+            let mut on_disk = 0u64;
+            for rel in rels {
+                if let Ok(full) = eml_store.resolve_mail_path(&rel)
+                    && let Ok(meta) = std::fs::symlink_metadata(&full)
+                    && meta.file_type().is_file()
+                {
+                    on_disk = on_disk.saturating_add(meta.len());
+                }
+            }
+            (dir.to_string_lossy().to_string(), on_disk)
+        } else {
+            (String::new(), 0)
+        };
+
+        Ok(FolderStats {
+            folder_id: folder.id,
+            account_id: folder.account_id,
+            display_name: folder.display_name,
+            imap_name: folder.imap_name,
+            message_count: message_count.max(0) as u64,
+            unread_count: unread_count.max(0) as u64,
+            total_size_bytes: total_size_bytes.max(0) as u64,
+            disk_size_bytes,
+            storage_path,
+        })
     }
 }

@@ -1,5 +1,6 @@
 import type {
   Account,
+  AccountConnectionStatus,
   AccountSyncPolicy,
   AttachmentCenterPage,
   AttachmentKindFilter,
@@ -17,6 +18,7 @@ import type {
   FilterRule,
   FilterRunReport,
   Folder,
+  FolderStats,
   ImapConnectionTestResult,
   ImportStats,
   Label,
@@ -958,6 +960,11 @@ export const previewApi = {
       rows = rows.filter((m) => m.is_starred);
     } else if (params.specialView === "unread") {
       rows = rows.filter((m) => !m.is_read);
+    } else if (params.specialView === "has_attachment") {
+      rows = rows.filter((m) => m.has_attachment);
+    } else if (params.specialView === "today") {
+      const todayKey = new Date().toDateString();
+      rows = rows.filter((m) => new Date(m.date_ts * 1000).toDateString() === todayKey);
     } else if (params.folderId && params.specialView !== "all") {
       rows = rows.filter((m) => m.folder_id === params.folderId);
     } else if (params.accountId && params.specialView !== "all") {
@@ -1480,6 +1487,50 @@ export const previewApi = {
 
   async syncAccount(accountId: string): Promise<SyncSummary> {
     return { account_id: accountId, folders_synced: 1, messages_fetched: 0, filters_matched: 0, newly_fetched_inbox_ids: [] };
+  },
+
+  async syncFolder(accountId: string, _folderId: string, includeSubfolders = false): Promise<SyncSummary> {
+    return {
+      account_id: accountId,
+      folders_synced: includeSubfolders ? 2 : 1,
+      messages_fetched: 0,
+      filters_matched: 0,
+      newly_fetched_inbox_ids: [],
+    };
+  },
+
+  async listAccountStatuses(): Promise<AccountConnectionStatus[]> {
+    return [
+      {
+        account_id: "demo_acc_1",
+        state: "connected",
+        last_sync_ts: Math.floor(Date.now() / 1000) - 90,
+        last_error: null,
+      },
+    ];
+  },
+
+  async getFolderStats(folderId: string): Promise<FolderStats> {
+    const f = previewFolders.find((x) => x.id === folderId) ?? previewFolders[0];
+    const msgs = Object.values(previewDetails)
+      .map((d) => d.header)
+      .filter((m) => m.folder_id === f.id);
+    const totalBytes = msgs.reduce((sum, m) => sum + m.size_bytes, 0);
+    return {
+      folder_id: f.id,
+      account_id: f.account_id,
+      display_name: f.display_name,
+      imap_name: f.imap_name,
+      message_count: msgs.length,
+      unread_count: msgs.filter((m) => !m.is_read).length,
+      total_size_bytes: totalBytes,
+      disk_size_bytes: totalBytes,
+      storage_path: `C:\\Users\\demo\\AppData\\Local\\RustyFox\\Mail\\${f.account_id}\\${f.display_name.replaceAll("/", "\\")}`,
+    };
+  },
+
+  async openFolderDir(_folderId: string): Promise<void> {
+    // no-op in browser preview
   },
 
   async importMbox(sourcePath: string, archiveName: string, mergeAccountId?: string): Promise<ImportStats> {

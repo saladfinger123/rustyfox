@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type React from "react";
 import { useI18n } from "../i18n";
 import type { Account, Folder, FolderRole, LabelWithCounts, MessageHeader } from "../types";
+import { ACCOUNT_DOT_SWATCHES, LABEL_SWATCHES } from "./Sidebar";
 import type { FolderNameModalState } from "./WorkspaceModals";
 
 export interface TabContextMenuState {
@@ -24,10 +25,24 @@ export interface FolderContextMenuState {
   y: number;
 }
 
+export interface LabelContextMenuState {
+  label: LabelWithCounts;
+  x: number;
+  y: number;
+}
+
+export interface AccountContextMenuState {
+  account: Account;
+  x: number;
+  y: number;
+}
+
 export interface WorkspaceContextMenusProps {
   tabContextMenu: TabContextMenuState | null;
   mailContextMenu: MailContextMenuState | null;
   folderContextMenu: FolderContextMenuState | null;
+  labelContextMenu?: LabelContextMenuState | null;
+  accountContextMenu?: AccountContextMenuState | null;
   checkedIds?: Set<string>;
   labels: LabelWithCounts[];
   labelsByMsg: Record<string, { id: string; name: string; color: string }[]>;
@@ -35,6 +50,8 @@ export interface WorkspaceContextMenusProps {
   onDismissTabMenu: () => void;
   onDismissMailMenu: () => void;
   onDismissFolderMenu: () => void;
+  onDismissLabelMenu?: () => void;
+  onDismissAccountMenu?: () => void;
   onRequestCloseTab: (tabId: string) => void;
   onCloseOtherTabs: (tabId: string) => void;
   onCloseTabsToRight: (tabId: string) => void;
@@ -50,6 +67,39 @@ export interface WorkspaceContextMenusProps {
   onMarkFolderAllRead: (folderId: string) => Promise<void>;
   onRequestDeleteFolder: (folder: Folder) => void;
   onRequestEmptyTrash: (folder: Folder) => void;
+  folderHasChildren?: boolean;
+  isFolderPinned?: boolean;
+  onSyncFolder?: (accountId: string, folderId: string, includeSubfolders: boolean) => Promise<void>;
+  onOpenFolderInfo?: (folder: Folder) => void;
+  onHideFolder?: (account: Account, folder: Folder) => void;
+  onTogglePinFolder?: (accountId: string, folderId: string) => void;
+  onComposeInAccount?: (accountId: string) => void;
+  onExportFolderMbox?: (folder: Folder) => void;
+  onImportMboxToAccount?: (account: Account) => void;
+  canMoveFolderUp?: boolean;
+  canMoveFolderDown?: boolean;
+  hasCustomFolderOrder?: boolean;
+  onMoveFolderStep?: (accountId: string, folderId: string, delta: -1 | 1) => void;
+  onResetFolderOrder?: (accountId: string) => void;
+  isLabelPinned?: boolean;
+  canMoveLabelUp?: boolean;
+  canMoveLabelDown?: boolean;
+  hasCustomLabelOrder?: boolean;
+  onRequestRenameLabel?: (label: LabelWithCounts) => void;
+  onChangeLabelColor?: (label: LabelWithCounts, color: string) => void;
+  onTogglePinLabel?: (label: LabelWithCounts) => void;
+  onUseLabelInFilter?: (label: LabelWithCounts) => void;
+  onMoveLabelStep?: (labelId: string, delta: -1 | 1) => void;
+  onResetLabelOrder?: () => void;
+  onRequestDeleteLabel?: (label: LabelWithCounts) => void;
+  canMoveAccountUp?: boolean;
+  canMoveAccountDown?: boolean;
+  hasCustomAccountOrder?: boolean;
+  currentAccountColor?: string;
+  onMoveAccountStep?: (accountId: string, delta: -1 | 1) => void;
+  onResetAccountOrder?: () => void;
+  onChangeAccountColor?: (accountId: string, color: string | null) => void;
+  onSyncAccount?: (accountId: string) => void;
 }
 
 export function useClampedMenuPosition(
@@ -131,6 +181,8 @@ export function WorkspaceContextMenus({
   tabContextMenu,
   mailContextMenu,
   folderContextMenu,
+  labelContextMenu = null,
+  accountContextMenu = null,
   checkedIds,
   labels,
   labelsByMsg,
@@ -138,6 +190,8 @@ export function WorkspaceContextMenus({
   onDismissTabMenu,
   onDismissMailMenu,
   onDismissFolderMenu,
+  onDismissLabelMenu = () => {},
+  onDismissAccountMenu = () => {},
   onRequestCloseTab,
   onCloseOtherTabs,
   onCloseTabsToRight,
@@ -153,15 +207,52 @@ export function WorkspaceContextMenus({
   onMarkFolderAllRead,
   onRequestDeleteFolder,
   onRequestEmptyTrash,
+  folderHasChildren = false,
+  isFolderPinned = false,
+  onSyncFolder,
+  onOpenFolderInfo,
+  onHideFolder,
+  onTogglePinFolder,
+  onComposeInAccount,
+  onExportFolderMbox,
+  onImportMboxToAccount,
+  canMoveFolderUp = false,
+  canMoveFolderDown = false,
+  hasCustomFolderOrder = false,
+  onMoveFolderStep,
+  onResetFolderOrder,
+  isLabelPinned = false,
+  canMoveLabelUp = false,
+  canMoveLabelDown = false,
+  hasCustomLabelOrder = false,
+  onRequestRenameLabel,
+  onChangeLabelColor,
+  onTogglePinLabel,
+  onUseLabelInFilter,
+  onMoveLabelStep,
+  onResetLabelOrder,
+  onRequestDeleteLabel,
+  canMoveAccountUp = false,
+  canMoveAccountDown = false,
+  hasCustomAccountOrder = false,
+  currentAccountColor,
+  onMoveAccountStep,
+  onResetAccountOrder,
+  onChangeAccountColor,
+  onSyncAccount,
 }: WorkspaceContextMenusProps) {
   const { t } = useI18n();
   const tabMenuRef = useRef<HTMLDivElement | null>(null);
   const mailMenuRef = useRef<HTMLDivElement | null>(null);
   const folderMenuRef = useRef<HTMLDivElement | null>(null);
+  const labelMenuRef = useRef<HTMLDivElement | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
 
   const tabMenuPos = useClampedMenuPosition(tabContextMenu?.x, tabContextMenu?.y, tabMenuRef, onDismissTabMenu);
   const mailMenuPos = useClampedMenuPosition(mailContextMenu?.x, mailContextMenu?.y, mailMenuRef, onDismissMailMenu);
   const folderMenuPos = useClampedMenuPosition(folderContextMenu?.x, folderContextMenu?.y, folderMenuRef, onDismissFolderMenu);
+  const labelMenuPos = useClampedMenuPosition(labelContextMenu?.x, labelContextMenu?.y, labelMenuRef, onDismissLabelMenu);
+  const accountMenuPos = useClampedMenuPosition(accountContextMenu?.x, accountContextMenu?.y, accountMenuRef, onDismissAccountMenu);
 
   const mailTargetIds = (() => {
     if (!mailContextMenu) return [];
@@ -398,11 +489,30 @@ export function WorkspaceContextMenus({
           ref={folderMenuRef}
           className="rf-popover-menu"
           role="menu"
-          style={{ left: folderMenuPos.pos.left, top: folderMenuPos.pos.top }}
+          style={{
+            left: folderMenuPos.pos.left,
+            top: folderMenuPos.pos.top,
+            maxHeight: "calc(100vh - 16px)",
+            overflowY: "auto",
+          }}
           onClick={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
           onKeyDown={folderMenuPos.handleMenuKeyDown}
         >
+          {onComposeInAccount && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const aid = folderContextMenu.account.id;
+                onDismissFolderMenu();
+                onComposeInAccount(aid);
+              }}
+            >
+              <span>{t("ctx.composeInAccount")}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -422,6 +532,36 @@ export function WorkspaceContextMenus({
               {folderContextMenu.folder.role === "custom" ? t("ctx.newSubfolder") : t("ctx.newFolder")}
             </span>
           </button>
+          {folderContextMenu.account.kind === "imap" && onSyncFolder && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  const target = folderContextMenu;
+                  onDismissFolderMenu();
+                  void onSyncFolder(target.account.id, target.folder.id, false);
+                }}
+              >
+                <span>{t("ctx.syncThisFolder")}</span>
+              </button>
+              {folderHasChildren && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    const target = folderContextMenu;
+                    onDismissFolderMenu();
+                    void onSyncFolder(target.account.id, target.folder.id, true);
+                  }}
+                >
+                  <span>{t("ctx.syncFolderWithSubs")}</span>
+                </button>
+              )}
+            </>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -434,6 +574,127 @@ export function WorkspaceContextMenus({
           >
             <span>{t("ctx.markAllRead")}</span>
           </button>
+          {(onTogglePinFolder || onHideFolder || onOpenFolderInfo) && <div className="rf-popover-sep" />}
+          {onTogglePinFolder && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const target = folderContextMenu;
+                onDismissFolderMenu();
+                onTogglePinFolder(target.account.id, target.folder.id);
+              }}
+            >
+              <span>{isFolderPinned ? t("ctx.unpinFromFavorites") : t("ctx.pinToFavorites")}</span>
+            </button>
+          )}
+          {onHideFolder && folderContextMenu.folder.role !== "inbox" && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const target = folderContextMenu;
+                onDismissFolderMenu();
+                onHideFolder(target.account, target.folder);
+              }}
+            >
+              <span>{t("ctx.hideFolder")}</span>
+            </button>
+          )}
+          {onOpenFolderInfo && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const fld = folderContextMenu.folder;
+                onDismissFolderMenu();
+                onOpenFolderInfo(fld);
+              }}
+            >
+              <span>{t("ctx.folderInfo")}</span>
+            </button>
+          )}
+          {(onExportFolderMbox || onImportMboxToAccount) && (
+            <>
+              <div className="rf-popover-sep" />
+              {onExportFolderMbox && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    const fld = folderContextMenu.folder;
+                    onDismissFolderMenu();
+                    onExportFolderMbox(fld);
+                  }}
+                >
+                  <span>{t("ctx.exportFolderMbox")}</span>
+                </button>
+              )}
+              {onImportMboxToAccount && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    const acct = folderContextMenu.account;
+                    onDismissFolderMenu();
+                    onImportMboxToAccount(acct);
+                  }}
+                >
+                  <span>{t("ctx.importMboxToAccount")}</span>
+                </button>
+              )}
+            </>
+          )}
+          {onMoveFolderStep && (
+            <>
+              <div className="rf-popover-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                disabled={!canMoveFolderUp}
+                onClick={() => {
+                  const target = folderContextMenu;
+                  onDismissFolderMenu();
+                  onMoveFolderStep(target.account.id, target.folder.id, -1);
+                }}
+              >
+                <span>{t("ctx.moveFolderUp")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                disabled={!canMoveFolderDown}
+                onClick={() => {
+                  const target = folderContextMenu;
+                  onDismissFolderMenu();
+                  onMoveFolderStep(target.account.id, target.folder.id, 1);
+                }}
+              >
+                <span>{t("ctx.moveFolderDown")}</span>
+              </button>
+              {hasCustomFolderOrder && onResetFolderOrder && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    const aid = folderContextMenu.account.id;
+                    onDismissFolderMenu();
+                    onResetFolderOrder(aid);
+                  }}
+                >
+                  <span>{t("ctx.resetFolderOrder")}</span>
+                </button>
+              )}
+            </>
+          )}
           {folderContextMenu.folder.role === "custom" && (
             <>
               <div className="rf-popover-sep" />
@@ -479,6 +740,256 @@ export function WorkspaceContextMenus({
               >
                 <span>{t("ctx.emptyTrash")}</span>
               </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Label Right-Click Context Menu */}
+      {labelContextMenu && (
+        <div
+          ref={labelMenuRef}
+          className="rf-popover-menu"
+          role="menu"
+          style={{ left: labelMenuPos.pos.left, top: labelMenuPos.pos.top }}
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onKeyDown={labelMenuPos.handleMenuKeyDown}
+        >
+          {onRequestRenameLabel && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const lbl = labelContextMenu.label;
+                onDismissLabelMenu();
+                onRequestRenameLabel(lbl);
+              }}
+            >
+              <span>{t("ctx.renameLabel")}</span>
+            </button>
+          )}
+          {onChangeLabelColor && (
+            <div style={{ padding: "4px 2px" }}>
+              <div style={{ fontSize: 10.5, color: "var(--ink-tertiary)", padding: "0 8px 2px" }}>
+                {t("ctx.changeLabelColor")}
+              </div>
+              <div className="rf-swatch-row">
+                {LABEL_SWATCHES.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={`${t("ctx.changeLabelColor")} ${hex}`}
+                    className={`rf-swatch-btn${labelContextMenu.label.color.toLowerCase() === hex.toLowerCase() ? " active" : ""}`}
+                    style={{ background: hex, borderColor: "transparent" }}
+                    onClick={() => {
+                      const lbl = labelContextMenu.label;
+                      onDismissLabelMenu();
+                      onChangeLabelColor(lbl, hex);
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+          {onTogglePinLabel && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const lbl = labelContextMenu.label;
+                onDismissLabelMenu();
+                onTogglePinLabel(lbl);
+              }}
+            >
+              <span>{isLabelPinned ? t("ctx.unpinFromFavorites") : t("ctx.pinToFavorites")}</span>
+            </button>
+          )}
+          {onUseLabelInFilter && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const lbl = labelContextMenu.label;
+                onDismissLabelMenu();
+                onUseLabelInFilter(lbl);
+              }}
+            >
+              <span>{t("ctx.createFilterForLabel")}</span>
+            </button>
+          )}
+          {onMoveLabelStep && (
+            <>
+              <div className="rf-popover-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                disabled={!canMoveLabelUp}
+                onClick={() => {
+                  const id = labelContextMenu.label.id;
+                  onDismissLabelMenu();
+                  onMoveLabelStep(id, -1);
+                }}
+              >
+                <span>{t("ctx.moveLabelUp")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                disabled={!canMoveLabelDown}
+                onClick={() => {
+                  const id = labelContextMenu.label.id;
+                  onDismissLabelMenu();
+                  onMoveLabelStep(id, 1);
+                }}
+              >
+                <span>{t("ctx.moveLabelDown")}</span>
+              </button>
+              {hasCustomLabelOrder && onResetLabelOrder && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    onDismissLabelMenu();
+                    onResetLabelOrder();
+                  }}
+                >
+                  <span>{t("ctx.resetLabelOrder")}</span>
+                </button>
+              )}
+            </>
+          )}
+          {onRequestDeleteLabel && (
+            <>
+              <div className="rf-popover-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                style={{ color: "var(--status-danger)" }}
+                onClick={() => {
+                  const lbl = labelContextMenu.label;
+                  onDismissLabelMenu();
+                  onRequestDeleteLabel(lbl);
+                }}
+              >
+                <span>{t("ctx.deleteLabel")}</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Account Header Right-Click Context Menu */}
+      {accountContextMenu && (
+        <div
+          ref={accountMenuRef}
+          className="rf-popover-menu"
+          role="menu"
+          style={{ left: accountMenuPos.pos.left, top: accountMenuPos.pos.top }}
+          onClick={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onKeyDown={accountMenuPos.handleMenuKeyDown}
+        >
+          {accountContextMenu.account.kind === "imap" && onSyncAccount && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const id = accountContextMenu.account.id;
+                onDismissAccountMenu();
+                onSyncAccount(id);
+              }}
+            >
+              <span>{t("ctx.syncAccountNow")}</span>
+            </button>
+          )}
+          {onChangeAccountColor && (
+            <div style={{ padding: "4px 2px" }}>
+              <div style={{ fontSize: 10.5, color: "var(--ink-tertiary)", padding: "0 8px 2px" }}>
+                {t("ctx.accountColorDot")}
+              </div>
+              <div className="rf-swatch-row">
+                <button
+                  type="button"
+                  aria-label={t("ctx.clearAccountColor")}
+                  title={t("ctx.clearAccountColor")}
+                  className={`rf-swatch-btn${!currentAccountColor ? " active" : ""}`}
+                  style={{ fontSize: 9, color: "var(--ink-tertiary)" }}
+                  onClick={() => {
+                    const id = accountContextMenu.account.id;
+                    onDismissAccountMenu();
+                    onChangeAccountColor(id, null);
+                  }}
+                >
+                  ×
+                </button>
+                {ACCOUNT_DOT_SWATCHES.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={`${t("ctx.accountColorDot")} ${hex}`}
+                    className={`rf-swatch-btn${currentAccountColor?.toLowerCase() === hex.toLowerCase() ? " active" : ""}`}
+                    style={{ background: hex, borderColor: "transparent" }}
+                    onClick={() => {
+                      const id = accountContextMenu.account.id;
+                      onDismissAccountMenu();
+                      onChangeAccountColor(id, hex);
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
+          {onMoveAccountStep && (
+            <>
+              <div className="rf-popover-sep" />
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                disabled={!canMoveAccountUp}
+                onClick={() => {
+                  const id = accountContextMenu.account.id;
+                  onDismissAccountMenu();
+                  onMoveAccountStep(id, -1);
+                }}
+              >
+                <span>{t("ctx.moveAccountUp")}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                disabled={!canMoveAccountDown}
+                onClick={() => {
+                  const id = accountContextMenu.account.id;
+                  onDismissAccountMenu();
+                  onMoveAccountStep(id, 1);
+                }}
+              >
+                <span>{t("ctx.moveAccountDown")}</span>
+              </button>
+              {hasCustomAccountOrder && onResetAccountOrder && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    onDismissAccountMenu();
+                    onResetAccountOrder();
+                  }}
+                >
+                  <span>{t("ctx.resetAccountOrder")}</span>
+                </button>
+              )}
             </>
           )}
         </div>

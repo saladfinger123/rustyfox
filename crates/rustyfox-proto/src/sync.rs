@@ -329,7 +329,7 @@ pub async fn sync_account_imap_with_policy(
     let (mut session, mut caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
     let mut reconnector = TlsAccountReconnector { account, password };
-    let summary = sync_session_imap_with_reconnect(
+    let summary = sync_session_imap_with_target(
         store,
         eml_store,
         account,
@@ -338,6 +338,75 @@ pub async fn sync_account_imap_with_policy(
         max_per_folder,
         mode,
         policy,
+        None,
+        Some(&mut reconnector),
+    )
+    .await?;
+    logout_with_timeout(&mut session).await;
+    Ok(summary)
+}
+
+/// Sync one or more explicitly selected folders belonging to `account`, bypassing exclusion lists.
+pub async fn sync_folders_imap(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    folder_ids: &[String],
+) -> Result<SyncSummary, ImapError> {
+    if account.kind != AccountKind::Imap || folder_ids.is_empty() {
+        return Ok(SyncSummary {
+            account_id: account.id.clone(),
+            folders_synced: 0,
+            messages_fetched: 0,
+            filters_matched: 0,
+            newly_fetched_inbox_ids: Vec::new(),
+        });
+    }
+    let valid_ids: Vec<String> = {
+        let mut out = Vec::with_capacity(folder_ids.len());
+        let mut seen = HashSet::new();
+        for fid in folder_ids {
+            if !seen.insert(fid.as_str()) {
+                continue;
+            }
+            if let Some(folder) = store
+                .get_folder(fid)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+                && folder.account_id == account.id
+            {
+                out.push(folder.id);
+            }
+        }
+        out
+    };
+    if valid_ids.is_empty() {
+        return Ok(SyncSummary {
+            account_id: account.id.clone(),
+            folders_synced: 0,
+            messages_fetched: 0,
+            filters_matched: 0,
+            newly_fetched_inbox_ids: Vec::new(),
+        });
+    }
+    let policy = store
+        .get_account_sync_policy(&account.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    let client = connect_imap_tls(account).await?;
+    let (mut session, mut caps) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let mut reconnector = TlsAccountReconnector { account, password };
+    let summary = sync_session_imap_with_target(
+        store,
+        eml_store,
+        account,
+        &mut session,
+        &mut caps,
+        max_per_folder,
+        SyncMode::Full,
+        &policy,
+        Some(&valid_ids),
         Some(&mut reconnector),
     )
     .await?;
@@ -411,7 +480,7 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let mut caps_owned = caps.to_vec();
-    sync_session_imap_with_reconnect::<T, NoReconnect>(
+    sync_session_imap_with_target::<T, NoReconnect>(
         store,
         eml_store,
         account,
@@ -421,12 +490,13 @@ where
         mode,
         policy,
         None,
+        None,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sync_session_imap_with_reconnect<T, R>(
+async fn sync_session_imap_with_target<T, R>(
     store: &StorageStore,
     eml_store: &EmlStore,
     account: &Account,
@@ -435,6 +505,7 @@ async fn sync_session_imap_with_reconnect<T, R>(
     max_per_folder: usize,
     mode: SyncMode,
     policy: &AccountSyncPolicy,
+    target_folder_ids: Option<&[String]>,
     mut reconnector: Option<&mut R>,
 ) -> Result<SyncSummary, ImapError>
 where
@@ -461,57 +532,76 @@ where
             acc
         });
 
-    let mut folders_to_sync: Vec<Folder> = match mode {
-        SyncMode::IncrementalInbox => {
-            let inbox = match store
-                .find_folder_by_role(&account.id, FolderRole::Inbox)
-                .map_err(|e| ImapError::Protocol(e.to_string()))?
-            {
-                Some(f) => f,
-                None => store
-                    .get_or_create_folder_with_display(&account.id, "INBOX", "INBOX", FolderRole::Inbox)
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?,
-            };
-            vec![inbox]
-        }
-        SyncMode::Full => {
-            let raw_folders: Vec<_> = {
-                let stream = with_imap_timeout("IMAP LIST", async {
-                    session
-                        .list(Some(""), Some("*"))
-                        .await
-                        .map_err(|e| map_imap_err("LIST failed", e))
-                })
-                .await?;
-                collect_stream_with_idle_timeout(
-                    "IMAP LIST",
-                    stream,
-                    IMAP_STREAM_IDLE_TIMEOUT,
-                    IMAP_STREAM_MAX_TOTAL,
-                )
-                .await?
-            };
-
-            let mut resolved = Vec::with_capacity(raw_folders.len());
-            for mbox in raw_folders {
-                let imap_name = mbox.name().to_string();
-                let display_name = decode_mutf7_folder(&imap_name);
-                let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
-                if attr_strs
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case("\\noselect"))
-                {
-                    continue;
-                }
-                let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
-                let role = infer_folder_role(&display_name, &attr_refs);
-
-                let folder = store
-                    .get_or_create_folder_with_display(&account.id, &imap_name, &display_name, role)
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                resolved.push(folder);
+    let explicit_targets = target_folder_ids.is_some();
+    let mut folders_to_sync: Vec<Folder> = if let Some(ids) = target_folder_ids {
+        let mut selected = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for fid in ids {
+            if !seen.insert(fid.as_str()) {
+                continue;
             }
-            resolved
+            if let Some(folder) = store
+                .get_folder(fid)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+                && folder.account_id == account.id
+            {
+                selected.push(folder);
+            }
+        }
+        selected
+    } else {
+        match mode {
+            SyncMode::IncrementalInbox => {
+                let inbox = match store
+                    .find_folder_by_role(&account.id, FolderRole::Inbox)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?
+                {
+                    Some(f) => f,
+                    None => store
+                        .get_or_create_folder_with_display(&account.id, "INBOX", "INBOX", FolderRole::Inbox)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?,
+                };
+                vec![inbox]
+            }
+            SyncMode::Full => {
+                let raw_folders: Vec<_> = {
+                    let stream = with_imap_timeout("IMAP LIST", async {
+                        session
+                            .list(Some(""), Some("*"))
+                            .await
+                            .map_err(|e| map_imap_err("LIST failed", e))
+                    })
+                    .await?;
+                    collect_stream_with_idle_timeout(
+                        "IMAP LIST",
+                        stream,
+                        IMAP_STREAM_IDLE_TIMEOUT,
+                        IMAP_STREAM_MAX_TOTAL,
+                    )
+                    .await?
+                };
+
+                let mut resolved = Vec::with_capacity(raw_folders.len());
+                for mbox in raw_folders {
+                    let imap_name = mbox.name().to_string();
+                    let display_name = decode_mutf7_folder(&imap_name);
+                    let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
+                    if attr_strs
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case("\\noselect"))
+                    {
+                        continue;
+                    }
+                    let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
+                    let role = infer_folder_role(&display_name, &attr_refs);
+
+                    let folder = store
+                        .get_or_create_folder_with_display(&account.id, &imap_name, &display_name, role)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    resolved.push(folder);
+                }
+                resolved
+            }
         }
     };
     folders_to_sync.sort_by_key(|f| f.role != FolderRole::Inbox);
@@ -531,7 +621,7 @@ where
     let mut reconnect_budget: usize = MAX_FOLDER_RECONNECTS;
 
     for folder in folders_to_sync {
-        if is_folder_excluded(policy, &folder) {
+        if !explicit_targets && is_folder_excluded(policy, &folder) {
             continue;
         }
         let imap_name = folder.imap_name.clone();
@@ -631,7 +721,8 @@ where
         }
     }
 
-    if let Some(cutoff) = cutoff_ts
+    if !explicit_targets
+        && let Some(cutoff) = cutoff_ts
         && policy.retention_policy != RetentionPolicy::KeepLocal
         && !synced_folder_ids.is_empty()
     {
@@ -3445,8 +3536,8 @@ mod tests {
         let (mut s1, mut caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
 
         // Site 1: batch sync falls back to header-only on NIL BODYSTRUCTURE and still syncs INBOX first + refreshes unread.
-        let sum = sync_session_imap_with_reconnect(
-            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, Some(&mut recon),
+        let sum = sync_session_imap_with_target(
+            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, None, Some(&mut recon),
         )
         .await
         .unwrap();
@@ -3730,6 +3821,76 @@ mod tests {
         let got_bytes = fetch_imap_attachment_section_on_session(&mut s, "INBOX", 2, "2").await.unwrap();
         assert_eq!(got_bytes, b"PlainRaw!");
 
+        let _ = s.logout().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_selected_folders_bypasses_exclusion_and_ignores_cross_account_ids() {
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![(
+                "INBOX".into(),
+                "\\HasNoChildren".into(),
+                1,
+                vec![MockMsg {
+                    uid: 1,
+                    seen: false,
+                    flagged: false,
+                    raw: b"From: a@example.com\r\nSubject: Root\r\nMessage-ID: <root@example.com>\r\n\r\nHi\r\n".to_vec(),
+                }],
+            )],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state).await;
+        let dir = std::env::temp_dir().join(format!("rustyfox_sel_sync_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_sel".into(),
+            kind: AccountKind::Imap,
+            email: "s@x.com".into(),
+            display_name: "S".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "s@x.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let other = Account { id: "acc_sel_other".into(), email: "o@x.com".into(), ..acct.clone() };
+        store.upsert_account(&other).unwrap();
+        let inbox = store.get_or_create_folder("acc_sel", "INBOX", FolderRole::Inbox).unwrap();
+        let other_inbox = store.get_or_create_folder("acc_sel_other", "INBOX", FolderRole::Inbox).unwrap();
+        let mut pol = AccountSyncPolicy::default_for_account("acc_sel");
+        pol.excluded_folders = vec!["INBOX".into()];
+        store.upsert_account_sync_policy(&pol).unwrap();
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, mut caps) = login_and_prepare_session(c, "s@x.com", "pw", false).await.unwrap();
+        let target_ids = vec![inbox.id.clone(), other_inbox.id.clone()];
+        let sum = sync_session_imap_with_target::<TcpStream, NoReconnect>(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s,
+            &mut caps,
+            50,
+            SyncMode::Full,
+            &pol,
+            Some(&target_ids),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sum.folders_synced, 1);
+        assert_eq!(sum.messages_fetched, 1);
+        assert_eq!(store.count_folder_messages(&other_inbox.id).unwrap(), 0);
         let _ = s.logout().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

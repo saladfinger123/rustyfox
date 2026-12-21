@@ -7,8 +7,8 @@ pub mod pool;
 pub mod secrets;
 
 pub use db::{
-    AuditLogEntry, FilterMatchPreview, FilterRunReport, McpAuditRecord, PendingEmlMove,
-    PendingImapOp, SendSlotReservation, StorageError, StorageStore,
+    AuditLogEntry, FilterMatchPreview, FilterRunReport, FolderStats, McpAuditRecord,
+    PendingEmlMove, PendingImapOp, SendSlotReservation, StorageError, StorageStore,
 };
 pub use eml_store::EmlStore;
 pub use mbox::{

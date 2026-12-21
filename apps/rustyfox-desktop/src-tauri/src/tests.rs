@@ -393,6 +393,7 @@ use crate::{
             global_storage_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             last_full_reconcile: Mutex::new(HashMap::new()),
             sync_dirty: Mutex::new(HashSet::new()),
+            account_statuses: Mutex::new(HashMap::new()),
         };
 
         assert!(!state.take_sync_dirty("acc1"));
@@ -411,6 +412,33 @@ use crate::{
             .unwrap()
             .insert("acc1".into(), Instant::now() - Duration::from_secs(1900));
         assert!(state.should_run_full_reconcile("acc1", Duration::from_secs(1800)));
+
+        // Verify IDLE and sync state transitions do not clobber each other.
+        assert_eq!(state.apply_begin_sync("acc1").state, "syncing");
+        // IDLE connects while sync is in flight -> emitted snapshot stays "syncing"
+        assert_eq!(state.apply_idle_state("acc1", "connected", None).state, "syncing");
+        // When sync finishes, state transitions to the live IDLE state ("connected"), not stale "idle".
+        let after_ok = state.apply_finish_sync("acc1", Some(1234), None);
+        assert_eq!(after_ok.state, "connected");
+        assert_eq!(after_ok.last_sync_ts, Some(1234));
+        // Overlapping syncs keep "syncing" until both complete, and IDLE errors win after completion.
+        state.apply_begin_sync("acc1");
+        state.apply_begin_sync("acc1");
+        assert_eq!(state.apply_idle_state("acc1", "error", Some("net drop".into())).state, "syncing");
+        assert_eq!(state.apply_finish_sync("acc1", Some(1235), None).state, "syncing");
+        let after_both = state.apply_finish_sync("acc1", Some(1236), None);
+        assert_eq!(after_both.state, "error");
+        assert_eq!(after_both.last_error.as_deref(), Some("net drop"));
+        // Failed sync overrides connected base_state until a sync succeeds; remove clears entry.
+        assert_eq!(state.apply_idle_state("acc1", "connected", None).state, "connected");
+        state.apply_begin_sync("acc1");
+        let after_fail = state.apply_finish_sync("acc1", None, Some(("auth_error", "535".into())));
+        assert_eq!(after_fail.state, "auth_error");
+        assert_eq!(after_fail.last_sync_ts, Some(1236));
+        state.apply_begin_sync("acc1");
+        assert_eq!(state.apply_finish_sync("acc1", Some(1237), None).state, "connected");
+        state.remove_account_status("acc1");
+        assert!(state.list_account_status_snapshots().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

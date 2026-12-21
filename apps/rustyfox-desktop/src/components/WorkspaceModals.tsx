@@ -7,6 +7,8 @@ import type {
   ComposeData,
   DensityMode,
   Folder,
+  FolderStats,
+  LabelWithCounts,
   LanguagePreference,
   PaneLayout,
   SettingsSection,
@@ -15,6 +17,7 @@ import type {
   WorkspaceTab,
 } from "../types";
 import { localizeFolderName, useI18n } from "../i18n";
+import { formatSize } from "../utils/mail";
 import { prepareHtmlForCidSend } from "../utils/signatures";
 import { CommandPalette } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -23,6 +26,11 @@ import { RawSourceModal } from "./RawSourceModal";
 export type FolderNameModalState =
   | { mode: "create"; accountId: string; parentFolder: Folder | null; value: string }
   | { mode: "rename"; folder: Folder; value: string };
+
+export interface LabelRenameModalState {
+  label: LabelWithCounts;
+  value: string;
+}
 
 async function saveComposeDataAsDraft(c: ComposeData): Promise<string> {
   const combinedHtml = c.quotedHtml ? `${c.htmlBody}${c.quotedHtml}` : c.htmlBody;
@@ -66,6 +74,14 @@ export interface WorkspaceModalsProps {
   setPermDeleteTarget: (target: { ids: string[]; subject: string } | null) => void;
   rawSourceTarget: { id: string; subject: string } | null;
   setRawSourceTarget: (target: { id: string; subject: string } | null) => void;
+  folderInfoTarget?: Folder | null;
+  setFolderInfoTarget?: (folder: Folder | null) => void;
+  labelRenameModal?: LabelRenameModalState | null;
+  setLabelRenameModal?: React.Dispatch<React.SetStateAction<LabelRenameModalState | null>>;
+  labelDeleteTarget?: LabelWithCounts | null;
+  setLabelDeleteTarget?: (label: LabelWithCounts | null) => void;
+  onRenameLabel?: (label: LabelWithCounts, newName: string) => Promise<void>;
+  onDeleteLabel?: (label: LabelWithCounts) => Promise<void>;
   cmdkOpen: boolean;
   setCmdkOpen: (open: boolean) => void;
   tabs: WorkspaceTab[];
@@ -120,6 +136,14 @@ export function WorkspaceModals({
   setPermDeleteTarget,
   rawSourceTarget,
   setRawSourceTarget,
+  folderInfoTarget = null,
+  setFolderInfoTarget = () => {},
+  labelRenameModal = null,
+  setLabelRenameModal = () => {},
+  labelDeleteTarget = null,
+  setLabelDeleteTarget = () => {},
+  onRenameLabel,
+  onDeleteLabel,
   cmdkOpen,
   setCmdkOpen,
   tabs,
@@ -165,7 +189,129 @@ export function WorkspaceModals({
   const [savingDirtyTab, setSavingDirtyTab] = useState(false);
   const [savingWindowClose, setSavingWindowClose] = useState(false);
   const [deletingPerm, setDeletingPerm] = useState(false);
+  const [folderStats, setFolderStats] = useState<FolderStats | null>(null);
+  const [loadingFolderStats, setLoadingFolderStats] = useState(false);
+  const [folderStatsError, setFolderStatsError] = useState<string | null>(null);
+  const [savingLabelRename, setSavingLabelRename] = useState(false);
+  const [deletingLabel, setDeletingLabel] = useState(false);
   const folderDialogRef = useRef<HTMLDivElement | null>(null);
+  const folderInfoDialogRef = useRef<HTMLDivElement | null>(null);
+  const folderInfoPrevFocusRef = useRef<HTMLElement | null>(null);
+  const labelRenameDialogRef = useRef<HTMLDivElement | null>(null);
+  const labelRenamePrevFocusRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!folderInfoTarget) {
+      setFolderStats(null);
+      setFolderStatsError(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingFolderStats(true);
+    setFolderStatsError(null);
+    void api
+      .getFolderStats(folderInfoTarget.id)
+      .then((res) => {
+        if (!cancelled) setFolderStats(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setFolderStatsError(String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingFolderStats(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [folderInfoTarget]);
+
+  useEffect(() => {
+    if (!folderInfoTarget) return;
+    folderInfoPrevFocusRef.current = document.activeElement as HTMLElement | null;
+    const releaseScroll = acquireScrollLock();
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setFolderInfoTarget(null);
+      }
+    };
+    window.addEventListener("keydown", onWinKeyDown, true);
+    const focusTimer = window.setTimeout(() => {
+      folderInfoDialogRef.current?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus();
+    }, 0);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", onWinKeyDown, true);
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || folderInfoDialogRef.current?.contains(active)) {
+        folderInfoPrevFocusRef.current?.focus();
+      }
+    };
+  }, [Boolean(folderInfoTarget), setFolderInfoTarget]);
+
+  useEffect(() => {
+    if (!labelRenameModal) return;
+    labelRenamePrevFocusRef.current = document.activeElement as HTMLElement | null;
+    const releaseScroll = acquireScrollLock();
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!savingLabelRename) setLabelRenameModal(null);
+      }
+    };
+    window.addEventListener("keydown", onWinKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onWinKeyDown, true);
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || labelRenameDialogRef.current?.contains(active)) {
+        labelRenamePrevFocusRef.current?.focus();
+      }
+    };
+  }, [Boolean(labelRenameModal), savingLabelRename, setLabelRenameModal]);
+
+  const trapModalTab = (e: React.KeyboardEvent<HTMLDivElement>, ref: React.RefObject<HTMLDivElement | null>) => {
+    if (e.key !== "Tab") return;
+    const box = ref.current;
+    if (!box) return;
+    const focusables = Array.from(
+      box.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  const submitLabelRename = () => {
+    if (!labelRenameModal || !onRenameLabel || savingLabelRename) return;
+    const trimmed = labelRenameModal.value.trim();
+    if (!trimmed) return;
+    if (trimmed === labelRenameModal.label.name) {
+      setLabelRenameModal(null);
+      return;
+    }
+    setSavingLabelRename(true);
+    void onRenameLabel(labelRenameModal.label, trimmed)
+      .then(() => setLabelRenameModal(null))
+      .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })))
+      .finally(() => setSavingLabelRename(false));
+  };
   const folderPrevFocusRef = useRef<HTMLElement | null>(null);
   const lastFolderModalRef = useRef<FolderNameModalState | null>(null);
   if (folderNameModal) lastFolderModalRef.current = folderNameModal;
@@ -506,6 +652,203 @@ export function WorkspaceModals({
         messageId={rawSourceTarget?.id ?? null}
         subject={rawSourceTarget?.subject ?? ""}
         onClose={() => setRawSourceTarget(null)}
+      />
+
+      {/* Folder Info / Stats Modal */}
+      {folderInfoTarget && (
+        <div
+          className="rf-modal-backdrop"
+          data-state="open"
+          onClick={() => setFolderInfoTarget(null)}
+        >
+          <div
+            ref={folderInfoDialogRef}
+            className="rf-modal-box"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rf-folder-info-title"
+            tabIndex={-1}
+            style={{ width: 460 }}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => trapModalTab(e, folderInfoDialogRef)}
+          >
+            <strong id="rf-folder-info-title" style={{ fontSize: 14 }}>
+              {t("modal.folderInfoTitle", {
+                name: localizeFolderName(
+                  folderInfoTarget.role,
+                  folderInfoTarget.display_name,
+                  lang,
+                ),
+              })}
+            </strong>
+            {loadingFolderStats ? (
+              <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
+                {t("modal.folderInfoLoading")}
+              </div>
+            ) : folderStatsError ? (
+              <div style={{ fontSize: 12, color: "var(--status-danger)" }}>
+                {t("modal.folderInfoFailed", { err: folderStatsError })}
+              </div>
+            ) : folderStats ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <div>
+                    <div style={{ color: "var(--ink-tertiary)", fontSize: 11 }}>{t("modal.folderInfoMessages")}</div>
+                    <div className="tabular" style={{ fontWeight: 600 }}>{folderStats.message_count}</div>
+                  </div>
+                  <div>
+                    <div style={{ color: "var(--ink-tertiary)", fontSize: 11 }}>{t("modal.folderInfoUnread")}</div>
+                    <div className="tabular" style={{ fontWeight: 600 }}>{folderStats.unread_count}</div>
+                  </div>
+                  <div>
+                    <div style={{ color: "var(--ink-tertiary)", fontSize: 11 }}>{t("modal.folderInfoIndexedSize")}</div>
+                    <div className="tabular" style={{ fontWeight: 600 }}>{formatSize(folderStats.total_size_bytes)}</div>
+                  </div>
+                  <div>
+                    <div style={{ color: "var(--ink-tertiary)", fontSize: 11 }}>{t("modal.folderInfoDiskSize")}</div>
+                    <div className="tabular" style={{ fontWeight: 600 }}>{formatSize(folderStats.disk_size_bytes)}</div>
+                  </div>
+                </div>
+                {folderStats.storage_path && (
+                  <div>
+                    <div style={{ color: "var(--ink-tertiary)", fontSize: 11, marginBottom: 4 }}>
+                      {t("modal.folderInfoPath")}
+                    </div>
+                    <div
+                      className="mono"
+                      style={{
+                        fontSize: 11,
+                        padding: "6px 8px",
+                        border: "1px solid var(--border-hairline)",
+                        borderRadius: "var(--radius-control)",
+                        background: "var(--surface-1)",
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      {folderStats.storage_path}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : null}
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              {folderStats?.storage_path && (
+                <>
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    onClick={() => {
+                      void navigator.clipboard
+                        ?.writeText(folderStats.storage_path)
+                        .then(() => toast.success(t("modal.pathCopied")))
+                        .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })));
+                    }}
+                  >
+                    {t("modal.copyPath")}
+                  </button>
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    onClick={() => {
+                      void api
+                        .openFolderDir(folderInfoTarget.id)
+                        .catch((err) => toast.error(t("modal.openDirFailed", { err: String(err) })));
+                    }}
+                  >
+                    {t("modal.openInExplorer")}
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="rf-btn-primary"
+                onClick={() => setFolderInfoTarget(null)}
+              >
+                {t("common.close")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Rename Label Modal */}
+      {labelRenameModal && onRenameLabel && (
+        <div
+          className="rf-modal-backdrop"
+          data-state="open"
+          onClick={() => !savingLabelRename && setLabelRenameModal(null)}
+        >
+          <div
+            ref={labelRenameDialogRef}
+            className="rf-modal-box"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rf-label-rename-title"
+            tabIndex={-1}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => trapModalTab(e, labelRenameDialogRef)}
+          >
+            <strong id="rf-label-rename-title" style={{ fontSize: 14 }}>
+              {t("modal.renameLabelTitle", { name: labelRenameModal.label.name })}
+            </strong>
+            <input
+              autoFocus
+              className="rf-input"
+              aria-label={t("modal.labelNameLabel")}
+              value={labelRenameModal.value}
+              disabled={savingLabelRename}
+              placeholder={t("modal.labelNamePlaceholder")}
+              onChange={(e) =>
+                setLabelRenameModal((prev) => (prev ? { ...prev, value: e.target.value } : null))
+              }
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  submitLabelRename();
+                }
+              }}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={savingLabelRename}
+                onClick={() => setLabelRenameModal(null)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="rf-btn-primary"
+                disabled={savingLabelRename || !labelRenameModal.value.trim()}
+                onClick={submitLabelRename}
+              >
+                {savingLabelRename ? t("common.processing") : t("modal.rename")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Label Confirmation */}
+      <ConfirmDialog
+        open={Boolean(labelDeleteTarget && onDeleteLabel)}
+        title={t("modal.deleteLabelTitle")}
+        description={t("modal.deleteLabelDesc", { name: labelDeleteTarget?.name ?? "" })}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={deletingLabel ? t("common.deleting") : t("modal.confirmDelete")}
+        confirmDanger
+        busy={deletingLabel}
+        onCancel={() => !deletingLabel && setLabelDeleteTarget(null)}
+        onConfirm={() => {
+          if (!labelDeleteTarget || !onDeleteLabel) return;
+          setDeletingLabel(true);
+          void onDeleteLabel(labelDeleteTarget)
+            .then(() => setLabelDeleteTarget(null))
+            .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })))
+            .finally(() => setDeletingLabel(false));
+        }}
       />
 
       {/* Command Palette (Ctrl+K) */}

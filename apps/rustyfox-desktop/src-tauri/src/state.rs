@@ -12,7 +12,59 @@ use rustyfox_core::{
 use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
 use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
+use tauri::Emitter;
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub(crate) struct AccountStatusEntry {
+    pub(crate) base_state: String,
+    pub(crate) active_syncs: usize,
+    pub(crate) last_sync_ts: Option<i64>,
+    pub(crate) idle_error: Option<String>,
+    pub(crate) sync_error_state: Option<String>,
+    pub(crate) sync_error: Option<String>,
+}
+
+impl AccountStatusEntry {
+    pub(crate) fn new_connected(last_sync_ts: Option<i64>) -> Self {
+        Self {
+            base_state: "connected".to_string(),
+            active_syncs: 0,
+            last_sync_ts,
+            idle_error: None,
+            sync_error_state: None,
+            sync_error: None,
+        }
+    }
+
+    pub(crate) fn snapshot(&self, account_id: &str) -> AccountConnectionStatus {
+        let (state, last_error) = if self.active_syncs > 0 {
+            (
+                "syncing".to_string(),
+                self.sync_error.clone().or_else(|| self.idle_error.clone()),
+            )
+        } else if let Some(ref err_state) = self.sync_error_state {
+            (err_state.clone(), self.sync_error.clone())
+        } else {
+            (self.base_state.clone(), self.idle_error.clone())
+        };
+        AccountConnectionStatus {
+            account_id: account_id.to_string(),
+            state,
+            last_sync_ts: self.last_sync_ts,
+            last_error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct AccountConnectionStatus {
+    pub(crate) account_id: String,
+    /// "idle" | "connected" | "syncing" | "polling" | "auth_error" | "error" | "offline"
+    pub(crate) state: String,
+    pub(crate) last_sync_ts: Option<i64>,
+    pub(crate) last_error: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
 pub(crate) struct MailtoPayload {
@@ -49,6 +101,7 @@ pub(crate) struct AppState {
     pub(crate) global_storage_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
     pub(crate) sync_dirty: Mutex<HashSet<String>>,
+    pub(crate) account_statuses: Mutex<HashMap<String, AccountStatusEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -116,6 +169,134 @@ impl AppState {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.insert(account_id.to_string(), Instant::now());
+    }
+
+    pub(crate) fn apply_idle_state(
+        &self,
+        account_id: &str,
+        state: &str,
+        last_error: Option<String>,
+    ) -> AccountConnectionStatus {
+        let mut guard = self
+            .account_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(account_id.to_string())
+            .or_insert_with(|| AccountStatusEntry {
+                base_state: "idle".to_string(),
+                active_syncs: 0,
+                last_sync_ts: None,
+                idle_error: None,
+                sync_error_state: None,
+                sync_error: None,
+            });
+        entry.base_state = state.to_string();
+        entry.idle_error = if matches!(state, "connected" | "polling" | "offline") {
+            None
+        } else {
+            last_error
+        };
+        entry.snapshot(account_id)
+    }
+
+    pub(crate) fn set_account_idle_state(
+        &self,
+        app: &tauri::AppHandle,
+        account_id: &str,
+        state: &str,
+        last_error: Option<String>,
+    ) {
+        let snapshot = self.apply_idle_state(account_id, state, last_error);
+        let _ = app.emit("account-status-changed", snapshot);
+    }
+
+    pub(crate) fn apply_begin_sync(&self, account_id: &str) -> AccountConnectionStatus {
+        let mut guard = self
+            .account_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(account_id.to_string())
+            .or_insert_with(|| AccountStatusEntry {
+                base_state: "idle".to_string(),
+                active_syncs: 0,
+                last_sync_ts: None,
+                idle_error: None,
+                sync_error_state: None,
+                sync_error: None,
+            });
+        entry.active_syncs = entry.active_syncs.saturating_add(1);
+        entry.snapshot(account_id)
+    }
+
+    pub(crate) fn begin_account_sync(&self, app: &tauri::AppHandle, account_id: &str) {
+        let snapshot = self.apply_begin_sync(account_id);
+        let _ = app.emit("account-status-changed", snapshot);
+    }
+
+    pub(crate) fn apply_finish_sync(
+        &self,
+        account_id: &str,
+        last_sync_ts: Option<i64>,
+        error: Option<(&str, String)>,
+    ) -> AccountConnectionStatus {
+        let mut guard = self
+            .account_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard
+            .entry(account_id.to_string())
+            .or_insert_with(|| AccountStatusEntry {
+                base_state: "idle".to_string(),
+                active_syncs: 0,
+                last_sync_ts: None,
+                idle_error: None,
+                sync_error_state: None,
+                sync_error: None,
+            });
+        entry.active_syncs = entry.active_syncs.saturating_sub(1);
+        if let Some((err_state, err_msg)) = error {
+            entry.sync_error_state = Some(err_state.to_string());
+            entry.sync_error = Some(err_msg);
+        } else {
+            if let Some(ts) = last_sync_ts {
+                entry.last_sync_ts = Some(ts);
+            }
+            entry.sync_error_state = None;
+            entry.sync_error = None;
+        }
+        entry.snapshot(account_id)
+    }
+
+    pub(crate) fn finish_account_sync(
+        &self,
+        app: &tauri::AppHandle,
+        account_id: &str,
+        last_sync_ts: Option<i64>,
+        error: Option<(&str, String)>,
+    ) {
+        let snapshot = self.apply_finish_sync(account_id, last_sync_ts, error);
+        let _ = app.emit("account-status-changed", snapshot);
+    }
+
+    pub(crate) fn remove_account_status(&self, account_id: &str) {
+        let mut guard = self
+            .account_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(account_id);
+    }
+
+    pub(crate) fn list_account_status_snapshots(&self) -> Vec<AccountConnectionStatus> {
+        let guard = self
+            .account_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .map(|(aid, entry)| entry.snapshot(aid))
+            .collect()
     }
 
     pub(crate) fn approve_read_path(&self, path: &Path) -> Result<PathBuf, String> {

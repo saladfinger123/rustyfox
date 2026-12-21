@@ -5,10 +5,12 @@ import type {
   AccentMode,
   ComposeAutoSaveSecs,
   DensityMode,
+  FolderSortMode,
   LanguagePreference,
   MailSortBy,
   MarkReadOnSelectMode,
   PaneLayout,
+  PinnedSidebarItem,
   ResolvedLanguage,
   ResolvedTheme,
   ShortcutScheme,
@@ -72,6 +74,120 @@ function readDefaultSendAccountId(): string | null {
     // Ignore storage errors
   }
   return null;
+}
+
+function readFolderManualOrders(): Record<string, string[]> {
+  return readStringArrayMap("rf.folderManualOrders");
+}
+
+function readBoolMap(key: string): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "boolean") out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readStringMap(key: string): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.trim().length > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readStringArray(key: string): string[] {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string" && x.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function readStringArrayMap(key: string): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string[]> = {};
+    for (const [k, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (Array.isArray(list)) {
+        out[k] = list.filter((x): x is string => typeof x === "string" && x.length > 0);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readRailWidth(): number {
+  try {
+    const n = Number(localStorage.getItem("rf.railWidth"));
+    if (Number.isFinite(n) && n >= 180 && n <= 420) return Math.round(n);
+  } catch {
+    // Ignore storage errors
+  }
+  return 224;
+}
+
+const PINNABLE_VIEWS = new Set(["all", "unread", "starred", "has_attachment", "today"]);
+
+function readPinnedItems(): PinnedSidebarItem[] {
+  try {
+    const raw = localStorage.getItem("rf.pinnedItems");
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: PinnedSidebarItem[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (obj.kind === "view" && typeof obj.id === "string" && PINNABLE_VIEWS.has(obj.id)) {
+        out.push({ kind: "view", id: obj.id as "all" | "unread" | "starred" | "has_attachment" | "today" });
+      } else if (
+        obj.kind === "folder" &&
+        typeof obj.accountId === "string" &&
+        obj.accountId.length > 0 &&
+        typeof obj.folderId === "string" &&
+        obj.folderId.length > 0
+      ) {
+        out.push({ kind: "folder", accountId: obj.accountId, folderId: obj.folderId });
+      } else if (
+        obj.kind === "label" &&
+        typeof obj.labelId === "string" &&
+        obj.labelId.length > 0 &&
+        typeof obj.labelName === "string" &&
+        obj.labelName.length > 0
+      ) {
+        out.push({ kind: "label", labelId: obj.labelId, labelName: obj.labelName });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export function useSettings() {
@@ -142,6 +258,43 @@ export function useSettings() {
   const [mailSort, setMailSort] = useState<MailSortBy>(() =>
     readStored("rf.mailSort", ["date_desc", "date_asc", "from_asc", "subject_asc", "size_desc"] as const, "date_desc"),
   );
+  const [folderSortMode, setFolderSortMode] = useState<FolderSortMode>(() =>
+    readStored(
+      "rf.folderSortMode",
+      ["default", "name_asc", "name_desc", "unread_desc", "manual"] as const,
+      "default",
+    ),
+  );
+  const [folderManualOrders, setFolderManualOrders] = useState<Record<string, string[]>>(
+    readFolderManualOrders,
+  );
+  const [railWidth, setRailWidthState] = useState<number>(readRailWidth);
+  const [collapsedAccounts, setCollapsedAccounts] = useState<Record<string, boolean>>(() =>
+    readBoolMap("rf.collapsedAccounts"),
+  );
+  const [collapsedParents, setCollapsedParents] = useState<Record<string, boolean>>(() =>
+    readBoolMap("rf.collapsedParents"),
+  );
+  const [viewsCollapsed, setViewsCollapsed] = useState<boolean>(() =>
+    readBooleanStored("rf.viewsCollapsed", false),
+  );
+  const [labelsCollapsed, setLabelsCollapsed] = useState<boolean>(() =>
+    readBooleanStored("rf.labelsCollapsed", false),
+  );
+  const [footerExpanded, setFooterExpanded] = useState<boolean>(() =>
+    readBooleanStored("rf.footerExpanded", false),
+  );
+  const [accountOrder, setAccountOrder] = useState<string[]>(() =>
+    readStringArray("rf.accountOrder"),
+  );
+  const [accountColors, setAccountColors] = useState<Record<string, string>>(() =>
+    readStringMap("rf.accountColors"),
+  );
+  const [hiddenFolderIds, setHiddenFolderIds] = useState<Record<string, string[]>>(() =>
+    readStringArrayMap("rf.hiddenFolderIds"),
+  );
+  const [labelOrder, setLabelOrder] = useState<string[]>(() => readStringArray("rf.labelOrder"));
+  const [pinnedItems, setPinnedItems] = useState<PinnedSidebarItem[]>(readPinnedItems);
   const [closeToTray, setCloseToTray] = useState<boolean>(() =>
     readBooleanStored("rf.closeToTray", true),
   );
@@ -192,6 +345,19 @@ export function useSettings() {
       localStorage.setItem("rf.undoSendSecs", String(undoSendSecs));
       localStorage.setItem("rf.conversationMode", String(conversationMode));
       localStorage.setItem("rf.mailSort", mailSort);
+      localStorage.setItem("rf.folderSortMode", folderSortMode);
+      localStorage.setItem("rf.folderManualOrders", JSON.stringify(folderManualOrders));
+      localStorage.setItem("rf.railWidth", String(railWidth));
+      localStorage.setItem("rf.collapsedAccounts", JSON.stringify(collapsedAccounts));
+      localStorage.setItem("rf.collapsedParents", JSON.stringify(collapsedParents));
+      localStorage.setItem("rf.viewsCollapsed", String(viewsCollapsed));
+      localStorage.setItem("rf.labelsCollapsed", String(labelsCollapsed));
+      localStorage.setItem("rf.footerExpanded", String(footerExpanded));
+      localStorage.setItem("rf.accountOrder", JSON.stringify(accountOrder));
+      localStorage.setItem("rf.accountColors", JSON.stringify(accountColors));
+      localStorage.setItem("rf.hiddenFolderIds", JSON.stringify(hiddenFolderIds));
+      localStorage.setItem("rf.labelOrder", JSON.stringify(labelOrder));
+      localStorage.setItem("rf.pinnedItems", JSON.stringify(pinnedItems));
       localStorage.setItem("rf.closeToTray", String(closeToTray));
       localStorage.setItem("rf.desktopNotifications", String(desktopNotifications));
       localStorage.setItem("rf.autoCheckUpdates", String(autoCheckUpdates));
@@ -222,6 +388,19 @@ export function useSettings() {
     undoSendSecs,
     conversationMode,
     mailSort,
+    folderSortMode,
+    folderManualOrders,
+    railWidth,
+    collapsedAccounts,
+    collapsedParents,
+    viewsCollapsed,
+    labelsCollapsed,
+    footerExpanded,
+    accountOrder,
+    accountColors,
+    hiddenFolderIds,
+    labelOrder,
+    pinnedItems,
     closeToTray,
     desktopNotifications,
     autoCheckUpdates,
@@ -281,6 +460,99 @@ export function useSettings() {
     setHeaderExpanded((v) => !v);
   }, []);
 
+  const setAccountFolderOrder = useCallback((accountId: string, orderedIds: string[]) => {
+    setFolderSortMode("manual");
+    setFolderManualOrders((prev) => ({ ...prev, [accountId]: orderedIds }));
+  }, []);
+
+  const resetFolderOrder = useCallback((accountId?: string) => {
+    if (!accountId) {
+      setFolderSortMode("default");
+      setFolderManualOrders({});
+      return;
+    }
+    setFolderManualOrders((prev) => {
+      if (!(accountId in prev)) return prev;
+      const next = { ...prev };
+      delete next[accountId];
+      return next;
+    });
+    setFolderSortMode("default");
+  }, []);
+
+  const setRailWidth = useCallback((width: number) => {
+    setRailWidthState(Math.max(180, Math.min(420, Math.round(width))));
+  }, []);
+
+  const toggleAccountCollapsed = useCallback((accountId: string) => {
+    setCollapsedAccounts((prev) => ({ ...prev, [accountId]: !prev[accountId] }));
+  }, []);
+
+  const toggleParentCollapsed = useCallback((key: string) => {
+    setCollapsedParents((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const setAccountColor = useCallback((accountId: string, color: string | null) => {
+    setAccountColors((prev) => {
+      const next = { ...prev };
+      if (!color) delete next[accountId];
+      else next[accountId] = color;
+      return next;
+    });
+  }, []);
+
+  const hideFolder = useCallback((accountId: string, folderId: string) => {
+    setHiddenFolderIds((prev) => {
+      const existing = prev[accountId] ?? [];
+      if (existing.includes(folderId)) return prev;
+      return { ...prev, [accountId]: [...existing, folderId] };
+    });
+  }, []);
+
+  const unhideFolder = useCallback((accountId: string, folderId: string) => {
+    setHiddenFolderIds((prev) => {
+      const existing = prev[accountId];
+      if (!existing || !existing.includes(folderId)) return prev;
+      const nextList = existing.filter((id) => id !== folderId);
+      const next = { ...prev };
+      if (nextList.length === 0) delete next[accountId];
+      else next[accountId] = nextList;
+      return next;
+    });
+  }, []);
+
+  const restoreAllHiddenFolders = useCallback(() => {
+    setHiddenFolderIds({});
+  }, []);
+
+  const togglePinItem = useCallback((item: PinnedSidebarItem) => {
+    const keyOf = (it: PinnedSidebarItem) =>
+      it.kind === "view"
+        ? `view:${it.id}`
+        : it.kind === "folder"
+          ? `folder:${it.accountId}:${it.folderId}`
+          : `label:${it.labelId}`;
+    const targetKey = keyOf(item);
+    setPinnedItems((prev) => {
+      if (prev.some((it) => keyOf(it) === targetKey)) {
+        return prev.filter((it) => keyOf(it) !== targetKey);
+      }
+      return [...prev, item];
+    });
+  }, []);
+
+  const renamePinnedLabel = useCallback((labelId: string, newName: string) => {
+    setPinnedItems((prev) =>
+      prev.map((it) =>
+        it.kind === "label" && it.labelId === labelId ? { ...it, labelName: newName } : it,
+      ),
+    );
+  }, []);
+
+  const removePinnedLabel = useCallback((labelId: string) => {
+    setPinnedItems((prev) => prev.filter((it) => !(it.kind === "label" && it.labelId === labelId)));
+  }, []);
+
   const resetPreferences = useCallback(() => {
     setLanguagePref("system");
     setThemePref("system");
@@ -298,6 +570,19 @@ export function useSettings() {
     setUndoSendSecs(5);
     setConversationMode(false);
     setMailSort("date_desc");
+    setFolderSortMode("default");
+    setFolderManualOrders({});
+    setRailWidthState(224);
+    setCollapsedAccounts({});
+    setCollapsedParents({});
+    setViewsCollapsed(false);
+    setLabelsCollapsed(false);
+    setFooterExpanded(false);
+    setAccountOrder([]);
+    setAccountColors({});
+    setHiddenFolderIds({});
+    setLabelOrder([]);
+    setPinnedItems([]);
     setCloseToTray(true);
     setDesktopNotifications(true);
     setAutoCheckUpdates(true);
@@ -324,6 +609,19 @@ export function useSettings() {
     undoSendSecs,
     conversationMode,
     mailSort,
+    folderSortMode,
+    folderManualOrders,
+    railWidth,
+    collapsedAccounts,
+    collapsedParents,
+    viewsCollapsed,
+    labelsCollapsed,
+    footerExpanded,
+    accountOrder,
+    accountColors,
+    hiddenFolderIds,
+    labelOrder,
+    pinnedItems,
     closeToTray,
     desktopNotifications,
     autoCheckUpdates,
@@ -346,6 +644,24 @@ export function useSettings() {
     setConversationMode,
     toggleConversationMode,
     setMailSort,
+    setFolderSortMode,
+    setAccountFolderOrder,
+    resetFolderOrder,
+    setRailWidth,
+    toggleAccountCollapsed,
+    toggleParentCollapsed,
+    setViewsCollapsed,
+    setLabelsCollapsed,
+    setFooterExpanded,
+    setAccountOrder,
+    setAccountColor,
+    hideFolder,
+    unhideFolder,
+    restoreAllHiddenFolders,
+    setLabelOrder,
+    togglePinItem,
+    renamePinnedLabel,
+    removePinnedLabel,
     setCloseToTray,
     setDesktopNotifications,
     setAutoCheckUpdates,

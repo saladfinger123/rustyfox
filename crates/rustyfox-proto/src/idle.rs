@@ -42,6 +42,63 @@ async fn sleep_interruptible(dur: Duration, shutdown_rx: &mut watch::Receiver<bo
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdleConnectionState {
+    Connected,
+    Polling,
+    AuthError(String),
+    Error(String),
+    Offline,
+}
+
+fn contains_status_code(msg: &str, code: &str) -> bool {
+    let bytes = msg.as_bytes();
+    let code_bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = msg[start..].find(code) {
+        let idx = start + rel;
+        let end = idx + code_bytes.len();
+        let left_ok = idx == 0
+            || matches!(
+                bytes[idx - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | b'[' | b'(' | b':' | b'-'
+            );
+        let right_ok = end == bytes.len()
+            || matches!(
+                bytes[end],
+                b' ' | b'\t' | b'\r' | b'\n' | b']' | b')' | b'.' | b'-' | b',' | b';' | b':'
+            );
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+pub fn is_auth_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    contains_status_code(&lower, "535")
+        || contains_status_code(&lower, "534")
+        || contains_status_code(&lower, "530")
+        || lower.contains("authenticationfailed")
+        || lower.contains("authentication failed")
+        || lower.contains("invalid credentials")
+        || lower.contains("login failed")
+        || lower.contains("login denied")
+        || lower.contains("login incorrect")
+        || lower.contains("not authorized")
+        || lower.contains("unauthorized")
+        || lower.contains("wrong password")
+        || lower.contains("bad password")
+        || lower.contains("password")
+        || lower.contains("credential")
+        || lower.contains("authorization code")
+        || lower.contains("auth failed")
+        || lower.contains("sasl")
+        || msg.contains("授权码")
+}
+
 /// Long-running background per-account IMAP IDLE daemon with exponential backoff
 /// reconnect and 25-minute RFC 2177 heartbeat renewal.
 pub async fn run_account_idle_loop<F>(
@@ -52,12 +109,27 @@ pub async fn run_account_idle_loop<F>(
 ) where
     F: Fn(String) + Send + Sync + 'static,
 {
+    run_account_idle_loop_with_status(account, password, shutdown_rx, on_change, |_, _| {}).await;
+}
+
+/// Same as [`run_account_idle_loop`] with connection-state transitions reported via `on_status`.
+pub async fn run_account_idle_loop_with_status<F, St>(
+    account: Account,
+    password: String,
+    shutdown_rx: watch::Receiver<bool>,
+    on_change: F,
+    on_status: St,
+) where
+    F: Fn(String) + Send + Sync + 'static,
+    St: Fn(String, IdleConnectionState) + Send + Sync + 'static,
+{
     let acct_for_conn = account.clone();
-    run_idle_loop_with_connector(
+    run_idle_loop_with_connector_and_status(
         account,
         password,
         shutdown_rx,
         on_change,
+        on_status,
         IdleLoopConfig::default(),
         move || {
             let acct = acct_for_conn.clone();
@@ -67,11 +139,38 @@ pub async fn run_account_idle_loop<F>(
     .await;
 }
 
+#[cfg(test)]
 async fn run_idle_loop_with_connector<S, C, Fut, F>(
+    account: Account,
+    password: String,
+    shutdown_rx: watch::Receiver<bool>,
+    on_change: F,
+    cfg: IdleLoopConfig,
+    connector: C,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug + 'static,
+    C: FnMut() -> Fut + Send,
+    Fut: Future<Output = Result<Client<S>, ImapError>> + Send,
+    F: Fn(String) + Send + Sync + 'static,
+{
+    run_idle_loop_with_connector_and_status(
+        account,
+        password,
+        shutdown_rx,
+        on_change,
+        |_, _| {},
+        cfg,
+        connector,
+    )
+    .await;
+}
+
+async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
     account: Account,
     password: String,
     mut shutdown_rx: watch::Receiver<bool>,
     on_change: F,
+    on_status: St,
     cfg: IdleLoopConfig,
     mut connector: C,
 ) where
@@ -79,12 +178,14 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
     C: FnMut() -> Fut + Send,
     Fut: Future<Output = Result<Client<S>, ImapError>> + Send,
     F: Fn(String) + Send + Sync + 'static,
+    St: Fn(String, IdleConnectionState) + Send + Sync + 'static,
 {
     let mut backoff = cfg.initial_backoff;
     let mut has_connected_once = false;
 
     loop {
         if *shutdown_rx.borrow() {
+            on_status(account.id.clone(), IdleConnectionState::Offline);
             break;
         }
 
@@ -97,8 +198,16 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
 
         let (mut session, caps) = match conn_res {
             Ok(pair) => pair,
-            Err(_) => {
+            Err(err) => {
+                let err_msg = err.to_string();
+                let next_state = if is_auth_error_msg(&err_msg) {
+                    IdleConnectionState::AuthError(err_msg)
+                } else {
+                    IdleConnectionState::Error(err_msg)
+                };
+                on_status(account.id.clone(), next_state);
                 if sleep_interruptible(backoff, &mut shutdown_rx).await {
+                    on_status(account.id.clone(), IdleConnectionState::Offline);
                     break;
                 }
                 backoff = (backoff * 2).min(cfg.max_backoff);
@@ -110,27 +219,33 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
 
         if !supports_idle {
             let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
+            on_status(account.id.clone(), IdleConnectionState::Polling);
             // Stay in polling mode without re-logging in on every interval solely to re-check CAPABILITY.
             loop {
                 if sleep_interruptible(cfg.poll_fallback_interval, &mut shutdown_rx).await {
+                    on_status(account.id.clone(), IdleConnectionState::Offline);
                     return;
                 }
                 on_change(account.id.clone());
             }
         }
 
-        if tokio::time::timeout(IMAP_IO_TIMEOUT, session.select("INBOX"))
+        if let Err(err) = tokio::time::timeout(IMAP_IO_TIMEOUT, session.select("INBOX"))
             .await
-            .map(|r| r.is_err())
-            .unwrap_or(true)
+            .map_err(|_| "SELECT INBOX timed out".to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
         {
+            on_status(account.id.clone(), IdleConnectionState::Error(err));
             let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
             if sleep_interruptible(backoff, &mut shutdown_rx).await {
+                on_status(account.id.clone(), IdleConnectionState::Offline);
                 break;
             }
             backoff = (backoff * 2).min(cfg.max_backoff);
             continue;
         }
+
+        on_status(account.id.clone(), IdleConnectionState::Connected);
 
         // After reconnecting from a dropped session, trigger catch-up sync so messages
         // that arrived during the offline gap are fetched even if no new IDLE push occurs.
@@ -142,15 +257,17 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
         loop {
             if *shutdown_rx.borrow() {
                 let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
+                on_status(account.id.clone(), IdleConnectionState::Offline);
                 return;
             }
 
             let mut idle = session.idle();
-            if tokio::time::timeout(IMAP_IO_TIMEOUT, idle.init())
+            if let Err(err) = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.init())
                 .await
-                .map(|r| r.is_err())
-                .unwrap_or(true)
+                .map_err(|_| "IDLE init timed out".to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
             {
+                on_status(account.id.clone(), IdleConnectionState::Error(err));
                 break;
             }
 
@@ -161,7 +278,10 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
                         Ok(IdleResponse::NewData(_)) => {
                             let done_res = tokio::select! {
                                 r = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.done()) => r,
-                                _ = shutdown_rx.changed() => return,
+                                _ = shutdown_rx.changed() => {
+                                    on_status(account.id.clone(), IdleConnectionState::Offline);
+                                    return;
+                                },
                             };
                             match done_res {
                                 Ok(Ok(next_sess)) => {
@@ -169,20 +289,43 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
                                     backoff = cfg.initial_backoff;
                                     on_change(account.id.clone());
                                 }
-                                _ => break,
+                                Ok(Err(err)) => {
+                                    on_status(account.id.clone(), IdleConnectionState::Error(err.to_string()));
+                                    break;
+                                }
+                                Err(_) => {
+                                    on_status(
+                                        account.id.clone(),
+                                        IdleConnectionState::Error("IDLE DONE timed out".to_string()),
+                                    );
+                                    break;
+                                }
                             }
                         }
                         Ok(IdleResponse::Timeout) => {
                             let done_res = tokio::select! {
                                 r = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.done()) => r,
-                                _ = shutdown_rx.changed() => return,
+                                _ = shutdown_rx.changed() => {
+                                    on_status(account.id.clone(), IdleConnectionState::Offline);
+                                    return;
+                                },
                             };
                             match done_res {
                                 Ok(Ok(next_sess)) => {
                                     session = next_sess;
                                     backoff = cfg.initial_backoff;
                                 }
-                                _ => break,
+                                Ok(Err(err)) => {
+                                    on_status(account.id.clone(), IdleConnectionState::Error(err.to_string()));
+                                    break;
+                                }
+                                Err(_) => {
+                                    on_status(
+                                        account.id.clone(),
+                                        IdleConnectionState::Error("IDLE DONE timed out".to_string()),
+                                    );
+                                    break;
+                                }
                             }
                         }
                         Ok(IdleResponse::ManualInterrupt) => {
@@ -191,21 +334,31 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
                             drop(interrupt_handle);
                             if *shutdown_rx.borrow() {
                                 let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.done()).await;
+                                on_status(account.id.clone(), IdleConnectionState::Offline);
                                 return;
                             }
+                            on_status(
+                                account.id.clone(),
+                                IdleConnectionState::Error("IDLE stream interrupted".to_string()),
+                            );
                             break;
                         }
-                        Err(_) => break,
+                        Err(err) => {
+                            on_status(account.id.clone(), IdleConnectionState::Error(err.to_string()));
+                            break;
+                        }
                     }
                 }
                 _ = shutdown_rx.changed() => {
                     drop(interrupt_handle);
+                    on_status(account.id.clone(), IdleConnectionState::Offline);
                     return;
                 }
             }
         }
 
         if sleep_interruptible(backoff, &mut shutdown_rx).await {
+            on_status(account.id.clone(), IdleConnectionState::Offline);
             break;
         }
         backoff = (backoff * 2).min(cfg.max_backoff);
@@ -759,5 +912,70 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), handle).await.unwrap().unwrap();
         srv.abort();
         assert_eq!(logins.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_loop_reports_auth_error_and_offline_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else { return };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] Ready\r\n").await;
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let tag = line.split_whitespace().next().unwrap_or("A1");
+                let _ = wr
+                    .write_all(format!("{tag} NO [AUTHENTICATIONFAILED] Invalid credentials\r\n").as_bytes())
+                    .await;
+            }
+        });
+        let (tx, rx) = watch::channel(false);
+        let states: Arc<Mutex<Vec<IdleConnectionState>>> = Arc::new(Mutex::new(Vec::new()));
+        let states_cb = Arc::clone(&states);
+        let handle = tokio::spawn(run_idle_loop_with_connector_and_status(
+            test_account(),
+            "bad".into(),
+            rx,
+            |_| {},
+            move |_, st| {
+                states_cb.lock().unwrap().push(st);
+            },
+            IdleLoopConfig {
+                initial_backoff: Duration::from_secs(5),
+                max_backoff: Duration::from_secs(5),
+                idle_renew_interval: Duration::from_secs(5),
+                poll_fallback_interval: Duration::from_secs(5),
+            },
+            move || connect_plain_imap(addr),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while states.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("auth error status emitted");
+        assert!(matches!(states.lock().unwrap()[0], IdleConnectionState::AuthError(_)));
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle).await.unwrap().unwrap();
+        assert!(matches!(states.lock().unwrap().last(), Some(IdleConnectionState::Offline)));
+        srv.abort();
+    }
+
+    #[test]
+    fn auth_error_classifier_ignores_tls_authority_and_embedded_digits() {
+        assert!(!is_auth_error_msg("certificate signed by unknown authority"));
+        assert!(!is_auth_error_msg("connection timed out after 530ms"));
+        assert!(!is_auth_error_msg("UID 5350 fetch failed"));
+        assert!(!is_auth_error_msg("author lookup failed"));
+        assert!(!is_auth_error_msg("line 1534 unexpected EOF"));
+
+        assert!(is_auth_error_msg("535 Login failed"));
+        assert!(is_auth_error_msg("SMTP error: 534-5.7.9 Application-specific password required"));
+        assert!(is_auth_error_msg("NO [AUTHENTICATIONFAILED] Invalid credentials"));
+        assert!(is_auth_error_msg("未找到 IMAP 授权码"));
+        assert!(is_auth_error_msg("error: 530 Must issue a STARTTLS command first"));
     }
 }

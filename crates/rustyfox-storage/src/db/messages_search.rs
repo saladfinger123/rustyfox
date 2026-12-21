@@ -15,6 +15,31 @@ use super::{
     row_to_message_header, sync_state_to_str,
 };
 
+fn append_date_bounds(
+    mut where_clause: String,
+    args: &mut Vec<Value>,
+    min_date_ts: Option<i64>,
+    max_date_ts: Option<i64>,
+) -> String {
+    let mut extras = Vec::new();
+    if let Some(ts) = min_date_ts {
+        args.push(Value::Integer(ts));
+        extras.push(format!("m.date_ts >= ?{}", args.len()));
+    }
+    if let Some(ts) = max_date_ts {
+        args.push(Value::Integer(ts));
+        extras.push(format!("m.date_ts <= ?{}", args.len()));
+    }
+    if !extras.is_empty() {
+        if where_clause.is_empty() {
+            where_clause = format!(" WHERE {}", extras.join(" AND "));
+        } else {
+            where_clause.push_str(&format!(" AND {}", extras.join(" AND ")));
+        }
+    }
+    where_clause
+}
+
 pub const SUBJECT_THREAD_WINDOW_SECS: i64 = 30 * 86_400;
 pub const MAX_THREAD_MESSAGES: usize = 100;
 
@@ -834,6 +859,30 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        self.search_messages_page_filtered(
+            raw_query,
+            account_id,
+            folder_id,
+            sort_by,
+            None,
+            None,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_messages_page_filtered(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        sort_by: MessageSortBy,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
         let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
@@ -841,6 +890,7 @@ impl StorageStore {
              FROM messages m";
         let (joins, where_clause, mut args) =
             Self::build_search_filter(raw_query, account_id, folder_id);
+        let where_clause = append_date_bounds(where_clause, &mut args, min_date_ts, max_date_ts);
 
         let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
         let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
@@ -884,8 +934,33 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<ThreadSummary>, usize), StorageError> {
+        self.search_threads_page_filtered(
+            raw_query,
+            account_id,
+            folder_id,
+            sort_by,
+            None,
+            None,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_threads_page_filtered(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        sort_by: MessageSortBy,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ThreadSummary>, usize), StorageError> {
         let (joins, where_clause, mut args) =
             Self::build_search_filter(raw_query, account_id, folder_id);
+        let where_clause = append_date_bounds(where_clause, &mut args, min_date_ts, max_date_ts);
 
         let count_sql = format!(
             "SELECT COUNT(*) FROM (SELECT 1 FROM messages m{joins}{where_clause} GROUP BY m.account_id, m.thread_id)"

@@ -5,6 +5,7 @@ import { api, isTauriRuntime } from "../api";
 import { localizeFolderName, translate, type I18nKey } from "../i18n";
 import type {
   Account,
+  AccountConnectionStatus,
   AccountSyncPolicy,
   Draft,
   Folder,
@@ -100,6 +101,10 @@ export function useMailbox({
   const [hydratingId, setHydratingId] = useState<string | null>(null);
   const [tabDetails, setTabDetails] = useState<Record<string, RenderedMessage>>({});
   const [syncPolicies, setSyncPolicies] = useState<Record<string, AccountSyncPolicy>>({});
+  const [accountStatuses, setAccountStatuses] = useState<Record<string, AccountConnectionStatus>>({});
+  const [draftCountsByAccount, setDraftCountsByAccount] = useState<Record<string, number>>({});
+  const [syncingAccounts, setSyncingAccounts] = useState<Record<string, boolean>>({});
+  const syncCountRef = useRef<Record<string, number>>({});
   const [syncing, setSyncing] = useState(false);
 
   const shellReqSeqRef = useRef(0);
@@ -158,13 +163,15 @@ export function useMailbox({
   const refreshShellAndAccounts = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
-      const [st, accts, lbls, trusted, sigs, namedSigs] = await Promise.all([
+      const [st, accts, lbls, trusted, sigs, namedSigs, allDrafts, statuses] = await Promise.all([
         api.getShellStatus(),
         api.listAccounts(),
         api.listLabels(),
         api.listTrustedRemoteSenders(),
         api.listAccountSignatures(),
         api.listSignatures(),
+        api.listDrafts(null).catch(() => null),
+        api.listAccountStatuses().catch(() => null),
       ]);
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
@@ -190,6 +197,7 @@ export function useMailbox({
       for (const pair of policyPairs) {
         if (pair) policyMap[pair[0]] = pair[1];
       }
+      const liveAcctIds = new Set(accts.map((a) => a.id));
       setStatus(st);
       setAccounts(accts);
       setLabels(lbls);
@@ -198,6 +206,26 @@ export function useMailbox({
       setSignatures(namedSigs);
       setFoldersByAccount(map);
       setSyncPolicies(policyMap);
+      if (allDrafts !== null) {
+        const draftCounts: Record<string, number> = {};
+        for (const d of allDrafts) {
+          draftCounts[d.account_id] = (draftCounts[d.account_id] ?? 0) + 1;
+        }
+        setDraftCountsByAccount(draftCounts);
+      }
+      if (statuses !== null) {
+        const statusMap: Record<string, AccountConnectionStatus> = {};
+        for (const s of statuses) {
+          if (liveAcctIds.has(s.account_id)) statusMap[s.account_id] = s;
+        }
+        setAccountStatuses((prev) => {
+          const next: Record<string, AccountConnectionStatus> = {};
+          for (const [aid, entry] of Object.entries(prev)) {
+            if (liveAcctIds.has(aid)) next[aid] = entry;
+          }
+          return { ...next, ...statusMap };
+        });
+      }
 
       const curAcctId = activeAccountIdRef.current;
       const curFolderId = activeFolderIdRef.current;
@@ -241,7 +269,11 @@ export function useMailbox({
   const refreshFoldersAndLabelsOnly = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
-      const [accts, lbls] = await Promise.all([api.listAccounts(), api.listLabels()]);
+      const [accts, lbls, allDrafts] = await Promise.all([
+        api.listAccounts(),
+        api.listLabels(),
+        api.listDrafts(null).catch(() => null),
+      ]);
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
       );
@@ -253,6 +285,13 @@ export function useMailbox({
       setAccounts(accts);
       setLabels(lbls);
       setFoldersByAccount(map);
+      if (allDrafts !== null) {
+        const draftCounts: Record<string, number> = {};
+        for (const d of allDrafts) {
+          draftCounts[d.account_id] = (draftCounts[d.account_id] ?? 0) + 1;
+        }
+        setDraftCountsByAccount(draftCounts);
+      }
     } catch {
       // ignore transient background refresh errors
     }
@@ -301,6 +340,9 @@ export function useMailbox({
           if (messagesReqSeqRef.current !== fgSeq) return;
           if (background && bgRefreshSeqRef.current !== bgSeq) return;
           setDrafts(drfs);
+          if (activeAccountId) {
+            setDraftCountsByAccount((prev) => ({ ...prev, [activeAccountId]: drfs.length }));
+          }
           setMessages([]);
           setThreads([]);
           setTotalMessages(drfs.length);
@@ -554,6 +596,27 @@ export function useMailbox({
     return () => {
       cancelled = true;
       if (debounceTimer) window.clearTimeout(debounceTimer);
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Listen for live per-account connection status transitions
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void listen<AccountConnectionStatus>("account-status-changed", (evt) => {
+      const payload = evt.payload;
+      if (!payload?.account_id) return;
+      setAccountStatuses((prev) => ({ ...prev, [payload.account_id]: payload }));
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
       if (unlisten) unlisten();
     };
   }, []);
@@ -1007,6 +1070,83 @@ export function useMailbox({
     [accounts, refreshMessages, t],
   );
 
+  const markAccountSyncStart = useCallback((accountId: string) => {
+    syncCountRef.current[accountId] = (syncCountRef.current[accountId] ?? 0) + 1;
+    setSyncingAccounts((prev) => (prev[accountId] ? prev : { ...prev, [accountId]: true }));
+  }, []);
+
+  const markAccountSyncEnd = useCallback((accountId: string) => {
+    const nextCount = Math.max(0, (syncCountRef.current[accountId] ?? 1) - 1);
+    if (nextCount === 0) {
+      delete syncCountRef.current[accountId];
+      setSyncingAccounts((prev) => {
+        if (!(accountId in prev)) return prev;
+        const next = { ...prev };
+        delete next[accountId];
+        return next;
+      });
+    } else {
+      syncCountRef.current[accountId] = nextCount;
+    }
+  }, []);
+
+  const handleSyncAccount = useCallback(
+    async (accountId: string) => {
+      const target = accounts.find((a) => a.id === accountId && a.kind === "imap");
+      if (!target) {
+        toast.info(t("mailbox.noOnlineImap"));
+        return;
+      }
+      markAccountSyncStart(accountId);
+      try {
+        const res = await api.syncAccount(accountId);
+        const filterNote =
+          res.filters_matched > 0
+            ? t("mailbox.syncFilterNote", { count: res.filters_matched })
+            : "";
+        toast.success(
+          t("mailbox.syncDone", {
+            folders: res.folders_synced,
+            fetched: res.messages_fetched,
+            filterNote,
+          }),
+        );
+        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+      } catch (err) {
+        toast.error(t("mailbox.syncFailed", { err: String(err) }));
+      } finally {
+        markAccountSyncEnd(accountId);
+      }
+    },
+    [accounts, markAccountSyncEnd, markAccountSyncStart, refreshMessages, refreshShellAndAccounts, t],
+  );
+
+  const handleSyncFolder = useCallback(
+    async (accountId: string, folderId: string, includeSubfolders: boolean) => {
+      markAccountSyncStart(accountId);
+      try {
+        const res = await api.syncFolder(accountId, folderId, includeSubfolders);
+        const filterNote =
+          res.filters_matched > 0
+            ? t("mailbox.syncFilterNote", { count: res.filters_matched })
+            : "";
+        toast.success(
+          t("mailbox.syncDone", {
+            folders: res.folders_synced,
+            fetched: res.messages_fetched,
+            filterNote,
+          }),
+        );
+        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+      } catch (err) {
+        toast.error(t("mailbox.syncFailed", { err: String(err) }));
+      } finally {
+        markAccountSyncEnd(accountId);
+      }
+    },
+    [markAccountSyncEnd, markAccountSyncStart, refreshMessages, refreshShellAndAccounts, t],
+  );
+
   const handleSyncActive = useCallback(async () => {
     if (syncingRef.current) return;
     const activeAcct = accounts.find((a) => a.id === activeAccountId && a.kind === "imap");
@@ -1018,26 +1158,25 @@ export function useMailbox({
     syncingRef.current = true;
     setSyncing(true);
     try {
-      const res = await api.syncAccount(targetId);
-      const filterNote =
-        res.filters_matched > 0
-          ? t("mailbox.syncFilterNote", { count: res.filters_matched })
-          : "";
-      toast.success(
-        t("mailbox.syncDone", {
-          folders: res.folders_synced,
-          fetched: res.messages_fetched,
-          filterNote,
-        }),
-      );
-      await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
-    } catch (err) {
-      toast.error(t("mailbox.syncFailed", { err: String(err) }));
+      await handleSyncAccount(targetId);
     } finally {
       syncingRef.current = false;
       setSyncing(false);
     }
-  }, [activeAccountId, accounts, refreshMessages, refreshShellAndAccounts, t]);
+  }, [activeAccountId, accounts, handleSyncAccount, t]);
+
+  const refreshDraftCounts = useCallback(async () => {
+    try {
+      const allDrafts = await api.listDrafts(null);
+      const draftCounts: Record<string, number> = {};
+      for (const d of allDrafts) {
+        draftCounts[d.account_id] = (draftCounts[d.account_id] ?? 0) + 1;
+      }
+      setDraftCountsByAccount(draftCounts);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
 
   const handleDeleteDraft = useCallback(
     async (draftId: string) => {
@@ -1045,12 +1184,12 @@ export function useMailbox({
         await api.deleteDraft(draftId);
         onDraftDeletedRef.current?.(draftId);
         toast.success(t("mailbox.draftDeleted"));
-        await refreshMessages();
+        await Promise.all([refreshMessages(), refreshDraftCounts()]);
       } catch (err) {
         toast.error(t("mailbox.draftDeleteFailed", { err: String(err) }));
       }
     },
-    [refreshMessages, t],
+    [refreshMessages, refreshDraftCounts, t],
   );
 
   const handleRebuildIndex = useCallback(async () => {
@@ -1199,7 +1338,11 @@ export function useMailbox({
     hydratingId,
     tabDetails,
     syncPolicies,
+    accountStatuses,
+    draftCountsByAccount,
+    syncingAccounts,
     refreshSyncPolicies,
+    refreshDraftCounts,
     hydrateMessage,
     loadOlderInFolder,
     evictTabDetails,
@@ -1223,6 +1366,8 @@ export function useMailbox({
     handleTrustSender,
     handleUntrustSender,
     handleQuickSend,
+    handleSyncAccount,
+    handleSyncFolder,
     handleSyncActive,
     handleDeleteDraft,
     handleRebuildIndex,

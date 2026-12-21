@@ -37,6 +37,24 @@ impl EmlStore {
         self.data_root.join("Mail")
     }
 
+    /// Resolve the canonical NTFS-safe directory for a given account folder under `Mail/`.
+    pub fn folder_dir(&self, account_id: &str, folder_path: &str) -> Result<PathBuf, StorageError> {
+        let acct_seg = safe_id_dir_segment(account_id);
+        let mut rel_parts: Vec<String> = vec!["Mail".to_string(), acct_seg];
+        let folder_parts: Vec<String> = folder_path
+            .split(['/', '\\'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_path_segment)
+            .collect();
+        if folder_parts.is_empty() {
+            rel_parts.push("INBOX".to_string());
+        } else {
+            rel_parts.extend(folder_parts);
+        }
+        self.resolve_mail_path(&rel_parts.join("/"))
+    }
+
     /// Persist a raw RFC 5322 `.eml` payload into the SSOT directory tree.
     /// Returns `(eml_rel_path_posix, content_sha256_hex)`.
     pub fn write_eml(

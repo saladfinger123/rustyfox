@@ -14,6 +14,7 @@ export const commands = {
 	sendTestNotification: (options?: InvokeOptions) => __TAURI_INVOKE<null>("send_test_notification", undefined, options),
 	quitApp: (options?: InvokeOptions) => __TAURI_INVOKE<void>("quit_app", undefined, options),
 	takePendingMailto: (options?: InvokeOptions) => __TAURI_INVOKE<MailtoPayload | null>("take_pending_mailto", undefined, options),
+	listAccountStatuses: (options?: InvokeOptions) => __TAURI_INVOKE<AccountConnectionStatus_Serialize[]>("list_account_statuses", undefined, options),
 	listPresets: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderPreset[]>("list_presets", undefined, options),
 	lookupPreset: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<ProviderPreset | null>("lookup_preset", { email }, options),
 	discoverMailConfig: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredMailConfig_Serialize>("discover_mail_config", { email }, options),
@@ -30,6 +31,8 @@ export const commands = {
 	deleteFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("delete_folder", { folderId }, options),
 	markFolderAllRead: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("mark_folder_all_read", { folderId }, options),
 	emptyTrashFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("empty_trash_folder", { folderId }, options),
+	getFolderStats: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderStats>("get_folder_stats", { folderId }, options),
+	openFolderDir: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_folder_dir", { folderId }, options),
 	searchMessages: (query: string, accountId: string | null, folderId: string | null, specialView: string | null, sortBy: string | null, groupByThread: boolean | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<MessageListPage_Serialize>("search_messages", { query, accountId, folderId, specialView, sortBy, groupByThread, limit, offset }, options),
 	listThreadHeaders: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<MessageHeader_Serialize[]>("list_thread_headers", { threadId }, options),
 	listAttachmentsCenter: (query: string | null, kind: string | null, accountId: string | null, sortBy: string | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentCenterPage_Serialize>("list_attachments_center", { query, kind, accountId, sortBy, limit, offset }, options),
@@ -60,6 +63,7 @@ export const commands = {
 	listDraftAttachments: (draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<DraftAttachmentView_Serialize[]>("list_draft_attachments", { draftId }, options),
 	sendEmailUi: (input: SendEmailInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("send_email_ui", { input }, options),
 	syncAccountUi: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_account_ui", { accountId }, options),
+	syncFolderUi: (accountId: string, folderId: string, includeSubfolders: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_ui", { accountId, folderId, includeSubfolders }, options),
 	syncFolderOlderUi: (accountId: string, folderId: string, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_older_ui", { accountId, folderId, limit }, options),
 	importMboxUi: (sourcePath: string, archiveName: string, mergeAccountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("import_mbox_ui", { sourcePath, archiveName, mergeAccountId }, options),
 	importEmlUi: (sourceDir: string, archiveName: string, mergeAccountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("import_eml_ui", { sourceDir, archiveName, mergeAccountId }, options),
@@ -152,6 +156,24 @@ export type Account = {
 	send_imap_id: boolean,
 	/**  False for Gmail (auto-copies SMTP-sent mail to Sent Mail). */
 	auto_append_sent: boolean,
+};
+
+export type AccountConnectionStatus = AccountConnectionStatus_Serialize | AccountConnectionStatus_Deserialize;
+
+export type AccountConnectionStatus_Deserialize = {
+	account_id: string,
+	/**  "idle" | "connected" | "syncing" | "polling" | "auth_error" | "error" | "offline" */
+	state: string,
+	last_sync_ts?: number | null,
+	last_error?: string | null,
+};
+
+export type AccountConnectionStatus_Serialize = {
+	account_id: string,
+	/**  "idle" | "connected" | "syncing" | "polling" | "auth_error" | "error" | "offline" */
+	state: string,
+	last_sync_ts: number | null,
+	last_error: string | null,
 };
 
 export type AccountKind = "imap" | "local_archive";
@@ -630,6 +652,18 @@ export type FilterRunReport = {
 export type Folder = Folder_Serialize | Folder_Deserialize;
 
 export type FolderRole = "inbox" | "sent" | "drafts" | "trash" | "junk" | "archive" | "custom";
+
+export type FolderStats = {
+	folder_id: string,
+	account_id: string,
+	display_name: string,
+	imap_name: string,
+	message_count: number,
+	unread_count: number,
+	total_size_bytes: number,
+	disk_size_bytes: number,
+	storage_path: string,
+};
 
 export type Folder_Deserialize = {
 	id: string,

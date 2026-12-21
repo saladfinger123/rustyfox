@@ -1987,3 +1987,214 @@ use crate::EmlStore;
         assert!(store.get_message_detail("m_draft").unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn lists_folders_in_canonical_role_order() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_ord", "Order Test");
+        store.upsert_account(&acct).unwrap();
+        store.get_or_create_folder("acc_ord", "已删除", FolderRole::Trash).unwrap();
+        store.get_or_create_folder("acc_ord", "Zeta", FolderRole::Custom).unwrap();
+        store.get_or_create_folder("acc_ord", "已发送", FolderRole::Sent).unwrap();
+        store.get_or_create_folder("acc_ord", "归档", FolderRole::Archive).unwrap();
+        store.get_or_create_folder("acc_ord", "alpha", FolderRole::Custom).unwrap();
+        store.get_or_create_folder("acc_ord", "收件箱", FolderRole::Inbox).unwrap();
+        store.get_or_create_folder("acc_ord", "草稿箱", FolderRole::Drafts).unwrap();
+        store.get_or_create_folder("acc_ord", "垃圾邮件", FolderRole::Junk).unwrap();
+
+        let names: Vec<String> = store
+            .list_folders("acc_ord")
+            .unwrap()
+            .into_iter()
+            .map(|f| f.display_name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["收件箱", "已发送", "草稿箱", "归档", "垃圾邮件", "已删除", "alpha", "Zeta"]
+        );
+    }
+
+    #[test]
+    fn folder_stats_counts_exact_folder_messages_and_disk_bytes_without_subfolders() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_fstats_{}", Uuid::new_v4()));
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let acct = Account::new_local_archive("acc_stat", "Stats");
+        store.upsert_account(&acct).unwrap();
+        let parent = store.get_or_create_folder("acc_stat", "Projects", FolderRole::Custom).unwrap();
+        let child = store.get_or_create_folder("acc_stat", "Projects/Q3", FolderRole::Custom).unwrap();
+
+        let body1 = b"From: a@b.com\r\nSubject: P1\r\n\r\nHello parent";
+        let (rel1, sha1) = eml_store.write_eml("acc_stat", "Projects", 1_700_000_000, "p1", body1).unwrap();
+        store.insert_message(&MessageDetail {
+            header: MessageHeader {
+                id: "p1".into(),
+                account_id: "acc_stat".into(),
+                folder_id: parent.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some("<p1@b.com>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "t1".into(),
+                subject: "P1".into(),
+                from_name: None,
+                from_addr: "a@b.com".into(),
+                to_addrs: "".into(),
+                cc_addrs: "".into(),
+                date_ts: 1_700_000_000,
+                snippet: "".into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 512,
+                eml_rel_path: rel1,
+                content_sha256: sha1,
+                sync_state: MessageSyncState::Full,
+            },
+            text_body: "Hello parent".into(),
+            html_body: None,
+            attachments: vec![],
+        }).unwrap();
+
+        let body2 = b"From: a@b.com\r\nSubject: C1\r\n\r\nChild subfolder payload longer than parent";
+        let (rel2, sha2) = eml_store.write_eml("acc_stat", "Projects/Q3", 1_700_000_100, "c1", body2).unwrap();
+        store.insert_message(&MessageDetail {
+            header: MessageHeader {
+                id: "c1".into(),
+                account_id: "acc_stat".into(),
+                folder_id: child.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some("<c1@b.com>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "t2".into(),
+                subject: "C1".into(),
+                from_name: None,
+                from_addr: "a@b.com".into(),
+                to_addrs: "".into(),
+                cc_addrs: "".into(),
+                date_ts: 1_700_000_100,
+                snippet: "".into(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 2048,
+                eml_rel_path: rel2,
+                content_sha256: sha2,
+                sync_state: MessageSyncState::Full,
+            },
+            text_body: "Child subfolder".into(),
+            html_body: None,
+            attachments: vec![],
+        }).unwrap();
+
+        let stats = store.get_folder_stats(&parent.id).unwrap();
+        assert_eq!(stats.message_count, 1);
+        assert_eq!(stats.unread_count, 1);
+        assert_eq!(stats.total_size_bytes, 512);
+        assert_eq!(stats.disk_size_bytes, body1.len() as u64);
+        assert!(stats.storage_path.contains("Projects"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_stats_and_dir_fall_back_to_imap_name_for_localized_folders() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_floc_{}", Uuid::new_v4()));
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let acct = Account::new_local_archive("acc_loc", "Loc");
+        store.upsert_account(&acct).unwrap();
+        let inbox = store
+            .get_or_create_folder_with_display("acc_loc", "INBOX", "收件箱", FolderRole::Inbox)
+            .unwrap();
+        let raw = b"From: a@b.com\r\nSubject: Hi\r\n\r\nBody";
+        let (rel, sha) = eml_store.write_eml("acc_loc", "INBOX", 1_700_000_000, "m_loc", raw).unwrap();
+        store.insert_message(&MessageDetail {
+            header: MessageHeader {
+                id: "m_loc".into(),
+                account_id: "acc_loc".into(),
+                folder_id: inbox.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some("<loc@b.com>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "t_loc".into(),
+                subject: "Hi".into(),
+                from_name: None,
+                from_addr: "a@b.com".into(),
+                to_addrs: "".into(),
+                cc_addrs: "".into(),
+                date_ts: 1_700_000_000,
+                snippet: "".into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 128,
+                eml_rel_path: rel,
+                content_sha256: sha,
+                sync_state: MessageSyncState::Full,
+            },
+            text_body: "Body".into(),
+            html_body: None,
+            attachments: vec![],
+        }).unwrap();
+
+        let stats = store.get_folder_stats(&inbox.id).unwrap();
+        assert!(stats.storage_path.ends_with("INBOX"), "got {}", stats.storage_path);
+        assert!(std::path::Path::new(&stats.storage_path).is_dir());
+        assert_eq!(
+            store.resolve_folder_dir(&inbox.id, &eml_store).unwrap(),
+            std::path::PathBuf::from(&stats.storage_path)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_filtered_respects_exact_timestamp_bounds_for_messages_and_threads() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_ts", "TS");
+        store.upsert_account(&acct).unwrap();
+        let inbox = store.get_or_create_folder("acc_ts", "INBOX", FolderRole::Inbox).unwrap();
+        for (id, ts) in [("m_early", 999), ("m_in_1", 1000), ("m_in_2", 1500), ("m_late", 2001)] {
+            store.insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: id.into(),
+                    account_id: "acc_ts".into(),
+                    folder_id: inbox.id.clone(),
+                    imap_uid: None,
+                    rfc_message_id: Some(format!("<{id}@b.com>")),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: format!("thr_{id}"),
+                    subject: id.into(),
+                    from_name: None,
+                    from_addr: "a@b.com".into(),
+                    to_addrs: "".into(),
+                    cc_addrs: "".into(),
+                    date_ts: ts,
+                    snippet: "".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 10,
+                    eml_rel_path: format!("Mail/acc_ts/INBOX/1970-01/{ts}_{id}.eml"),
+                    content_sha256: id.into(),
+                    sync_state: MessageSyncState::Full,
+                },
+                text_body: "body".into(),
+                html_body: None,
+                attachments: vec![],
+            }).unwrap();
+        }
+        let (rows, total) = store
+            .search_messages_page_filtered("", None, None, MessageSortBy::DateAsc, Some(1000), Some(2000), 10, 0)
+            .unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(rows.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m_in_1", "m_in_2"]);
+
+        let (threads, t_total) = store
+            .search_threads_page_filtered("", None, None, MessageSortBy::DateAsc, Some(1000), Some(2000), 10, 0)
+            .unwrap();
+        assert_eq!(t_total, 2);
+        assert_eq!(threads.len(), 2);
+    }

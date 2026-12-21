@@ -31,6 +31,7 @@ interface FiltersAndLabelsTabProps {
   accounts: Account[];
   folders: Folder[];
   labels: LabelWithCounts[];
+  initialFilterActionLabel?: { labelName: string; seq: number } | null;
   onDataChanged: () => void;
   onJumpToLabel: (labelName: string) => void;
 }
@@ -102,6 +103,7 @@ export function FiltersAndLabelsTab({
   accounts,
   folders,
   labels,
+  initialFilterActionLabel = null,
   onDataChanged,
   onJumpToLabel,
 }: FiltersAndLabelsTabProps) {
@@ -147,6 +149,19 @@ export function FiltersAndLabelsTab({
   useEffect(() => {
     void loadFilters();
   }, []);
+
+  useEffect(() => {
+    if (!initialFilterActionLabel) return;
+    setSubView("filters");
+    setEditingRuleId(null);
+    setRuleName(initialFilterActionLabel.labelName);
+    setRuleEnabled(true);
+    setMatchMode("all");
+    setRuleAccountId("");
+    setStopProcessing(false);
+    setConditions([{ field: "subject", op: "contains", value: "" }]);
+    setActions([{ type: "add_label", label_name: initialFilterActionLabel.labelName }]);
+  }, [initialFilterActionLabel]);
 
   useEffect(() => {
     if (!targetFolderId && folders.length > 0) {

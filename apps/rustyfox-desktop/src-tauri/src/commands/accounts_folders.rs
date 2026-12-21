@@ -17,8 +17,9 @@ use rustyfox_proto::{
     },
     smtp::probe_smtp_tls,
 };
-use rustyfox_storage::{SecretStore, WindowsCredentialStore};
+use rustyfox_storage::{EmlStore, FolderStats, SecretStore, WindowsCredentialStore};
 use tauri::State;
+use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 use crate::state::{
@@ -694,6 +695,7 @@ pub(crate) async fn delete_account(
     {
         let _ = tx.send(true);
     }
+    state.remove_account_status(&account_id);
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account_id).lock_owned().await;
     let pool = state.db_pool.clone();
@@ -1299,4 +1301,52 @@ pub(crate) async fn move_messages_to_folder(
     }
 
     Ok(moved)
+}
+
+#[tauri::command]
+pub(crate) async fn get_folder_stats(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<FolderStats, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.get_folder_stats(&folder_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn open_folder_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<(), String> {
+    let data_dir = state.data_dir.clone();
+    let pool = state.db_pool.clone();
+    let target = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let mail_root = eml_store.mail_root();
+        let mut dir = store
+            .resolve_folder_dir(&folder_id, &eml_store)
+            .map_err(|e| e.to_string())?;
+        while !dir.is_dir() && dir != mail_root && dir.starts_with(&mail_root) {
+            if let Some(parent) = dir.parent() {
+                dir = parent.to_path_buf();
+            } else {
+                break;
+            }
+        }
+        if !dir.starts_with(&mail_root) {
+            return Err("resolved folder directory escapes Mail root".to_string());
+        }
+        Ok(dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    app.opener()
+        .open_path(target.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| e.to_string())
 }

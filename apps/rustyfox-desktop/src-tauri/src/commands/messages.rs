@@ -19,6 +19,30 @@ use tauri::State;
 
 use crate::state::{AppState, MessageListPage, RenderedMessage, RestoreFolderItem, ThreadItem};
 
+fn local_today_bounds_ts() -> Option<(i64, i64)> {
+    use chrono::TimeZone;
+    let now_local = chrono::Local::now();
+    let today = now_local.date_naive();
+    let start_naive = today.and_hms_opt(0, 0, 0)?;
+    let next_naive = today.succ_opt()?.and_hms_opt(0, 0, 0)?;
+    let offset_secs = i64::from(now_local.offset().local_minus_utc());
+    let start_ts = match chrono::Local.from_local_datetime(&start_naive) {
+        chrono::LocalResult::Single(dt) => dt.timestamp(),
+        chrono::LocalResult::Ambiguous(a, _) => a.timestamp(),
+        chrono::LocalResult::None => {
+            chrono::Utc.from_utc_datetime(&start_naive).timestamp() - offset_secs
+        }
+    };
+    let end_ts = match chrono::Local.from_local_datetime(&next_naive) {
+        chrono::LocalResult::Single(dt) => dt.timestamp(),
+        chrono::LocalResult::Ambiguous(a, _) => a.timestamp(),
+        chrono::LocalResult::None => {
+            chrono::Utc.from_utc_datetime(&next_naive).timestamp() - offset_secs
+        }
+    } - 1;
+    Some((start_ts, end_ts))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_messages(
@@ -41,8 +65,10 @@ pub(crate) async fn search_messages(
         let sort = MessageSortBy::from_opt(sort_by.as_deref());
         let grouped = group_by_thread.unwrap_or(false);
 
-        let is_global_view = matches!(special_view.as_deref(), Some("all" | "unread" | "starred"))
-            || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
+        let is_global_view = matches!(
+            special_view.as_deref(),
+            Some("all" | "unread" | "starred" | "has_attachment" | "today")
+        ) || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
 
         let effective_account = if is_global_view || !trimmed.is_empty() {
             None
@@ -53,6 +79,15 @@ pub(crate) async fn search_messages(
             None
         } else {
             folder_id.as_deref().filter(|s| !s.is_empty())
+        };
+
+        let (min_date_ts, max_date_ts) = if trimmed.is_empty() && special_view.as_deref() == Some("today") {
+            match local_today_bounds_ts() {
+                Some((lo, hi)) => (Some(lo), Some(hi)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
         };
 
         let effective_query: String = if !trimmed.is_empty() {
@@ -68,6 +103,8 @@ pub(crate) async fn search_messages(
                 match view.as_str() {
                     "starred" => "is:starred".to_string(),
                     "unread" => "is:unread".to_string(),
+                    "has_attachment" => "has:attachment".to_string(),
+                    "today" => String::new(),
                     _ => String::new(),
                 }
             }
@@ -77,11 +114,13 @@ pub(crate) async fn search_messages(
 
         if grouped {
             let (threads, total) = store
-                .search_threads_page(
+                .search_threads_page_filtered(
                     &effective_query,
                     effective_account,
                     effective_folder,
                     sort,
+                    min_date_ts,
+                    max_date_ts,
                     page_size,
                     page_offset,
                 )
@@ -98,11 +137,13 @@ pub(crate) async fn search_messages(
         }
 
         let (items, total) = store
-            .search_messages_page_sorted(
+            .search_messages_page_filtered(
                 &effective_query,
                 effective_account,
                 effective_folder,
                 sort,
+                min_date_ts,
+                max_date_ts,
                 page_size,
                 page_offset,
             )

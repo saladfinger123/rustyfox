@@ -12,15 +12,27 @@ import { MailList } from "./components/MailList";
 import { McpTab } from "./components/McpTab";
 import { ReadingPane } from "./components/ReadingPane";
 import { SettingsTab } from "./components/SettingsTab";
-import { Sidebar } from "./components/Sidebar";
+import {
+  Sidebar,
+  buildFolderTreeRows,
+  computeUpdatedAccountFolderOrder,
+  moveFolderIdByOffset,
+  sortByManualOrder,
+} from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import {
   WorkspaceContextMenus,
+  type AccountContextMenuState,
   type FolderContextMenuState,
+  type LabelContextMenuState,
   type MailContextMenuState,
   type TabContextMenuState,
 } from "./components/WorkspaceContextMenus";
-import { WorkspaceModals, type FolderNameModalState } from "./components/WorkspaceModals";
+import {
+  WorkspaceModals,
+  type FolderNameModalState,
+  type LabelRenameModalState,
+} from "./components/WorkspaceModals";
 import { useMailbox } from "./hooks/useMailbox";
 import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
@@ -33,10 +45,13 @@ import {
   type ResolvedLanguage,
 } from "./i18n";
 import type {
+  Account,
   ComposeAttachment,
   ComposeData,
   Draft,
   DragMessagesPayload,
+  Folder,
+  LabelWithCounts,
   RenderedMessage,
   SettingsSection,
   UpdateCheckResult,
@@ -224,6 +239,15 @@ export function App() {
   const [tabContextMenu, setTabContextMenu] = useState<TabContextMenuState | null>(null);
   const [mailContextMenu, setMailContextMenu] = useState<MailContextMenuState | null>(null);
   const [folderContextMenu, setFolderContextMenu] = useState<FolderContextMenuState | null>(null);
+  const [labelContextMenu, setLabelContextMenu] = useState<LabelContextMenuState | null>(null);
+  const [accountContextMenu, setAccountContextMenu] = useState<AccountContextMenuState | null>(null);
+  const [folderInfoTarget, setFolderInfoTarget] = useState<Folder | null>(null);
+  const [labelRenameModal, setLabelRenameModal] = useState<LabelRenameModalState | null>(null);
+  const [labelDeleteTarget, setLabelDeleteTarget] = useState<LabelWithCounts | null>(null);
+  const [initialFilterActionLabel, setInitialFilterActionLabel] = useState<{
+    labelName: string;
+    seq: number;
+  } | null>(null);
   const [draggingPayload, setDraggingPayload] = useState<DragMessagesPayload | null>(null);
   const [folderNameModal, setFolderNameModal] = useState<FolderNameModalState | null>(null);
   const [folderDeleteTarget, setFolderDeleteTarget] = useState<
@@ -326,6 +350,8 @@ export function App() {
       setTabContextMenu(null);
       setMailContextMenu(null);
       setFolderContextMenu(null);
+      setLabelContextMenu(null);
+      setAccountContextMenu(null);
       setOverflowMenuOpen(false);
       setBulkLabelMenuOpen(false);
     };
@@ -357,6 +383,8 @@ export function App() {
     if (mailbox.specialView === "all") return translate(lang, "sidebar.allMail");
     if (mailbox.specialView === "unread") return translate(lang, "sidebar.unreadMail");
     if (mailbox.specialView === "starred") return translate(lang, "sidebar.starredMail");
+    if (mailbox.specialView === "has_attachment") return translate(lang, "sidebar.withAttachment");
+    if (mailbox.specialView === "today") return translate(lang, "sidebar.todayMail");
     if (mailbox.activeFolder) {
       return localizeFolderName(mailbox.activeFolder.role, mailbox.activeFolder.display_name, lang);
     }
@@ -873,6 +901,191 @@ export function App() {
     [openSingletonTab],
   );
 
+  const folderMenuNode = useMemo(() => {
+    if (!folderContextMenu) return null;
+    const acctId = folderContextMenu.account.id;
+    const acctFolders = mailbox.foldersByAccount[acctId] ?? [];
+    const manualOrder = settings.folderManualOrders[acctId] ?? [];
+    const rows = buildFolderTreeRows(
+      acctFolders,
+      {},
+      lang,
+      settings.folderSortMode,
+      manualOrder,
+    );
+    return rows.find((r) => r.folder.id === folderContextMenu.folder.id) ?? null;
+  }, [
+    folderContextMenu,
+    mailbox.foldersByAccount,
+    settings.folderManualOrders,
+    settings.folderSortMode,
+    lang,
+  ]);
+
+  const handleMoveFolderStep = useCallback(
+    (accountId: string, folderId: string, delta: -1 | 1) => {
+      const acctFolders = mailbox.foldersByAccount[accountId] ?? [];
+      const manualOrder = settings.folderManualOrders[accountId] ?? [];
+      const rows = buildFolderTreeRows(
+        acctFolders,
+        {},
+        lang,
+        settings.folderSortMode,
+        manualOrder,
+      );
+      const node = rows.find((r) => r.folder.id === folderId);
+      if (!node) return;
+      const nextSiblings = moveFolderIdByOffset(node.siblingIds, folderId, delta);
+      if (nextSiblings === node.siblingIds) return;
+      const updated = computeUpdatedAccountFolderOrder(
+        acctFolders,
+        manualOrder,
+        settings.folderSortMode,
+        nextSiblings,
+        lang,
+      );
+      settings.setAccountFolderOrder(accountId, updated);
+    },
+    [
+      mailbox.foldersByAccount,
+      settings.folderManualOrders,
+      settings.folderSortMode,
+      settings.setAccountFolderOrder,
+      lang,
+    ],
+  );
+
+  const orderedAccounts = useMemo(
+    () => sortByManualOrder(mailbox.accounts, settings.accountOrder),
+    [mailbox.accounts, settings.accountOrder],
+  );
+  const orderedLabels = useMemo(
+    () => sortByManualOrder(mailbox.labels, settings.labelOrder),
+    [mailbox.labels, settings.labelOrder],
+  );
+
+  const handleMoveAccountStep = useCallback(
+    (accountId: string, delta: -1 | 1) => {
+      const ids = orderedAccounts.map((a) => a.id);
+      const next = moveFolderIdByOffset(ids, accountId, delta);
+      if (next !== ids) settings.setAccountOrder(next);
+    },
+    [orderedAccounts, settings.setAccountOrder],
+  );
+
+  const handleMoveLabelStep = useCallback(
+    (labelId: string, delta: -1 | 1) => {
+      const ids = orderedLabels.map((l) => l.id);
+      const next = moveFolderIdByOffset(ids, labelId, delta);
+      if (next !== ids) settings.setLabelOrder(next);
+    },
+    [orderedLabels, settings.setLabelOrder],
+  );
+
+  const handleHideFolder = useCallback(
+    (account: Account, folder: Folder) => {
+      settings.hideFolder(account.id, folder.id);
+      if (mailbox.activeFolderId === folder.id) {
+        mailbox.setActiveFolderId(null);
+        mailbox.setSpecialView("all");
+      }
+      const label = localizeFolderName(folder.role, folder.display_name, lang);
+      toast(translate(lang, "ctx.folderHiddenToast", { name: label }), {
+        action: {
+          label: translate(lang, "mailbox.undo"),
+          onClick: () => settings.unhideFolder(account.id, folder.id),
+        },
+      });
+    },
+    [lang, mailbox, settings.hideFolder, settings.unhideFolder],
+  );
+
+  const handleExportFolderMbox = useCallback(
+    (folder: Folder) => {
+      void api
+        .pickPath("save-mbox")
+        .then(async (destPath) => {
+          if (!destPath) return;
+          const count = await api.exportMbox(folder.id, destPath);
+          toast.success(translate(lang, "modal.exportMboxDone", { count, path: destPath }));
+        })
+        .catch((err) => {
+          toast.error(translate(lang, "modal.exportMboxFailed", { err: String(err) }));
+        });
+    },
+    [lang],
+  );
+
+  const handleImportMboxToAccount = useCallback(
+    (account: Account) => {
+      void api
+        .pickPath("mbox-file")
+        .then(async (sourcePath) => {
+          if (!sourcePath) return;
+          const stats = await api.importMbox(sourcePath, account.display_name, account.id);
+          toast.success(
+            translate(lang, "modal.importMboxDone", {
+              count: stats.imported,
+              dups: stats.skipped_duplicates,
+              expunged: stats.skipped_expunged,
+            }),
+          );
+          await Promise.all([mailbox.refreshShellAndAccounts(), mailbox.refreshMessages()]);
+        })
+        .catch((err) => {
+          toast.error(translate(lang, "modal.importMboxFailed", { err: String(err) }));
+        });
+    },
+    [lang, mailbox.refreshMessages, mailbox.refreshShellAndAccounts],
+  );
+
+  const handleRenameLabel = useCallback(
+    async (label: LabelWithCounts, newName: string) => {
+      await api.upsertLabel(label.id, newName, label.color);
+      settings.renamePinnedLabel(label.id, newName);
+      if (mailbox.specialView === `label:${label.name}`) {
+        mailbox.setSpecialView(`label:${newName}`);
+      }
+      toast.success(translate(lang, "modal.labelUpdated"));
+      await Promise.all([mailbox.refreshShellAndAccounts(), mailbox.refreshMessages()]);
+    },
+    [lang, mailbox, settings.renamePinnedLabel],
+  );
+
+  const handleChangeLabelColor = useCallback(
+    (label: LabelWithCounts, color: string) => {
+      void api
+        .upsertLabel(label.id, label.name, color)
+        .then(async () => {
+          toast.success(translate(lang, "modal.labelUpdated"));
+          await Promise.all([mailbox.refreshShellAndAccounts(), mailbox.refreshMessages()]);
+        })
+        .catch((err) => toast.error(translate(lang, "modal.opFailed", { err: String(err) })));
+    },
+    [lang, mailbox.refreshMessages, mailbox.refreshShellAndAccounts],
+  );
+
+  const handleDeleteLabel = useCallback(
+    async (label: LabelWithCounts) => {
+      await api.deleteLabel(label.id);
+      settings.removePinnedLabel(label.id);
+      if (mailbox.specialView === `label:${label.name}`) {
+        mailbox.setSpecialView("all");
+      }
+      toast.success(translate(lang, "modal.labelDeleted", { name: label.name }));
+      await Promise.all([mailbox.refreshShellAndAccounts(), mailbox.refreshMessages()]);
+    },
+    [lang, mailbox, settings.removePinnedLabel],
+  );
+
+  const handleUseLabelInFilter = useCallback(
+    (label: LabelWithCounts) => {
+      setInitialFilterActionLabel({ labelName: label.name, seq: Date.now() });
+      openSingletonTab("filters_labels");
+    },
+    [openSingletonTab],
+  );
+
   const hasModalOpen =
     cmdkOpen ||
     overflowMenuOpen ||
@@ -880,7 +1093,12 @@ export function App() {
     Boolean(tabContextMenu) ||
     Boolean(mailContextMenu) ||
     Boolean(folderContextMenu) ||
+    Boolean(labelContextMenu) ||
+    Boolean(accountContextMenu) ||
     Boolean(folderNameModal) ||
+    Boolean(folderInfoTarget) ||
+    Boolean(labelRenameModal) ||
+    Boolean(labelDeleteTarget) ||
     Boolean(folderDeleteTarget) ||
     Boolean(emptyTrashTarget) ||
     Boolean(dirtyCloseTabId) ||
@@ -951,7 +1169,12 @@ export function App() {
       setTabContextMenu(null);
       setMailContextMenu(null);
       setFolderContextMenu(null);
+      setLabelContextMenu(null);
+      setAccountContextMenu(null);
       setFolderNameModal(null);
+      setFolderInfoTarget(null);
+      setLabelRenameModal(null);
+      setLabelDeleteTarget(null);
       setFolderDeleteTarget(null);
       setEmptyTrashTarget(null);
       setBulkLabelMenuOpen(false);
@@ -1096,6 +1319,7 @@ export function App() {
                 onSent={(tid) => {
                   forceCloseTab(tid);
                   void mailbox.refreshMessages();
+                  void mailbox.refreshDraftCounts();
                 }}
               />
             </div>
@@ -1168,6 +1392,7 @@ export function App() {
             accounts={mailbox.accounts}
             folders={mailbox.allFolders}
             labels={mailbox.labels}
+            initialFilterActionLabel={initialFilterActionLabel}
             onDataChanged={() => {
               void mailbox.refreshShellAndAccounts();
               void mailbox.refreshMessages();
@@ -1218,6 +1443,8 @@ export function App() {
             section={activeTab.section}
             status={mailbox.status}
             accounts={mailbox.accounts}
+            folders={mailbox.allFolders}
+            hiddenFolderIds={settings.hiddenFolderIds}
             signatures={mailbox.signatures}
             labels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
@@ -1262,6 +1489,8 @@ export function App() {
             onSetDesktopNotifications={settings.setDesktopNotifications}
             onSetAutoCheckUpdates={settings.setAutoCheckUpdates}
             onSetDefaultSendAccountId={settings.setDefaultSendAccountId}
+            onUnhideFolder={settings.unhideFolder}
+            onRestoreAllHiddenFolders={settings.restoreAllHiddenFolders}
             onResetPreferences={settings.resetPreferences}
             onRefreshSignatures={mailbox.refreshSignatures}
             onTrustSender={mailbox.handleTrustSender}
@@ -1274,18 +1503,40 @@ export function App() {
           <>
             <Sidebar
               railCollapsed={railCollapsed}
+              railWidth={settings.railWidth}
               specialView={mailbox.specialView}
               activeFolderId={mailbox.activeFolderId}
               activeTabKind="mail"
               activeAccountsSection={undefined}
               settingsActive={false}
               accounts={mailbox.accounts}
+              accountOrder={settings.accountOrder}
+              accountColors={settings.accountColors}
+              accountStatuses={mailbox.accountStatuses}
+              syncingAccounts={mailbox.syncingAccounts}
               foldersByAccount={mailbox.foldersByAccount}
+              hiddenFolderIds={settings.hiddenFolderIds}
+              draftCountsByAccount={mailbox.draftCountsByAccount}
+              folderSortMode={settings.folderSortMode}
+              folderManualOrders={settings.folderManualOrders}
+              collapsedAccounts={settings.collapsedAccounts}
+              collapsedParents={settings.collapsedParents}
+              viewsCollapsed={settings.viewsCollapsed}
+              labelsCollapsed={settings.labelsCollapsed}
+              footerExpanded={settings.footerExpanded}
               labels={mailbox.labels}
+              labelOrder={settings.labelOrder}
+              pinnedItems={settings.pinnedItems}
               shortcutScheme={settings.shortcutScheme}
               strokeW={settings.strokeW}
               draggingPayload={draggingPayload}
               onToggleCollapse={() => setRailCollapsed((v) => !v)}
+              onChangeRailWidth={settings.setRailWidth}
+              onToggleViewsCollapsed={() => settings.setViewsCollapsed((v) => !v)}
+              onToggleLabelsCollapsed={() => settings.setLabelsCollapsed((v) => !v)}
+              onToggleFooterExpanded={() => settings.setFooterExpanded((v) => !v)}
+              onToggleAccountCollapsed={settings.toggleAccountCollapsed}
+              onToggleParentCollapsed={settings.toggleParentCollapsed}
               onSelectSpecialView={(view) => {
                 mailbox.setSearchInput("");
                 mailbox.setSpecialView(view);
@@ -1303,9 +1554,29 @@ export function App() {
               onOpenFolderContextMenu={(account, folder, x, y) => {
                 setTabContextMenu(null);
                 setMailContextMenu(null);
+                setLabelContextMenu(null);
+                setAccountContextMenu(null);
                 setOverflowMenuOpen(false);
                 setBulkLabelMenuOpen(false);
                 setFolderContextMenu({ account, folder, x, y });
+              }}
+              onOpenAccountContextMenu={(account, x, y) => {
+                setTabContextMenu(null);
+                setMailContextMenu(null);
+                setFolderContextMenu(null);
+                setLabelContextMenu(null);
+                setOverflowMenuOpen(false);
+                setBulkLabelMenuOpen(false);
+                setAccountContextMenu({ account, x, y });
+              }}
+              onOpenLabelContextMenu={(label, x, y) => {
+                setTabContextMenu(null);
+                setMailContextMenu(null);
+                setFolderContextMenu(null);
+                setAccountContextMenu(null);
+                setOverflowMenuOpen(false);
+                setBulkLabelMenuOpen(false);
+                setLabelContextMenu({ label, x, y });
               }}
               onRequestCreateFolder={(accountId, parentFolder) =>
                 setFolderNameModal({
@@ -1315,10 +1586,16 @@ export function App() {
                   value: "",
                 })
               }
+              onSyncAccount={(accountId) => void mailbox.handleSyncAccount(accountId)}
               onDropMessagesToFolder={(ids, targetFolderId) => {
                 setDraggingPayload(null);
                 void mailbox.handleMoveToFolder(ids, targetFolderId);
               }}
+              onChangeFolderSortMode={settings.setFolderSortMode}
+              onReorderAccountFolders={settings.setAccountFolderOrder}
+              onResetAccountFolderOrder={settings.resetFolderOrder}
+              onReorderLabels={settings.setLabelOrder}
+              onTogglePinItem={settings.togglePinItem}
             />
 
             <Group
@@ -1485,6 +1762,8 @@ export function App() {
         tabContextMenu={tabContextMenu}
         mailContextMenu={mailContextMenu}
         folderContextMenu={folderContextMenu}
+        labelContextMenu={labelContextMenu}
+        accountContextMenu={accountContextMenu}
         checkedIds={mailbox.checkedIds}
         labels={mailbox.labels}
         labelsByMsg={mailbox.labelsByMsg}
@@ -1492,6 +1771,8 @@ export function App() {
         onDismissTabMenu={() => setTabContextMenu(null)}
         onDismissMailMenu={() => setMailContextMenu(null)}
         onDismissFolderMenu={() => setFolderContextMenu(null)}
+        onDismissLabelMenu={() => setLabelContextMenu(null)}
+        onDismissAccountMenu={() => setAccountContextMenu(null)}
         onRequestCloseTab={requestCloseTab}
         onCloseOtherTabs={closeOtherTabs}
         onCloseTabsToRight={closeTabsToRight}
@@ -1507,6 +1788,84 @@ export function App() {
         onMarkFolderAllRead={mailbox.handleMarkFolderAllRead}
         onRequestDeleteFolder={setFolderDeleteTarget}
         onRequestEmptyTrash={setEmptyTrashTarget}
+        folderHasChildren={Boolean(folderMenuNode?.hasChildren)}
+        isFolderPinned={Boolean(
+          folderContextMenu &&
+            settings.pinnedItems.some(
+              (p) =>
+                p.kind === "folder" &&
+                p.accountId === folderContextMenu.account.id &&
+                p.folderId === folderContextMenu.folder.id,
+            ),
+        )}
+        onSyncFolder={mailbox.handleSyncFolder}
+        onOpenFolderInfo={setFolderInfoTarget}
+        onHideFolder={handleHideFolder}
+        onTogglePinFolder={(accountId, folderId) =>
+          settings.togglePinItem({ kind: "folder", accountId, folderId })
+        }
+        onComposeInAccount={(accountId) => openComposeTab({ accountId })}
+        onExportFolderMbox={handleExportFolderMbox}
+        onImportMboxToAccount={handleImportMboxToAccount}
+        canMoveFolderUp={Boolean(folderMenuNode && folderMenuNode.siblingIndex > 0)}
+        canMoveFolderDown={Boolean(
+          folderMenuNode && folderMenuNode.siblingIndex < folderMenuNode.siblingIds.length - 1,
+        )}
+        hasCustomFolderOrder={
+          settings.folderSortMode !== "default" ||
+          Boolean(
+            folderContextMenu &&
+              (settings.folderManualOrders[folderContextMenu.account.id]?.length ?? 0) > 0,
+          )
+        }
+        onMoveFolderStep={handleMoveFolderStep}
+        onResetFolderOrder={settings.resetFolderOrder}
+        isLabelPinned={Boolean(
+          labelContextMenu &&
+            settings.pinnedItems.some(
+              (p) => p.kind === "label" && p.labelId === labelContextMenu.label.id,
+            ),
+        )}
+        canMoveLabelUp={Boolean(
+          labelContextMenu &&
+            orderedLabels.findIndex((l) => l.id === labelContextMenu.label.id) > 0,
+        )}
+        canMoveLabelDown={Boolean(
+          labelContextMenu &&
+            (() => {
+              const idx = orderedLabels.findIndex((l) => l.id === labelContextMenu.label.id);
+              return idx >= 0 && idx < orderedLabels.length - 1;
+            })(),
+        )}
+        hasCustomLabelOrder={settings.labelOrder.length > 0}
+        onRequestRenameLabel={(lbl) => setLabelRenameModal({ label: lbl, value: lbl.name })}
+        onChangeLabelColor={handleChangeLabelColor}
+        onTogglePinLabel={(lbl) =>
+          settings.togglePinItem({ kind: "label", labelId: lbl.id, labelName: lbl.name })
+        }
+        onUseLabelInFilter={handleUseLabelInFilter}
+        onMoveLabelStep={handleMoveLabelStep}
+        onResetLabelOrder={() => settings.setLabelOrder([])}
+        onRequestDeleteLabel={setLabelDeleteTarget}
+        canMoveAccountUp={Boolean(
+          accountContextMenu &&
+            orderedAccounts.findIndex((a) => a.id === accountContextMenu.account.id) > 0,
+        )}
+        canMoveAccountDown={Boolean(
+          accountContextMenu &&
+            (() => {
+              const idx = orderedAccounts.findIndex((a) => a.id === accountContextMenu.account.id);
+              return idx >= 0 && idx < orderedAccounts.length - 1;
+            })(),
+        )}
+        hasCustomAccountOrder={settings.accountOrder.length > 0}
+        currentAccountColor={
+          accountContextMenu ? settings.accountColors[accountContextMenu.account.id] : undefined
+        }
+        onMoveAccountStep={handleMoveAccountStep}
+        onResetAccountOrder={() => settings.setAccountOrder([])}
+        onChangeAccountColor={settings.setAccountColor}
+        onSyncAccount={(accountId) => void mailbox.handleSyncAccount(accountId)}
       />
 
       <WorkspaceModals
@@ -1524,18 +1883,27 @@ export function App() {
         setPermDeleteTarget={setPermDeleteTarget}
         rawSourceTarget={rawSourceTarget}
         setRawSourceTarget={setRawSourceTarget}
+        folderInfoTarget={folderInfoTarget}
+        setFolderInfoTarget={setFolderInfoTarget}
+        labelRenameModal={labelRenameModal}
+        setLabelRenameModal={setLabelRenameModal}
+        labelDeleteTarget={labelDeleteTarget}
+        setLabelDeleteTarget={setLabelDeleteTarget}
+        onRenameLabel={handleRenameLabel}
+        onDeleteLabel={handleDeleteLabel}
         cmdkOpen={cmdkOpen}
         setCmdkOpen={setCmdkOpen}
         tabs={tabs}
-        onMarkComposeTabSaved={(tabId, draftId) =>
+        onMarkComposeTabSaved={(tabId, draftId) => {
           setTabs((prev) =>
             prev.map((t) =>
               t.id === tabId && t.kind === "compose"
                 ? { ...t, compose: { ...t.compose, draftId, dirty: false } }
                 : t,
             ),
-          )
-        }
+          );
+          void mailbox.refreshDraftCounts();
+        }}
         allowWindowCloseRef={allowWindowCloseRef}
         languagePref={settings.languagePref}
         themePref={settings.themePref}
@@ -1549,7 +1917,9 @@ export function App() {
         onDeleteFolder={mailbox.handleDeleteFolder}
         onEmptyTrashFolder={mailbox.handleEmptyTrashFolder}
         onForceCloseTab={forceCloseTab}
-        onRefreshMessages={mailbox.refreshMessages}
+        onRefreshMessages={async () => {
+          await Promise.all([mailbox.refreshMessages(), mailbox.refreshDraftCounts()]);
+        }}
         onDeletePermanently={mailbox.handleDeletePermanently}
         onCompose={() => openComposeTab()}
         onSync={() => void mailbox.handleSyncActive()}
