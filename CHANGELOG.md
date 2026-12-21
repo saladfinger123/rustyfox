@@ -13,6 +13,7 @@
   - Added in-repo agent integration guide `skills/rustyfox/SKILL.md`.
 - **Standardized ARM64 Release Pipeline & Read-Only CI**:
   - Added `scripts/release-arm64.ps1` (supports `-DryRun`, version manifest verification/bump, dual `cargo audit`, `verify_pe_arm64.py`, `rust-anything app replay`, path-only updater signing, and `latest.json`/`SHA256SUMS.txt` staging).
+  - Bundled `rustyfox-cli.exe` and `rustyfox-mcp.exe` directly inside `RustyFox_0.0.3_arm64-setup.exe` via `tauri.release.conf.json` (`externalBin`) + `nsis/hooks.nsh` (non-truncating User `PATH` registration), and updated desktop MCP Settings to auto-resolve the installed sibling `rustyfox-mcp.exe` path.
   - Added `.github/workflows/ci.yml` (`windows-11-arm` read-only dual-workspace verification and unsigned PE `0xAA64` release build checks).
 
 ### Security, Performance & Stability

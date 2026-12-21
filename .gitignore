@@ -5,6 +5,7 @@
 **/dist/
 **/build/
 /dist-release/
+/apps/rustyfox-desktop/src-tauri/binaries/
 *.tsbuildinfo
 
 # Proprietary reverse-engineering samples & temporary evidence (never commit)

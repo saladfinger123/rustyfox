@@ -17,7 +17,7 @@ RustyFox stores every email as a plain RFC 5322 `.eml` file under `<data_dir>/Ma
 | Headless scripts, offline Thunderbird `mbox` / `.eml` bulk import, `export-mbox`, `rebuild-index` | **`rustyfox-cli.exe --json`** | Emits deterministic single-line JSON envelopes (`schema_version: 1`) |
 
 ### Desktop-First MCP Transport (`rustyfox-mcp.exe`)
-Configure stdio MCP clients on Windows 11 ARM64 with:
+`RustyFox_*_arm64-setup.exe` bundles `rustyfox-cli.exe` and `rustyfox-mcp.exe` directly into the app install directory and registers it on User `PATH`; the desktop **MCP & Security Settings** tab automatically resolves and displays the installed `rustyfox-mcp.exe` path. Configure stdio MCP clients on Windows 11 ARM64 with:
 
 ```json
 {

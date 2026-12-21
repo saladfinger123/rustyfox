@@ -312,6 +312,16 @@ pub(crate) async fn export_contacts_vcf(
     .map_err(|e| e.to_string())?
 }
 
+pub(crate) fn resolve_mcp_stdio_command_from_exe(current_exe: Option<&std::path::Path>) -> String {
+    if let Some(dir) = current_exe.and_then(|p| p.parent()) {
+        let sibling = dir.join("rustyfox-mcp.exe");
+        if sibling.is_file() {
+            return sibling.to_string_lossy().to_string();
+        }
+    }
+    "rustyfox-mcp.exe".to_string()
+}
+
 #[tauri::command]
 pub(crate) fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettingsSnapshot, String> {
     let policy = load_or_default_policy(&state.policy_path).map_err(|e| e.to_string())?;
@@ -321,10 +331,11 @@ pub(crate) fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSettings
         .map(|g| g.clone())
         .unwrap_or_else(|_| policy.server.http_bind.clone());
     let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
+    let mcp_command = resolve_mcp_stdio_command_from_exe(std::env::current_exe().ok().as_deref());
     let stdio_config_json = serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
             "rustyfox": {
-                "command": "rustyfox-mcp.exe",
+                "command": mcp_command,
                 "args": []
             }
         }

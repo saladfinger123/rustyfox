@@ -11,7 +11,7 @@ use crate::{
             build_attachment_preview, build_attachment_preview_with_mode,
             validate_binary_attachment_preview, write_attachment_safely, write_bytes_with_motw,
         },
-        org_mcp::validate_external_http_url,
+        org_mcp::{resolve_mcp_stdio_command_from_exe, validate_external_http_url},
     },
     mailto::{extract_mailto_from_args, parse_mailto_uri},
     specta_builder,
@@ -303,5 +303,30 @@ use crate::{
         assert!(is_forbidden_write_target(&data_dir.join("rustyfox.db"), &data_dir, &policy_path));
         assert!(is_forbidden_write_target(&data_dir.join("Mail/a/INBOX/x.eml"), &data_dir, &policy_path));
         assert!(!is_forbidden_write_target(&export_dir.join("invoice.pdf"), &data_dir, &policy_path));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_sibling_mcp_binary_when_present_and_falls_back_otherwise() {
+        let root = std::env::temp_dir().join(format!("rustyfox_mcp_exe_{}", Uuid::new_v4().simple()));
+        let with_sibling = root.join("installed");
+        let without_sibling = root.join("dev");
+        std::fs::create_dir_all(&with_sibling).unwrap();
+        std::fs::create_dir_all(&without_sibling).unwrap();
+
+        let desktop_exe = with_sibling.join("rustyfox.exe");
+        let sibling_mcp = with_sibling.join("rustyfox-mcp.exe");
+        std::fs::write(&desktop_exe, b"desktop").unwrap();
+        std::fs::write(&sibling_mcp, b"mcp").unwrap();
+
+        assert_eq!(
+            resolve_mcp_stdio_command_from_exe(Some(&desktop_exe)),
+            sibling_mcp.to_string_lossy().to_string()
+        );
+        assert_eq!(
+            resolve_mcp_stdio_command_from_exe(Some(&without_sibling.join("rustyfox.exe"))),
+            "rustyfox-mcp.exe"
+        );
+        assert_eq!(resolve_mcp_stdio_command_from_exe(None), "rustyfox-mcp.exe");
         let _ = std::fs::remove_dir_all(&root);
     }
