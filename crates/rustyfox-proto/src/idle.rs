@@ -7,7 +7,9 @@ use tokio::{
     sync::watch,
 };
 
-use crate::imap::{ImapError, connect_imap_tls, login_and_prepare_session};
+use crate::imap::{
+    IMAP_IO_TIMEOUT, ImapError, connect_imap_tls, has_cap, login_and_prepare_session,
+};
 
 pub const IDLE_RENEW_INTERVAL: Duration = Duration::from_secs(25 * 60);
 const POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(120);
@@ -106,12 +108,10 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
             }
         };
 
-        let supports_idle = caps
-            .iter()
-            .any(|c| c.to_ascii_uppercase().contains("IDLE"));
+        let supports_idle = has_cap(&caps, "IDLE");
 
         if !supports_idle {
-            let _ = session.logout().await;
+            let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
             if sleep_interruptible(cfg.poll_fallback_interval, &mut shutdown_rx).await {
                 break;
             }
@@ -119,8 +119,12 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
             continue;
         }
 
-        if session.select("INBOX").await.is_err() {
-            let _ = session.logout().await;
+        if tokio::time::timeout(IMAP_IO_TIMEOUT, session.select("INBOX"))
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true)
+        {
+            let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
             if sleep_interruptible(backoff, &mut shutdown_rx).await {
                 break;
             }
@@ -130,12 +134,16 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
 
         loop {
             if *shutdown_rx.borrow() {
-                let _ = session.logout().await;
+                let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
                 return;
             }
 
             let mut idle = session.idle();
-            if idle.init().await.is_err() {
+            if tokio::time::timeout(IMAP_IO_TIMEOUT, idle.init())
+                .await
+                .map(|r| r.is_err())
+                .unwrap_or(true)
+            {
                 break;
             }
 
@@ -144,22 +152,30 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
                 res = wait_fut => {
                     match res {
                         Ok(IdleResponse::NewData(_)) => {
-                            match idle.done().await {
-                                Ok(next_sess) => {
+                            let done_res = tokio::select! {
+                                r = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.done()) => r,
+                                _ = shutdown_rx.changed() => return,
+                            };
+                            match done_res {
+                                Ok(Ok(next_sess)) => {
                                     session = next_sess;
                                     backoff = cfg.initial_backoff;
                                     on_change(account.id.clone());
                                 }
-                                Err(_) => break,
+                                _ => break,
                             }
                         }
                         Ok(IdleResponse::Timeout) => {
-                            match idle.done().await {
-                                Ok(next_sess) => {
+                            let done_res = tokio::select! {
+                                r = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.done()) => r,
+                                _ = shutdown_rx.changed() => return,
+                            };
+                            match done_res {
+                                Ok(Ok(next_sess)) => {
                                     session = next_sess;
                                     backoff = cfg.initial_backoff;
                                 }
-                                Err(_) => break,
+                                _ => break,
                             }
                         }
                         Ok(IdleResponse::ManualInterrupt) => {
@@ -167,7 +183,7 @@ async fn run_idle_loop_with_connector<S, C, Fut, F>(
                             // only exit the daemon if shutdown was signaled, otherwise reconnect.
                             drop(interrupt_handle);
                             if *shutdown_rx.borrow() {
-                                let _ = idle.done().await;
+                                let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.done()).await;
                                 return;
                             }
                             break;

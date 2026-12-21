@@ -30,7 +30,7 @@ import {
 import { toast } from "sonner";
 import { api } from "../api";
 import type { AttachmentMeta, LabelWithCounts, RenderedMessage, ResolvedTheme, ThreadItem } from "../types";
-import { buildReplySubject } from "../utils/mail";
+import { buildReplySubject, formatSize } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -62,12 +62,6 @@ interface ReadingPaneProps {
   onToggleLabel: (messageId: string, labelName: string, attach: boolean) => Promise<void>;
   onClickLabelFilter: (labelName: string) => void;
   onMoveRole: (id: string, role: "archive" | "trash") => void;
-}
-
-function formatSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
 }
 
 function formatDateTime(ts: number): string {
@@ -625,39 +619,78 @@ export function ReadingPane({
     return Boolean(detail.sanitized_html?.includes("<blockquote"));
   }, [detail, isStackedConv]);
 
-  const remoteImageUrls = useMemo(() => {
-    if (!detail) return [] as string[];
-    const htmlSources = isStackedConv
-      ? detail.thread.map((t) => t.sanitized_html).filter((x): x is string => Boolean(x))
+  const trustedSet = useMemo(
+    () => new Set(trustedSenders.map((s) => s.trim().toLowerCase()).filter(Boolean)),
+    [trustedSenders],
+  );
+
+  const isSenderTrusted = useCallback(
+    (addr: string | undefined) => Boolean(addr && trustedSet.has(addr.trim().toLowerCase())),
+    [trustedSet],
+  );
+
+  const remoteImageAnalysis = useMemo(() => {
+    const empty = {
+      allowedUrls: [] as string[],
+      blockedUrls: [] as string[],
+      blockedSenders: [] as string[],
+    };
+    if (!detail) return empty;
+    const sources: Array<{ fromAddr: string; html: string }> = isStackedConv
+      ? detail.thread
+          .filter((t) => Boolean(t.sanitized_html))
+          .map((t) => ({ fromAddr: t.header.from_addr, html: t.sanitized_html as string }))
       : detail.sanitized_html
-        ? [detail.sanitized_html]
+        ? [{ fromAddr: detail.header.from_addr, html: detail.sanitized_html }]
         : [];
-    const seen = new Set<string>();
-    for (const html of htmlSources) {
+    const allowedSet = new Set<string>();
+    const blockedSet = new Set<string>();
+    const blockedSenderMap = new Map<string, string>();
+    for (const srcItem of sources) {
+      const itemAllowed = allowRemoteForMsg || isSenderTrusted(srcItem.fromAddr);
+      let hasRemoteInItem = false;
       try {
-        const doc = new DOMParser().parseFromString(html, "text/html");
+        const doc = new DOMParser().parseFromString(srcItem.html, "text/html");
         doc.querySelectorAll("img[src]").forEach((img) => {
           const src = (img.getAttribute("src") ?? "").trim();
-          if (/^https?:\/\//i.test(src)) seen.add(src);
+          if (/^https?:\/\//i.test(src)) {
+            hasRemoteInItem = true;
+            if (itemAllowed) {
+              allowedSet.add(src);
+            } else {
+              blockedSet.add(src);
+            }
+          }
         });
       } catch {
         // ignore parse errors
       }
+      if (hasRemoteInItem && !itemAllowed && srcItem.fromAddr.trim()) {
+        const key = srcItem.fromAddr.trim().toLowerCase();
+        if (!blockedSenderMap.has(key)) {
+          blockedSenderMap.set(key, srcItem.fromAddr.trim());
+        }
+      }
     }
-    return Array.from(seen);
-  }, [detail, isStackedConv]);
+    return {
+      allowedUrls: Array.from(allowedSet),
+      blockedUrls: Array.from(blockedSet),
+      blockedSenders: Array.from(blockedSenderMap.values()),
+    };
+  }, [detail, isStackedConv, allowRemoteForMsg, isSenderTrusted]);
 
-  const senderTrusted = Boolean(
-    detail && trustedSenders.some((s) => s.toLowerCase() === detail.header.from_addr.trim().toLowerCase()),
+  const senderTrusted = isSenderTrusted(detail?.header.from_addr);
+  const shouldLoadRemote = remoteImageAnalysis.allowedUrls.length > 0;
+  const shouldLoadSingleRemote = Boolean(
+    detail && (allowRemoteForMsg || senderTrusted) && remoteImageAnalysis.allowedUrls.length > 0,
   );
-  const shouldLoadRemote = remoteImageUrls.length > 0 && (senderTrusted || allowRemoteForMsg);
 
   useEffect(() => {
     if (!shouldLoadRemote) return;
     let cancelled = false;
     setLoadingRemote(true);
     void api
-      .fetchRemoteImages(remoteImageUrls)
+      .fetchRemoteImages(remoteImageAnalysis.allowedUrls)
       .then((map) => {
         if (!cancelled) setResolvedImages(map);
       })
@@ -670,18 +703,18 @@ export function ReadingPane({
     return () => {
       cancelled = true;
     };
-  }, [shouldLoadRemote, remoteImageUrls]);
+  }, [shouldLoadRemote, remoteImageAnalysis.allowedUrls]);
 
   const srcDoc = useMemo(() => {
     if (!detail || isStackedConv) return "";
     const { html, isPlainText } = prepareBodyHtmlWithRemoteImages(
       detail.sanitized_html,
       detail.text_body,
-      shouldLoadRemote,
+      shouldLoadSingleRemote,
       resolvedImages,
     );
     return buildSandboxedSrcDoc(html, fontSize, effectiveDarkPaper, isPlainText ? false : collapseQuotes, highlightTerms);
-  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadRemote, resolvedImages, highlightTerms]);
+  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, resolvedImages, highlightTerms]);
 
   const bindIframeEvents = useCallback((iframe: HTMLIFrameElement | null, autoResize: boolean) => {
     try {
@@ -1191,7 +1224,7 @@ export function ReadingPane({
         </div>
       )}
 
-      {remoteImageUrls.length > 0 && !senderTrusted && !allowRemoteForMsg && (
+      {remoteImageAnalysis.blockedUrls.length > 0 && !allowRemoteForMsg && (
         <div
           style={{
             display: "flex",
@@ -1208,7 +1241,7 @@ export function ReadingPane({
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <ShieldAlert size={13} strokeWidth={strokeW} />
-            <span>已拦截 {remoteImageUrls.length} 张远程图片以保护隐私</span>
+            <span>已拦截 {remoteImageAnalysis.blockedUrls.length} 张远程图片以保护隐私</span>
           </span>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
@@ -1218,13 +1251,15 @@ export function ReadingPane({
             >
               本次显示
             </button>
-            <button
-              type="button"
-              className="rf-btn-secondary"
-              onClick={() => void onTrustSender(detail.header.from_addr)}
-            >
-              总是信任此发件人
-            </button>
+            {remoteImageAnalysis.blockedSenders.length === 1 && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => void onTrustSender(remoteImageAnalysis.blockedSenders[0])}
+              >
+                总是信任此发件人
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -1256,7 +1291,7 @@ export function ReadingPane({
               collapseQuotes={collapseQuotes}
               highlightTerms={highlightTerms}
               strokeW={strokeW}
-              shouldLoadRemote={shouldLoadRemote}
+              shouldLoadRemote={allowRemoteForMsg || isSenderTrusted(item.header.from_addr)}
               resolvedImages={resolvedImages}
               onToggleExpand={() =>
                 setExpandedCards((prev) => ({

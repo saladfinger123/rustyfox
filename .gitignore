@@ -4,6 +4,7 @@
 **/node_modules/
 **/dist/
 **/build/
+/dist-release/
 *.tsbuildinfo
 
 # Proprietary reverse-engineering samples & temporary evidence (never commit)

@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::{collections::HashMap, future::Future, time::Duration};
 
-use async_imap::{Client, Session};
+use async_imap::{
+    Client, Session,
+    types::{Capability, NameAttribute},
+};
 use futures_util::TryStreamExt;
 use rustls::pki_types::ServerName;
 use rustyfox_core::{
@@ -10,8 +13,9 @@ use rustyfox_core::{
 use rustyfox_storage::StorageStore;
 use thiserror::Error;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
+    time::timeout,
 };
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -20,6 +24,48 @@ use crate::tls::{TlsError, build_client_config};
 pub type TlsImapStream = TlsStream<TcpStream>;
 
 pub const MAX_PENDING_IMAP_OP_ATTEMPTS: u32 = 5;
+pub const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) async fn with_imap_timeout<T, F>(ctx: &str, fut: F) -> Result<T, ImapError>
+where
+    F: Future<Output = Result<T, ImapError>>,
+{
+    timeout(IMAP_IO_TIMEOUT, fut).await.map_err(|_| {
+        ImapError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{ctx}: timed out after {}s", IMAP_IO_TIMEOUT.as_secs()),
+        ))
+    })?
+}
+
+pub(crate) fn format_capability(cap: &Capability) -> String {
+    match cap {
+        Capability::Atom(a) => a.to_string(),
+        Capability::Auth(a) => format!("AUTH={a}"),
+        other => format!("{other:?}"),
+    }
+}
+
+pub(crate) fn name_attributes_to_rfc_strings(attrs: &[NameAttribute<'_>]) -> Vec<String> {
+    attrs
+        .iter()
+        .map(|a| match a {
+            NameAttribute::NoSelect => "\\Noselect".to_string(),
+            NameAttribute::NoInferiors => "\\Noinferiors".to_string(),
+            NameAttribute::Marked => "\\Marked".to_string(),
+            NameAttribute::Unmarked => "\\Unmarked".to_string(),
+            NameAttribute::All => "\\All".to_string(),
+            NameAttribute::Archive => "\\Archive".to_string(),
+            NameAttribute::Drafts => "\\Drafts".to_string(),
+            NameAttribute::Flagged => "\\Flagged".to_string(),
+            NameAttribute::Junk => "\\Junk".to_string(),
+            NameAttribute::Sent => "\\Sent".to_string(),
+            NameAttribute::Trash => "\\Trash".to_string(),
+            NameAttribute::Extension(c) => c.to_string(),
+            other => format!("\\{other:?}"),
+        })
+        .collect()
+}
 
 pub(crate) fn map_imap_err(ctx: &str, err: async_imap::error::Error) -> ImapError {
     match err {
@@ -59,15 +105,46 @@ pub struct ImapProbeReport {
     pub idle_supported: bool,
 }
 
+async fn read_bounded_plaintext_line<S>(
+    reader: &mut BufReader<S>,
+    line: &mut String,
+) -> Result<usize, ImapError>
+where
+    S: AsyncRead + Unpin,
+{
+    const MAX_LINE_BYTES: usize = 8 * 1024;
+    line.clear();
+    let mut raw = Vec::new();
+    let n = timeout(
+        IMAP_IO_TIMEOUT,
+        reader.take((MAX_LINE_BYTES + 1) as u64).read_until(b'\n', &mut raw),
+    )
+    .await
+    .map_err(|_| {
+        ImapError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "STARTTLS plaintext read timed out",
+        ))
+    })??;
+    if raw.len() > MAX_LINE_BYTES {
+        return Err(ImapError::Protocol(
+            "STARTTLS plaintext line exceeds 8 KB limit".into(),
+        ));
+    }
+    *line = String::from_utf8_lossy(&raw).into_owned();
+    Ok(n)
+}
+
 /// Execute plaintext IMAP greeting + `STARTTLS` negotiation before upgrading to TLS.
 /// Rejects pipelined buffered data after `A000 OK` to prevent STARTTLS response injection.
 pub async fn perform_starttls_on_stream<S>(stream: S) -> Result<S, ImapError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    const MAX_UNTAGGED_LINES: usize = 64;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
+    let n = read_bounded_plaintext_line(&mut reader, &mut line).await?;
     if n == 0 {
         return Err(ImapError::Protocol("EOF waiting for IMAP greeting".into()));
     }
@@ -79,12 +156,16 @@ where
         )));
     }
 
-    reader.get_mut().write_all(b"A000 STARTTLS\r\n").await?;
-    reader.get_mut().flush().await?;
+    with_imap_timeout("STARTTLS write", async {
+        reader.get_mut().write_all(b"A000 STARTTLS\r\n").await?;
+        reader.get_mut().flush().await?;
+        Ok(())
+    })
+    .await?;
 
+    let mut untagged_count = 0usize;
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
+        let n = read_bounded_plaintext_line(&mut reader, &mut line).await?;
         if n == 0 {
             return Err(ImapError::Protocol("EOF waiting for STARTTLS response".into()));
         }
@@ -95,6 +176,12 @@ where
                 break;
             }
             return Err(ImapError::Protocol(format!("STARTTLS rejected: {trimmed}")));
+        }
+        untagged_count += 1;
+        if untagged_count > MAX_UNTAGGED_LINES {
+            return Err(ImapError::Protocol(
+                "too many untagged lines before STARTTLS response".into(),
+            ));
         }
     }
 
@@ -111,25 +198,37 @@ where
 /// consuming the initial greeting so the returned `Client` is ready for `.login(...)`.
 pub async fn connect_imap_tls(account: &Account) -> Result<Client<TlsImapStream>, ImapError> {
     let tls_cfg = build_client_config()?;
-    let tcp = TcpStream::connect((account.imap_host.as_str(), account.imap_port)).await?;
+    let tcp = with_imap_timeout("IMAP TCP connect", async {
+        Ok(TcpStream::connect((account.imap_host.as_str(), account.imap_port)).await?)
+    })
+    .await?;
     let server_name = ServerName::try_from(account.imap_host.clone())
         .map_err(|_| ImapError::InvalidServerName(account.imap_host.clone()))?;
 
     match account.imap_tls {
         TlsMode::StartTls => {
             let upgraded_tcp = perform_starttls_on_stream(tcp).await?;
-            let tls_stream = TlsConnector::from(tls_cfg)
-                .connect(server_name, upgraded_tcp)
-                .await?;
+            let tls_stream = with_imap_timeout("IMAP STARTTLS handshake", async {
+                Ok(TlsConnector::from(tls_cfg)
+                    .connect(server_name, upgraded_tcp)
+                    .await?)
+            })
+            .await?;
             Ok(Client::new(tls_stream))
         }
         TlsMode::ImplicitTls => {
-            let tls_stream = TlsConnector::from(tls_cfg).connect(server_name, tcp).await?;
+            let tls_stream = with_imap_timeout("IMAP TLS handshake", async {
+                Ok(TlsConnector::from(tls_cfg).connect(server_name, tcp).await?)
+            })
+            .await?;
             let mut client = Client::new(tls_stream);
-            let _greeting = client
-                .read_response()
-                .await
-                .map_err(|e| ImapError::Protocol(format!("greeting failed: {e}")))?;
+            let _greeting = with_imap_timeout("IMAP greeting", async {
+                client
+                    .read_response()
+                    .await
+                    .map_err(ImapError::Io)
+            })
+            .await?;
             Ok(client)
         }
     }
@@ -144,37 +243,42 @@ pub async fn login_and_prepare_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let mut session = client
-        .login(username, password)
-        .await
-        .map_err(|(e, _)| ImapError::Protocol(format!("login failed: {e}")))?;
-
-    let caps = session
-        .capabilities()
-        .await
-        .map_err(|e| ImapError::Protocol(format!("capability failed: {e}")))?;
-    let capabilities: Vec<String> = caps.iter().map(|c| format!("{c:?}")).collect();
-
-    if send_imap_id || caps.has_str("ID") {
-        let _ = session
-            .id([
-                ("name", Some("RustyFox")),
-                ("version", Some(env!("CARGO_PKG_VERSION"))),
-                ("vendor", Some("RustyFox")),
-            ])
+    let mut session = with_imap_timeout("IMAP LOGIN", async {
+        client
+            .login(username, password)
             .await
-            .map_err(|e| ImapError::Protocol(format!("RFC 2971 ID failed: {e}")))?;
+            .map_err(|(e, _)| map_imap_err("login failed", e))
+    })
+    .await?;
+
+    let caps = with_imap_timeout("IMAP CAPABILITY", async {
+        session
+            .capabilities()
+            .await
+            .map_err(|e| map_imap_err("capability failed", e))
+    })
+    .await?;
+    let capabilities: Vec<String> = caps.iter().map(format_capability).collect();
+
+    if send_imap_id || has_cap(&capabilities, "ID") {
+        let _ = with_imap_timeout("IMAP ID", async {
+            session
+                .id([
+                    ("name", Some("RustyFox")),
+                    ("version", Some(env!("CARGO_PKG_VERSION"))),
+                    ("vendor", Some("RustyFox")),
+                ])
+                .await
+                .map_err(|e| map_imap_err("RFC 2971 ID failed", e))
+        })
+        .await?;
     }
 
     Ok((session, capabilities))
 }
 
-fn has_cap(caps: &[String], needle: &str) -> bool {
-    let target = needle.to_ascii_uppercase();
-    caps.iter().any(|c| {
-        let upper = c.to_ascii_uppercase();
-        upper == target || upper.contains(&format!("\"{target}\"")) || upper.contains(&target)
-    })
+pub(crate) fn has_cap(caps: &[String], needle: &str) -> bool {
+    caps.iter().any(|c| c.eq_ignore_ascii_case(needle))
 }
 
 pub fn format_uid_set(uids: &[u32]) -> String {
@@ -217,7 +321,8 @@ pub async fn probe_imap_tls(account: &Account, password: &str) -> Result<ImapPro
 }
 
 /// Probe over any async stream (greeting NOT yet consumed; used by loopback integration tests).
-pub async fn run_probe_on_client<T>(
+#[cfg(test)]
+pub(crate) async fn run_probe_on_client<T>(
     mut client: Client<T>,
     username: &str,
     password: &str,
@@ -262,7 +367,7 @@ where
     for name in raw_folders {
         let imap_name = name.name().to_string();
         let display_name = decode_mutf7_folder(&imap_name);
-        let attr_strs: Vec<String> = name.attributes().iter().map(|a| format!("{a:?}")).collect();
+        let attr_strs = name_attributes_to_rfc_strings(name.attributes());
         let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
         let role = infer_folder_role(&display_name, &attr_refs);
         folders.push(DiscoveredFolder {
@@ -597,6 +702,17 @@ where
     let ops = store
         .list_pending_imap_ops(account_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    let stored_uid_validities: HashMap<String, Option<u32>> = store
+        .list_folders(account_id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?
+        .into_iter()
+        .map(|f| (f.imap_name, f.uid_validity))
+        .collect();
+    // Cache per-folder UIDVALIDITY verification so we check SELECT before any destructive op.
+    let mut folder_uidvalidity_ok: HashMap<String, bool> = HashMap::new();
     let mut flushed = 0usize;
     for op in ops {
         if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
@@ -607,35 +723,85 @@ where
             let _ = store.delete_pending_imap_op(op.id);
             continue;
         }
+        let valid_folder = match folder_uidvalidity_ok.get(&op.src_folder_imap).copied() {
+            Some(v) => v,
+            None => {
+                let mailbox = with_imap_timeout("IMAP SELECT pending op folder", async {
+                    session
+                        .select(&op.src_folder_imap)
+                        .await
+                        .map_err(|e| map_imap_err(&format!("SELECT '{}' failed", op.src_folder_imap), e))
+                })
+                .await;
+                let ok = match mailbox {
+                    Ok(mb) => {
+                        let local_uv = stored_uid_validities.get(&op.src_folder_imap).copied().flatten();
+                        let changed = local_uv.is_some()
+                            && mb.uid_validity.is_some()
+                            && local_uv != mb.uid_validity;
+                        if changed {
+                            eprintln!(
+                                "[imap] UIDVALIDITY changed for '{}' ({:?} -> {:?}); dropping stale queued ops",
+                                op.src_folder_imap, local_uv, mb.uid_validity
+                            );
+                        }
+                        !changed
+                    }
+                    Err(e) => {
+                        if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
+                            return Err(e);
+                        }
+                        let _ = store.mark_pending_imap_op_failed(op.id, &e.to_string());
+                        continue;
+                    }
+                };
+                folder_uidvalidity_ok.insert(op.src_folder_imap.clone(), ok);
+                ok
+            }
+        };
+        if !valid_folder {
+            let _ = store.delete_pending_imap_op(op.id);
+            continue;
+        }
+
         let res = match op.op_kind.as_str() {
             "set_flags" => {
                 let payload: serde_json::Value =
                     serde_json::from_str(&op.payload_json).unwrap_or_default();
                 let is_read = payload.get("is_read").and_then(serde_json::Value::as_bool);
                 let is_starred = payload.get("is_starred").and_then(serde_json::Value::as_bool);
-                imap_set_flags_on_session(
-                    session,
-                    &op.src_folder_imap,
-                    &[op.uid],
-                    is_read,
-                    is_starred,
-                )
+                with_imap_timeout("IMAP pending set_flags", async {
+                    imap_set_flags_on_session(
+                        session,
+                        &op.src_folder_imap,
+                        &[op.uid],
+                        is_read,
+                        is_starred,
+                    )
+                    .await
+                })
                 .await
             }
             "move" => {
                 let target = op.target_folder_imap.as_deref().unwrap_or("Archive");
-                imap_move_messages_on_session(
-                    session,
-                    caps,
-                    &op.src_folder_imap,
-                    target,
-                    &[op.uid],
-                )
+                with_imap_timeout("IMAP pending move", async {
+                    imap_move_messages_on_session(
+                        session,
+                        caps,
+                        &op.src_folder_imap,
+                        target,
+                        &[op.uid],
+                    )
+                    .await
+                })
                 .await
             }
             "delete_permanent" => {
-                imap_delete_permanently_on_session(session, caps, &op.src_folder_imap, &[op.uid])
-                    .await
+                with_imap_timeout("IMAP pending delete_permanent", async {
+                    imap_delete_permanently_on_session(session, caps, &op.src_folder_imap, &[op.uid])
+                        .await
+                })
+                .await
             }
             _ => Ok(()),
         };
@@ -666,7 +832,8 @@ where
 }
 
 /// Verify IMAP IDLE round-trip (enter IDLE, wait for server push or timeout, send DONE, recover session).
-pub async fn probe_idle_once<T>(
+#[cfg(test)]
+pub(crate) async fn probe_idle_once<T>(
     mut client: Client<T>,
     username: &str,
     password: &str,
@@ -978,6 +1145,22 @@ mod tests {
     fn builds_windows_native_rustls_client_config() {
         let cfg = build_client_config().expect("windows native rustls root store");
         assert!(!cfg.alpn_protocols.contains(&b"invalid".to_vec()));
+    }
+
+    #[test]
+    fn exact_capability_and_rfc6154_special_use_matching() {
+        let caps = vec!["IMAP4rev1".to_string(), "IDLE".to_string(), "UIDPLUS".to_string(), "X-MOVE".to_string()];
+        assert!(has_cap(&caps, "IDLE"));
+        assert!(!has_cap(&caps, "ID"), "IDLE/UIDPLUS must not falsely match ID");
+        assert!(!has_cap(&caps, "MOVE"), "X-MOVE must not falsely match MOVE");
+
+        let sent_attrs = name_attributes_to_rfc_strings(&[NameAttribute::Sent]);
+        let sent_refs: Vec<&str> = sent_attrs.iter().map(String::as_str).collect();
+        assert_eq!(infer_folder_role("Sent Items", &sent_refs), FolderRole::Sent);
+
+        let bin_attrs = name_attributes_to_rfc_strings(&[NameAttribute::Trash]);
+        let bin_refs: Vec<&str> = bin_attrs.iter().map(String::as_str).collect();
+        assert_eq!(infer_folder_role("[Gmail]/Bin", &bin_refs), FolderRole::Trash);
     }
 
     #[tokio::test]

@@ -32,18 +32,28 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_documentation()
                 || (oct[0] == 100 && (64..=127).contains(&oct[1])) // CGNAT 100.64.0.0/10
+                || (oct[0] == 192 && oct[1] == 0 && oct[2] == 0) // IETF Protocol Assignments 192.0.0.0/24
+                || (oct[0] == 198 && (18..=19).contains(&oct[1])) // Benchmarking / local TUN 198.18.0.0/15
+                || oct[0] >= 240 // Reserved 240.0.0.0/4
                 || oct[0] == 0)
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
-                || (seg0 & 0xffc0) == 0xfe80) // fe80::/10 Link-Local
+            let seg = v6.segments();
+            // Allow only IANA Global Unicast (2000::/3), blocking NAT64 (64:ff9b::/96),
+            // IPv4-compatible (::/96), ULA (fc00::/7), link-local (fe80::/10), site-local (fec0::/10), etc.
+            if (seg[0] & 0xe000) != 0x2000 {
+                return false;
+            }
+            let is_doc = seg[0] == 0x2001 && seg[1] == 0x0db8; // 2001:db8::/32
+            let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000; // 2001::/32
+            let is_6to4 = seg[0] == 0x2002; // 2002::/16 (embeds IPv4)
+            let is_bench = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000; // 2001:2::/48
+            let is_orchid = seg[0] == 0x2001
+                && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020); // 2001:10::/28, 2001:20::/28
+            !(is_doc || is_teredo || is_6to4 || is_bench || is_orchid)
         }
     }
 }
@@ -248,7 +258,9 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
         if chunk_len == 0 {
             break;
         }
-        if pos + chunk_len > raw.len() || out.len() + chunk_len > MAX_REMOTE_IMAGE_BYTES {
+        if chunk_len > MAX_REMOTE_IMAGE_BYTES.saturating_sub(out.len())
+            || chunk_len > raw.len().saturating_sub(pos)
+        {
             return Err("Chunked remote image exceeds size cap or truncated".to_string());
         }
         out.extend_from_slice(&raw[pos..pos + chunk_len]);
@@ -363,7 +375,18 @@ where
             }
         }
 
-        if !content_type.starts_with("image/") || content_type == "image/svg+xml" {
+        if !matches!(
+            content_type.as_str(),
+            "image/png"
+                | "image/jpeg"
+                | "image/jpg"
+                | "image/gif"
+                | "image/webp"
+                | "image/bmp"
+                | "image/avif"
+                | "image/x-icon"
+                | "image/vnd.microsoft.icon"
+        ) {
             return Err(format!("Rejected non-raster image Content-Type: {content_type}"));
         }
 
@@ -590,13 +613,24 @@ mod tests {
         assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 127, 255, 255))));
         assert!(is_public_ip(IpAddr::V4(Ipv4Addr::new(100, 128, 0, 0))));
 
-        // IPv6 special ranges, ULA/link-local boundaries, and IPv4-mapped
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(!is_public_ip(IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1))));
+
+        // IPv6 special ranges, NAT64, IPv4-compat, 6to4, Teredo, site-local, and IPv4-mapped
         assert!(!is_public_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
         assert!(!is_public_ip(IpAddr::V6("ff02::1".parse().unwrap())));
         assert!(!is_public_ip(IpAddr::V6("fdff::1".parse().unwrap())));
-        assert!(is_public_ip(IpAddr::V6("fbff::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("fbff::1".parse().unwrap())));
         assert!(!is_public_ip(IpAddr::V6("febf::1".parse().unwrap())));
-        assert!(is_public_ip(IpAddr::V6("fec0::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("fec0::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("::127.0.0.1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("2002:7f00:0001::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("2001::1".parse().unwrap())));
+        assert!(!is_public_ip(IpAddr::V6("2001:db8::1".parse().unwrap())));
+        assert!(is_public_ip(IpAddr::V6("2606:2800:220:1:248:1893:25c8:1946".parse().unwrap())));
         assert!(!is_public_ip(IpAddr::V6("::ffff:10.0.0.1".parse().unwrap())));
         assert!(is_public_ip(IpAddr::V6("::ffff:93.184.216.34".parse().unwrap())));
     }
@@ -627,6 +661,11 @@ mod tests {
         assert!(decode_chunked_body(b"not-hex\r\nabc\r\n0\r\n\r\n").is_err());
         assert!(decode_chunked_body(b"10\r\ntruncated").is_err());
         assert!(decode_chunked_body(b"no-crlf").is_err());
+        // Regression: 64-bit hex overflow must return Err, never wrap or panic
+        assert!(
+            decode_chunked_body(b"1\r\nA\r\nffffffffffffffff\r\n012345678901234567890123456789")
+                .is_err()
+        );
     }
 
     #[tokio::test]

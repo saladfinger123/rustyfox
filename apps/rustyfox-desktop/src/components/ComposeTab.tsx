@@ -34,7 +34,8 @@ import {
   resolveDefaultSignature,
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { RecipientInput } from "./RecipientInput";
+import { RecipientInput, type RecipientInputHandle } from "./RecipientInput";
+import { formatSize, parseEmailList } from "../utils/mail";
 
 interface ComposeTabProps {
   tabId: string;
@@ -91,9 +92,7 @@ const SignatureBlock = TiptapNode.create({
 
 function formatAttachSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
+  return formatSize(bytes);
 }
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -148,6 +147,9 @@ export function ComposeTab({
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const toInputRef = useRef<RecipientInputHandle | null>(null);
+  const ccInputRef = useRef<RecipientInputHandle | null>(null);
+  const bccInputRef = useRef<RecipientInputHandle | null>(null);
   const editSeqRef = useRef(0);
   const undoTimerRef = useRef<number | null>(null);
   const undoIntervalRef = useRef<number | null>(null);
@@ -464,29 +466,34 @@ export function ComposeTab({
     }
   };
 
+  const flushPendingRecipients = useCallback(() => {
+    const nextTo = toInputRef.current ? toInputRef.current.flush() : dataRef.current.to;
+    const nextCc = ccInputRef.current ? ccInputRef.current.flush() : dataRef.current.cc;
+    const nextBcc = bccInputRef.current ? bccInputRef.current.flush() : dataRef.current.bcc;
+    if (
+      nextTo !== dataRef.current.to ||
+      nextCc !== dataRef.current.cc ||
+      nextBcc !== dataRef.current.bcc
+    ) {
+      dataRef.current = { ...dataRef.current, to: nextTo, cc: nextCc, bcc: nextBcc };
+    }
+    return dataRef.current;
+  }, []);
+
   const executeSendNow = useCallback(async () => {
     clearUndoTimers();
-    const snap = dataRef.current;
+    const snap = flushPendingRecipients();
     if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
       toast.error("请先添加或选择有效的 IMAP 发件账户");
       return;
     }
-    const toList = snap.to
-      .split(/[,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const toList = parseEmailList(snap.to);
     if (toList.length === 0) {
       toast.error("请填写至少一个收件人");
       return;
     }
-    const ccList = snap.cc
-      .split(/[,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const bccList = snap.bcc
-      .split(/[,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const ccList = parseEmailList(snap.cc);
+    const bccList = parseEmailList(snap.bcc);
 
     setSending(true);
     try {
@@ -523,18 +530,16 @@ export function ComposeTab({
     } finally {
       setSending(false);
     }
-  }, [clearUndoTimers, onSent, sendableAccounts, tabId]);
+  }, [clearUndoTimers, flushPendingRecipients, onSent, sendableAccounts, tabId]);
 
   const handleSend = () => {
     if (sending || undoCountdown !== null) return;
-    if (!data.accountId || !canSendAccount) {
+    const snap = flushPendingRecipients();
+    if (!snap.accountId || !canSendAccount) {
       toast.error("请先添加或选择有效的 IMAP 发件账户");
       return;
     }
-    const toList = data.to
-      .split(/[,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
+    const toList = parseEmailList(snap.to);
     if (toList.length === 0) {
       toast.error("请填写至少一个收件人");
       return;
@@ -590,7 +595,8 @@ export function ComposeTab({
       onKeyDown={(e) => {
         if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
           e.preventDefault();
-          if (confirmShortcutSend && !sending && undoCountdown === null && canSendAccount && data.to.trim().length > 0) {
+          const snap = flushPendingRecipients();
+          if (confirmShortcutSend && !sending && undoCountdown === null && canSendAccount && parseEmailList(snap.to).length > 0) {
             setConfirmSendOpen(true);
           } else {
             handleSend();
@@ -726,6 +732,7 @@ export function ComposeTab({
         <div className="rf-compose-row">
           <span className="rf-compose-label">收件人</span>
           <RecipientInput
+            ref={toInputRef}
             ariaLabel="收件人"
             value={data.to}
             placeholder="输入姓名或邮箱自动联想，回车确认..."
@@ -735,6 +742,7 @@ export function ComposeTab({
         <div className="rf-compose-row">
           <span className="rf-compose-label">抄送</span>
           <RecipientInput
+            ref={ccInputRef}
             ariaLabel="抄送"
             value={data.cc}
             placeholder="可选（Cc）"
@@ -744,6 +752,7 @@ export function ComposeTab({
         <div className="rf-compose-row">
           <span className="rf-compose-label">密送</span>
           <RecipientInput
+            ref={bccInputRef}
             ariaLabel="密送"
             value={data.bcc}
             placeholder="可选（Bcc）"

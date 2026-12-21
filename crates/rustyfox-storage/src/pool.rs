@@ -102,11 +102,19 @@ impl Deref for PooledStorage {
 
 impl Drop for PooledStorage {
     fn drop(&mut self) {
-        if let Some(store) = self.store.take()
-            && let Ok(mut guard) = self.pool.idle.lock()
-            && guard.len() < self.pool.max_idle
-        {
-            guard.push(store);
+        if let Some(store) = self.store.take() {
+            if !store.is_autocommit() {
+                let _ = store.rollback_tx();
+            }
+            // Never return a connection with an active transaction to the idle pool.
+            if !store.is_autocommit() {
+                return;
+            }
+            if let Ok(mut guard) = self.pool.idle.lock()
+                && guard.len() < self.pool.max_idle
+            {
+                guard.push(store);
+            }
         }
     }
 }
@@ -120,6 +128,20 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustyfox_pool_{}", uuid::Uuid::new_v4()));
         let pool = StoragePool::new(dir.join("rustyfox.db"), 2);
         assert_eq!(pool.idle_count(), 0);
+
+        {
+            let dirty = pool.get().unwrap();
+            dirty.begin_tx().unwrap();
+            assert!(!dirty.is_autocommit());
+        }
+        // Dropping a connection mid-transaction must roll back so subsequent checkouts succeed cleanly
+        {
+            let clean = pool.get().unwrap();
+            assert!(clean.is_autocommit());
+            clean.begin_tx().unwrap();
+            clean.commit_tx().unwrap();
+        }
+        pool.clear_idle();
 
         {
             let c1 = pool.get().unwrap();

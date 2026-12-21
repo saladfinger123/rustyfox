@@ -1,20 +1,26 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, to_bytes},
     extract::State,
-    http::{HeaderMap, Request, StatusCode},
+    http::{HeaderMap, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
+};
+use rmcp::transport::streamable_http_server::{
+    StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::router::{McpContext, handle_jsonrpc_value};
+use crate::router::{McpContext, RustyFoxMcpServer, handle_jsonrpc_value};
+
+const MAX_LEGACY_POST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone)]
 struct HttpState {
@@ -94,16 +100,18 @@ pub fn verify_health_hmac(token: &str, nonce: &str, provided_hex: &str) -> bool 
 
 pub struct HttpServerHandle {
     pub bind_addr: SocketAddr,
+    cancel: CancellationToken,
     task: JoinHandle<()>,
 }
 
 impl HttpServerHandle {
     pub fn abort(self) {
+        self.cancel.cancel();
         self.task.abort();
     }
 }
 
-/// Spawn the localhost-only Streamable HTTP MCP server (`POST /mcp`, `GET /health`).
+/// Spawn the localhost-only Streamable HTTP MCP server (`/mcp` GET/POST/DELETE, `GET /health`).
 /// Rejects any non-loopback bind address to prevent accidental network exposure.
 pub async fn spawn_embedded_http_server(
     ctx: McpContext,
@@ -122,14 +130,43 @@ pub async fn spawn_embedded_http_server(
 
     let listener = TcpListener::bind(addr).await?;
     let actual_addr = listener.local_addr()?;
+    let port = actual_addr.port();
+    let cancel = CancellationToken::new();
+
     let state = HttpState {
-        ctx,
+        ctx: ctx.clone(),
         bearer_token,
-        bind_port: actual_addr.port(),
+        bind_port: port,
     };
+
+    let mut config = StreamableHttpServerConfig::default();
+    config.legacy_session_mode = true;
+    config.json_response = true;
+    config.sse_keep_alive = Some(Duration::from_secs(20));
+    config.cancellation_token = cancel.child_token();
+    config = config.with_allowed_hosts([
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+    ]);
+
+    let ctx_factory = ctx;
+    let streamable_service = StreamableHttpService::new(
+        move || Ok(RustyFoxMcpServer::new(ctx_factory.clone())),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+
+    let mcp_router = Router::new()
+        .route_service("/mcp", streamable_service)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            enforce_mcp_auth_and_compat,
+        ));
+
     let app = Router::new()
         .route("/health", get(health_handler))
-        .route("/mcp", post(mcp_handler))
+        .merge(mcp_router)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_loopback_headers,
@@ -142,6 +179,7 @@ pub async fn spawn_embedded_http_server(
 
     Ok(HttpServerHandle {
         bind_addr: actual_addr,
+        cancel,
         task,
     })
 }
@@ -151,7 +189,7 @@ async fn enforce_loopback_headers(
     req: Request<Body>,
     next: Next,
 ) -> Response {
-    if req.headers().contains_key(axum::http::header::ORIGIN) {
+    if req.headers().contains_key(header::ORIGIN) {
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "Cross-origin requests are forbidden" })),
@@ -160,7 +198,7 @@ async fn enforce_loopback_headers(
     }
     let host_ok = req
         .headers()
-        .get(axum::http::header::HOST)
+        .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(|h| {
             let norm = h.trim().to_ascii_lowercase();
@@ -179,13 +217,96 @@ async fn enforce_loopback_headers(
     next.run(req).await
 }
 
-async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> Json<Value> {
+fn accepts_sse(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|item| item.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/event-stream"))
+        })
+}
+
+async fn enforce_mcp_auth_and_compat(
+    State(state): State<HttpState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let ctx_pol = state.ctx.clone();
+    let policy = tokio::task::spawn_blocking(move || ctx_pol.load_policy())
+        .await
+        .unwrap_or_else(|_| crate::policy::McpPolicy::fail_closed());
+    if !policy.server.http_enabled {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "MCP HTTP server disabled by policy" })),
+        )
+            .into_response();
+    }
+    if policy.server.require_bearer_token {
+        let provided = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_token_eq(provided, &state.bearer_token) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Invalid or missing Bearer token" })),
+            )
+                .into_response();
+        }
+    }
+
+    // Legacy simple stateless HTTP POST compatibility (callers without Mcp-Session-Id or Accept: text/event-stream)
+    if req.method() == Method::POST
+        && !req.headers().contains_key("mcp-session-id")
+        && !accepts_sse(req.headers())
+    {
+        let (_parts, body) = req.into_parts();
+        let bytes = match to_bytes(body, MAX_LEGACY_POST_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(json!({ "error": "Request payload too large" })),
+                )
+                    .into_response();
+            }
+        };
+        let payload: Value = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32700, "message": format!("Parse error: {e}") }
+                    })),
+                )
+                    .into_response();
+            }
+        };
+        return match handle_jsonrpc_value(&state.ctx, payload).await {
+            Some(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            None => (StatusCode::ACCEPTED, Json(json!({}))).into_response(),
+        };
+    }
+
+    next.run(req).await
+}
+
+async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> Response {
     let ctx = state.ctx.clone();
     let policy = tokio::task::spawn_blocking(move || ctx.load_policy())
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| crate::policy::McpPolicy::fail_closed());
     let mut payload = json!({
-        "status": "ok",
+        "status": if policy.server.http_enabled { "ok" } else { "disabled" },
+        "http_enabled": policy.server.http_enabled,
         "server": "rustyfox-mcp",
         "mode": policy.mode_badge()
     });
@@ -197,42 +318,12 @@ async fn health_handler(State(state): State<HttpState>, headers: HeaderMap) -> J
     {
         payload["nonce_hmac"] = json!(compute_health_hmac(&state.bearer_token, nonce));
     }
-    Json(payload)
-}
-
-async fn mcp_handler(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    let ctx = state.ctx.clone();
-    let policy = tokio::task::spawn_blocking(move || ctx.load_policy())
-        .await
-        .unwrap_or_default();
-    if !policy.server.http_enabled {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "MCP HTTP server disabled by policy" })),
-        );
-    }
-    if policy.server.require_bearer_token {
-        let provided = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer "))
-            .unwrap_or("");
-        if !constant_time_token_eq(provided, &state.bearer_token) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({ "error": "Invalid or missing Bearer token" })),
-            );
-        }
-    }
-
-    match handle_jsonrpc_value(&state.ctx, payload).await {
-        Some(resp) => (StatusCode::OK, Json(resp)),
-        None => (StatusCode::ACCEPTED, Json(json!({}))),
-    }
+    let status = if policy.server.http_enabled {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, Json(payload)).into_response()
 }
 
 fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
@@ -253,7 +344,7 @@ mod tests {
     use super::*;
     use rustyfox_core::model::{Account, AccountKind, Folder, FolderRole, MessageDetail, MessageHeader, TlsMode};
     use rustyfox_storage::StorageStore;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpStream;
 
     async fn http_raw(addr: SocketAddr, req: &str) -> String {
@@ -262,6 +353,57 @@ mod tests {
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.unwrap();
         String::from_utf8_lossy(&buf).to_string()
+    }
+
+    async fn http_post_mcp(
+        addr: SocketAddr,
+        token: &str,
+        session_id: Option<&str>,
+        body: &str,
+    ) -> (u16, Option<String>, Value) {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let sid_hdr = session_id
+            .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.unwrap();
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let head = String::from_utf8_lossy(&raw[..sep]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap();
+        let mut next_sid = None;
+        for line in head.lines() {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("mcp-session-id")
+            {
+                next_sid = Some(v.trim().to_string());
+            }
+        }
+        let body_str = String::from_utf8_lossy(&raw[sep + 4..]).trim().to_string();
+        if body_str.is_empty() {
+            return (status, next_sid, Value::Null);
+        }
+        // Extract JSON either directly or from SSE `data:` frame (chunked or plain).
+        let json_val = if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+            v
+        } else {
+            body_str
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("data:"))
+                .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                .next()
+                .unwrap_or(Value::Null)
+        };
+        (status, next_sid, json_val)
     }
 
     #[tokio::test]
@@ -382,9 +524,164 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn streamable_http_rmcp_session_structured_output_and_live_resource_notifications() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_rmcp_http_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        {
+            let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+            store
+                .upsert_account(&Account {
+                    id: "acc1".into(),
+                    kind: AccountKind::Imap,
+                    email: "a@qq.com".into(),
+                    display_name: "A".into(),
+                    imap_host: "imap.qq.com".into(),
+                    imap_port: 993,
+                    imap_tls: TlsMode::ImplicitTls,
+                    smtp_host: "smtp.qq.com".into(),
+                    smtp_port: 465,
+                    smtp_tls: TlsMode::ImplicitTls,
+                    username: "a@qq.com".into(),
+                    send_imap_id: false,
+                    auto_append_sent: true,
+                })
+                .unwrap();
+        }
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        let bus = ctx.event_bus.clone();
+        let tok = "streamable-secret-token-0123456789abcdef";
+        let handle = spawn_embedded_http_server(ctx, "127.0.0.1:0", tok.into())
+            .await
+            .unwrap();
+        let addr = handle.bind_addr;
+
+        // 1. initialize (MCP 2025-11-25) returns session id + subscribe capability
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#;
+        let (st, sid_opt, init_val) = http_post_mcp(addr, tok, None, init_req).await;
+        assert_eq!(st, 200);
+        let sid = sid_opt.expect("Mcp-Session-Id");
+        assert_eq!(init_val["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(init_val["result"]["capabilities"]["resources"]["subscribe"], true);
+
+        // 2. notifications/initialized
+        let (st_notif, _, _) = http_post_mcp(
+            addr,
+            tok,
+            Some(&sid),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        )
+        .await;
+        assert!(st_notif == 202 || st_notif == 200);
+
+        // 3. tools/call via rmcp returns structuredContent
+        let (st_call, _, call_val) = http_post_mcp(
+            addr,
+            tok,
+            Some(&sid),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}}"#,
+        )
+        .await;
+        assert_eq!(st_call, 200);
+        assert_eq!(call_val["result"]["isError"], false);
+        assert_eq!(call_val["result"]["structuredContent"]["accounts"][0]["id"], "acc1");
+
+        // 4. Open GET /mcp SSE stream BEFORE subscribing
+        let mut sse = TcpStream::connect(addr).await.unwrap();
+        let get_req = format!(
+            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nAccept: text/event-stream\r\nMcp-Session-Id: {sid}\r\n\r\n"
+        );
+        sse.write_all(get_req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(sse);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0);
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+
+        // 5. Subscribe to mailbox inbox & account inbox
+        for (req_id, uri) in [(3, "rustyfox://mailbox/inbox"), (4, "rustyfox://account/acc1/inbox")] {
+            let sub_body = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "resources/subscribe",
+                "params": { "uri": uri }
+            })
+            .to_string();
+            let (st_sub, _, sub_res) = http_post_mcp(addr, tok, Some(&sid), &sub_body).await;
+            assert_eq!(st_sub, 200);
+            assert!(sub_res.get("error").is_none(), "subscribe err: {sub_res}");
+        }
+
+        // 6. Publish MailboxChangeEvent for acc1 -> SSE receives notifications/resources/updated
+        bus.publish(crate::events::MailboxChangeEvent {
+            account_id: "acc1".into(),
+            newly_fetched_inbox_ids: vec!["msg_1".into()],
+            messages_fetched: 1,
+        });
+
+        let mut received_uris = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while received_uris.len() < 2 && tokio::time::Instant::now() < deadline {
+            line.clear();
+            if tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(payload) = trimmed.strip_prefix("data:")
+                && let Ok(v) = serde_json::from_str::<Value>(payload.trim())
+                && v.get("method").and_then(Value::as_str) == Some("notifications/resources/updated")
+                && let Some(uri) = v["params"]["uri"].as_str()
+            {
+                received_uris.push(uri.to_string());
+            }
+        }
+        assert!(received_uris.contains(&"rustyfox://mailbox/inbox".to_string()));
+        assert!(received_uris.contains(&"rustyfox://account/acc1/inbox".to_string()));
+
+        // 7. Policy tightening (allow_read = false) suppresses further notifications fail-closed
+        let mut pol = crate::policy::McpPolicy::default();
+        pol.permissions.allow_read = false;
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+        bus.publish(crate::events::MailboxChangeEvent {
+            account_id: "acc1".into(),
+            newly_fetched_inbox_ids: vec!["msg_2".into()],
+            messages_fetched: 1,
+        });
+        let mut suppressed = false;
+        let check_sup = tokio::time::timeout(Duration::from_millis(250), async {
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                if line.contains("notifications/resources/updated") {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        if matches!(check_sup, Ok(true)) {
+            suppressed = true;
+        }
+        assert!(!suppressed, "notification must be suppressed when allow_read=false");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rfc4231_hmac_sha256_vectors_and_constant_time_verify() {
-        // Test Case 1: key = 20 bytes of 0x0b, data = "Hi There"
         let key1 = [0x0bu8; 20];
         let mac1 = hmac_sha256(&key1, b"Hi There");
         let hex1: String = mac1.iter().map(|b| format!("{b:02x}")).collect();
@@ -393,22 +690,13 @@ mod tests {
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
 
-        // Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
         let mac2 = compute_health_hmac("Jefe", "what do ya want for nothing?");
         assert_eq!(
             mac2,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
-        assert!(verify_health_hmac(
-            "Jefe",
-            "what do ya want for nothing?",
-            &mac2
-        ));
-        assert!(!verify_health_hmac(
-            "Jefe",
-            "what do ya want for nothing?",
-            "0000"
-        ));
+        assert!(verify_health_hmac("Jefe", "what do ya want for nothing?", &mac2));
+        assert!(!verify_health_hmac("Jefe", "what do ya want for nothing?", "0000"));
     }
 
     #[tokio::test]
@@ -421,7 +709,6 @@ mod tests {
             .unwrap();
         let addr = handle.bind_addr;
 
-        // 1. Non-loopback Host rejected with 403 (DNS Rebinding protection)
         let bad_host = http_raw(
             addr,
             &format!(
@@ -432,7 +719,6 @@ mod tests {
         .await;
         assert!(bad_host.starts_with("HTTP/1.1 403"));
 
-        // 2. Any Origin header rejected with 403
         let with_origin = http_raw(
             addr,
             &format!(
@@ -442,7 +728,6 @@ mod tests {
         .await;
         assert!(with_origin.starts_with("HTTP/1.1 403"));
 
-        // 3. Same-length invalid token rejected with 401
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":{}}"#;
         let same_len_bad = http_raw(
             addr,
@@ -454,7 +739,6 @@ mod tests {
         .await;
         assert!(same_len_bad.starts_with("HTTP/1.1 401"));
 
-        // 4. Health nonce challenge returns verifiable HMAC
         let nonce = "challenge-nonce-9988";
         let health = http_raw(
             addr,
@@ -470,7 +754,6 @@ mod tests {
         let hmac = json_body["nonce_hmac"].as_str().expect("nonce_hmac");
         assert!(verify_health_hmac("secret-token-xyz", nonce, hmac));
 
-        // 5. Health nonce boundary guards: 128-byte ASCII accepted; 129-byte or empty omitted
         let exact_128 = "n".repeat(128);
         let h_128 = http_raw(
             addr,
@@ -517,7 +800,6 @@ mod tests {
 
     #[test]
     fn hmac_handles_block_size_and_oversized_keys_and_nonce_guards() {
-        // RFC 4231 Test Case 6: 131-byte key (> 64-byte SHA-256 block size)
         let key_131 = [0xaa_u8; 131];
         let msg = b"Test Using Larger Than Block-Size Key - Hash Key First";
         let mac_131 = hmac_sha256(&key_131, msg);
@@ -527,7 +809,6 @@ mod tests {
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
 
-        // Exact 64-byte key boundary (must NOT hash key first)
         let key_64 = [0x55_u8; 64];
         let mac_64 = hmac_sha256(&key_64, b"exact-64-byte-block-boundary");
         let hex_64: String = mac_64.iter().map(|b| format!("{b:02x}")).collect();
@@ -536,13 +817,11 @@ mod tests {
             "29a38132d1d7c4bebdb77c61b6dfc4326e81920df80ecbfa6b2207fc931074c9"
         );
 
-        // verify_health_hmac rejects when either token or nonce alone is empty
         let empty_tok_mac = compute_health_hmac("", "nonce-1");
         assert!(!verify_health_hmac("", "nonce-1", &empty_tok_mac));
         let empty_nonce_mac = compute_health_hmac("token-1", "");
         assert!(!verify_health_hmac("token-1", "", &empty_nonce_mac));
 
-        // generate_health_nonce produces unique 32-char lowercase hex strings
         let n1 = generate_health_nonce();
         let n2 = generate_health_nonce();
         assert_eq!(n1.len(), 32);

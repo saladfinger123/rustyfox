@@ -16,4 +16,4 @@ pub use mbox::{
     import_eml_dir_with_progress, import_mbox_path, import_mbox_path_with_progress, rebuild_index,
 };
 pub use pool::{PooledStorage, StoragePool};
-pub use secrets::{MemorySecretStore, SecretStore, WindowsCredentialStore};
+pub use secrets::{SecretStore, WindowsCredentialStore};

@@ -3,6 +3,7 @@ import { Download, FileText, Image as ImageIcon, X, ZoomIn, ZoomOut } from "luci
 import { toast } from "sonner";
 import { api } from "../api";
 import type { AttachmentPreviewPayload } from "../types";
+import { formatSize } from "../utils/mail";
 
 interface AttachmentPreviewModalProps {
   open: boolean;
@@ -10,12 +11,6 @@ interface AttachmentPreviewModalProps {
   partIndex: number | null;
   filename: string;
   onClose: () => void;
-}
-
-function formatSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
 }
 
 export function AttachmentPreviewModal({

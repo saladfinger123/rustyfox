@@ -1,13 +1,37 @@
-use std::path::PathBuf;
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use chrono::Utc;
+use rmcp::{
+    ErrorData as McpError, RoleServer, ServerHandler,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+        InitializeResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, ResourceUpdatedNotificationParam, ResourcesCapability,
+        ServerCapabilities, ServerConfig, SubscribeRequestParams, UnsubscribeRequestParams,
+    },
+    service::{Peer, RequestContext},
+};
 use rustyfox_storage::{
     EmlStore, McpAuditRecord, PooledStorage, SecretStore, StoragePool, StorageStore,
     WindowsCredentialStore, eml_store::hex_sha256,
 };
 use serde_json::{Value, json};
+use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
-use crate::policy::{McpPolicy, load_or_default_policy};
+use crate::{
+    events::{MailboxChangeEvent, McpEventBus},
+    policy::{McpPolicy, load_or_default_policy},
+};
 
 mod authz;
 mod resources;
@@ -18,7 +42,7 @@ mod tools_sync;
 #[cfg(test)]
 mod tests;
 
-const PROTOCOL_VERSION: &str = "2025-03-26";
+const PROTOCOL_VERSION: &str = "2025-11-25";
 
 #[derive(Clone)]
 pub struct McpContext {
@@ -28,6 +52,7 @@ pub struct McpContext {
     /// Optional password override used only in headless tests / app-replay gates.
     pub test_password_override: Option<String>,
     pub db_pool: StoragePool,
+    pub event_bus: McpEventBus,
 }
 
 impl McpContext {
@@ -43,11 +68,17 @@ impl McpContext {
             transport_name: transport_name.into(),
             test_password_override: None,
             db_pool,
+            event_bus: McpEventBus::default(),
         }
     }
 
     pub fn with_pool(mut self, db_pool: StoragePool) -> Self {
         self.db_pool = db_pool;
+        self
+    }
+
+    pub fn with_event_bus(mut self, event_bus: McpEventBus) -> Self {
+        self.event_bus = event_bus;
         self
     }
 
@@ -63,7 +94,7 @@ impl McpContext {
     }
 
     pub fn load_policy(&self) -> McpPolicy {
-        load_or_default_policy(&self.policy_path).unwrap_or_default()
+        load_or_default_policy(&self.policy_path).unwrap_or_else(|_| McpPolicy::fail_closed())
     }
 
     pub(super) fn secret_for_account(&self, account_id: &str) -> String {
@@ -73,6 +104,253 @@ impl McpContext {
         WindowsCredentialStore
             .get(&format!("account:{account_id}"))
             .unwrap_or_default()
+    }
+}
+
+struct SubscriptionState {
+    uris: RwLock<HashSet<String>>,
+    watcher_started: AtomicBool,
+    cancel: CancellationToken,
+}
+
+impl Drop for SubscriptionState {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[derive(Clone)]
+pub struct RustyFoxMcpServer {
+    ctx: McpContext,
+    sub_state: Arc<SubscriptionState>,
+}
+
+impl RustyFoxMcpServer {
+    pub fn new(ctx: McpContext) -> Self {
+        Self {
+            ctx,
+            sub_state: Arc::new(SubscriptionState {
+                uris: RwLock::new(HashSet::new()),
+                watcher_started: AtomicBool::new(false),
+                cancel: CancellationToken::new(),
+            }),
+        }
+    }
+
+    fn ensure_subscription_watcher(&self, peer: Peer<RoleServer>) {
+        if self
+            .sub_state
+            .watcher_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let mut rx = self.ctx.event_bus.subscribe();
+        let ctx = self.ctx.clone();
+        let cancel = self.sub_state.cancel.clone();
+        let weak_state = Arc::downgrade(&self.sub_state);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    recv = rx.recv() => {
+                        let evt = match recv {
+                            Ok(e) => e,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        };
+                        let Some(state) = weak_state.upgrade() else {
+                            break;
+                        };
+                        if !dispatch_mailbox_change_to_peer(&ctx, &state.uris, &peer, evt).await {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+async fn dispatch_mailbox_change_to_peer(
+    ctx: &McpContext,
+    uris_lock: &RwLock<HashSet<String>>,
+    peer: &Peer<RoleServer>,
+    evt: MailboxChangeEvent,
+) -> bool {
+    let subscribed: Vec<String> = {
+        let guard = uris_lock.read().await;
+        if guard.is_empty() {
+            return true;
+        }
+        guard.iter().cloned().collect()
+    };
+
+    let ctx_pol = ctx.clone();
+    let aid = evt.account_id.clone();
+    let allowed = tokio::task::spawn_blocking(move || {
+        let policy = ctx_pol.load_policy();
+        policy.permissions.allow_read && policy.is_account_allowed(&aid)
+    })
+    .await
+    .unwrap_or(false);
+
+    if !allowed {
+        return true;
+    }
+
+    let account_inbox_uri = format!("rustyfox://account/{}/inbox", evt.account_id);
+    for uri in subscribed {
+        let matches = uri == "rustyfox://mailbox/inbox"
+            || uri == "rustyfox://accounts"
+            || uri == account_inbox_uri;
+        if matches
+            && peer
+                .notify_resource_updated(ResourceUpdatedNotificationParam::new(uri))
+                .await
+                .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn map_legacy_err((code, message): (i32, String)) -> McpError {
+    match code {
+        -32602 => McpError::invalid_params(message, None),
+        -32601 => McpError::method_not_found::<rmcp::model::CallToolRequestMethod>(),
+        -32004 => McpError::resource_not_found(message, None),
+        -32001 => McpError::invalid_request(message, None),
+        _ => McpError::internal_error(message, None),
+    }
+}
+
+impl ServerHandler for RustyFoxMcpServer {
+    fn get_info(&self) -> ServerConfig {
+        let mut res_cap = ResourcesCapability::default();
+        res_cap.subscribe = Some(true);
+        res_cap.list_changed = Some(false);
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources_with(res_cap)
+            .build();
+        let mut info = InitializeResult::new(capabilities);
+        info.protocol_version = ProtocolVersion::V_2025_11_25;
+        info.server_info = Implementation::new("rustyfox-mcp", env!("CARGO_PKG_VERSION"));
+        info
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        static VERSIONS: &[ProtocolVersion] = &[
+            ProtocolVersion::V_2025_03_26,
+            ProtocolVersion::V_2025_06_18,
+            ProtocolVersion::V_2025_11_25,
+        ];
+        Cow::Borrowed(VERSIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(schema::tool_definitions()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        let args = Value::Object(request.arguments.unwrap_or_default());
+        let name = request.name.as_ref();
+        let result_val = dispatch_tool_call_inner(&self.ctx, name, &args, true)
+            .await
+            .map_err(map_legacy_err)?;
+
+        let is_err = result_val
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if is_err {
+            let msg = result_val
+                .get("content")
+                .and_then(|c| c.get(0))
+                .and_then(|item| item.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("Tool execution failed");
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
+        }
+        let structured = result_val
+            .get("structuredContent")
+            .cloned()
+            .unwrap_or(Value::Null);
+        let text = result_val
+            .get("content")
+            .and_then(|c| c.get(0))
+            .and_then(|item| item.get("text"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| serde_json::to_string_pretty(&structured).unwrap_or_default());
+
+        let mut res = CallToolResult::structured(structured);
+        res.content = vec![ContentBlock::text(text)];
+        Ok(res.into())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        Ok(ListResourcesResult::with_all_items(
+            schema::resource_definitions(),
+        ))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        Ok(ListResourceTemplatesResult::with_all_items(
+            schema::resource_template_definitions(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        let contents = resources::read_resource_contents(&self.ctx, &request.uri)
+            .await
+            .map_err(map_legacy_err)?;
+        Ok(ReadResourceResult::new(contents).into())
+    }
+
+    async fn subscribe(
+        &self,
+        request: SubscribeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        resources::authorize_subscribe_uri(&self.ctx, &request.uri)
+            .await
+            .map_err(map_legacy_err)?;
+        self.sub_state.uris.write().await.insert(request.uri);
+        self.ensure_subscription_watcher(context.peer);
+        Ok(())
+    }
+
+    async fn unsubscribe(
+        &self,
+        request: UnsubscribeRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        self.sub_state.uris.write().await.remove(&request.uri);
+        Ok(())
     }
 }
 
@@ -100,6 +378,14 @@ pub async fn handle_jsonrpc_line(ctx: &McpContext, line: &str) -> Option<String>
 }
 
 pub async fn handle_jsonrpc_value(ctx: &McpContext, req: Value) -> Option<Value> {
+    handle_jsonrpc_value_compat(ctx, req, false).await
+}
+
+pub async fn handle_jsonrpc_value_compat(
+    ctx: &McpContext,
+    req: Value,
+    include_structured: bool,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req
         .get("method")
@@ -118,7 +404,7 @@ pub async fn handle_jsonrpc_value(ctx: &McpContext, req: Value) -> Option<Value>
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {
                 "tools": { "listChanged": false },
-                "resources": { "subscribe": false, "listChanged": false }
+                "resources": { "subscribe": true, "listChanged": false }
             },
             "serverInfo": {
                 "name": "rustyfox-mcp",
@@ -127,9 +413,11 @@ pub async fn handle_jsonrpc_value(ctx: &McpContext, req: Value) -> Option<Value>
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": schema::tool_definitions() })),
-        "tools/call" => dispatch_tool_call(ctx, params).await,
+        "tools/call" => dispatch_tool_call(ctx, params, include_structured).await,
         "resources/list" => Ok(json!({ "resources": schema::resource_definitions() })),
-        "resources/templates/list" => Ok(json!({ "resourceTemplates": schema::resource_template_definitions() })),
+        "resources/templates/list" => {
+            Ok(json!({ "resourceTemplates": schema::resource_template_definitions() }))
+        }
         "resources/read" => resources::dispatch_resource_read(ctx, params).await,
         other => Err((-32601, format!("Method not found: {other}"))),
     };
@@ -144,11 +432,20 @@ pub async fn handle_jsonrpc_value(ctx: &McpContext, req: Value) -> Option<Value>
     })
 }
 
-fn tool_ok(payload: Value) -> Value {
-    json!({
-        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }],
-        "isError": false
-    })
+fn tool_ok(payload: Value, include_structured: bool) -> Value {
+    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
+    if include_structured {
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": payload,
+            "isError": false
+        })
+    } else {
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "isError": false
+        })
+    }
 }
 
 pub(super) fn tool_err(message: impl Into<String>) -> Value {
@@ -184,7 +481,11 @@ pub(super) fn audit(
         .map_err(|e| (-32000, format!("Audit log write failed: {e}")))
 }
 
-async fn dispatch_tool_call(ctx: &McpContext, params: Value) -> Result<Value, (i32, String)> {
+async fn dispatch_tool_call(
+    ctx: &McpContext,
+    params: Value,
+    include_structured: bool,
+) -> Result<Value, (i32, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -194,19 +495,31 @@ async fn dispatch_tool_call(ctx: &McpContext, params: Value) -> Result<Value, (i
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    dispatch_tool_call_inner(ctx, &name, &args, include_structured).await
+}
 
-    match name.as_str() {
+async fn dispatch_tool_call_inner(
+    ctx: &McpContext,
+    name: &str,
+    args: &Value,
+    include_structured: bool,
+) -> Result<Value, (i32, String)> {
+    match name {
         "send_email" | "reply_email" | "forward_email" => {
-            return tools_async::handle_send_family(ctx, &name, &args).await;
+            return tools_async::handle_send_family(ctx, name, args, include_structured).await;
         }
         "sync_now" => {
-            return tools_async::handle_sync_now(ctx, &args).await;
+            return tools_async::handle_sync_now(ctx, args, include_structured).await;
         }
         _ => {}
     }
 
     let ctx_clone = ctx.clone();
-    tokio::task::spawn_blocking(move || tools_sync::dispatch_sync_tool(&ctx_clone, &name, &args))
-        .await
-        .map_err(|e| (-32000, e.to_string()))?
+    let name_owned = name.to_string();
+    let args_owned = args.clone();
+    tokio::task::spawn_blocking(move || {
+        tools_sync::dispatch_sync_tool(&ctx_clone, &name_owned, &args_owned, include_structured)
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))?
 }

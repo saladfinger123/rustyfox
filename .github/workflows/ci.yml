@@ -1,0 +1,192 @@
+name: Windows ARM64 CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-arm64:
+    name: Verify Rust, Tauri, Frontend & Security (ARM64)
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup VS 2022 ARM64 LLVM (clang.exe for ring)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $llvmCandidates = @()
+          if (Test-Path $vswhere) {
+            $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+            if ($installPath) {
+              $llvmCandidates += (Join-Path $installPath 'VC\Tools\Llvm\ARM64\bin')
+            }
+          }
+          $llvmCandidates += 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\ARM64\bin'
+          $llvmCandidates += 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\Llvm\ARM64\bin'
+          $llvmCandidates += 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\ARM64\bin'
+          foreach ($dir in $llvmCandidates) {
+            if (Test-Path (Join-Path $dir 'clang.exe')) {
+              "$dir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Added ARM64 LLVM to PATH: $dir"
+              break
+            }
+          }
+
+      - name: Install Rust toolchain (aarch64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+          components: clippy
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/rustyfox-desktop/package-lock.json
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Rust CI tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-deny,cargo-audit,cargo-machete
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+            target
+            apps/rustyfox-desktop/src-tauri/target
+          key: ${{ runner.os }}-arm64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-
+
+      - name: Frontend build & Vitest
+        working-directory: apps/rustyfox-desktop
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+
+      - name: UI anti-AI-slop hygiene & updater manifest self-test
+        shell: pwsh
+        run: |
+          uv run python scripts/check_ui_hygiene.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run python scripts/generate_updater_manifest.py --self-test
+
+      - name: Clippy (root workspace)
+        run: cargo clippy --workspace --all-targets --target aarch64-pc-windows-msvc -- -D warnings
+
+      - name: Clippy (apps/rustyfox-desktop/src-tauri)
+        run: cargo clippy --manifest-path apps/rustyfox-desktop/src-tauri/Cargo.toml --all-targets --target aarch64-pc-windows-msvc -- -D warnings
+
+      - name: cargo-deny check (no OpenSSL, advisories, licenses)
+        run: cargo deny check
+
+      - name: cargo-audit (root + src-tauri lockfiles)
+        shell: pwsh
+        run: |
+          cargo audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo audit --file apps/rustyfox-desktop/src-tauri/Cargo.lock
+
+      - name: cargo-machete (unused dependencies)
+        shell: pwsh
+        run: |
+          cargo machete
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo machete apps/rustyfox-desktop/src-tauri
+
+      - name: cargo-nextest (root workspace)
+        run: cargo nextest run --workspace --target aarch64-pc-windows-msvc
+
+      - name: cargo-nextest (apps/rustyfox-desktop/src-tauri) & zero bindings drift
+        shell: pwsh
+        run: |
+          cargo nextest run --manifest-path apps/rustyfox-desktop/src-tauri/Cargo.toml --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code apps/rustyfox-desktop/src/bindings.ts
+
+  release-build-check:
+    name: Unsigned Release Binary & PE 0xAA64 Verification
+    needs: verify-arm64
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-11-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup VS 2022 ARM64 LLVM
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $llvmCandidates = @()
+          if (Test-Path $vswhere) {
+            $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+            if ($installPath) {
+              $llvmCandidates += (Join-Path $installPath 'VC\Tools\Llvm\ARM64\bin')
+            }
+          }
+          $llvmCandidates += 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\ARM64\bin'
+          foreach ($dir in $llvmCandidates) {
+            if (Test-Path (Join-Path $dir 'clang.exe')) {
+              "$dir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              break
+            }
+          }
+
+      - name: Install Rust & Tauri CLI
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Setup Node.js 22 & uv
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/rustyfox-desktop/package-lock.json
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build release CLI, MCP, and unsigned Desktop binary
+        shell: pwsh
+        run: |
+          cargo build --release --target aarch64-pc-windows-msvc --bin rustyfox-cli --bin rustyfox-mcp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location apps/rustyfox-desktop
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --manifest-path src-tauri/Cargo.toml --target aarch64-pc-windows-msvc
+          Pop-Location
+
+      - name: Verify PE 0xAA64 machine headers
+        run: |
+          uv run python scripts/verify_pe_arm64.py `
+            target/aarch64-pc-windows-msvc/release/rustyfox-cli.exe `
+            target/aarch64-pc-windows-msvc/release/rustyfox-mcp.exe `
+            apps/rustyfox-desktop/src-tauri/target/aarch64-pc-windows-msvc/release/rustyfox.exe

@@ -26,6 +26,7 @@ const MIGRATION_0002: &str = include_str!("../../migrations/0002_filters_and_lab
 const MIGRATION_0003: &str = include_str!("../../migrations/0003_phase2_sync_and_prefs.sql");
 const MIGRATION_0004: &str = include_str!("../../migrations/0004_signatures_contacts_draft_atts.sql");
 const MIGRATION_0005: &str = include_str!("../../migrations/0005_threading_and_search_indexes.sql");
+const MIGRATION_0006: &str = include_str!("../../migrations/0006_perf_indexes.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -75,7 +76,7 @@ impl StorageStore {
             conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 5 {
+        if version < 6 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -172,6 +173,10 @@ impl StorageStore {
                          PRAGMA user_version = 5;",
                     )?;
                 }
+                if cur < 6 {
+                    conn.execute_batch(MIGRATION_0006)?;
+                    conn.execute_batch("PRAGMA user_version = 6;")?;
+                }
                 Ok(())
             })();
             match migrate {
@@ -189,6 +194,10 @@ impl StorageStore {
         self.data_dir
             .as_ref()
             .and_then(|dir| EmlStore::new(dir).ok())
+    }
+
+    pub fn is_autocommit(&self) -> bool {
+        self.conn.is_autocommit()
     }
 
     pub fn begin_tx(&self) -> Result<(), StorageError> {

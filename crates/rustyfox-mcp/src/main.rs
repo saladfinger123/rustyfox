@@ -1,18 +1,21 @@
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use rmcp::serve_server;
 use rustyfox_mcp_core::{
-    McpContext, generate_health_nonce, handle_jsonrpc_line, policy::default_policy_path,
-    validate_bearer_token, verify_health_hmac,
+    McpContext, RustyFoxMcpServer, generate_health_nonce, handle_jsonrpc_line,
+    policy::default_policy_path, validate_bearer_token, verify_health_hmac,
 };
 use rustyfox_storage::{SecretStore, WindowsCredentialStore};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
+    sync::{Mutex, mpsc},
     time::timeout,
 };
+use tokio_util::sync::CancellationToken;
 
 fn default_data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("RUSTYFOX_DATA_DIR")
@@ -66,7 +69,8 @@ async fn probe_desktop_http(addr: &str, token: Option<&str>, require_auth: bool)
         return false;
     }
     let mut buf = Vec::new();
-    if timeout(Duration::from_millis(300), stream.read_to_end(&mut buf))
+    let mut limited = stream.take(64 * 1024);
+    if timeout(Duration::from_millis(300), limited.read_to_end(&mut buf))
         .await
         .is_err()
     {
@@ -91,6 +95,9 @@ async fn probe_desktop_http(addr: &str, token: Option<&str>, require_auth: bool)
     if body.get("server").and_then(Value::as_str) != Some("rustyfox-mcp") {
         return false;
     }
+    if body.get("http_enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
     if require_auth {
         let Some(expected_tok) = tok else {
             return false;
@@ -105,17 +112,84 @@ async fn probe_desktop_http(addr: &str, token: Option<&str>, require_auth: bool)
 
 #[derive(Debug)]
 enum ProxyOutcome {
-    Response(String),
-    AcceptedNoBody,
-    HttpError { status: u16, body: String },
+    Response {
+        body: String,
+        session_id: Option<String>,
+    },
+    AcceptedNoBody {
+        session_id: Option<String>,
+    },
+    HttpError {
+        status: u16,
+        body: String,
+    },
     ConnectFailed(String),
     IoOrTimeoutAfterSend(String),
+}
+
+#[derive(Debug, Default)]
+struct ProxySession {
+    session_id: Option<String>,
+    sse_started: bool,
+    sse_cancel: CancellationToken,
+}
+
+impl ProxySession {
+    fn abort(&self) {
+        self.sse_cancel.cancel();
+    }
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let rel_crlf = raw[idx..].windows(2).position(|w| w == b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[idx..idx + rel_crlf]).ok()?.trim();
+        let hex_part = size_line.split(';').next().unwrap_or(size_line).trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16).ok()?;
+        idx += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if idx + chunk_len > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[idx..idx + chunk_len]);
+        idx += chunk_len;
+        if raw.get(idx..idx + 2) != Some(b"\r\n") {
+            return None;
+        }
+        idx += 2;
+    }
+    Some(out)
+}
+
+fn extract_json_payload_from_http_body(raw_text: &str, is_sse: bool) -> Option<String> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !is_sse && serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Some(trimmed.to_string());
+    }
+    let mut last_json = None;
+    for line in trimmed.lines() {
+        if let Some(data) = line.trim().strip_prefix("data:") {
+            let candidate = data.trim();
+            if !candidate.is_empty() && serde_json::from_str::<Value>(candidate).is_ok() {
+                last_json = Some(candidate.to_string());
+            }
+        }
+    }
+    last_json.or_else(|| (!is_sse).then(|| trimmed.to_string()))
 }
 
 /// Forward one JSON-RPC line over localhost HTTP/1.1 to the running desktop embedded MCP server.
 async fn forward_to_desktop_http(
     addr: &str,
     token: Option<&str>,
+    session_id: Option<&str>,
     line: &str,
     read_timeout: Duration,
 ) -> ProxyOutcome {
@@ -129,8 +203,22 @@ async fn forward_to_desktop_http(
         Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
         _ => String::new(),
     };
+    let session_header = match session_id {
+        Some(sid) if !sid.is_empty() => format!("Mcp-Session-Id: {sid}\r\n"),
+        _ => String::new(),
+    };
+    let accept_header = if session_id.is_some()
+        || serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "initialize"))
+            .unwrap_or(false)
+    {
+        "application/json, text/event-stream"
+    } else {
+        "application/json"
+    };
     let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{auth_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: {accept_header}\r\nContent-Type: application/json\r\n{auth_header}{session_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     if let Err(e) = stream.write_all(req.as_bytes()).await {
@@ -159,24 +247,211 @@ async fn forward_to_desktop_http(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(0);
-    let body_text = String::from_utf8_lossy(&resp[sep + 4..]).trim().to_string();
+
+    let mut resp_sid = None;
+    let mut is_chunked = false;
+    let mut is_sse = false;
+    for hdr in head.lines().skip(1) {
+        if let Some((k, v)) = hdr.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if kl == "mcp-session-id" && !val.is_empty() {
+                resp_sid = Some(val.to_string());
+            } else if kl == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            } else if kl == "content-type" && val.to_ascii_lowercase().contains("text/event-stream") {
+                is_sse = true;
+            }
+        }
+    }
+
+    let raw_body = &resp[sep + 4..];
+    let decoded = if is_chunked {
+        decode_chunked_body(raw_body).unwrap_or_else(|| raw_body.to_vec())
+    } else {
+        raw_body.to_vec()
+    };
+    let body_text = String::from_utf8_lossy(&decoded).trim().to_string();
 
     if status == 202 {
-        return ProxyOutcome::AcceptedNoBody;
+        return ProxyOutcome::AcceptedNoBody {
+            session_id: resp_sid,
+        };
     }
     if status == 200 {
-        if body_text.is_empty() {
+        let Some(payload) = extract_json_payload_from_http_body(&body_text, is_sse) else {
             return ProxyOutcome::HttpError {
                 status,
                 body: "empty response body".to_string(),
             };
-        }
-        return ProxyOutcome::Response(body_text);
+        };
+        return ProxyOutcome::Response {
+            body: payload,
+            session_id: resp_sid,
+        };
     }
     ProxyOutcome::HttpError {
         status,
         body: body_text,
     }
+}
+
+async fn close_desktop_http_session(addr: &str, token: Option<&str>, session_id: &str) {
+    let Ok(Ok(mut stream)) = timeout(Duration::from_millis(500), TcpStream::connect(addr)).await
+    else {
+        return;
+    };
+    let auth_header = match token {
+        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        _ => String::new(),
+    };
+    let req = format!(
+        "DELETE /mcp HTTP/1.1\r\nHost: {addr}\r\n{auth_header}Mcp-Session-Id: {session_id}\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(req.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+async fn read_http_body_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    is_chunked: bool,
+    chunk_rem: &mut usize,
+    chunk_buf: &mut String,
+) -> Option<String> {
+    if !is_chunked {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        return Some(line);
+    }
+
+    loop {
+        if let Some(pos) = chunk_buf.find('\n') {
+            let line: String = chunk_buf.drain(..=pos).collect();
+            return Some(line);
+        }
+        if *chunk_rem == 0 {
+            let mut size_line = String::new();
+            let n = reader.read_line(&mut size_line).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            let hex = size_line
+                .trim()
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if hex.is_empty() {
+                continue;
+            }
+            let sz = usize::from_str_radix(hex, 16).ok()?;
+            if sz == 0 {
+                return None;
+            }
+            *chunk_rem = sz;
+        }
+        let to_read = (*chunk_rem).min(4096);
+        let mut bytes = vec![0u8; to_read];
+        reader.read_exact(&mut bytes).await.ok()?;
+        *chunk_rem -= to_read;
+        chunk_buf.push_str(&String::from_utf8_lossy(&bytes));
+        if *chunk_rem == 0 {
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.ok()?;
+        }
+    }
+}
+
+fn spawn_sse_forwarder(
+    addr: String,
+    token: Option<String>,
+    session_id: String,
+    cancel: CancellationToken,
+    notification_tx: mpsc::UnboundedSender<String>,
+) {
+    tokio::spawn(async move {
+        let Ok(Ok(mut stream)) = timeout(Duration::from_secs(2), TcpStream::connect(&addr)).await
+        else {
+            return;
+        };
+        let auth_header = match token {
+            Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+            _ => String::new(),
+        };
+        let req = format!(
+            "GET /mcp HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n{auth_header}Mcp-Session-Id: {session_id}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            return;
+        }
+        let mut reader = BufReader::new(stream);
+        let mut head_line = String::new();
+        let mut status = 0u16;
+        let mut is_chunked = false;
+        let mut first = true;
+        loop {
+            head_line.clear();
+            let n = tokio::select! {
+                _ = cancel.cancelled() => return,
+                r = reader.read_line(&mut head_line) => match r {
+                    Ok(n) => n,
+                    Err(_) => return,
+                },
+            };
+            if n == 0 {
+                return;
+            }
+            if first {
+                first = false;
+                status = head_line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|c| c.parse::<u16>().ok())
+                    .unwrap_or(0);
+                continue;
+            }
+            if head_line == "\r\n" || head_line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = head_line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+        if status != 200 {
+            return;
+        }
+
+        let mut chunk_rem = 0usize;
+        let mut chunk_buf = String::new();
+        loop {
+            let line = tokio::select! {
+                _ = cancel.cancelled() => break,
+                l = read_http_body_line(&mut reader, is_chunked, &mut chunk_rem, &mut chunk_buf) => {
+                    match l {
+                        Some(v) => v,
+                        None => break,
+                    }
+                }
+            };
+            let trimmed = line.trim();
+            if let Some(payload) = trimmed.strip_prefix("data:") {
+                let candidate = payload.trim();
+                if !candidate.is_empty()
+                    && let Ok(v) = serde_json::from_str::<Value>(candidate)
+                    && v.get("jsonrpc").is_some()
+                    && notification_tx.send(candidate.to_string()).is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> String {
@@ -200,12 +475,15 @@ fn is_send_tool(req: &Value) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn process_stdio_line(
     ctx: &McpContext,
     use_proxy: bool,
     desktop_addr: &str,
     bearer_token: Option<&str>,
     require_auth: bool,
+    session: &mut ProxySession,
+    notification_tx: Option<&mpsc::UnboundedSender<String>>,
     trimmed: &str,
 ) -> Option<String> {
     if trimmed.is_empty() {
@@ -224,9 +502,41 @@ async fn process_stdio_line(
         return handle_jsonrpc_line(ctx, trimmed).await;
     }
 
-    match forward_to_desktop_http(desktop_addr, bearer_token, trimmed, Duration::from_secs(30)).await {
-        ProxyOutcome::Response(resp) => Some(resp),
-        ProxyOutcome::AcceptedNoBody => None,
+    match forward_to_desktop_http(
+        desktop_addr,
+        bearer_token,
+        session.session_id.as_deref(),
+        trimmed,
+        Duration::from_secs(30),
+    )
+    .await
+    {
+        ProxyOutcome::Response { body, session_id } => {
+            if let Some(sid) = session_id {
+                session.session_id = Some(sid);
+            }
+            Some(body)
+        }
+        ProxyOutcome::AcceptedNoBody { session_id } => {
+            if let Some(sid) = session_id {
+                session.session_id = Some(sid);
+            }
+            if method == "notifications/initialized"
+                && !session.sse_started
+                && let Some(ref sid) = session.session_id
+                && let Some(tx) = notification_tx
+            {
+                session.sse_started = true;
+                spawn_sse_forwarder(
+                    desktop_addr.to_string(),
+                    bearer_token.map(ToString::to_string),
+                    sid.clone(),
+                    session.sse_cancel.child_token(),
+                    tx.clone(),
+                );
+            }
+            None
+        }
         ProxyOutcome::HttpError { status, body } => {
             if is_notification {
                 None
@@ -258,10 +568,14 @@ async fn process_stdio_line(
                     Some(jsonrpc_error(
                         id_val,
                         -32003,
-                        format!("Desktop MCP proxy unreachable for send tool (refusing local fallback): {err}"),
+                        format!(
+                            "Desktop MCP proxy unreachable for send tool (refusing local fallback): {err}"
+                        ),
                     ))
                 }
-            } else if !probe_desktop_http(desktop_addr, bearer_token, require_auth).await {
+            } else if session.session_id.is_none()
+                && !probe_desktop_http(desktop_addr, bearer_token, require_auth).await
+            {
                 handle_jsonrpc_line(ctx, trimmed).await
             } else if is_notification {
                 None
@@ -274,6 +588,67 @@ async fn process_stdio_line(
             }
         }
     }
+}
+
+async fn run_standalone_stdio<R, W>(
+    ctx: McpContext,
+    input: R,
+    output: W,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut reader = BufReader::new(input);
+    let mut first_line = String::new();
+    let first_trimmed = loop {
+        first_line.clear();
+        let n = reader.read_line(&mut first_line).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if !first_line.trim().is_empty() {
+            break first_line.clone();
+        }
+    };
+
+    let is_initialize = serde_json::from_str::<Value>(first_trimmed.trim())
+        .ok()
+        .and_then(|v| v.get("method").and_then(Value::as_str).map(|m| m == "initialize"))
+        .unwrap_or(false);
+
+    if is_initialize {
+        let chained = std::io::Cursor::new(first_trimmed.into_bytes()).chain(reader);
+        let running = serve_server(RustyFoxMcpServer::new(ctx), (chained, output)).await?;
+        running.waiting().await?;
+        return Ok(());
+    }
+
+    // Option M1 compatibility: legacy bare JSON-RPC lines without `initialize`
+    let mut out = output;
+    if let Some(resp) = handle_jsonrpc_line(&ctx, first_trimmed.trim()).await {
+        out.write_all(resp.as_bytes()).await?;
+        out.write_all(b"\n").await?;
+        out.flush().await?;
+    }
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(resp) = handle_jsonrpc_line(&ctx, trimmed).await {
+            out.write_all(resp.as_bytes()).await?;
+            out.write_all(b"\n").await?;
+            out.flush().await?;
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -292,14 +667,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let require_auth = policy.server.require_bearer_token;
     let bearer_token = load_bearer_token();
 
-    // Desktop-first proxy detection on startup; authenticated via HMAC nonce challenge.
-    let use_proxy =
-        !standalone_only && probe_desktop_http(&desktop_addr, bearer_token.as_deref(), require_auth).await;
+    // Desktop-first proxy detection on startup; skip proxy when HTTP MCP is disabled by policy.
+    let use_proxy = policy.server.http_enabled
+        && !standalone_only
+        && probe_desktop_http(&desktop_addr, bearer_token.as_deref(), require_auth).await;
+
+    if !use_proxy {
+        return run_standalone_stdio(ctx, tokio::io::stdin(), tokio::io::stdout()).await;
+    }
 
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
+    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<String>();
+
+    let writer_stdout = Arc::clone(&stdout);
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = notif_rx.recv().await {
+            let mut out = writer_stdout.lock().await;
+            if out.write_all(msg.as_bytes()).await.is_err()
+                || out.write_all(b"\n").await.is_err()
+                || out.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
+    let mut session = ProxySession::default();
 
     loop {
         line.clear();
@@ -314,19 +710,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if let Some(resp) = process_stdio_line(
             &ctx,
-            use_proxy,
+            true,
             &desktop_addr,
             bearer_token.as_deref(),
             require_auth,
+            &mut session,
+            Some(&notif_tx),
             trimmed,
         )
         .await
         {
-            stdout.write_all(resp.as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+            let mut out = stdout.lock().await;
+            out.write_all(resp.as_bytes()).await?;
+            out.write_all(b"\n").await?;
+            out.flush().await?;
         }
     }
+
+    session.abort();
+    if let Some(ref sid) = session.session_id {
+        close_desktop_http_session(&desktop_addr, bearer_token.as_deref(), sid).await;
+    }
+    drop(notif_tx);
+    let _ = writer_task.await;
 
     Ok(())
 }
@@ -334,7 +740,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustyfox_mcp_core::{McpPolicy, policy::save_policy, spawn_embedded_http_server};
+    use rustyfox_mcp_core::{
+        MailboxChangeEvent, McpPolicy, policy::save_policy, spawn_embedded_http_server,
+    };
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -350,17 +758,156 @@ mod tests {
 
         assert!(probe_desktop_http(&addr, Some("proxy-tok-123"), true).await);
         let req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}"#;
-        let outcome =
-            forward_to_desktop_http(&addr, Some("proxy-tok-123"), req, Duration::from_secs(5)).await;
+        let outcome = forward_to_desktop_http(
+            &addr,
+            Some("proxy-tok-123"),
+            None,
+            req,
+            Duration::from_secs(5),
+        )
+        .await;
         match outcome {
-            ProxyOutcome::Response(resp) => {
-                assert!(resp.contains("search_messages"));
-                assert!(!resp.contains("update_policy"));
+            ProxyOutcome::Response { body, .. } => {
+                assert!(body.contains("search_messages"));
+                assert!(!body.contains("update_policy"));
             }
             other => panic!("expected ProxyOutcome::Response, got {other:?}"),
         }
 
         handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stdio_proxy_forwards_session_subscribe_and_idle_sse_notifications() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_proxy_sse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
+        let _ = ctx.open_stores().unwrap();
+        let bus = ctx.event_bus.clone();
+        let tok = "proxy-sse-secret-token-0123456789abcdef";
+        let handle = spawn_embedded_http_server(ctx.clone(), "127.0.0.1:0", tok.into())
+            .await
+            .unwrap();
+        let addr = handle.bind_addr.to_string();
+
+        let (notif_tx, mut notif_rx) = mpsc::unbounded_channel();
+        let mut session = ProxySession::default();
+
+        let init_resp = process_stdio_line(
+            &ctx,
+            true,
+            &addr,
+            Some(tok),
+            true,
+            &mut session,
+            Some(&notif_tx),
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"proxy-test","version":"1.0"}}}"#,
+        )
+        .await
+        .expect("init resp");
+        let init_json: Value = serde_json::from_str(&init_resp).unwrap();
+        assert_eq!(init_json["result"]["protocolVersion"], "2025-11-25");
+        assert!(session.session_id.is_some());
+
+        let ack = process_stdio_line(
+            &ctx,
+            true,
+            &addr,
+            Some(tok),
+            true,
+            &mut session,
+            Some(&notif_tx),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+        )
+        .await;
+        assert!(ack.is_none());
+        assert!(session.sse_started);
+
+        // Give SSE GET listener a moment to open before subscribing/publishing
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let sub_resp = process_stdio_line(
+            &ctx,
+            true,
+            &addr,
+            Some(tok),
+            true,
+            &mut session,
+            Some(&notif_tx),
+            r#"{"jsonrpc":"2.0","id":2,"method":"resources/subscribe","params":{"uri":"rustyfox://mailbox/inbox"}}"#,
+        )
+        .await
+        .expect("sub resp");
+        let sub_json: Value = serde_json::from_str(&sub_resp).unwrap();
+        assert!(sub_json.get("error").is_none());
+
+        bus.publish(MailboxChangeEvent {
+            account_id: "acc1".into(),
+            newly_fetched_inbox_ids: vec!["m_new".into()],
+            messages_fetched: 1,
+        });
+
+        let notif_line = timeout(Duration::from_secs(3), notif_rx.recv())
+            .await
+            .expect("notification timeout")
+            .expect("notification channel closed");
+        let notif_json: Value = serde_json::from_str(&notif_line).unwrap();
+        assert_eq!(notif_json["method"], "notifications/resources/updated");
+        assert_eq!(notif_json["params"]["uri"], "rustyfox://mailbox/inbox");
+
+        session.abort();
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_stdio_serves_rmcp_initialize_and_legacy_compat() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_stdio_rmcp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "stdio");
+
+        // 1. Legacy bare tools/call omits structuredContent
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"list_accounts\",\"arguments\":{}}}\n";
+        let (out_writer, mut out_reader) = tokio::io::duplex(4096);
+        run_standalone_stdio(ctx.clone(), std::io::Cursor::new(input.to_vec()), out_writer)
+            .await
+            .unwrap();
+        let mut out_legacy = Vec::new();
+        out_reader.read_to_end(&mut out_legacy).await.unwrap();
+        let legacy_val: Value = serde_json::from_slice(&out_legacy).unwrap();
+        assert_eq!(legacy_val["result"]["isError"], false);
+        assert!(legacy_val["result"].get("structuredContent").is_none());
+
+        // 2. Full rmcp initialize + tools/list + tools/call includes structuredContent & annotations
+        let (c_read, mut s_write) = tokio::io::duplex(8192);
+        let (mut s_read, c_write) = tokio::io::duplex(8192);
+        let ctx_srv = ctx.clone();
+        let srv_task = tokio::spawn(async move {
+            run_standalone_stdio(ctx_srv, c_read, c_write).await.unwrap();
+        });
+
+        let payload = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#, "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}}"#, "\n"
+        );
+        s_write.write_all(payload.as_bytes()).await.unwrap();
+        let mut resp_reader = BufReader::new(&mut s_read);
+        let mut line1 = String::new();
+        resp_reader.read_line(&mut line1).await.unwrap();
+        let v1: Value = serde_json::from_str(&line1).unwrap();
+        assert_eq!(v1["result"]["protocolVersion"], "2025-11-25");
+
+        let mut line2 = String::new();
+        resp_reader.read_line(&mut line2).await.unwrap();
+        let v2: Value = serde_json::from_str(&line2).unwrap();
+        assert!(v2["result"]["structuredContent"]["accounts"].is_array());
+
+        drop(s_write);
+        let _ = srv_task.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -398,17 +945,19 @@ mod tests {
         let ctx = McpContext::new(dir.clone(), policy_path, "stdio")
             .with_test_password(Some("pw".into()));
 
-        // 1. Live server returns 401 when token is wrong -> returns JSON-RPC error with matching id
         let handle = spawn_embedded_http_server(ctx.clone(), "127.0.0.1:0", "real-tok".into())
             .await
             .unwrap();
         let addr = handle.bind_addr.to_string();
+        let mut session = ProxySession::default();
         let resp_401 = process_stdio_line(
             &ctx,
             true,
             &addr,
             Some("wrong-tok"),
             true,
+            &mut session,
+            None,
             r#"{"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}}"#,
         )
         .await
@@ -418,13 +967,14 @@ mod tests {
         assert_eq!(v["error"]["code"], -32002);
         handle.abort();
 
-        // 2. Dead proxy for send_email must NOT fall back to local send/DB audit
         let send_resp = process_stdio_line(
             &ctx,
             true,
             &addr,
             Some("real-tok"),
             true,
+            &mut session,
+            None,
             r#"{"jsonrpc":"2.0","id":"send-9","method":"tools/call","params":{"name":"send_email","arguments":{"account_id":"acc1","to":["bob@163.com"],"subject":"s","text_body":"b"}}}"#,
         )
         .await
@@ -439,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_short_env_bearer_token_and_falls_back_to_credential_store() {
+    fn validates_bearer_token_and_decodes_chunked_sse() {
         let cred = Some("c".repeat(40));
         assert_eq!(
             resolve_stdio_bearer_token(Some("too-short"), cred.clone()),
@@ -449,6 +999,12 @@ mod tests {
         assert_eq!(
             resolve_stdio_bearer_token(Some(&valid_env), Some("c".repeat(40))),
             Some(valid_env)
+        );
+        let chunked = b"d\r\ndata: {\"a\":1}\r\n1\r\n\n\r\n0\r\n\r\n";
+        let decoded = String::from_utf8(decode_chunked_body(chunked).unwrap()).unwrap();
+        assert_eq!(
+            extract_json_payload_from_http_body(&decoded, true).as_deref(),
+            Some("{\"a\":1}")
         );
     }
 }

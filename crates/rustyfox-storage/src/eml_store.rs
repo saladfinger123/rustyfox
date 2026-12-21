@@ -49,7 +49,7 @@ impl EmlStore {
     ) -> Result<(String, String), StorageError> {
         let sha256 = hex_sha256(raw_eml);
         let rel_path = build_eml_rel_path(account_id, folder_path, date_ts, msg_id);
-        let full_path = self.resolve_rel_path(&rel_path)?;
+        let full_path = self.resolve_mail_path(&rel_path)?;
         if let Some(parent) = full_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -58,7 +58,7 @@ impl EmlStore {
     }
 
     pub fn read_eml(&self, eml_rel_path: &str) -> Result<Vec<u8>, StorageError> {
-        let full_path = self.resolve_rel_path(eml_rel_path)?;
+        let full_path = self.resolve_mail_path(eml_rel_path)?;
         Ok(std::fs::read(full_path)?)
     }
 
@@ -72,7 +72,7 @@ impl EmlStore {
         date_ts: i64,
         msg_id: &str,
     ) -> Result<String, StorageError> {
-        let old_full = self.resolve_rel_path(old_rel_path)?;
+        let old_full = self.resolve_mail_path(old_rel_path)?;
         if !old_full.is_file() {
             return Err(StorageError::Io(std::io::Error::new(
                 ErrorKind::NotFound,
@@ -83,7 +83,7 @@ impl EmlStore {
         if candidate_rel == old_rel_path {
             return Ok(candidate_rel);
         }
-        let mut new_full = self.resolve_rel_path(&candidate_rel)?;
+        let mut new_full = self.resolve_mail_path(&candidate_rel)?;
         let mut suffix = 1usize;
         while new_full.exists() {
             candidate_rel = build_eml_rel_path(
@@ -92,7 +92,7 @@ impl EmlStore {
                 date_ts,
                 &format!("{msg_id}_{suffix}"),
             );
-            new_full = self.resolve_rel_path(&candidate_rel)?;
+            new_full = self.resolve_mail_path(&candidate_rel)?;
             suffix += 1;
         }
         if let Some(parent) = new_full.parent() {
@@ -119,8 +119,8 @@ impl EmlStore {
             return;
         }
         if let (Ok(cur), Ok(orig)) = (
-            self.resolve_rel_path(current_rel_path),
-            self.resolve_rel_path(original_rel_path),
+            self.resolve_mail_path(current_rel_path),
+            self.resolve_mail_path(original_rel_path),
         ) && cur.is_file()
             && !orig.exists()
         {
@@ -132,7 +132,7 @@ impl EmlStore {
     }
 
     pub fn delete_eml(&self, eml_rel_path: &str) -> Result<bool, StorageError> {
-        let full = self.resolve_rel_path(eml_rel_path)?;
+        let full = self.resolve_mail_path(eml_rel_path)?;
         match std::fs::remove_file(&full) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
@@ -281,6 +281,19 @@ impl EmlStore {
         Ok(extract_attachment_bytes(&raw, part_index))
     }
 
+    /// Resolve a relative `.eml` path and enforce strict containment inside `<data_root>/Mail/`.
+    pub fn resolve_mail_path(&self, rel: &str) -> Result<PathBuf, StorageError> {
+        let full = self.resolve_rel_path(rel)?;
+        let mail_root = self.mail_root();
+        if full == mail_root || !full.starts_with(&mail_root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("eml path escapes Mail directory: {rel}"),
+            )));
+        }
+        Ok(full)
+    }
+
     /// Safely resolve a forward-slash relative path under `data_root`, rejecting `..` or rooted paths.
     pub fn resolve_rel_path(&self, rel: &str) -> Result<PathBuf, StorageError> {
         let mut out = self.data_root.clone();
@@ -357,6 +370,23 @@ mod tests {
         assert!(rel.starts_with("Mail/alice@qq.com/Inbox/_CON/2026_Q3/2026-12/"));
         assert!(rel.ends_with(".eml"));
         assert!(!rel.contains(':'));
+    }
+
+    #[test]
+    fn read_and_delete_eml_reject_paths_outside_mail_root() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_eml_guard_{}", uuid::Uuid::new_v4()));
+        let store = EmlStore::new(&dir).unwrap();
+        let policy_file = dir.join("mcp_policy.toml");
+        let db_file = dir.join("rustyfox.db");
+        std::fs::write(&policy_file, b"secret").unwrap();
+        std::fs::write(&db_file, b"db").unwrap();
+
+        assert!(store.read_eml("mcp_policy.toml").is_err());
+        assert!(store.delete_eml("rustyfox.db").is_err());
+        assert!(store.read_eml("Mail/../mcp_policy.toml").is_err());
+        assert!(store.read_eml("Mail").is_err());
+        assert!(db_file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     proptest::proptest! {

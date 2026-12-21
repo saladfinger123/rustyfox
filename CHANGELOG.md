@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.0.3] - 2026-12-21
+
+### Added
+- **MCP `2025-11-25` Upgrade (`rmcp 3.16` + `schemars 1.2`)**:
+  - Replaced hand-rolled JSON-RPC dispatch in `rustyfox-mcp-core` with `rmcp::ServerHandler` and `StreamableHttpService` (`LocalSessionManager`) behind existing localhost-only Host/Origin guards, dynamic `mcp_policy.toml` gates, and constant-time Bearer token auth.
+  - Added typed `schemars` input/output JSON Schemas (`outputSchema` + `structuredContent`) and `ToolAnnotations` (`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`) across all 19 MCP tools while retaining zero policy-editing or updater tools and legacy uninitialized stdio compatibility for `mcp-policy` gates.
+  - Added `rustyfox://mailbox/inbox`, `rustyfox://account/{account_id}/inbox`, `McpEventBus`, `resources/subscribe` / `unsubscribe`, and live SSE `notifications/resources/updated` wired to desktop background `IMAP IDLE`, `sync_account_ui`, and MCP `sync_now` (with fail-closed policy enforcement on event dispatch).
+  - Upgraded `rustyfox-mcp` stdio proxy to negotiate `Mcp-Session-Id` sessions, stream chunked SSE notifications from desktop HTTP, and cleanly send `DELETE /mcp` on EOF.
+- **Headless CLI `--json` & Agent Skill**:
+  - Added global `--json` single-line envelope (`schema_version=1`, `ok`, `command`, `data`/`error`) plus `list-folders` and `get-message` (untrusted-content framed) subcommands in `rustyfox-cli`, along with `crates/rustyfox-cli/tests/cli_json.rs`.
+  - Added in-repo agent integration guide `skills/rustyfox/SKILL.md`.
+- **Standardized ARM64 Release Pipeline & Read-Only CI**:
+  - Added `scripts/release-arm64.ps1` (supports `-DryRun`, version manifest verification/bump, dual `cargo audit`, `verify_pe_arm64.py`, `rust-anything app replay`, path-only updater signing, and `latest.json`/`SHA256SUMS.txt` staging).
+  - Added `.github/workflows/ci.yml` (`windows-11-arm` read-only dual-workspace verification and unsigned PE `0xAA64` release build checks).
+
+### Security, Performance & Stability
+- **SQLite Migration `0006` & Storage Hardening**:
+  - Added `0006_perf_indexes.sql` (`idx_attachments_message_id`, `idx_messages_folder_unread`, `idx_messages_date_desc`, `idx_messages_folder_msgid`), targeted folder unread count refreshes, account-scoped DB search/label queries, transactional `.eml` delete deferral, and bounded `mbox` line-length + rollback handling.
+- **Desktop Path Guards & Feature Isolation**:
+  - Added `pick_dialog_path` and approved external read/write path tracking (`is_forbidden_write_target` blocking writes into `data_dir` or the `mcp_policy.toml` directory), per-account sync locks, and optional `dev-mcp-bridge` feature gating (`mcp-bridge:default` removed from default capabilities).
+- **Protocol, MCP & Frontend Hardening**:
+  - Added `McpPolicy::fail_closed()` for empty/malformed policy files, `lettre`-aligned `extract_mailbox_domain`, bounded IMAP plaintext line reads and exact RFC 6154 capability/special-use matching, Unicode case-folding fix in `threading.rs`, and expanded UI hygiene rules in `scripts/check_ui_hygiene.py`.
+  - Extracted `previewMock.ts`, deduplicated `types.ts` against `bindings.ts` (removing unused `mockCommands`), and added `RecipientInput.test.tsx` plus expanded `ReadingPane.test.tsx` coverage.
+
+### Changed
+- Cleaned up stale local `HANDOFF.md`, added `/dist-release/` to `.gitignore`, and aligned `README.md` / `docs/FEATURE_MAPPING.md` with `82` IPC commands, `7` events, MCP `2025-11-25`, and CLI `--json`.
+
 ## [0.0.2] - 2026-12-20
 
 ### Added

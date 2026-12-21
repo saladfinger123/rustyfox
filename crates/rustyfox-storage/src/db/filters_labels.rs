@@ -76,17 +76,58 @@ impl StorageStore {
     }
 
     pub fn list_labels_with_counts(&self) -> Result<Vec<LabelWithCounts>, StorageError> {
-        let mut stmt = self.conn.prepare(
+        self.list_labels_with_counts_for_accounts(&[])
+    }
+
+    pub fn list_labels_with_counts_for_accounts(
+        &self,
+        allowed_accounts: &[String],
+    ) -> Result<Vec<LabelWithCounts>, StorageError> {
+        if allowed_accounts.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT l.id, l.name, l.color,
+                        COUNT(ml.message_id) AS total_count,
+                        COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_count
+                 FROM labels l
+                 LEFT JOIN message_labels ml ON ml.label_id = l.id
+                 LEFT JOIN messages m ON m.id = ml.message_id
+                 GROUP BY l.id, l.name, l.color
+                 ORDER BY LOWER(l.name) ASC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(LabelWithCounts {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    color: r.get(2)?,
+                    total_count: r.get::<_, i64>(3)?.max(0) as u32,
+                    unread_count: r.get::<_, i64>(4)?.max(0) as u32,
+                })
+            })?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
+
+        let placeholders = (1..=allowed_accounts.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
             "SELECT l.id, l.name, l.color,
-                    COUNT(ml.message_id) AS total_count,
+                    COUNT(m.id) AS total_count,
                     COALESCE(SUM(CASE WHEN m.is_read = 0 THEN 1 ELSE 0 END), 0) AS unread_count
              FROM labels l
-             LEFT JOIN message_labels ml ON ml.label_id = l.id
-             LEFT JOIN messages m ON m.id = ml.message_id
+             INNER JOIN message_labels ml ON ml.label_id = l.id
+             INNER JOIN messages m ON m.id = ml.message_id
+             WHERE LOWER(m.account_id) IN ({placeholders})
              GROUP BY l.id, l.name, l.color
-             ORDER BY LOWER(l.name) ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
+             HAVING COUNT(m.id) > 0
+             ORDER BY LOWER(l.name) ASC"
+        );
+        let params_vec: Vec<rusqlite::types::Value> = allowed_accounts
+            .iter()
+            .map(|a| rusqlite::types::Value::Text(a.trim().to_lowercase()))
+            .collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
             Ok(LabelWithCounts {
                 id: r.get(0)?,
                 name: r.get(1)?,
@@ -301,14 +342,43 @@ impl StorageStore {
         Ok(())
     }
 
+    fn resolve_or_create_role_folder(
+        &self,
+        account_id: &str,
+        role: FolderRole,
+        fallback_imap_name: &str,
+        fallback_display: &str,
+    ) -> Result<rustyfox_core::model::Folder, StorageError> {
+        if let Some(existing) = self.find_folder_by_role(account_id, role)? {
+            return Ok(existing);
+        }
+        let mut fld = self.get_or_create_folder(account_id, fallback_imap_name, role)?;
+        if fld.display_name == fallback_imap_name {
+            fld.display_name = fallback_display.to_string();
+            let _ = self.upsert_folder(&fld);
+        }
+        Ok(fld)
+    }
+
     /// Evaluate and optionally apply all enabled filter rules to a single stored message.
     pub fn apply_filters_to_message(
         &self,
         message_id: &str,
         dry_run: bool,
     ) -> Result<FilterEvalPlan, StorageError> {
+        self.apply_filters_to_message_with_target(message_id, dry_run)
+            .map(|(plan, _)| plan)
+    }
+
+    /// Evaluate and apply enabled filter rules, returning both the plan and the resolved target
+    /// folder (if a move/archive/trash/junk action fired) so IMAP sync can write back cleanly.
+    pub fn apply_filters_to_message_with_target(
+        &self,
+        message_id: &str,
+        dry_run: bool,
+    ) -> Result<(FilterEvalPlan, Option<rustyfox_core::model::Folder>), StorageError> {
         let rules = self.list_filters()?;
-        self.apply_given_filters_to_message(&rules, message_id, dry_run)
+        self.apply_given_filters_to_message(&rules, message_id, dry_run, true)
     }
 
     fn apply_given_filters_to_message(
@@ -316,13 +386,14 @@ impl StorageStore {
         rules: &[FilterRule],
         message_id: &str,
         dry_run: bool,
-    ) -> Result<FilterEvalPlan, StorageError> {
+        refresh_unread: bool,
+    ) -> Result<(FilterEvalPlan, Option<rustyfox_core::model::Folder>), StorageError> {
         let Some(detail) = self.get_message_detail(message_id)? else {
-            return Ok(FilterEvalPlan::default());
+            return Ok((FilterEvalPlan::default(), None));
         };
         let plan = evaluate_filters(rules, &detail);
         if dry_run || !plan.has_matches() {
-            return Ok(plan);
+            return Ok((plan, None));
         }
 
         if plan.mark_read || plan.mark_unread || plan.star {
@@ -333,39 +404,51 @@ impl StorageStore {
             } else {
                 None
             };
-            let _ = self.set_message_flags(message_id, read_opt, plan.star.then_some(true))?;
+            if refresh_unread {
+                let _ = self.set_message_flags(message_id, read_opt, plan.star.then_some(true))?;
+            } else {
+                let _ = self.set_message_flags_quiet(message_id, read_opt, plan.star.then_some(true))?;
+            }
         }
         for label_name in &plan.add_labels {
             self.add_label_to_message(message_id, label_name)?;
         }
-        if let Some(ref target_fld) = plan.move_to_folder_id {
-            let _ = self.move_message_to_folder(message_id, target_fld)?;
+
+        let target_folder = if let Some(ref target_fld) = plan.move_to_folder_id {
+            self.get_folder(target_fld)?
         } else if plan.archive {
-            let mut fld =
-                self.get_or_create_folder(&detail.header.account_id, "Archive", FolderRole::Archive)?;
-            if fld.display_name == "Archive" {
-                fld.display_name = "归档".to_string();
-                let _ = self.upsert_folder(&fld);
-            }
-            let _ = self.move_message_to_folder(message_id, &fld.id)?;
+            Some(self.resolve_or_create_role_folder(
+                &detail.header.account_id,
+                FolderRole::Archive,
+                "Archive",
+                "归档",
+            )?)
         } else if plan.move_to_trash {
-            let mut fld =
-                self.get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)?;
-            if fld.display_name == "Trash" {
-                fld.display_name = "已删除".to_string();
-                let _ = self.upsert_folder(&fld);
-            }
-            let _ = self.move_message_to_folder(message_id, &fld.id)?;
+            Some(self.resolve_or_create_role_folder(
+                &detail.header.account_id,
+                FolderRole::Trash,
+                "Trash",
+                "已删除",
+            )?)
         } else if plan.move_to_junk {
-            let mut fld =
-                self.get_or_create_folder(&detail.header.account_id, "Junk", FolderRole::Junk)?;
-            if fld.display_name == "Junk" {
-                fld.display_name = "垃圾邮件".to_string();
-                let _ = self.upsert_folder(&fld);
+            Some(self.resolve_or_create_role_folder(
+                &detail.header.account_id,
+                FolderRole::Junk,
+                "Junk",
+                "垃圾邮件",
+            )?)
+        } else {
+            None
+        };
+
+        if let Some(ref fld) = target_folder {
+            if refresh_unread {
+                let _ = self.move_message_to_folder(message_id, &fld.id)?;
+            } else {
+                let _ = self.move_message_to_folder_quiet(message_id, &fld.id)?;
             }
-            let _ = self.move_message_to_folder(message_id, &fld.id)?;
         }
-        Ok(plan)
+        Ok((plan, target_folder))
     }
 
     /// Run all enabled (or specified) filters across a folder, supporting dry-run hit preview.
@@ -381,15 +464,22 @@ impl StorageStore {
         {
             rules.retain(|r| ids.iter().any(|id| id == &r.id));
         }
-        let msgs = self.list_folder_messages(folder_id, 5_000, 0)?;
+        // Snapshot all message IDs in the folder first so moves during iteration don't truncate or shift pagination.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, subject, from_addr FROM messages WHERE folder_id = ?1 ORDER BY date_ts DESC",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![folder_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
         let mut report = FilterRunReport {
-            scanned: msgs.len(),
+            scanned: rows.len(),
             matched: 0,
             dry_run,
             previews: Vec::new(),
         };
-        for m in msgs {
-            let plan = self.apply_given_filters_to_message(&rules, &m.id, dry_run)?;
+        for (msg_id, subject, from_addr) in rows {
+            let (plan, _) = self.apply_given_filters_to_message(&rules, &msg_id, dry_run, false)?;
             if plan.has_matches() {
                 report.matched += 1;
                 if report.previews.len() < 50 {
@@ -416,14 +506,17 @@ impl StorageStore {
                         actions.push("移至垃圾邮件".to_string());
                     }
                     report.previews.push(FilterMatchPreview {
-                        message_id: m.id,
-                        subject: m.subject,
-                        from_addr: m.from_addr,
+                        message_id: msg_id,
+                        subject,
+                        from_addr,
                         matched_rules: plan.matched_rule_names,
                         actions_summary: actions,
                     });
                 }
             }
+        }
+        if !dry_run && report.matched > 0 {
+            self.refresh_folder_unread_counts()?;
         }
         Ok(report)
     }

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::collections::HashMap;
 
 use base64::Engine;
 use chrono::Utc;
@@ -22,91 +22,97 @@ use uuid::Uuid;
 use crate::state::{AppState, DraftAttachmentView, DraftInput, SendEmailInput, SendEmailOutput};
 
 #[tauri::command]
-pub(crate) fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
-    let store = state.open_store()?;
-    let draft = Draft {
-        id: input
-            .id
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| format!("drf_{}", Uuid::new_v4().simple())),
-        account_id: input.account_id,
-        to_addrs: input.to_addrs,
-        cc_addrs: input.cc_addrs.unwrap_or_default(),
-        bcc_addrs: input.bcc_addrs.unwrap_or_default(),
-        subject: input.subject,
-        html_body: input.html_body.unwrap_or_default(),
-        text_body: input.text_body,
-        in_reply_to: input.in_reply_to,
-        updated_at: Utc::now().timestamp(),
-    };
-    store.save_draft(&draft).map_err(|e| e.to_string())?;
-
-    if let Some(att_inputs) = input.attachments {
-        let eml_store = state.eml_store()?;
-        let existing_atts: HashMap<String, DraftAttachmentMeta> = store
-            .list_draft_attachments(&draft.id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|a| (a.id.clone(), a))
-            .collect();
-        let mut next_metas: Vec<DraftAttachmentMeta> = Vec::new();
-
-        for att in att_inputs {
-            if let Some(ref existing_id) = att.draft_attachment_id
-                && let Some(prev) = existing_atts.get(existing_id)
-            {
-                next_metas.push(prev.clone());
-                continue;
-            }
-            let safe_name = sanitize_windows_filename(&att.filename);
-            let ct = att
-                .content_type
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "application/octet-stream".to_string());
-            let bytes = if let Some(ref b64) = att.base64 {
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64.trim())
-                    .map_err(|e| format!("草稿附件 {} 解码失败: {e}", att.filename))?
-            } else if let (Some(src_mid), Some(part_idx)) =
-                (att.source_message_id.as_deref(), att.source_part_index)
-            {
-                let src_detail = store
-                    .get_message_detail(src_mid)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| format!("找不到源邮件 {src_mid}"))?;
-                let raw_src = eml_store
-                    .read_eml(&src_detail.header.eml_rel_path)
-                    .map_err(|e| e.to_string())?;
-                let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx)
-                    .ok_or_else(|| format!("源邮件缺少附件索引 {part_idx}"))?;
-                bytes
-            } else {
-                continue;
-            };
-            let att_id = att
+pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let draft = Draft {
+            id: input
                 .id
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("da_{}", Uuid::new_v4().simple()));
-            let rel = eml_store
-                .write_draft_attachment(&draft.id, &att_id, &safe_name, &bytes)
-                .map_err(|e| format!("暂存草稿附件失败: {e}"))?;
-            next_metas.push(DraftAttachmentMeta {
-                id: att_id,
-                draft_id: draft.id.clone(),
-                filename: safe_name,
-                content_type: ct,
-                size_bytes: bytes.len() as u64,
-                staging_rel_path: rel,
-                content_id: att.content_id.filter(|s| !s.trim().is_empty()),
-                is_inline: att.is_inline.unwrap_or(false),
-            });
-        }
-        store
-            .replace_draft_attachments(&draft.id, &next_metas)
-            .map_err(|e| e.to_string())?;
-    }
+                .unwrap_or_else(|| format!("drf_{}", Uuid::new_v4().simple())),
+            account_id: input.account_id,
+            to_addrs: input.to_addrs,
+            cc_addrs: input.cc_addrs.unwrap_or_default(),
+            bcc_addrs: input.bcc_addrs.unwrap_or_default(),
+            subject: input.subject,
+            html_body: input.html_body.unwrap_or_default(),
+            text_body: input.text_body,
+            in_reply_to: input.in_reply_to,
+            updated_at: Utc::now().timestamp(),
+        };
+        store.save_draft(&draft).map_err(|e| e.to_string())?;
 
-    Ok(draft)
+        if let Some(att_inputs) = input.attachments {
+            let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+            let existing_atts: HashMap<String, DraftAttachmentMeta> = store
+                .list_draft_attachments(&draft.id)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            let mut next_metas: Vec<DraftAttachmentMeta> = Vec::new();
+
+            for att in att_inputs {
+                if let Some(ref existing_id) = att.draft_attachment_id
+                    && let Some(prev) = existing_atts.get(existing_id)
+                {
+                    next_metas.push(prev.clone());
+                    continue;
+                }
+                let safe_name = sanitize_windows_filename(&att.filename);
+                let ct = att
+                    .content_type
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                let bytes = if let Some(ref b64) = att.base64 {
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64.trim())
+                        .map_err(|e| format!("草稿附件 {} 解码失败: {e}", att.filename))?
+                } else if let (Some(src_mid), Some(part_idx)) =
+                    (att.source_message_id.as_deref(), att.source_part_index)
+                {
+                    let src_detail = store
+                        .get_message_detail(src_mid)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("找不到源邮件 {src_mid}"))?;
+                    let raw_src = eml_store
+                        .read_eml(&src_detail.header.eml_rel_path)
+                        .map_err(|e| e.to_string())?;
+                    let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx)
+                        .ok_or_else(|| format!("源邮件缺少附件索引 {part_idx}"))?;
+                    bytes
+                } else {
+                    continue;
+                };
+                let att_id = att
+                    .id
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| format!("da_{}", Uuid::new_v4().simple()));
+                let rel = eml_store
+                    .write_draft_attachment(&draft.id, &att_id, &safe_name, &bytes)
+                    .map_err(|e| format!("暂存草稿附件失败: {e}"))?;
+                next_metas.push(DraftAttachmentMeta {
+                    id: att_id,
+                    draft_id: draft.id.clone(),
+                    filename: safe_name,
+                    content_type: ct,
+                    size_bytes: bytes.len() as u64,
+                    staging_rel_path: rel,
+                    content_id: att.content_id.filter(|s| !s.trim().is_empty()),
+                    is_inline: att.is_inline.unwrap_or(false),
+                });
+            }
+            store
+                .replace_draft_attachments(&draft.id, &next_metas)
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(draft)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -398,6 +404,7 @@ pub(crate) async fn sync_account_ui(
             newly_fetched_inbox_ids: Vec::new(),
         });
     }
+    let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
     let password = WindowsCredentialStore
         .get(&format!("account:{}", account.id))
         .map_err(|e| format!("未找到 IMAP 授权码: {e}"))?;
@@ -419,6 +426,13 @@ pub(crate) async fn sync_account_ui(
     if !summary.newly_fetched_inbox_ids.is_empty() {
         crate::tray_idle::notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
     }
+    if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
+        state.mcp_event_bus.publish(rustyfox_mcp_core::MailboxChangeEvent {
+            account_id: summary.account_id.clone(),
+            newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
+            messages_fetched: summary.messages_fetched,
+        });
+    }
     Ok(summary)
 }
 
@@ -430,9 +444,9 @@ pub(crate) async fn import_mbox_ui(
     archive_name: String,
     merge_account_id: Option<String>,
 ) -> Result<ImportStats, String> {
+    let src = state.take_approved_read_path(&source_path)?;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
-    let src = PathBuf::from(source_path.trim());
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
         archive_name: if archive_name.trim().is_empty() {
@@ -463,9 +477,9 @@ pub(crate) async fn import_eml_ui(
     archive_name: String,
     merge_account_id: Option<String>,
 ) -> Result<ImportStats, String> {
+    let src = state.take_approved_read_path(&source_dir)?;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
-    let src = PathBuf::from(source_dir.trim());
     let opts = ImportOptions {
         merge_account_id: merge_account_id.filter(|s| !s.trim().is_empty()),
         archive_name: if archive_name.trim().is_empty() {
@@ -494,9 +508,9 @@ pub(crate) async fn export_mbox_ui(
     folder_id: String,
     dest_path: String,
 ) -> Result<usize, String> {
+    let dst = state.take_approved_write_path(&dest_path)?;
     let data_dir = state.data_dir.clone();
     let pool = state.db_pool.clone();
-    let dst = PathBuf::from(dest_path.trim());
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;

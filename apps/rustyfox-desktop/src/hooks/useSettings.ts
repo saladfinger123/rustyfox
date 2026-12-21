@@ -71,11 +71,7 @@ function readDefaultSendAccountId(): string | null {
   return null;
 }
 
-interface UseSettingsOptions {
-  micaApplied?: boolean;
-}
-
-export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
+export function useSettings() {
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const qp = getPreviewQueryParam("theme");
     if (qp === "light" || qp === "dark" || qp === "system") return qp;
@@ -148,10 +144,6 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     document.documentElement.setAttribute("data-theme", resolvedTheme);
     document.documentElement.setAttribute("data-accent", accent);
     document.documentElement.setAttribute("data-density", density);
-    document.documentElement.setAttribute(
-      "data-mica",
-      micaApplied && isTauriRuntime() ? "true" : "false",
-    );
     try {
       localStorage.setItem("rf.themePref", themePref);
       localStorage.setItem("rf.accent", accent);
@@ -198,7 +190,6 @@ export function useSettings({ micaApplied = false }: UseSettingsOptions = {}) {
     desktopNotifications,
     autoCheckUpdates,
     defaultSendAccountId,
-    micaApplied,
   ]);
 
   const setFontSize = useCallback((size: number) => {

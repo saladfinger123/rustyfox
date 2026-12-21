@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{BufRead, BufReader, BufWriter, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -246,8 +246,65 @@ fn unescape_mboxrd_from_line(line: &[u8]) -> &[u8] {
     }
 }
 
+struct BatchTxGuard<'a> {
+    store: &'a StorageStore,
+    eml_store: Option<&'a EmlStore>,
+    in_tx: bool,
+    pending: usize,
+    uncommitted_emls: Vec<String>,
+}
+
+impl<'a> BatchTxGuard<'a> {
+    fn new(store: &'a StorageStore, eml_store: Option<&'a EmlStore>) -> Self {
+        Self {
+            store,
+            eml_store,
+            in_tx: false,
+            pending: 0,
+            uncommitted_emls: Vec::new(),
+        }
+    }
+
+    fn ensure_tx(&mut self) -> Result<(), StorageError> {
+        if !self.in_tx {
+            self.store.begin_tx()?;
+            self.in_tx = true;
+        }
+        Ok(())
+    }
+
+    fn track_eml(&mut self, rel_path: String) {
+        self.uncommitted_emls.push(rel_path);
+    }
+
+    fn commit(&mut self) -> Result<(), StorageError> {
+        if self.in_tx {
+            self.store.commit_tx()?;
+            self.in_tx = false;
+            self.pending = 0;
+            self.uncommitted_emls.clear();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BatchTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.in_tx {
+            let _ = self.store.rollback_tx();
+            self.in_tx = false;
+        }
+        if let Some(es) = self.eml_store {
+            for rel in self.uncommitted_emls.drain(..) {
+                let _ = es.delete_eml(&rel);
+            }
+        }
+    }
+}
+
 fn is_mbox_separator(line: &[u8]) -> bool {
     // Standard mbox envelope line: "From <sender> <dow> <mon> <day> <HH:MM:SS> [tz] <YYYY>"
+    // Also accepts empty envelope sender: "From  <dow> <mon> <day> <HH:MM:SS> [tz] <YYYY>"
     let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
     let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
     let Some(rest) = trimmed.strip_prefix(b"From ") else {
@@ -257,29 +314,33 @@ fn is_mbox_separator(line: &[u8]) -> bool {
         return false;
     };
     let tokens: Vec<&str> = text.split_ascii_whitespace().collect();
-    if tokens.len() < 6 || tokens[0].is_empty() {
+    let date_start = if rest.starts_with(b" ") { 0 } else { 1 };
+    if tokens.len() < date_start + 5 {
+        return false;
+    }
+    if date_start == 1 && tokens[0].is_empty() {
         return false;
     }
     let dow_ok = matches!(
-        tokens[1].to_ascii_lowercase().as_str(),
+        tokens[date_start].to_ascii_lowercase().as_str(),
         "mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun"
     );
     let mon_ok = matches!(
-        tokens[2].to_ascii_lowercase().as_str(),
+        tokens[date_start + 1].to_ascii_lowercase().as_str(),
         "jan" | "feb" | "mar" | "apr" | "may" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec"
     );
-    let day_ok = tokens[3].len() <= 2
-        && tokens[3].bytes().all(|b| b.is_ascii_digit())
-        && tokens[3]
-            .parse::<u8>()
-            .is_ok_and(|d| (1..=31).contains(&d));
-    let hms = tokens[4].as_bytes();
+    let day_tok = tokens[date_start + 2];
+    let day_ok = day_tok.len() <= 2
+        && day_tok.bytes().all(|b| b.is_ascii_digit())
+        && day_tok.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
+    let hms_tok = tokens[date_start + 3];
+    let hms = hms_tok.as_bytes();
     let hms_ok = hms.len() == 8
         && hms[2] == b':'
         && hms[5] == b':'
-        && tokens[4][0..2].parse::<u8>().is_ok_and(|h| h <= 23)
-        && tokens[4][3..5].parse::<u8>().is_ok_and(|m| m <= 59)
-        && tokens[4][6..8].parse::<u8>().is_ok_and(|s| s <= 60);
+        && hms_tok[0..2].parse::<u8>().is_ok_and(|h| h <= 23)
+        && hms_tok[3..5].parse::<u8>().is_ok_and(|m| m <= 59)
+        && hms_tok[6..8].parse::<u8>().is_ok_and(|s| s <= 60);
     if !(dow_ok && mon_ok && day_ok && hms_ok) {
         return false;
     }
@@ -288,7 +349,7 @@ fn is_mbox_separator(line: &[u8]) -> bool {
             && tok.bytes().all(|b| b.is_ascii_digit())
             && tok.parse::<u16>().is_ok_and(|y| (1970..=2100).contains(&y))
     };
-    is_year(tokens[5]) || tokens.get(6).is_some_and(|t| is_year(t))
+    is_year(tokens[date_start + 4]) || tokens.get(date_start + 5).is_some_and(|t| is_year(t))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,15 +372,13 @@ fn import_single_mbox_streaming(
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut msg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     let mut in_message = false;
-    let mut prev_blank = true;
     let mut skipping_oversized = false;
-    let mut in_tx = false;
-    let mut pending_in_batch = 0usize;
+    let mut discarding_overlong_line = false;
+    let mut tx_guard = BatchTxGuard::new(store, Some(eml_store));
     let mut processed = 0usize;
 
     let flush_msg = |raw_eml: &[u8],
-                     in_tx: &mut bool,
-                     pending: &mut usize,
+                     tx_guard: &mut BatchTxGuard<'_>,
                      stats: &mut ImportStats|
      -> Result<(), StorageError> {
         if raw_eml.is_empty() {
@@ -338,7 +397,6 @@ fn import_single_mbox_streaming(
 
         let msg_id = format!("msg_{}", Uuid::new_v4().simple());
         // Parse metadata first to obtain date_ts & dedup keys before committing to disk
-        let sha_preview = hex_sha256(raw_eml);
         let mut detail = parse_eml_bytes(
             raw_eml,
             ParseEmlParams {
@@ -347,7 +405,7 @@ fn import_single_mbox_streaming(
                 folder_id: &folder.id,
                 imap_uid: None,
                 eml_rel_path: String::new(),
-                content_sha256: sha_preview,
+                content_sha256: String::new(),
                 is_read,
                 is_starred,
             },
@@ -371,82 +429,86 @@ fn import_single_mbox_streaming(
             &msg_id,
             raw_eml,
         )?;
+        tx_guard.track_eml(eml_rel_path.clone());
         detail.header.eml_rel_path = eml_rel_path;
         detail.header.content_sha256 = content_sha256;
 
-        if !*in_tx {
-            store.begin_tx()?;
-            *in_tx = true;
-        }
+        tx_guard.ensure_tx()?;
         store.insert_message(&detail)?;
         stats.imported += 1;
-        *pending += 1;
-        if *pending >= batch_size {
-            store.commit_tx()?;
-            *in_tx = false;
-            *pending = 0;
+        tx_guard.pending += 1;
+        if tx_guard.pending >= batch_size {
+            tx_guard.commit()?;
         }
         Ok(())
     };
 
+    let line_cap = max_message_bytes.saturating_add(1) as u64;
     loop {
         line_buf.clear();
-        let n = reader.read_until(b'\n', &mut line_buf)?;
+        if line_buf.capacity() > 1024 * 1024 {
+            line_buf.shrink_to(64 * 1024);
+        }
+        let n = reader.by_ref().take(line_cap).read_until(b'\n', &mut line_buf)?;
         if n == 0 {
             break;
         }
-        if prev_blank && is_mbox_separator(&line_buf) {
+        let hit_newline = line_buf.ends_with(b"\n");
+        if discarding_overlong_line {
+            if hit_newline {
+                discarding_overlong_line = false;
+            }
+            continue;
+        }
+        if !hit_newline && line_buf.len() > max_message_bytes {
+            discarding_overlong_line = true;
+            if in_message && !skipping_oversized {
+                skipping_oversized = true;
+                msg_buf.clear();
+                msg_buf.shrink_to(32 * 1024);
+                stats.errors += 1;
+            }
+            continue;
+        }
+        if is_mbox_separator(&line_buf) {
             if skipping_oversized {
                 skipping_oversized = false;
                 msg_buf.clear();
             } else if in_message {
-                // Trim trailing blank line that mbox places before next "From " separator
+                // Trim optional trailing blank line that mbox places before next "From " separator
                 trim_trailing_mbox_separator_newline(&mut msg_buf);
-                if let Err(e) = flush_msg(&msg_buf, &mut in_tx, &mut pending_in_batch, stats) {
-                    if in_tx {
-                        store.rollback_tx()?;
-                    }
-                    return Err(e);
-                }
+                flush_msg(&msg_buf, &mut tx_guard, stats)?;
                 processed += 1;
-                if processed.is_multiple_of(50) || pending_in_batch == 0 {
+                if processed.is_multiple_of(50) || tx_guard.pending == 0 {
                     on_progress(&ImportProgress::from_stats("mbox", folder_path, stats, false));
                 }
                 msg_buf.clear();
+                if msg_buf.capacity() > 1024 * 1024 {
+                    msg_buf.shrink_to(64 * 1024);
+                }
             }
             in_message = true;
-            prev_blank = false;
             continue;
         }
-        if in_message {
-            prev_blank = line_buf == b"\n" || line_buf == b"\r\n";
-            if !skipping_oversized {
-                let unescaped = unescape_mboxrd_from_line(&line_buf);
-                if msg_buf.len().saturating_add(unescaped.len()) > max_message_bytes {
-                    skipping_oversized = true;
-                    msg_buf.clear();
-                    msg_buf.shrink_to(32 * 1024);
-                    stats.errors += 1;
-                } else {
-                    msg_buf.extend_from_slice(unescaped);
-                }
+        if in_message && !skipping_oversized {
+            let unescaped = unescape_mboxrd_from_line(&line_buf);
+            if msg_buf.len().saturating_add(unescaped.len()) > max_message_bytes {
+                skipping_oversized = true;
+                msg_buf.clear();
+                msg_buf.shrink_to(32 * 1024);
+                stats.errors += 1;
+            } else {
+                msg_buf.extend_from_slice(unescaped);
             }
         }
     }
 
     if in_message && !skipping_oversized && !msg_buf.is_empty() {
         trim_trailing_mbox_separator_newline(&mut msg_buf);
-        if let Err(e) = flush_msg(&msg_buf, &mut in_tx, &mut pending_in_batch, stats) {
-            if in_tx {
-                store.rollback_tx()?;
-            }
-            return Err(e);
-        }
+        flush_msg(&msg_buf, &mut tx_guard, stats)?;
     }
 
-    if in_tx {
-        store.commit_tx()?;
-    }
+    tx_guard.commit()?;
     Ok(())
 }
 
@@ -485,8 +547,7 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
     collect_eml_files(source_dir, source_dir, &mut files)?;
 
     let batch_size = opts.batch_size.clamp(1, 5_000);
-    let mut in_tx = false;
-    let mut pending = 0usize;
+    let mut tx_guard = BatchTxGuard::new(store, Some(eml_store));
     let mut seen_folders = std::collections::HashSet::new();
     let mut last_folder = String::new();
 
@@ -504,7 +565,6 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
         let is_read = moz.map(|m| m.is_read).unwrap_or(true);
         let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
         let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-        let sha_preview = hex_sha256(&raw_eml);
         let mut detail = parse_eml_bytes(
             &raw_eml,
             ParseEmlParams {
@@ -513,7 +573,7 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
                 folder_id: &folder.id,
                 imap_uid: None,
                 eml_rel_path: String::new(),
-                content_sha256: sha_preview,
+                content_sha256: String::new(),
                 is_read,
                 is_starred,
             },
@@ -535,28 +595,22 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
             &msg_id,
             &raw_eml,
         )?;
+        tx_guard.track_eml(rel_path.clone());
         detail.header.eml_rel_path = rel_path;
         detail.header.content_sha256 = sha;
 
-        if !in_tx {
-            store.begin_tx()?;
-            in_tx = true;
-        }
+        tx_guard.ensure_tx()?;
         store.insert_message(&detail)?;
         stats.imported += 1;
-        pending += 1;
-        if pending >= batch_size {
-            store.commit_tx()?;
-            in_tx = false;
-            pending = 0;
+        tx_guard.pending += 1;
+        if tx_guard.pending >= batch_size {
+            tx_guard.commit()?;
         }
-        if (idx + 1).is_multiple_of(50) || pending == 0 {
+        if (idx + 1).is_multiple_of(50) || tx_guard.pending == 0 {
             on_progress(&ImportProgress::from_stats("eml", &folder_path, &stats, false));
         }
     }
-    if in_tx {
-        store.commit_tx()?;
-    }
+    tx_guard.commit()?;
     store.refresh_folder_unread_counts()?;
     on_progress(&ImportProgress::from_stats("eml", &last_folder, &stats, true));
     Ok(stats)
@@ -618,8 +672,7 @@ pub fn rebuild_index(
     walk_all_emls(&mail_root, &mut all_emls)?;
 
     let batch_size = batch_size.clamp(1, 5_000);
-    let mut in_tx = false;
-    let mut pending = 0usize;
+    let mut tx_guard = BatchTxGuard::new(store, None);
     let mut seen_folders = std::collections::HashSet::new();
 
     for full_path in all_emls {
@@ -683,23 +736,16 @@ pub fn rebuild_index(
             },
         );
 
-        if !in_tx {
-            store.begin_tx()?;
-            in_tx = true;
-        }
+        tx_guard.ensure_tx()?;
         store.insert_message(&detail)?;
         stats.imported += 1;
-        pending += 1;
-        if pending >= batch_size {
-            store.commit_tx()?;
-            in_tx = false;
-            pending = 0;
+        tx_guard.pending += 1;
+        if tx_guard.pending >= batch_size {
+            tx_guard.commit()?;
         }
     }
 
-    if in_tx {
-        store.commit_tx()?;
-    }
+    tx_guard.commit()?;
     store.refresh_folder_unread_counts()?;
     Ok(stats)
 }
@@ -1110,6 +1156,41 @@ mod tests {
         assert!(eml_events.last().unwrap().done);
         assert_eq!(eml_events.last().unwrap().phase, "eml");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn imports_mbox_without_blank_line_empty_sender_and_bounds_overlong_lines() {
+        let root = make_temp_dir("mbox_edge");
+        let mbox_file = root.join("Inbox");
+        // Message 1 lacks trailing blank line; Message 2 uses empty envelope sender ("From  Fri ...");
+        // Message 3 contains a single line larger than max_message_bytes without newline.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"From a@example.com Fri Dec 20 08:00:00 2026\r\nFrom: a@example.com\r\nSubject: Msg1\r\nMessage-ID: <m1@ex>\r\n\r\n--boundary--\r\n");
+        raw.extend_from_slice(b"From  Fri Dec 20 08:05:00 2026\r\nFrom: bounce@example.com\r\nSubject: Msg2\r\nMessage-ID: <m2@ex>\r\n\r\nBounce body\r\n");
+        raw.extend_from_slice(b"From c@example.com Fri Dec 20 08:10:00 2026\r\nFrom: c@example.com\r\nSubject: Huge\r\nMessage-ID: <m3@ex>\r\n\r\n");
+        raw.extend_from_slice(&vec![b'X'; 4096]);
+        raw.extend_from_slice(b"\r\nFrom d@example.com Fri Dec 20 08:15:00 2026\r\nFrom: d@example.com\r\nSubject: Msg4\r\nMessage-ID: <m4@ex>\r\n\r\nRecovered\r\n");
+        std::fs::write(&mbox_file, &raw).unwrap();
+
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+        let stats = import_mbox_path(
+            &store,
+            &eml_store,
+            &mbox_file,
+            &ImportOptions {
+                archive_name: "Edge".into(),
+                batch_size: 2,
+                max_message_bytes: 1024,
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.imported, 3, "Msg1, Msg2, and Msg4 should all import");
+        assert_eq!(stats.errors, 1, "Huge single-line message should be skipped cleanly");
+        assert!(store.is_autocommit());
         let _ = std::fs::remove_dir_all(&root);
     }
 

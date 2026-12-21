@@ -14,6 +14,7 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 rustyfox-core = { path = "../rustyfox-core" }
 rustyfox-storage = { path = "../rustyfox-storage" }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 specta.workspace = true

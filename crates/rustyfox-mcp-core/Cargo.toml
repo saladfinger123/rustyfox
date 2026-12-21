@@ -9,14 +9,17 @@ license.workspace = true
 axum.workspace = true
 base64.workspace = true
 chrono.workspace = true
+rmcp.workspace = true
 rustyfox-core = { path = "../rustyfox-core" }
 rustyfox-proto = { path = "../rustyfox-proto" }
 rustyfox-storage = { path = "../rustyfox-storage" }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 specta.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 uuid.workspace = true

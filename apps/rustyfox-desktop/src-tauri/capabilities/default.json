@@ -21,7 +21,6 @@
     "decorum:allow-show-snap-overlay",
     "dialog:allow-open",
     "dialog:allow-save",
-    "mcp-bridge:default",
     "notification:default"
   ]
 }

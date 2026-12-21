@@ -95,6 +95,11 @@ export function useMailbox({
     });
   }, []);
 
+  const activeAccountIdRef = useRef(activeAccountId);
+  activeAccountIdRef.current = activeAccountId;
+  const specialViewRef = useRef(specialView);
+  specialViewRef.current = specialView;
+
   const refreshShellAndAccounts = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
@@ -123,7 +128,7 @@ export function useMailbox({
       setSignatures(namedSigs);
       setFoldersByAccount(map);
 
-      if (!activeAccountId && !specialView && accts.length > 0) {
+      if (!activeAccountIdRef.current && !specialViewRef.current && accts.length > 0) {
         const firstAcct = accts[0];
         setActiveAccountId(firstAcct.id);
         const inbox = map[firstAcct.id]?.find((f) => f.role === "inbox") ?? map[firstAcct.id]?.[0] ?? null;
@@ -134,7 +139,7 @@ export function useMailbox({
         toast.error(`加载账户与文件夹失败：${String(err)}`);
       }
     }
-  }, [activeAccountId, specialView]);
+  }, []);
 
   const refreshAccountFolders = useCallback(async (accountId: string) => {
     try {

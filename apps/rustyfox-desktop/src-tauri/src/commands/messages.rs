@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 use base64::Engine;
 use rustyfox_core::{
@@ -20,7 +20,7 @@ use crate::state::{AppState, MessageListPage, RenderedMessage, RestoreFolderItem
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search_messages(
+pub(crate) async fn search_messages(
     state: State<'_, AppState>,
     query: String,
     account_id: Option<String>,
@@ -31,50 +31,73 @@ pub(crate) fn search_messages(
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<MessageListPage, String> {
-    let store = state.open_store()?;
-    let page_size = limit.unwrap_or(100).clamp(1, 500);
-    let page_offset = offset.unwrap_or(0);
-    let trimmed = query.trim();
-    let sort = MessageSortBy::from_opt(sort_by.as_deref());
-    let grouped = group_by_thread.unwrap_or(false);
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let page_size = limit.unwrap_or(100).clamp(1, 500);
+        let page_offset = offset.unwrap_or(0);
+        let trimmed = query.trim();
+        let sort = MessageSortBy::from_opt(sort_by.as_deref());
+        let grouped = group_by_thread.unwrap_or(false);
 
-    let is_global_view = matches!(special_view.as_deref(), Some("all" | "unread" | "starred"))
-        || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
+        let is_global_view = matches!(special_view.as_deref(), Some("all" | "unread" | "starred"))
+            || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
 
-    let effective_account = if is_global_view || !trimmed.is_empty() {
-        None
-    } else {
-        account_id.as_deref().filter(|s| !s.is_empty())
-    };
-    let effective_folder = if is_global_view {
-        None
-    } else {
-        folder_id.as_deref().filter(|s| !s.is_empty())
-    };
+        let effective_account = if is_global_view || !trimmed.is_empty() {
+            None
+        } else {
+            account_id.as_deref().filter(|s| !s.is_empty())
+        };
+        let effective_folder = if is_global_view {
+            None
+        } else {
+            folder_id.as_deref().filter(|s| !s.is_empty())
+        };
 
-    let effective_query: String = if !trimmed.is_empty() {
-        trimmed.to_string()
-    } else if let Some(ref view) = special_view {
-        if let Some(label_name) = view.strip_prefix("label:") {
-            if label_name.contains(' ') {
-                format!("label:\"{label_name}\"")
+        let effective_query: String = if !trimmed.is_empty() {
+            trimmed.to_string()
+        } else if let Some(ref view) = special_view {
+            if let Some(label_name) = view.strip_prefix("label:") {
+                if label_name.contains(' ') {
+                    format!("label:\"{label_name}\"")
+                } else {
+                    format!("label:{label_name}")
+                }
             } else {
-                format!("label:{label_name}")
+                match view.as_str() {
+                    "starred" => "is:starred".to_string(),
+                    "unread" => "is:unread".to_string(),
+                    _ => String::new(),
+                }
             }
         } else {
-            match view.as_str() {
-                "starred" => "is:starred".to_string(),
-                "unread" => "is:unread".to_string(),
-                _ => String::new(),
-            }
-        }
-    } else {
-        String::new()
-    };
+            String::new()
+        };
 
-    if grouped {
-        let (threads, total) = store
-            .search_threads_page(
+        if grouped {
+            let (threads, total) = store
+                .search_threads_page(
+                    &effective_query,
+                    effective_account,
+                    effective_folder,
+                    sort,
+                    page_size,
+                    page_offset,
+                )
+                .map_err(|e| e.to_string())?;
+            let items: Vec<MessageHeader> = threads.iter().map(|t| t.latest_message.clone()).collect();
+            let has_more = page_offset.saturating_add(threads.len()) < total;
+            return Ok(MessageListPage {
+                items,
+                threads,
+                total,
+                offset: page_offset,
+                has_more,
+            });
+        }
+
+        let (items, total) = store
+            .search_messages_page_sorted(
                 &effective_query,
                 effective_account,
                 effective_folder,
@@ -83,36 +106,18 @@ pub(crate) fn search_messages(
                 page_offset,
             )
             .map_err(|e| e.to_string())?;
-        let items: Vec<MessageHeader> = threads.iter().map(|t| t.latest_message.clone()).collect();
-        let has_more = page_offset.saturating_add(threads.len()) < total;
-        return Ok(MessageListPage {
+
+        let has_more = page_offset.saturating_add(items.len()) < total;
+        Ok(MessageListPage {
             items,
-            threads,
+            threads: Vec::new(),
             total,
             offset: page_offset,
             has_more,
-        });
-    }
-
-    let (items, total) = store
-        .search_messages_page_sorted(
-            &effective_query,
-            effective_account,
-            effective_folder,
-            sort,
-            page_size,
-            page_offset,
-        )
-        .map_err(|e| e.to_string())?;
-
-    let has_more = page_offset.saturating_add(items.len()) < total;
-    Ok(MessageListPage {
-        items,
-        threads: Vec::new(),
-        total,
-        offset: page_offset,
-        has_more,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -127,7 +132,7 @@ pub(crate) fn list_thread_headers(
 }
 
 #[tauri::command]
-pub(crate) fn list_attachments_center(
+pub(crate) async fn list_attachments_center(
     state: State<'_, AppState>,
     query: Option<String>,
     kind: Option<String>,
@@ -136,19 +141,24 @@ pub(crate) fn list_attachments_center(
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<AttachmentCenterPage, String> {
-    let store = state.open_store()?;
-    let page_size = limit.unwrap_or(100).clamp(1, 500);
-    let page_offset = offset.unwrap_or(0);
-    store
-        .list_attachments_center(
-            query.as_deref().unwrap_or(""),
-            kind.as_deref(),
-            account_id.as_deref(),
-            sort_by.as_deref(),
-            page_size,
-            page_offset,
-        )
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let page_size = limit.unwrap_or(100).clamp(1, 500);
+        let page_offset = offset.unwrap_or(0);
+        store
+            .list_attachments_center(
+                query.as_deref().unwrap_or(""),
+                kind.as_deref(),
+                account_id.as_deref(),
+                sort_by.as_deref(),
+                page_size,
+                page_offset,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn render_html_with_cids(
@@ -206,55 +216,65 @@ fn render_html_with_cids(
 }
 
 #[tauri::command]
-pub(crate) fn get_message_detail(
+pub(crate) async fn get_message_detail(
     state: State<'_, AppState>,
     message_id: String,
 ) -> Result<Option<RenderedMessage>, String> {
-    let store = state.open_store()?;
-    let eml_store = state.eml_store().ok();
-    let Some(detail) = store
-        .get_message_detail(&message_id)
-        .map_err(|e| e.to_string())?
-    else {
-        return Ok(None);
-    };
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let eml_store = EmlStore::new(&data_dir).ok();
+        let Some(detail) = store
+            .get_message_detail(&message_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
 
-    let raw_main = eml_store
-        .as_ref()
-        .and_then(|es| es.read_eml(&detail.header.eml_rel_path).ok());
-    let reply_to = raw_main.as_deref().and_then(extract_reply_to);
+        let raw_main = eml_store
+            .as_ref()
+            .and_then(|es| es.read_eml(&detail.header.eml_rel_path).ok());
+        let reply_to = raw_main.as_deref().and_then(extract_reply_to);
 
-    let labels_map = store
-        .get_labels_for_messages(std::slice::from_ref(&detail.header.id))
-        .map_err(|e| e.to_string())?;
-    let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
+        let labels_map = store
+            .get_labels_for_messages(std::slice::from_ref(&detail.header.id))
+            .map_err(|e| e.to_string())?;
+        let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
 
-    let raw_thread = store
-        .get_thread_messages(&detail.header.thread_id)
-        .map_err(|e| e.to_string())?;
-    let thread = raw_thread
-        .into_iter()
-        .map(|item| {
-            let html = render_html_with_cids(eml_store.as_ref(), &item, None);
-            ThreadItem {
-                header: item.header,
-                text_body: item.text_body,
-                sanitized_html: html,
-                attachments: item.attachments,
-            }
-        })
-        .collect();
+        let sanitized_html = render_html_with_cids(eml_store.as_ref(), &detail, raw_main.as_deref());
+        let raw_thread = store
+            .get_thread_messages(&detail.header.thread_id)
+            .map_err(|e| e.to_string())?;
+        let thread = raw_thread
+            .into_iter()
+            .map(|item| {
+                let html = if item.header.id == detail.header.id {
+                    sanitized_html.clone()
+                } else {
+                    render_html_with_cids(eml_store.as_ref(), &item, None)
+                };
+                ThreadItem {
+                    header: item.header,
+                    text_body: item.text_body,
+                    sanitized_html: html,
+                    attachments: item.attachments,
+                }
+            })
+            .collect();
 
-    let sanitized_html = render_html_with_cids(eml_store.as_ref(), &detail, raw_main.as_deref());
-    Ok(Some(RenderedMessage {
-        header: detail.header,
-        text_body: detail.text_body,
-        sanitized_html,
-        attachments: detail.attachments,
-        labels,
-        thread,
-        reply_to,
-    }))
+        Ok(Some(RenderedMessage {
+            header: detail.header,
+            text_body: detail.text_body,
+            sanitized_html,
+            attachments: detail.attachments,
+            labels,
+            thread,
+            reply_to,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -675,32 +695,29 @@ pub(crate) fn untrust_remote_sender(
 
 
 #[tauri::command]
-pub(crate) fn export_message_eml(
+pub(crate) async fn export_message_eml(
     state: State<'_, AppState>,
     message_id: String,
     dest_path: String,
 ) -> Result<String, String> {
-    let trimmed = dest_path.trim();
-    if trimmed.is_empty() {
-        return Err("导出路径不能为空".to_string());
-    }
-    let store = state.open_store()?;
-    let detail = store
-        .get_message_detail(&message_id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "找不到该邮件".to_string())?;
-    let raw = state
-        .eml_store()?
-        .read_eml(&detail.header.eml_rel_path)
-        .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
-    let dest = Path::new(trimmed);
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(dest, &raw).map_err(|e| e.to_string())?;
-    Ok(dest.to_string_lossy().to_string())
+    let approved_dest = state.take_approved_write_path(&dest_path)?;
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&message_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "找不到该邮件".to_string())?;
+        let raw = rustyfox_storage::EmlStore::new(&data_dir)
+            .map_err(|e| e.to_string())?
+            .read_eml(&detail.header.eml_rel_path)
+            .map_err(|e| format!("读取 .eml 文件失败: {e}"))?;
+        let saved = crate::commands::attachments::write_bytes_with_motw(&approved_dest, &raw)?;
+        Ok(saved.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn escape_plain_text_as_html(text: &str) -> String {

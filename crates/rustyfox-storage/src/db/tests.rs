@@ -1086,7 +1086,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 5);
+        assert_eq!(ver, 6);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1206,4 +1206,75 @@ use crate::EmlStore;
             "expected direct rowid lookup in plan: {plan_fts}"
         );
         assert!(!plan_fts.contains("SCAN messages"), "unexpected scan: {plan_fts}");
+
+        let plan_att = explain(
+            "SELECT id FROM attachments WHERE message_id = ?1 ORDER BY part_index ASC",
+            &["m1"],
+        );
+        assert!(
+            plan_att.contains("idx_attachments_message_id"),
+            "expected idx_attachments_message_id in plan: {plan_att}"
+        );
+
+        let plan_unread = explain(
+            "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_read = 0",
+            &["fld_inbox"],
+        );
+        assert!(
+            plan_unread.contains("idx_messages_folder_unread"),
+            "expected idx_messages_folder_unread in plan: {plan_unread}"
+        );
+
+        let plan_date = explain(
+            "SELECT from_addr FROM messages ORDER BY date_ts DESC LIMIT 100",
+            &[],
+        );
+        assert!(
+            plan_date.contains("idx_messages_date_desc"),
+            "expected idx_messages_date_desc in plan: {plan_date}"
+        );
+
+        let plan_rebind = explain(
+            "SELECT id FROM messages WHERE folder_id = ?1 AND rfc_message_id = ?2 AND imap_uid IS NULL LIMIT 1",
+            &["fld_inbox", "<m1@qq.com>"],
+        );
+        assert!(
+            plan_rebind.contains("idx_messages_folder_msgid"),
+            "expected idx_messages_folder_msgid in plan: {plan_rebind}"
+        );
+    }
+
+    #[test]
+    fn insert_message_preserves_labels_and_scoping_queries_filter_accounts() {
+        let store = seed_store();
+        let existing = store.get_message_detail("m1").unwrap().unwrap();
+        store.add_label_to_message("m1", "财务").unwrap();
+        assert_eq!(store.get_labels_for_messages(&["m1".to_string()]).unwrap()["m1"].len(), 1);
+
+        // Re-inserting an existing message must NOT wipe message_labels via CASCADE
+        let mut updated = existing.clone();
+        updated.header.is_read = true;
+        store.insert_message(&updated).unwrap();
+        let after = store.get_labels_for_messages(&["m1".to_string()]).unwrap();
+        assert_eq!(after.get("m1").map(Vec::len), Some(1));
+
+        // Scoped label and search queries must exclude disallowed accounts
+        let scoped_empty = store
+            .list_labels_with_counts_for_accounts(&["other_acc".to_string()])
+            .unwrap();
+        assert!(scoped_empty.is_empty());
+        let scoped_allowed = store
+            .list_labels_with_counts_for_accounts(&["acc1".to_string()])
+            .unwrap();
+        assert_eq!(scoped_allowed.len(), 1);
+        assert_eq!(scoped_allowed[0].name, "财务");
+
+        let hits_other = store
+            .search_messages_for_accounts("", &["other_acc".to_string()], 10)
+            .unwrap();
+        assert!(hits_other.is_empty());
+        let hits_acc1 = store
+            .search_messages_for_accounts("", &["acc1".to_string()], 10)
+            .unwrap();
+        assert!(!hits_acc1.is_empty());
     }

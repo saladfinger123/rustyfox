@@ -5,7 +5,7 @@ use std::{
 };
 
 use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader};
-use rustyfox_mcp_core::policy::load_or_default_policy;
+use rustyfox_mcp_core::{MailboxChangeEvent, policy::load_or_default_policy};
 use rustyfox_proto::{idle::run_account_idle_loop, sync::sync_account_imap};
 use rustyfox_storage::{EmlStore, SecretStore, StoragePool, WindowsCredentialStore};
 use tauri::{Emitter, Manager, State};
@@ -197,10 +197,9 @@ pub(crate) fn notify_new_inbox_messages(app: &tauri::AppHandle, _data_dir: &Path
 #[tauri::command]
 pub(crate) fn set_app_behavior_prefs(
     state: State<'_, AppState>,
-    close_to_tray: bool,
+    _close_to_tray: bool,
     desktop_notifications: bool,
 ) -> Result<(), String> {
-    state.close_to_tray.store(close_to_tray, Ordering::Relaxed);
     state
         .desktop_notifications
         .store(desktop_notifications, Ordering::Relaxed);
@@ -258,6 +257,10 @@ pub(crate) fn spawn_idle_for_account(
             let app2 = app_for_cb.clone();
             let dir2 = dir_for_cb.clone();
             tauri::async_runtime::spawn(async move {
+                let lock = app2.state::<AppState>().account_sync_lock(&aid);
+                let Ok(_sync_guard) = lock.try_lock_owned() else {
+                    return;
+                };
                 let dir_bg = dir2.clone();
                 let pool_bg = app2.state::<AppState>().db_pool.clone();
                 let sync_res = tokio::task::spawn_blocking(move || {
@@ -277,6 +280,13 @@ pub(crate) fn spawn_idle_for_account(
                     update_tray_tooltip(&app2, unread);
                     if !summary.newly_fetched_inbox_ids.is_empty() {
                         notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
+                    }
+                    if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
+                        app2.state::<AppState>().mcp_event_bus.publish(MailboxChangeEvent {
+                            account_id: summary.account_id.clone(),
+                            newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
+                            messages_fetched: summary.messages_fetched,
+                        });
                     }
                 }
             });

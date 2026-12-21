@@ -113,7 +113,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
       path = await api.pickPath("vcf-file");
       if (!path) return;
     } else {
-      path = "Foxmail_Contacts.vcf";
+      path = "Contacts.vcf";
     }
     setImporting(true);
     try {
@@ -149,7 +149,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
         <div>
           <h2>通讯录与历史联系人</h2>
           <p>
-            管理常用联系人与分组，支持导入/导出标准 vCard（.vcf，兼容 Foxmail）；写信输入收件人时会自动联想已保存联系人与历史往来邮箱。
+            管理常用联系人与分组，支持导入/导出标准 vCard（.vcf）；写信输入收件人时会自动联想已保存联系人与历史往来邮箱。
           </p>
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -278,7 +278,7 @@ export function ContactsTab({ onComposeTo }: ContactsTabProps) {
               </div>
             ) : filteredContacts.length === 0 ? (
               <div style={{ fontSize: 12.5, color: "var(--ink-tertiary)", padding: "16px 0" }}>
-                暂无匹配联系人。可点击右上角「导入 .vcf」直接导入 Foxmail 联系人。
+                暂无匹配联系人。可点击右上角「导入 .vcf」直接导入标准 vCard 联系人。
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use chrono::Utc;
 use rustyfox_core::{
@@ -135,16 +134,21 @@ pub(crate) fn reorder_filters(state: State<'_, AppState>, ordered_ids: Vec<Strin
 }
 
 #[tauri::command]
-pub(crate) fn run_filters_on_folder(
+pub(crate) async fn run_filters_on_folder(
     state: State<'_, AppState>,
     folder_id: String,
     filter_ids: Option<Vec<String>>,
     dry_run: bool,
 ) -> Result<FilterRunReport, String> {
-    let store = state.open_store()?;
-    store
-        .run_filters_on_folder(&folder_id, filter_ids.as_deref(), dry_run)
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .run_filters_on_folder(&folder_id, filter_ids.as_deref(), dry_run)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -258,39 +262,54 @@ pub(crate) fn suggest_contacts(
 }
 
 #[tauri::command]
-pub(crate) fn import_contacts_vcf(
+pub(crate) async fn import_contacts_vcf(
     state: State<'_, AppState>,
     source_path: String,
 ) -> Result<VcardImportResult, String> {
-    let path = PathBuf::from(source_path.trim());
-    let raw = std::fs::read(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
-    let parsed = parse_vcard(&raw);
-    if parsed.is_empty() {
-        return Err("未在 .vcf 文件中解析到有效邮箱联系人".into());
-    }
-    let store = state.open_store()?;
-    let (imported, updated) = store
-        .import_contacts_batch(&parsed)
-        .map_err(|e| e.to_string())?;
-    Ok(VcardImportResult { imported, updated })
+    const MAX_VCF_BYTES: u64 = 20 * 1024 * 1024;
+    let path = state.take_approved_read_path(&source_path)?;
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
+        if meta.len() > MAX_VCF_BYTES {
+            return Err("vCard 文件超过 20 MB 上限".to_string());
+        }
+        let raw = std::fs::read(&path).map_err(|e| format!("读取 vCard 文件失败: {e}"))?;
+        let parsed = parse_vcard(&raw);
+        if parsed.is_empty() {
+            return Err("未在 .vcf 文件中解析到有效邮箱联系人".into());
+        }
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let (imported, updated) = store
+            .import_contacts_batch(&parsed)
+            .map_err(|e| e.to_string())?;
+        Ok(VcardImportResult { imported, updated })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub(crate) fn export_contacts_vcf(
+pub(crate) async fn export_contacts_vcf(
     state: State<'_, AppState>,
     dest_path: String,
 ) -> Result<usize, String> {
-    let store = state.open_store()?;
-    let contacts = store.list_contacts(None, None).map_err(|e| e.to_string())?;
-    let vcf = export_vcard(&contacts);
-    let path = PathBuf::from(dest_path.trim());
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, vcf.as_bytes()).map_err(|e| format!("写入 vCard 文件失败: {e}"))?;
-    Ok(contacts.len())
+    let path = state.take_approved_write_path(&dest_path)?;
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let contacts = store.list_contacts(None, None).map_err(|e| e.to_string())?;
+        let vcf = export_vcard(&contacts);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&path, vcf.as_bytes()).map_err(|e| format!("写入 vCard 文件失败: {e}"))?;
+        Ok(contacts.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

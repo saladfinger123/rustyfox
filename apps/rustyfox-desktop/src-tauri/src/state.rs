@@ -1,14 +1,14 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 use rustyfox_core::{
     filters::{FilterAction, FilterCondition, FilterMatchMode},
     model::{AttachmentMeta, Label, MessageHeader, ThreadSummary},
 };
-use rustyfox_mcp_core::{McpPolicy, http::validate_bearer_token};
+use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
 use rustyfox_storage::{EmlStore, PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -34,12 +34,15 @@ pub(crate) struct AppState {
     pub(crate) mcp_token_warning: Option<String>,
     pub(crate) mcp_endpoint: Mutex<String>,
     pub(crate) mcp_running: Mutex<bool>,
+    pub(crate) mcp_event_bus: McpEventBus,
     pub(crate) idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-    pub(crate) close_to_tray: AtomicBool,
     pub(crate) desktop_notifications: AtomicBool,
     pub(crate) last_notified_message: Mutex<Option<NewMailTarget>>,
     pub(crate) pending_mailto: Mutex<Option<MailtoPayload>>,
     pub(crate) pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
+    pub(crate) approved_read_paths: Mutex<HashSet<String>>,
+    pub(crate) approved_write_paths: Mutex<HashSet<String>>,
+    pub(crate) sync_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -67,6 +70,144 @@ impl AppState {
     pub(crate) fn eml_store(&self) -> Result<EmlStore, String> {
         EmlStore::new(&self.data_dir).map_err(|e| e.to_string())
     }
+
+    pub(crate) fn account_sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self.sync_locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(account_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn approve_read_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let norm = normalize_external_path(path)?;
+        let key = path_guard_key(&norm);
+        if let Ok(mut guard) = self.approved_read_paths.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(key);
+        }
+        Ok(norm)
+    }
+
+    pub(crate) fn approve_write_path(&self, path: &Path) -> Result<PathBuf, String> {
+        let norm = normalize_external_path(path)?;
+        if is_forbidden_write_target(&norm, &self.data_dir, &self.policy_path) {
+            return Err("安全策略禁止写入 RustyFox 内部数据或策略目录".to_string());
+        }
+        let key = path_guard_key(&norm);
+        if let Ok(mut guard) = self.approved_write_paths.lock() {
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            guard.insert(key);
+        }
+        Ok(norm)
+    }
+
+    pub(crate) fn take_approved_read_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("读取路径不能为空".to_string());
+        }
+        let norm = normalize_external_path(Path::new(trimmed))?;
+        let key = path_guard_key(&norm);
+        let allowed = self
+            .approved_read_paths
+            .lock()
+            .map(|mut g| g.remove(&key))
+            .unwrap_or(false);
+        if !allowed {
+            return Err("请先通过系统文件选择器选择要读取的路径".to_string());
+        }
+        Ok(norm)
+    }
+
+    pub(crate) fn take_approved_write_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("保存路径不能为空".to_string());
+        }
+        let norm = normalize_external_path(Path::new(trimmed))?;
+        if is_forbidden_write_target(&norm, &self.data_dir, &self.policy_path) {
+            return Err("安全策略禁止写入 RustyFox 内部数据或策略目录".to_string());
+        }
+        let key = path_guard_key(&norm);
+        let allowed = self
+            .approved_write_paths
+            .lock()
+            .map(|mut g| g.remove(&key))
+            .unwrap_or(false);
+        if !allowed {
+            return Err("请先通过系统保存对话框选择导出路径".to_string());
+        }
+        Ok(norm)
+    }
+}
+
+pub(crate) fn normalize_external_path(path: &Path) -> Result<PathBuf, String> {
+    if path.as_os_str().is_empty() {
+        return Err("路径不能为空".to_string());
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    // Canonicalize the deepest existing ancestor so symlinks / `..` segments are resolved even for new files.
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists()
+            && let Ok(mut base) = std::fs::canonicalize(cur)
+        {
+            for part in suffix.into_iter().rev() {
+                base.push(part);
+            }
+            return Ok(base);
+        }
+        match (cur.file_name(), cur.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                suffix.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return Ok(path.to_path_buf()),
+        }
+    }
+}
+
+pub(crate) fn path_guard_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    #[cfg(target_os = "windows")]
+    {
+        stripped.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        stripped.to_string()
+    }
+}
+
+pub(crate) fn is_forbidden_write_target(target: &Path, data_dir: &Path, policy_path: &Path) -> bool {
+    let target_norm = normalize_external_path(target).unwrap_or_else(|_| target.to_path_buf());
+    let target_key = path_guard_key(&target_norm);
+    let mut forbidden_roots = Vec::new();
+    if let Ok(d) = normalize_external_path(data_dir) {
+        forbidden_roots.push(path_guard_key(&d));
+    }
+    if let Ok(p) = normalize_external_path(policy_path) {
+        forbidden_roots.push(path_guard_key(&p));
+        if let Some(parent) = p.parent() {
+            forbidden_roots.push(path_guard_key(parent));
+        }
+    }
+    forbidden_roots.into_iter().any(|root| {
+        !root.is_empty()
+            && (target_key == root
+                || target_key
+                    .strip_prefix(&root)
+                    .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/')))
+    })
 }
 
 #[derive(Debug, Serialize, specta::Type)]

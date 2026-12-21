@@ -649,8 +649,8 @@ export function AccountsAndArchiveTab({
                     className="rf-input mono"
                     style={{ flex: 1, minWidth: 220 }}
                     value={mboxSource}
-                    onChange={(e) => setMboxSource(e.target.value)}
-                    placeholder="D:\Backup\Thunderbird\Profiles\xxx\Mail"
+                    readOnly
+                    placeholder="请点击右侧按钮选择 mbox 文件或邮件目录..."
                   />
                   <button
                     type="button"
@@ -751,8 +751,8 @@ export function AccountsAndArchiveTab({
                     className="rf-input mono"
                     style={{ flex: 1 }}
                     value={exportDestPath}
-                    onChange={(e) => setExportDestPath(e.target.value)}
-                    placeholder="D:\Export\Inbox.mbox"
+                    readOnly
+                    placeholder="请点击右侧按钮选择导出保存位置..."
                   />
                   <button
                     type="button"

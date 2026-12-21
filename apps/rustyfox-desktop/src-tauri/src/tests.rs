@@ -15,7 +15,10 @@ use crate::{
     },
     mailto::{extract_mailto_from_args, parse_mailto_uri},
     specta_builder,
-    state::{DEMO_MARKER_FILE, prepare_demo_dir, resolve_bearer_token_with, resolve_data_dir},
+    state::{
+        DEMO_MARKER_FILE, is_forbidden_write_target, prepare_demo_dir, resolve_bearer_token_with,
+        resolve_data_dir,
+    },
     tray_idle::{format_new_mail_notification, format_tray_tooltip},
 };
 
@@ -280,4 +283,25 @@ use crate::{
         assert!(generated.contains("readAttachmentBinary"));
         assert!(generated.contains("getMessageRawSource"));
         assert!(generated.contains("takePendingMailto"));
+        assert!(generated.contains("pickDialogPath"));
+        assert!(!generated.contains("mockCommands"));
+    }
+
+    #[test]
+    fn external_write_guard_blocks_data_dir_and_policy_directory() {
+        let root = std::env::temp_dir().join(format!("rustyfox_write_guard_{}", Uuid::new_v4().simple()));
+        let data_dir = root.join("data");
+        let policy_dir = root.join("policy");
+        let export_dir = root.join("exports");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&policy_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let policy_path = policy_dir.join("mcp_policy.toml");
+
+        assert!(is_forbidden_write_target(&policy_path, &data_dir, &policy_path));
+        assert!(is_forbidden_write_target(&policy_dir.join("other.toml"), &data_dir, &policy_path));
+        assert!(is_forbidden_write_target(&data_dir.join("rustyfox.db"), &data_dir, &policy_path));
+        assert!(is_forbidden_write_target(&data_dir.join("Mail/a/INBOX/x.eml"), &data_dir, &policy_path));
+        assert!(!is_forbidden_write_target(&export_dir.join("invoice.pdf"), &data_dir, &policy_path));
+        let _ = std::fs::remove_dir_all(&root);
     }

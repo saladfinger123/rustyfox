@@ -1,8 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { api } from "../api";
 import type { ContactSuggestion } from "../types";
 import { extractBareEmail, parseEmailList } from "../utils/mail";
+
+export interface RecipientInputHandle {
+  /** Synchronously commits any pending typed text and returns the merged comma-separated list. */
+  flush: () => string;
+}
 
 interface RecipientInputProps {
   value: string;
@@ -26,13 +31,12 @@ function formatSuggestionEntry(item: ContactSuggestion): string {
   return `${name} <${item.email}>`;
 }
 
-export function RecipientInput({
-  value,
-  placeholder,
-  ariaLabel,
-  onChange,
-}: RecipientInputProps) {
+export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputProps>(function RecipientInput(
+  { value, placeholder, ariaLabel, onChange },
+  ref,
+) {
   const [draftText, setDraftText] = useState("");
+  const draftTextRef = useRef("");
   const [focused, setFocused] = useState(false);
   const [suggestions, setSuggestions] = useState<ContactSuggestion[]>([]);
   const [highlightIdx, setHighlightIdx] = useState(0);
@@ -41,10 +45,17 @@ export function RecipientInput({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
   const pills = useMemo(() => parseEmailList(value), [value]);
+  const pillsRef = useRef(pills);
+  pillsRef.current = pills;
   const existingEmails = useMemo(
     () => new Set(pills.map((p) => extractBareEmail(p))),
     [pills],
   );
+
+  const updateDraftText = (next: string) => {
+    draftTextRef.current = next;
+    setDraftText(next);
+  };
 
   useEffect(() => {
     if (!focused) {
@@ -69,11 +80,11 @@ export function RecipientInput({
     return () => window.clearTimeout(timer);
   }, [draftText, focused, existingEmails]);
 
-  const commitRawEntries = (raw: string) => {
+  const mergeEntries = (base: string[], raw: string): string[] => {
     const incoming = parseEmailList(raw);
-    if (incoming.length === 0) return;
-    const seen = new Set(pills.map((p) => extractBareEmail(p)));
-    const merged = [...pills];
+    if (incoming.length === 0) return base;
+    const seen = new Set(base.map((p) => extractBareEmail(p)));
+    const merged = [...base];
     for (const item of incoming) {
       const bare = extractBareEmail(item);
       if (!seen.has(bare)) {
@@ -81,17 +92,47 @@ export function RecipientInput({
         merged.push(item);
       }
     }
-    onChange(merged.join(", "));
+    return merged;
   };
+
+  const commitRawEntries = (raw: string): string => {
+    const current = pillsRef.current;
+    const merged = mergeEntries(current, raw);
+    const joined = merged.join(", ");
+    if (joined !== current.join(", ")) {
+      pillsRef.current = merged;
+      onChange(joined);
+    }
+    return joined;
+  };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      flush: () => {
+        const pending = draftTextRef.current;
+        if (pending.trim()) {
+          const joined = commitRawEntries(pending);
+          updateDraftText("");
+          setSuggestions([]);
+          return joined;
+        }
+        return pillsRef.current.join(", ");
+      },
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onChange],
+  );
 
   const removePillAt = (idx: number) => {
     const next = pills.filter((_, i) => i !== idx);
+    pillsRef.current = next;
     onChange(next.join(", "));
   };
 
   const pickSuggestion = (item: ContactSuggestion) => {
     commitRawEntries(formatSuggestionEntry(item));
-    setDraftText("");
+    updateDraftText("");
     setSuggestions([]);
     inputRef.current?.focus();
   };
@@ -132,36 +173,34 @@ export function RecipientInput({
         value={draftText}
         placeholder={pills.length === 0 ? placeholder : ""}
         onFocus={() => setFocused(true)}
-        onBlur={() => {
-          window.setTimeout(() => {
-            if (!wrapperRef.current?.contains(document.activeElement)) {
-              if (draftText.trim()) {
-                commitRawEntries(draftText);
-                setDraftText("");
-              }
-              setFocused(false);
-              setSuggestions([]);
+        onBlur={(e) => {
+          if (!wrapperRef.current?.contains(e.relatedTarget as Node | null)) {
+            if (draftTextRef.current.trim()) {
+              commitRawEntries(draftTextRef.current);
+              updateDraftText("");
             }
-          }, 120);
+            setFocused(false);
+            setSuggestions([]);
+          }
         }}
         onChange={(e) => {
           const val = e.target.value;
-          if (/[,;\n]/.test(val)) {
-            const parts = val.split(/[,;\n]+/);
+          if (/[,;，；\n]/.test(val)) {
+            const parts = val.split(/[,;，；\n]+/);
             const tail = parts.pop() ?? "";
             const head = parts.join(", ");
             if (head.trim()) commitRawEntries(head);
-            setDraftText(tail);
+            updateDraftText(tail);
           } else {
-            setDraftText(val);
+            updateDraftText(val);
           }
         }}
         onPaste={(e) => {
           const pasted = e.clipboardData.getData("text");
-          if (/[,;\n]/.test(pasted)) {
+          if (/[,;，；\n]/.test(pasted)) {
             e.preventDefault();
-            commitRawEntries(`${draftText} ${pasted}`);
-            setDraftText("");
+            commitRawEntries(`${draftTextRef.current} ${pasted}`);
+            updateDraftText("");
           }
         }}
         onKeyDown={(e) => {
@@ -180,20 +219,20 @@ export function RecipientInput({
             setSuggestions([]);
             return;
           }
-          if (e.key === "Enter" || e.key === "Tab") {
-            if (suggestions.length > 0 && draftText.trim().length > 0) {
+          if ((e.key === "Enter" || e.key === "Tab") && !e.ctrlKey && !e.metaKey) {
+            if (suggestions.length > 0 && draftTextRef.current.trim().length > 0) {
               e.preventDefault();
               pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
               return;
             }
-            if (draftText.trim().length > 0) {
+            if (draftTextRef.current.trim().length > 0) {
               e.preventDefault();
-              commitRawEntries(draftText);
-              setDraftText("");
+              commitRawEntries(draftTextRef.current);
+              updateDraftText("");
               return;
             }
           }
-          if (e.key === "Backspace" && draftText.length === 0 && pills.length > 0) {
+          if (e.key === "Backspace" && draftTextRef.current.length === 0 && pills.length > 0) {
             e.preventDefault();
             removePillAt(pills.length - 1);
           }
@@ -232,4 +271,4 @@ export function RecipientInput({
       )}
     </div>
   );
-}
+});

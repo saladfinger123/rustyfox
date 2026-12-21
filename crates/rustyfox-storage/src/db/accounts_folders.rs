@@ -550,6 +550,19 @@ impl StorageStore {
         Ok(folder)
     }
 
+    pub fn refresh_folder_unread_count(&self, folder_id: &str) -> Result<(), StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "UPDATE folders
+             SET unread_count = (
+                 SELECT COUNT(*) FROM messages m
+                 WHERE m.folder_id = ?1 AND m.is_read = 0
+             )
+             WHERE id = ?1",
+        )?;
+        stmt.execute(params![folder_id])?;
+        Ok(())
+    }
+
     pub fn refresh_folder_unread_counts(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(
             "UPDATE folders

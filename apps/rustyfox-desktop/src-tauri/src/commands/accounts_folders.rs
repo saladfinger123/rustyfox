@@ -320,7 +320,7 @@ pub(crate) fn update_imap_account(
 }
 
 #[tauri::command]
-pub(crate) fn delete_account(
+pub(crate) async fn delete_account(
     state: State<'_, AppState>,
     account_id: String,
     delete_local_emls: Option<bool>,
@@ -330,11 +330,17 @@ pub(crate) fn delete_account(
     {
         let _ = tx.send(true);
     }
-    let _ = WindowsCredentialStore.delete(&format!("account:{account_id}"));
-    let store = state.open_store()?;
-    store
-        .delete_account(&account_id, delete_local_emls.unwrap_or(false))
-        .map_err(|e| e.to_string())
+    let pool = state.db_pool.clone();
+    let delete_emls = delete_local_emls.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let _ = WindowsCredentialStore.delete(&format!("account:{account_id}"));
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .delete_account(&account_id, delete_emls)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -1,5 +1,3 @@
-use std::{collections::HashMap, sync::Mutex};
-
 use thiserror::Error;
 
 const SERVICE_NAME: &str = "RustyFox";
@@ -48,41 +46,5 @@ impl SecretStore for WindowsCredentialStore {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(SecretError::Backend(e.to_string())),
         }
-    }
-}
-
-/// In-memory secret store for headless tests and `rust-anything` app-replay runs.
-#[derive(Debug, Default)]
-pub struct MemorySecretStore {
-    map: Mutex<HashMap<String, String>>,
-}
-
-impl SecretStore for MemorySecretStore {
-    fn set(&self, key: &str, secret: &str) -> Result<(), SecretError> {
-        let mut g = self
-            .map
-            .lock()
-            .map_err(|e| SecretError::Backend(e.to_string()))?;
-        g.insert(key.to_string(), secret.to_string());
-        Ok(())
-    }
-
-    fn get(&self, key: &str) -> Result<String, SecretError> {
-        let g = self
-            .map
-            .lock()
-            .map_err(|e| SecretError::Backend(e.to_string()))?;
-        g.get(key)
-            .cloned()
-            .ok_or_else(|| SecretError::NotFound(key.to_string()))
-    }
-
-    fn delete(&self, key: &str) -> Result<(), SecretError> {
-        let mut g = self
-            .map
-            .lock()
-            .map_err(|e| SecretError::Backend(e.to_string()))?;
-        g.remove(key);
-        Ok(())
     }
 }

@@ -12,19 +12,32 @@ use rustyfox_storage::{McpAuditRecord, SendSlotReservation, eml_store::hex_sha25
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{McpContext, authz::AuthzError};
+use crate::events::MailboxChangeEvent;
 
-pub(super) async fn handle_sync_now(ctx: &McpContext, args: &Value) -> Result<Value, (i32, String)> {
-    let account_id = args
-        .get("account_id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let max_per_folder = args
-        .get("max_per_folder")
-        .and_then(Value::as_u64)
-        .unwrap_or(200)
-        .clamp(1, 5000) as usize;
+use super::{
+    McpContext,
+    authz::AuthzError,
+    schema::{ForwardEmailInput, ReplyEmailInput, SendEmailInput, SendEmailResultOutput, SyncNowInput},
+};
+
+pub(super) async fn handle_sync_now(
+    ctx: &McpContext,
+    args: &Value,
+    include_structured: bool,
+) -> Result<Value, (i32, String)> {
+    let (account_id, max_per_folder_raw) = match serde_json::from_value::<SyncNowInput>(args.clone()) {
+        Ok(v) => (v.account_id, v.max_per_folder),
+        Err(_) => (
+            args.get("account_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            args.get("max_per_folder")
+                .and_then(Value::as_u64)
+                .unwrap_or(200),
+        ),
+    };
+    let max_per_folder = max_per_folder_raw.clamp(1, 5000) as usize;
 
     let ctx_a = ctx.clone();
     let args_a = args.clone();
@@ -74,23 +87,42 @@ pub(super) async fn handle_sync_now(ctx: &McpContext, args: &Value) -> Result<Va
     .await
     .map_err(|e| (-32000, e.to_string()))?;
 
+    let mut change_evt: Option<MailboxChangeEvent> = None;
     let ctx_c = ctx.clone();
     let args_c = args.clone();
-    tokio::task::spawn_blocking(move || {
+    let out = tokio::task::spawn_blocking(move || {
         let (store, _) = ctx_c.open_stores().map_err(|e| (-32000, e))?;
         match res {
             Ok(summary) => {
                 super::audit(&store, &ctx_c, "sync_now", Some(&account_id), &args_c, true, "ok", "")?;
-                Ok(super::tool_ok(json!(summary)))
+                let maybe_evt = if summary.messages_fetched > 0
+                    || !summary.newly_fetched_inbox_ids.is_empty()
+                {
+                    Some(MailboxChangeEvent {
+                        account_id: summary.account_id.clone(),
+                        newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
+                        messages_fetched: summary.messages_fetched,
+                    })
+                } else {
+                    None
+                };
+                Ok((super::tool_ok(json!(summary), include_structured), maybe_evt))
             }
             Err(e) => {
                 super::audit(&store, &ctx_c, "sync_now", Some(&account_id), &args_c, true, "error", &e)?;
-                Ok(super::tool_err(format!("IMAP sync failed: {e}")))
+                Ok((super::tool_err(format!("IMAP sync failed: {e}")), None))
             }
         }
     })
     .await
-    .map_err(|e| (-32000, e.to_string()))?
+    .map_err(|e| (-32000, e.to_string()))?;
+
+    let (val, maybe_evt) = out?;
+    change_evt = change_evt.or(maybe_evt);
+    if let Some(evt) = change_evt {
+        ctx.event_bus.publish(evt);
+    }
+    Ok(val)
 }
 
 struct PreparedSend {
@@ -104,6 +136,7 @@ pub(super) async fn handle_send_family(
     ctx: &McpContext,
     tool_name: &str,
     args: &Value,
+    include_structured: bool,
 ) -> Result<Value, (i32, String)> {
     // Phase A (atomic SQLite quota reservation + MIME build inside spawn_blocking)
     let ctx_a = ctx.clone();
@@ -121,36 +154,34 @@ pub(super) async fn handle_send_family(
 
         let (account_id, to, cc, subject, text_body, html_body, in_reply_to, references) = match tool_a.as_str() {
             "send_email" => {
-                let aid = args_a
-                    .get("account_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if let Err(msg) = super::authz::authorize_account(&policy, &aid) {
-                    super::audit(&store, &ctx_a, &tool_a, Some(&aid), &args_a, false, "denied", "account not allowed")?;
+                let input: SendEmailInput = match serde_json::from_value(args_a.clone()) {
+                    Ok(v) => v,
+                    Err(e) => return Err((-32602, format!("invalid send_email params: {e}"))),
+                };
+                if let Err(msg) = super::authz::authorize_account(&policy, &input.account_id) {
+                    super::audit(&store, &ctx_a, &tool_a, Some(&input.account_id), &args_a, false, "denied", "account not allowed")?;
                     return Ok(Err(super::tool_err(msg)));
                 }
-                let to: Vec<String> = args_a
-                    .get("to")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
-                    .unwrap_or_default();
-                let cc: Vec<String> = args_a
-                    .get("cc")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
-                    .unwrap_or_default();
-                let subject = args_a.get("subject").and_then(Value::as_str).unwrap_or("").to_string();
-                let text_body = args_a.get("text_body").and_then(Value::as_str).unwrap_or("").to_string();
-                let html_body = args_a.get("html_body").and_then(Value::as_str).map(String::from);
-                (aid, to, cc, subject, text_body, html_body, None, Vec::new())
+                (
+                    input.account_id,
+                    input.to,
+                    input.cc,
+                    input.subject,
+                    input.text_body,
+                    input.html_body,
+                    None,
+                    Vec::new(),
+                )
             }
             "reply_email" => {
-                let mid = args_a.get("message_id").and_then(Value::as_str).unwrap_or("");
-                let orig = match super::authz::authorize_message(&store, &policy, mid) {
+                let input: ReplyEmailInput = match serde_json::from_value(args_a.clone()) {
+                    Ok(v) => v,
+                    Err(e) => return Err((-32602, format!("invalid reply_email params: {e}"))),
+                };
+                let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
                     Ok(d) => d,
                     Err(AuthzError::NotFound(_)) => {
-                        return Ok(Err(super::tool_err(format!("Original message not found: {mid}"))));
+                        return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
                     }
                     Err(AuthzError::Denied { account_id, message }) => {
                         super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "account not allowed")?;
@@ -177,18 +208,21 @@ pub(super) async fn handle_send_family(
                     vec![orig.header.from_addr],
                     vec![],
                     subj,
-                    args_a.get("text_body").and_then(Value::as_str).unwrap_or("").to_string(),
-                    args_a.get("html_body").and_then(Value::as_str).map(String::from),
+                    input.text_body,
+                    input.html_body,
                     orig.header.rfc_message_id,
                     refs,
                 )
             }
             _ => {
-                let mid = args_a.get("message_id").and_then(Value::as_str).unwrap_or("");
-                let orig = match super::authz::authorize_message(&store, &policy, mid) {
+                let input: ForwardEmailInput = match serde_json::from_value(args_a.clone()) {
+                    Ok(v) => v,
+                    Err(e) => return Err((-32602, format!("invalid forward_email params: {e}"))),
+                };
+                let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
                     Ok(d) => d,
                     Err(AuthzError::NotFound(_)) => {
-                        return Ok(Err(super::tool_err(format!("Original message not found: {mid}"))));
+                        return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
                     }
                     Err(AuthzError::Denied { account_id, message }) => {
                         super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "account not allowed")?;
@@ -196,19 +230,14 @@ pub(super) async fn handle_send_family(
                     }
                     Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
                 };
-                let to: Vec<String> = args_a
-                    .get("to")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
-                    .unwrap_or_default();
-                let note = args_a.get("note").and_then(Value::as_str).unwrap_or("");
+                let note = input.note.unwrap_or_default();
                 let body = format!(
                     "{note}\n\n------------------ Original ------------------\nFrom: {}\nSubject: {}\n\n{}",
                     orig.header.from_addr, orig.header.subject, orig.text_body
                 );
                 (
                     orig.header.account_id,
-                    to,
+                    input.to,
                     vec![],
                     format!("Fwd: {}", orig.header.subject),
                     body,
@@ -272,9 +301,21 @@ pub(super) async fn handle_send_family(
             references,
             ..OutgoingEmail::default()
         };
-        if let Err(e) = build_mime_message(&outgoing) {
-            super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "mime_error", &e.to_string())?;
-            return Ok(Err(super::tool_err(format!("Invalid email payload: {e}"))));
+        let built_mime = match build_mime_message(&outgoing) {
+            Ok(msg) => msg,
+            Err(e) => {
+                super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "mime_error", &e.to_string())?;
+                return Ok(Err(super::tool_err(format!("Invalid email payload: {e}"))));
+            }
+        };
+        for env_rcpt in built_mime.envelope().to() {
+            if !policy.is_domain_allowed(env_rcpt.domain()) {
+                super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "denied", "recipient_domain_not_allowed")?;
+                return Ok(Err(super::tool_err(format!(
+                    "Policy denied: recipient domain is not in allowed_recipient_domains ({})",
+                    env_rcpt
+                ))));
+            }
         }
 
         let args_digest = hex_sha256(args_a.to_string().as_bytes());
@@ -389,12 +430,14 @@ pub(super) async fn handle_send_family(
         store
             .update_mcp_audit_outcome(audit_id, true, "sent", &detail.header.id)
             .map_err(|e| (-32000, format!("Audit outcome update failed: {e}")))?;
+        let payload = serde_json::to_value(SendEmailResultOutput {
+            status: "sent".to_string(),
+            message_id: detail.header.id,
+            eml_rel_path: detail.header.eml_rel_path,
+        })
+        .map_err(|e| (-32000, format!("JSON serialization error: {e}")))?;
         Ok(Ok((
-            super::tool_ok(json!({
-                "status": "sent",
-                "message_id": detail.header.id,
-                "eml_rel_path": detail.header.eml_rel_path
-            })),
+            super::tool_ok(payload, include_structured),
             sent_folder.imap_name,
             raw_mime,
         )))

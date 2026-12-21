@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::model::FolderRole;
 
 const RESERVED_WIN_NAMES: &[&str] = &[
@@ -276,29 +274,6 @@ pub fn decode_rfc2047_header(raw: &str) -> String {
     out
 }
 
-fn percent_decode_to_bytes(input: &str) -> Vec<u8> {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = Vec::with_capacity(input.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '%'
-            && i + 2 < chars.len()
-            && chars[i + 1].is_ascii()
-            && chars[i + 2].is_ascii()
-            && let (Some(h), Some(l)) = (hex_val(chars[i + 1] as u8), hex_val(chars[i + 2] as u8))
-        {
-            out.push((h << 4) | l);
-            i += 3;
-            continue;
-        }
-        let mut buf = [0u8; 4];
-        let encoded = chars[i].encode_utf8(&mut buf);
-        out.extend_from_slice(encoded.as_bytes());
-        i += 1;
-    }
-    out
-}
-
 pub fn sanitize_windows_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut cleaned = String::with_capacity(base.len());
@@ -346,134 +321,6 @@ pub fn sanitize_windows_filename(name: &str) -> String {
     } else {
         trimmed.to_string()
     }
-}
-
-fn parse_header_params(header_value: &str) -> HashMap<String, String> {
-    let mut params = HashMap::new();
-    let Some(first_semi) = header_value.find(';') else {
-        return params;
-    };
-    let chars: Vec<char> = header_value[first_semi + 1..].chars().collect();
-    let n = chars.len();
-    let mut i = 0;
-    while i < n {
-        while i < n && (is_js_ws(chars[i]) || chars[i] == ';') {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let key_start = i;
-        while i < n && chars[i] != '=' && chars[i] != ';' {
-            i += 1;
-        }
-        let key_raw: String = chars[key_start..i].iter().collect();
-        let key = trim_js(&key_raw).to_lowercase();
-        if i >= n || chars[i] != '=' {
-            continue;
-        }
-        i += 1;
-        while i < n && is_js_ws(chars[i]) {
-            i += 1;
-        }
-        let mut val = String::new();
-        if i < n && chars[i] == '"' {
-            i += 1;
-            while i < n && chars[i] != '"' {
-                if chars[i] == '\\' && i + 1 < n {
-                    i += 1;
-                    val.push(chars[i]);
-                } else {
-                    val.push(chars[i]);
-                }
-                i += 1;
-            }
-            if i < n && chars[i] == '"' {
-                i += 1;
-            }
-        } else {
-            let val_start = i;
-            while i < n && chars[i] != ';' {
-                i += 1;
-            }
-            let raw_val: String = chars[val_start..i].iter().collect();
-            val = trim_js(&raw_val).to_string();
-        }
-        if !key.is_empty() {
-            params.entry(key).or_insert(val);
-        }
-    }
-    params
-}
-
-fn extract_param_value(params: &HashMap<String, String>, base_name: &str) -> Option<String> {
-    let ext_key = format!("{base_name}*");
-    if let Some(raw) = params.get(&ext_key) {
-        if let Some(q1) = raw.find('\'')
-            && let Some(rel_q2) = raw[q1 + 1..].find('\'')
-        {
-            let q2 = q1 + 1 + rel_q2;
-            let cs = if q1 == 0 { "utf-8" } else { &raw[..q1] };
-            let encoded = &raw[q2 + 1..];
-            return Some(decode_bytes_with_charset(
-                &percent_decode_to_bytes(encoded),
-                cs,
-            ));
-        }
-        return Some(decode_rfc2047_header(raw));
-    }
-
-    let prefix = format!("{base_name}*");
-    let mut sections: Vec<(usize, bool, &str)> = Vec::new();
-    for (k, v) in params {
-        if let Some(rest) = k.strip_prefix(&prefix) {
-            let (digits, extended) = match rest.strip_suffix('*') {
-                Some(d) => (d, true),
-                None => (rest, false),
-            };
-            if !digits.is_empty()
-                && digits.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(idx) = digits.parse::<usize>()
-            {
-                sections.push((idx, extended, v.as_str()));
-            }
-        }
-    }
-    if !sections.is_empty() {
-        sections.sort_by_key(|(idx, _, _)| *idx);
-        let mut charset = "utf-8".to_string();
-        let mut merged = Vec::new();
-        for (pos, (_, extended, value)) in sections.into_iter().enumerate() {
-            let mut text = value;
-            if pos == 0
-                && extended
-                && let Some(q1) = text.find('\'')
-                && let Some(rel_q2) = text[q1 + 1..].find('\'')
-            {
-                let q2 = q1 + 1 + rel_q2;
-                if q1 > 0 {
-                    charset = text[..q1].to_string();
-                }
-                text = &text[q2 + 1..];
-            }
-            if extended {
-                merged.extend_from_slice(&percent_decode_to_bytes(text));
-            } else {
-                merged.extend_from_slice(text.as_bytes());
-            }
-        }
-        return Some(decode_bytes_with_charset(&merged, &charset));
-    }
-
-    params.get(base_name).map(|p| decode_rfc2047_header(p))
-}
-
-pub fn decode_rfc2231_filename(header_value: &str) -> String {
-    let params = parse_header_params(header_value);
-    let raw = extract_param_value(&params, "filename")
-        .or_else(|| extract_param_value(&params, "name"))
-        .unwrap_or_default();
-    sanitize_windows_filename(&raw)
 }
 
 fn mutf7_val(b: u8) -> Option<u32> {
@@ -669,7 +516,6 @@ mod tests {
             ],
         ) {
             let _ = decode_rfc2047_header(&raw);
-            let _ = decode_rfc2231_filename(&raw);
             let _ = decode_mutf7_folder(&raw);
             let _ = decode_bytes_with_charset(&bytes, charset);
         }

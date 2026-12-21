@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Mutex, atomic::AtomicBool},
 };
 
 use rustyfox_core::model::AccountKind;
 use rustyfox_mcp_core::{
-    McpContext,
+    McpContext, McpEventBus,
     http::spawn_embedded_http_server,
     policy::{default_policy_path, load_or_default_policy},
 };
@@ -92,6 +92,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::import_eml_ui,
             commands::compose_sync::export_mbox_ui,
             commands::compose_sync::rebuild_index_ui,
+            commands::attachments::pick_dialog_path,
             commands::attachments::extract_attachment_to_downloads,
             commands::attachments::extract_attachment_to_path,
             commands::attachments::extract_all_attachments_to_dir,
@@ -124,7 +125,6 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         ])
         .dangerously_cast_bigints_to_number()
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
-        .mocks()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -159,7 +159,7 @@ pub fn run() {
     let launch_args: Vec<String> = std::env::args().collect();
     let initial_mailto = extract_mailto_from_args(&launch_args);
 
-    #[cfg_attr(not(debug_assertions), allow(unused_mut))]
+    #[cfg_attr(not(feature = "dev-mcp-bridge"), allow(unused_mut))]
     let mut builder = tauri::Builder::default()
         // Register single-instance FIRST so duplicate launches exit before binding MCP HTTP/SQLite
         // and forward any Windows `mailto:` argument to the already-running instance.
@@ -182,7 +182,7 @@ pub fn run() {
         .plugin(tauri_plugin_decorum::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
 
-    #[cfg(debug_assertions)]
+    #[cfg(feature = "dev-mcp-bridge")]
     {
         builder = builder.plugin(
             tauri_plugin_mcp_bridge::Builder::new()
@@ -225,6 +225,7 @@ pub fn run() {
             });
 
             let db_pool = StoragePool::for_data_dir(&data_dir);
+            let mcp_event_bus = McpEventBus::default();
             app.manage(AppState {
                 data_dir: data_dir.clone(),
                 policy_path: policy_path.clone(),
@@ -237,12 +238,15 @@ pub fn run() {
                 mcp_token_warning: token_warning,
                 mcp_endpoint: Mutex::new(initial_bind.clone()),
                 mcp_running: Mutex::new(false),
+                mcp_event_bus: mcp_event_bus.clone(),
                 idle_handles: Mutex::new(HashMap::new()),
-                close_to_tray: AtomicBool::new(true),
                 desktop_notifications: AtomicBool::new(true),
                 last_notified_message: Mutex::new(None),
                 pending_mailto: Mutex::new(cold_mailto),
                 pending_update: Mutex::new(None),
+                approved_read_paths: Mutex::new(HashSet::new()),
+                approved_write_paths: Mutex::new(HashSet::new()),
+                sync_locks: Mutex::new(HashMap::new()),
             });
 
             let deep_link_handle = app.handle().clone();
@@ -340,9 +344,11 @@ pub fn run() {
                 }
             }
 
-            // Spawn embedded localhost Streamable HTTP MCP server sharing the desktop SQLite pool
+            // Spawn embedded localhost Streamable HTTP MCP server sharing the desktop SQLite pool & event bus
             let app_handle = app.handle().clone();
-            let ctx = McpContext::new(data_dir, policy_path, "http").with_pool(db_pool);
+            let ctx = McpContext::new(data_dir, policy_path, "http")
+                .with_pool(db_pool)
+                .with_event_bus(mcp_event_bus);
             tauri::async_runtime::spawn(async move {
                 match spawn_embedded_http_server(ctx, &initial_bind, bearer_token).await {
                     Ok(handle) => {

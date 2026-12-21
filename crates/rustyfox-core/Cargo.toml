@@ -9,6 +9,7 @@ license.workspace = true
 ammonia.workspace = true
 encoding_rs.workspace = true
 mail-parser.workspace = true
+schemars.workspace = true
 serde.workspace = true
 specta.workspace = true
 

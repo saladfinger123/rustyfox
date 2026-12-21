@@ -696,3 +696,104 @@ use uuid::Uuid;
         drop(ctx);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn rmcp_exposes_annotations_output_schemas_no_policy_tools_and_inbox_resources() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_schema_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        seed_two_accounts(&ctx);
+
+        // 1. All 19 tools carry annotations and outputSchema, and zero policy/update tools exist
+        let tools = schema::tool_definitions();
+        assert_eq!(tools.len(), 19);
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            assert!(!name.contains("policy") && !name.contains("update_policy") && !name.contains("check_for_update"));
+            assert!(tool.output_schema.is_some(), "missing outputSchema for {name}");
+            let ann = tool.annotations.as_ref().expect("annotations present");
+            if matches!(
+                name,
+                "list_accounts" | "list_folders" | "search_messages" | "get_message" | "get_thread" | "list_labels" | "list_filters"
+            ) {
+                assert_eq!(ann.read_only_hint, Some(true), "{name} readOnlyHint");
+                assert_eq!(ann.destructive_hint, Some(false), "{name} destructiveHint");
+            }
+            if matches!(name, "delete_message" | "send_email" | "reply_email" | "forward_email") {
+                assert_eq!(ann.read_only_hint, Some(false), "{name} readOnlyHint");
+                assert_eq!(ann.destructive_hint, Some(true), "{name} destructiveHint");
+            }
+            if matches!(name, "send_email" | "reply_email" | "forward_email" | "sync_now") {
+                assert_eq!(ann.open_world_hint, Some(true), "{name} openWorldHint");
+            }
+        }
+
+        // 2. New inbox resources & templates respect allowed_accounts
+        let mut pol = McpPolicy::default();
+        pol.limits.allowed_accounts = vec!["acc1".into()];
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        let mailbox_res = handle_jsonrpc_value(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "resources/read",
+                "params": { "uri": "rustyfox://mailbox/inbox" }
+            }),
+        )
+        .await
+        .unwrap();
+        let mailbox_txt = mailbox_res["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(mailbox_txt.contains("m_acc1"));
+        assert!(!mailbox_txt.contains("m_acc2"));
+
+        let acc1_res = handle_jsonrpc_value(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "resources/read",
+                "params": { "uri": "rustyfox://account/acc1/inbox" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(acc1_res["result"]["contents"][0]["text"].as_str().unwrap().contains("m_acc1"));
+
+        let acc2_denied = handle_jsonrpc_value(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": "rustyfox://account/acc2/inbox" }
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(acc2_denied["error"]["code"], -32001);
+
+        // 3. Compat mode preserves legacy content-only shape while rmcp mode returns structuredContent
+        let compat = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": { "name": "list_accounts", "arguments": {} } }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(compat["result"].get("structuredContent").is_none());
+
+        let structured = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": { "name": "list_accounts", "arguments": {} } }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(structured["result"]["structuredContent"]["accounts"][0]["id"], "acc1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

@@ -48,6 +48,13 @@ fn parse_mailbox(raw: &str) -> Result<Mailbox, SmtpError> {
         .map_err(|e: lettre::address::AddressError| SmtpError::InvalidMailbox(raw.to_string(), e.to_string()))
 }
 
+/// Extract the RFC 2822 destination domain using the exact `lettre` mailbox parser
+/// used for SMTP delivery, preventing quoted local-part parser differentials.
+pub fn extract_mailbox_domain(raw: &str) -> Result<String, SmtpError> {
+    let mb = parse_mailbox(raw)?;
+    Ok(mb.email.domain().to_string())
+}
+
 pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
     let from_mb = parse_mailbox(&mail.from)?;
     let mut builder = Message::builder().from(from_mb).subject(&mail.subject);
@@ -65,10 +72,15 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
     {
         builder = builder.in_reply_to(irt.trim().to_string());
     }
-    for reference in &mail.references {
-        if !reference.trim().is_empty() {
-            builder = builder.references(reference.trim().to_string());
-        }
+    let refs_joined: String = mail
+        .references
+        .iter()
+        .map(|r| r.trim())
+        .filter(|r| !r.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !refs_joined.is_empty() {
+        builder = builder.references(refs_joined);
     }
     if let Some(ref mid) = mail.message_id
         && !mid.trim().is_empty()
@@ -76,10 +88,19 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
         builder = builder.message_id(Some(mid.trim().to_string()));
     }
 
-    let (inline_atts, regular_atts): (Vec<&OutgoingAttachment>, Vec<&OutgoingAttachment>) = mail
-        .attachments
-        .iter()
-        .partition(|att| att.is_inline && att.content_id.as_deref().is_some_and(|c| !c.trim().is_empty()));
+    let (inline_atts, regular_atts): (Vec<&OutgoingAttachment>, Vec<&OutgoingAttachment>) =
+        if mail.html_body.is_some() {
+            mail.attachments.iter().partition(|att| {
+                att.is_inline
+                    && att
+                        .content_id
+                        .as_deref()
+                        .is_some_and(|c| !c.trim().is_empty())
+            })
+        } else {
+            // Without an HTML part, keep inline-flagged attachments as regular MIME parts so none are dropped.
+            (Vec::new(), mail.attachments.iter().collect())
+        };
 
     if inline_atts.is_empty() && regular_atts.is_empty() {
         return match &mail.html_body {
@@ -297,10 +318,45 @@ mod tests {
         assert!(raw_text.contains("multipart/alternative"));
         assert!(raw_text.contains("Content-ID: <shot1@rustyfox.local>") || raw_text.contains("shot1@rustyfox.local"));
         assert!(raw_text.contains("In-Reply-To: <root@qq.com>"));
-        assert!(raw_text.contains("References:"));
-        assert!(raw_text.contains("<root@qq.com>"));
-        assert!(raw_text.contains("<prev@163.com>"));
+        assert!(
+            raw_text.contains("References: <root@qq.com> <prev@163.com>"),
+            "all references must be preserved in a single References header: {raw_text}"
+        );
         assert!(!raw_text.contains("audit@company.com"));
+
+        // Plain-text email with an inline-flagged attachment must not silently drop it
+        let plain_msg = build_mime_message(&OutgoingEmail {
+            from: "alice@qq.com".into(),
+            to: vec!["bob@163.com".into()],
+            subject: "Plain with inline".into(),
+            text_body: "See attachment".into(),
+            html_body: None,
+            attachments: vec![OutgoingAttachment {
+                filename: "chart.png".into(),
+                content_type: "image/png".into(),
+                bytes: vec![0x89, 0x50, 0x4e, 0x47],
+                content_id: Some("chart1@local".into()),
+                is_inline: true,
+            }],
+            ..OutgoingEmail::default()
+        })
+        .expect("build plain with inline");
+        let plain_raw = plain_msg.formatted();
+        let plain_parsed = parse_eml_bytes(
+            &plain_raw,
+            ParseEmlParams {
+                id: "m_plain".into(),
+                account_id: "acc1",
+                folder_id: "sent",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc1/Sent/2026-12/2_m_plain.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        assert_eq!(plain_parsed.attachments.len(), 1);
+        assert_eq!(plain_parsed.attachments[0].filename, "chart.png");
 
         let parsed = parse_eml_bytes(
             &raw_bytes,

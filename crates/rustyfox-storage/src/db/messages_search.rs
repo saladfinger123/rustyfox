@@ -134,6 +134,28 @@ impl StorageStore {
     }
 
     pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let res = self.insert_message_inner(detail);
+        match res {
+            Ok(()) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn insert_message_inner(&self, detail: &MessageDetail) -> Result<(), StorageError> {
         let h = &detail.header;
         let resolved_thread_id = self.resolve_thread_id(
             &h.account_id,
@@ -163,7 +185,26 @@ impl StorageStore {
         )
         .to_lowercase();
 
-        // Remove any prior FTS5 row by aligned rowid before INSERT OR REPLACE assigns a fresh rowid.
+        // If another message row occupies the same (folder_id, imap_uid), clean up its FTS5 + row explicitly
+        // so we never leave orphaned FTS5 entries behind.
+        if let Some(uid) = h.imap_uid {
+            let conflicting: Option<(i64, String)> = {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT rowid, id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 AND id != ?3",
+                )?;
+                stmt.query_row(params![h.folder_id, uid, h.id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?
+            };
+            if let Some((conflict_rowid, conflict_id)) = conflicting {
+                self.conn
+                    .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
+                    .execute(params![conflict_rowid])?;
+                self.conn
+                    .prepare_cached("DELETE FROM messages WHERE id = ?1")?
+                    .execute(params![conflict_id])?;
+            }
+        }
+
         let existing_rowid: Option<i64> = {
             let mut stmt = self
                 .conn
@@ -177,9 +218,10 @@ impl StorageStore {
             del_fts.execute(params![old_rowid])?;
         }
 
+        // Use ON CONFLICT(id) DO UPDATE (never INSERT OR REPLACE) so existing rowid & message_labels are preserved.
         {
             let mut ins_msg = self.conn.prepare_cached(
-                "INSERT OR REPLACE INTO messages (
+                "INSERT INTO messages (
                     id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
                     references_json, thread_id, subject, from_name, from_addr, to_addrs,
                     cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
@@ -187,7 +229,30 @@ impl StorageStore {
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23
-                 )",
+                 )
+                 ON CONFLICT(id) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    folder_id = excluded.folder_id,
+                    imap_uid = excluded.imap_uid,
+                    rfc_message_id = excluded.rfc_message_id,
+                    in_reply_to = excluded.in_reply_to,
+                    references_json = excluded.references_json,
+                    thread_id = excluded.thread_id,
+                    subject = excluded.subject,
+                    from_name = excluded.from_name,
+                    from_addr = excluded.from_addr,
+                    to_addrs = excluded.to_addrs,
+                    cc_addrs = excluded.cc_addrs,
+                    date_ts = excluded.date_ts,
+                    snippet = excluded.snippet,
+                    is_read = excluded.is_read,
+                    is_starred = excluded.is_starred,
+                    has_attachment = excluded.has_attachment,
+                    size_bytes = excluded.size_bytes,
+                    eml_rel_path = excluded.eml_rel_path,
+                    content_sha256 = excluded.content_sha256,
+                    search_norm = excluded.search_norm,
+                    norm_subject = excluded.norm_subject",
             )?;
             ins_msg.execute(params![
                 h.id,
@@ -215,7 +280,10 @@ impl StorageStore {
                 norm_subject,
             ])?;
         }
-        let msg_rowid = self.conn.last_insert_rowid();
+        let msg_rowid: i64 = match existing_rowid {
+            Some(r) => r,
+            None => self.conn.last_insert_rowid(),
+        };
 
         if let Some(mid) = h.rfc_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let mut upd_thr = self.conn.prepare_cached(
@@ -375,8 +443,15 @@ impl StorageStore {
         is_starred: Option<bool>,
     ) -> Result<bool, StorageError> {
         let updated = self.set_message_flags_quiet(message_id, is_read, is_starred)?;
-        if updated {
-            self.refresh_folder_unread_counts()?;
+        if updated && is_read.is_some() {
+            let folder_id: Option<String> = self
+                .conn
+                .prepare_cached("SELECT folder_id FROM messages WHERE id = ?1")?
+                .query_row(params![message_id], |r| r.get(0))
+                .optional()?;
+            if let Some(fid) = folder_id {
+                self.refresh_folder_unread_count(&fid)?;
+            }
         }
         Ok(updated)
     }
@@ -385,6 +460,23 @@ impl StorageStore {
         &self,
         message_id: &str,
         target_folder_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.move_message_to_folder_inner(message_id, target_folder_id, true)
+    }
+
+    pub(super) fn move_message_to_folder_quiet(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+    ) -> Result<bool, StorageError> {
+        self.move_message_to_folder_inner(message_id, target_folder_id, false)
+    }
+
+    fn move_message_to_folder_inner(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+        refresh_unread: bool,
     ) -> Result<bool, StorageError> {
         let current: Option<(String, String, i64, String)> = self
             .conn
@@ -413,7 +505,7 @@ impl StorageStore {
         let moved_disk_rel = if let Some(eml_store) = self.eml_store()
             && !old_eml_rel_path.is_empty()
             && eml_store
-                .resolve_rel_path(&old_eml_rel_path)
+                .resolve_mail_path(&old_eml_rel_path)
                 .is_ok_and(|p| p.is_file())
         {
             Some((
@@ -448,8 +540,9 @@ impl StorageStore {
                 return Err(e.into());
             }
         };
-        if updated > 0 {
-            self.refresh_folder_unread_counts()?;
+        if updated > 0 && refresh_unread {
+            self.refresh_folder_unread_count(&old_folder_id)?;
+            self.refresh_folder_unread_count(target_folder_id)?;
         }
         Ok(updated > 0)
     }
@@ -457,6 +550,15 @@ impl StorageStore {
     fn build_search_filter(
         raw_query: &str,
         account_id: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> (String, String, Vec<Value>) {
+        Self::build_search_filter_with_accounts(raw_query, account_id, None, folder_id)
+    }
+
+    fn build_search_filter_with_accounts(
+        raw_query: &str,
+        account_id: Option<&str>,
+        allowed_accounts: Option<&[String]>,
         folder_id: Option<&str>,
     ) -> (String, String, Vec<Value>) {
         let q = parse_search_query(raw_query);
@@ -467,6 +569,14 @@ impl StorageStore {
         if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
             args.push(Value::Text(aid.to_string()));
             wheres.push(format!("m.account_id = ?{}", args.len()));
+        }
+        if let Some(accts) = allowed_accounts.filter(|list| !list.is_empty()) {
+            let mut phs = Vec::with_capacity(accts.len());
+            for a in accts {
+                args.push(Value::Text(a.trim().to_lowercase()));
+                phs.push(format!("?{}", args.len()));
+            }
+            wheres.push(format!("LOWER(m.account_id) IN ({})", phs.join(", ")));
         }
         if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
             args.push(Value::Text(fid.to_string()));
@@ -583,6 +693,32 @@ impl StorageStore {
     ) -> Result<Vec<MessageHeader>, StorageError> {
         self.search_messages_page(raw_query, None, None, limit, 0)
             .map(|(rows, _)| rows)
+    }
+
+    pub fn search_messages_for_accounts(
+        &self,
+        raw_query: &str,
+        allowed_accounts: &[String],
+        limit: usize,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        if allowed_accounts.is_empty() {
+            return self.search_messages(raw_query, limit);
+        }
+        let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256
+             FROM messages m";
+        let (joins, where_clause, mut args) =
+            Self::build_search_filter_with_accounts(raw_query, None, Some(allowed_accounts), None);
+        let limit_idx = args.len() + 1;
+        args.push(Value::Integer(limit.clamp(1, 500) as i64));
+        let sql = format!(
+            "{select_cols}{joins}{where_clause} ORDER BY m.date_ts DESC LIMIT ?{limit_idx}"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), row_to_message_header)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn search_messages_page(
@@ -950,44 +1086,62 @@ impl StorageStore {
         Ok(out)
     }
 
-    pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {
-        let target: Option<(i64, String)> = self
+    /// Delete a message row + FTS5 entry inside an existing or standalone DB transaction
+    /// without touching disk, returning `(folder_id, eml_rel_path)` so callers unlink `.eml`
+    /// only after the transaction commits.
+    pub fn delete_message_db_only(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        let target: Option<(i64, String, String)> = self
             .conn
-            .prepare_cached("SELECT rowid, eml_rel_path FROM messages WHERE id = ?1")?
-            .query_row(params![message_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached("SELECT rowid, folder_id, eml_rel_path FROM messages WHERE id = ?1")?
+            .query_row(params![message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
+        let Some((msg_rowid, folder_id, eml_rel_path)) = target else {
+            return Ok(None);
+        };
+        self.conn
+            .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
+            .execute(params![msg_rowid])?;
+        let n = self
+            .conn
+            .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
+            .execute(params![msg_rowid])?;
+        if n > 0 {
+            Ok(Some((folder_id, eml_rel_path)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {
         let own_tx = self.conn.is_autocommit();
         if own_tx {
             self.begin_tx()?;
         }
-        let op = (|| -> Result<bool, StorageError> {
-            let Some((msg_rowid, eml_rel_path)) = target else {
-                return Ok(false);
-            };
-            self.conn
-                .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
-                .execute(params![msg_rowid])?;
-            let n = self
-                .conn
-                .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
-                .execute(params![msg_rowid])?;
-            if n > 0
-                && !eml_rel_path.is_empty()
-                && let Some(eml_store) = self.eml_store()
-            {
-                eml_store.delete_eml(&eml_rel_path)?;
-            }
-            Ok(n > 0)
-        })();
+        let op = self.delete_message_db_only(message_id);
         match op {
-            Ok(deleted) => {
+            Ok(Some((folder_id, eml_rel_path))) => {
                 if own_tx {
                     self.commit_tx()?;
                 }
-                if deleted && own_tx {
-                    self.refresh_folder_unread_counts()?;
+                // Unlink SSOT .eml on disk ONLY after commit succeeds so rollbacks never lose files.
+                if !eml_rel_path.is_empty()
+                    && let Some(eml_store) = self.eml_store()
+                {
+                    let _ = eml_store.delete_eml(&eml_rel_path);
                 }
-                Ok(deleted)
+                if own_tx {
+                    self.refresh_folder_unread_count(&folder_id)?;
+                }
+                Ok(true)
+            }
+            Ok(None) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                Ok(false)
             }
             Err(e) => {
                 if own_tx {

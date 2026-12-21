@@ -94,6 +94,27 @@ pub struct McpPolicy {
 }
 
 impl McpPolicy {
+    /// Fail-closed policy returned when an existing `mcp_policy.toml` cannot be read or parsed.
+    pub fn fail_closed() -> Self {
+        Self {
+            server: McpServerConfig {
+                http_enabled: false,
+                ..McpServerConfig::default()
+            },
+            permissions: McpPermissions {
+                allow_read: false,
+                allow_draft: false,
+                allow_attachment_write: false,
+                allow_mark_read_flag: false,
+                allow_move_archive_label: false,
+                allow_delete: false,
+                allow_permanent_delete: false,
+                allow_send: false,
+            },
+            limits: McpLimits::default(),
+        }
+    }
+
     pub fn is_account_allowed(&self, account_id: &str) -> bool {
         self.limits.allowed_accounts.is_empty()
             || self
@@ -155,34 +176,31 @@ impl McpPolicy {
         Ok(())
     }
 
+    pub fn is_domain_allowed(&self, domain: &str) -> bool {
+        if self.limits.allowed_recipient_domains.is_empty() {
+            return true;
+        }
+        self.limits
+            .allowed_recipient_domains
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(domain))
+    }
+
     pub fn is_recipient_domain_allowed(&self, raw_addr: &str) -> Result<bool, String> {
         let trimmed = raw_addr.trim();
         if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
             return Err("Recipient address is empty or contains control characters".to_string());
         }
-        let email = if let Some(lt) = trimmed.rfind('<')
-            && let Some(rel_gt) = trimmed[lt + 1..].find('>')
+        let domain = rustyfox_proto::smtp::extract_mailbox_domain(trimmed)
+            .map_err(|e| format!("Invalid recipient email address: '{raw_addr}' ({e})"))?;
+        if domain.is_empty()
+            || domain.chars().any(char::is_whitespace)
+            || domain.starts_with('.')
+            || domain.ends_with('.')
         {
-            trimmed[lt + 1..lt + 1 + rel_gt].trim()
-        } else {
-            trimmed
-        };
-        let parts: Vec<&str> = email.split('@').collect();
-        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-            return Err(format!("Invalid recipient email address: '{raw_addr}'"));
-        }
-        let domain = parts[1];
-        if domain.chars().any(char::is_whitespace) || domain.starts_with('.') || domain.ends_with('.') {
             return Err(format!("Invalid recipient domain: '{domain}'"));
         }
-        if self.limits.allowed_recipient_domains.is_empty() {
-            return Ok(true);
-        }
-        Ok(self
-            .limits
-            .allowed_recipient_domains
-            .iter()
-            .any(|allowed| allowed.trim().eq_ignore_ascii_case(domain)))
+        Ok(self.is_domain_allowed(&domain))
     }
 }
 
@@ -199,10 +217,17 @@ pub fn default_policy_path() -> PathBuf {
 }
 
 pub fn load_or_default_policy(path: &Path) -> Result<McpPolicy, PolicyError> {
-    if !path.exists() {
-        return Ok(McpPolicy::default());
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(McpPolicy::default()),
+        Err(e) => return Err(PolicyError::Io(e)),
+    };
+    if text.trim().is_empty() {
+        return Err(PolicyError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "mcp_policy.toml is empty",
+        )));
     }
-    let text = std::fs::read_to_string(path)?;
     Ok(toml::from_str(&text)?)
 }
 
@@ -211,7 +236,27 @@ pub fn save_policy(path: &Path, policy: &McpPolicy) -> Result<(), PolicyError> {
         std::fs::create_dir_all(parent)?;
     }
     let text = toml::to_string_pretty(policy)?;
-    std::fs::write(path, text)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let tmp_path = parent.join(format!(".mcp_policy.{}.tmp", uuid::Uuid::new_v4().simple()));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        // Windows `rename` can fail if target exists; remove-then-rename after temp is synced.
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            if let Err(e2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(PolicyError::Io(e2));
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PolicyError::Io(rename_err));
+        }
+    }
     Ok(())
 }
 
@@ -316,6 +361,11 @@ mod tests {
         p.limits.allowed_recipient_domains = vec!["Example.COM".to_string()];
         assert_eq!(p.is_recipient_domain_allowed("Alice <alice@example.com>"), Ok(true));
         assert_eq!(p.is_recipient_domain_allowed("bob@other.org"), Ok(false));
+        // Regression: quoted local-part containing allowed domain must NOT bypass allowlist
+        assert_eq!(
+            p.is_recipient_domain_allowed("\"<a@example.com>\"@evil.com"),
+            Ok(false)
+        );
 
         let dir = std::env::temp_dir().join(format!("rustyfox_pol_{}", uuid::Uuid::new_v4()));
         let path = dir.join("nested").join("mcp_policy.toml");
@@ -323,6 +373,15 @@ mod tests {
         p.permissions.allow_draft = true;
         save_policy(&path, &p).unwrap();
         assert_eq!(load_or_default_policy(&path).unwrap(), p);
+
+        // Regression: empty or malformed existing policy file must error (so callers fail closed)
+        std::fs::write(&path, "").unwrap();
+        assert!(load_or_default_policy(&path).is_err());
+        std::fs::write(&path, "[permissions\nbroken").unwrap();
+        assert!(load_or_default_policy(&path).is_err());
+        let fc = McpPolicy::fail_closed();
+        assert!(!fc.server.http_enabled);
+        assert!(!fc.permissions.allow_read);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

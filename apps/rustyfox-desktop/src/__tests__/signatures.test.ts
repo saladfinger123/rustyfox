@@ -74,7 +74,7 @@ describe("signatures utils", () => {
     expect(cleared).not.toContain("data-rf-signature");
   });
 
-  it("formats text signature block with standard Foxmail separator", () => {
+  it("formats text signature block with standard RFC separator", () => {
     expect(buildSignatureBlockText(sigAcctReply)).toBe(`${SIG_SEPARATOR_TEXT}祝好，张三`);
     expect(buildSignatureBlockText(null)).toBe("");
     expect(buildSignatureBlockHtml(sigAcctReply)).toContain("FMSigSeperator");

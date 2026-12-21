@@ -14,12 +14,13 @@ use uuid::Uuid;
 
 use crate::imap::{
     ImapError, MAX_PENDING_IMAP_OP_ATTEMPTS, connect_imap_tls, flush_pending_imap_ops_on_session,
-    format_uid_set, login_and_prepare_session, map_imap_err,
+    format_uid_set, login_and_prepare_session, map_imap_err, name_attributes_to_rfc_strings,
+    with_imap_timeout,
 };
 
 const SYNC_BATCH_SIZE: usize = 32;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
 pub struct SyncSummary {
     pub account_id: String,
     pub folders_synced: usize,
@@ -103,7 +104,7 @@ where
             acc
         });
 
-    let raw_folders: Vec<_> = {
+    let raw_folders: Vec<_> = with_imap_timeout("IMAP LIST", async {
         let stream = session
             .list(Some(""), Some("*"))
             .await
@@ -111,8 +112,9 @@ where
         stream
             .try_collect()
             .await
-            .map_err(|e| map_imap_err("LIST collect failed", e))?
-    };
+            .map_err(|e| map_imap_err("LIST collect failed", e))
+    })
+    .await?;
 
     let mut summary = SyncSummary {
         account_id: account.id.clone(),
@@ -125,10 +127,10 @@ where
     for mbox in raw_folders {
         let imap_name = mbox.name().to_string();
         let display_name = decode_mutf7_folder(&imap_name);
-        let attr_strs: Vec<String> = mbox.attributes().iter().map(|a| format!("{a:?}")).collect();
+        let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
         if attr_strs
             .iter()
-            .any(|a| a.to_ascii_lowercase().contains("noselect"))
+            .any(|a| a.eq_ignore_ascii_case("\\noselect"))
         {
             continue;
         }
@@ -141,10 +143,16 @@ where
         folder.display_name = display_name.clone();
         folder.role = role;
 
-        let mailbox = match session.select(&imap_name).await {
+        let mailbox = match with_imap_timeout("IMAP SELECT", async {
+            session
+                .select(&imap_name)
+                .await
+                .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
+        })
+        .await
+        {
             Ok(m) => m,
-            Err(e) => {
-                let mapped = map_imap_err(&format!("SELECT '{imap_name}' failed"), e);
+            Err(mapped) => {
                 if matches!(mapped, ImapError::Io(_) | ImapError::Tls(_)) {
                     return Err(mapped);
                 }
@@ -152,14 +160,16 @@ where
             }
         };
 
-        if folder.uid_validity.is_some() && folder.uid_validity != mailbox.uid_validity {
-            store
-                .clear_folder_imap_uids(&folder.id, mailbox.uid_validity)
-                .map_err(|e| ImapError::Protocol(e.to_string()))?;
-            folder.uid_validity = mailbox.uid_validity;
-            folder.last_uid = 0;
-        } else if folder.uid_validity.is_none() {
-            folder.uid_validity = mailbox.uid_validity;
+        if let Some(remote_uv) = mailbox.uid_validity {
+            if folder.uid_validity.is_some_and(|local_uv| local_uv != remote_uv) {
+                store
+                    .clear_folder_imap_uids(&folder.id, Some(remote_uv))
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                folder.uid_validity = Some(remote_uv);
+                folder.last_uid = 0;
+            } else if folder.uid_validity.is_none() {
+                folder.uid_validity = Some(remote_uv);
+            }
         }
 
         // Phase 1: Reconcile flags & expunged messages, and compute missing UIDs.
@@ -175,7 +185,7 @@ where
         let mut remote_max_uid = folder.last_uid;
 
         if mailbox.exists > 0 {
-            let meta_fetches: Vec<_> = {
+            let meta_fetches: Vec<_> = with_imap_timeout("IMAP UID FLAGS", async {
                 let stream = session
                     .uid_fetch("1:*", "(UID FLAGS)")
                     .await
@@ -183,8 +193,9 @@ where
                 stream
                     .try_collect()
                     .await
-                    .map_err(|e| map_imap_err(&format!("UID FLAGS collect failed for '{imap_name}'"), e))?
-            };
+                    .map_err(|e| map_imap_err(&format!("UID FLAGS collect failed for '{imap_name}'"), e))
+            })
+            .await?;
 
             let pending_uids = pending_uids_by_folder.get(&imap_name);
             let mut remote_uids = HashSet::with_capacity(meta_fetches.len());
@@ -223,6 +234,7 @@ where
                 .collect();
 
             if !flag_updates.is_empty() || !expunged_ids.is_empty() {
+                let mut emls_to_unlink: Vec<String> = Vec::new();
                 store
                     .begin_tx()
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -233,16 +245,25 @@ where
                             .map_err(|e| ImapError::Protocol(e.to_string()))?;
                     }
                     for id in expunged_ids {
-                        store
-                            .delete_message_permanently(&id)
-                            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                        if let Some((_, rel)) = store
+                            .delete_message_db_only(&id)
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?
+                            && !rel.is_empty()
+                        {
+                            emls_to_unlink.push(rel);
+                        }
                     }
                     Ok(())
                 })();
                 match phase1_res {
-                    Ok(()) => store
-                        .commit_tx()
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?,
+                    Ok(()) => {
+                        store
+                            .commit_tx()
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                        for rel in emls_to_unlink {
+                            let _ = eml_store.delete_eml(&rel);
+                        }
+                    }
                     Err(e) => {
                         let _ = store.rollback_tx();
                         return Err(e);
@@ -250,21 +271,31 @@ where
                 }
             }
         } else if !local_by_uid.is_empty() {
+            let mut emls_to_unlink: Vec<String> = Vec::new();
             store
                 .begin_tx()
                 .map_err(|e| ImapError::Protocol(e.to_string()))?;
             let clear_res = (|| -> Result<(), ImapError> {
                 for (_, (id, _, _)) in local_by_uid {
-                    store
-                        .delete_message_permanently(&id)
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    if let Some((_, rel)) = store
+                        .delete_message_db_only(&id)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?
+                        && !rel.is_empty()
+                    {
+                        emls_to_unlink.push(rel);
+                    }
                 }
                 Ok(())
             })();
             match clear_res {
-                Ok(()) => store
-                    .commit_tx()
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?,
+                Ok(()) => {
+                    store
+                        .commit_tx()
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    for rel in emls_to_unlink {
+                        let _ = eml_store.delete_eml(&rel);
+                    }
+                }
                 Err(e) => {
                     let _ = store.rollback_tx();
                     return Err(e);
@@ -278,9 +309,17 @@ where
             missing_uids.truncate(max_per_folder);
         }
 
+        struct PendingFilterWriteback {
+            uid: u32,
+            is_read: Option<bool>,
+            is_starred: Option<bool>,
+            target_imap: Option<String>,
+        }
+
+        let mut filter_writebacks_enqueued = false;
         for chunk in missing_uids.chunks(SYNC_BATCH_SIZE) {
             let uid_set = format_uid_set(chunk);
-            let fetches: Vec<_> = {
+            let fetches: Vec<_> = with_imap_timeout("IMAP UID BODY.PEEK[]", async {
                 let stream = session
                     .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
                     .await
@@ -288,9 +327,11 @@ where
                 stream
                     .try_collect()
                     .await
-                    .map_err(|e| map_imap_err("UID BODY.PEEK[] collect failed", e))?
-            };
+                    .map_err(|e| map_imap_err("UID BODY.PEEK[] collect failed", e))
+            })
+            .await?;
 
+            let mut pending_filter_ops: Vec<PendingFilterWriteback> = Vec::new();
             store
                 .begin_tx()
                 .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -345,12 +386,32 @@ where
                         && folder.last_uid > 0
                         && !is_read;
                     if folder.role == FolderRole::Inbox
-                        && let Ok(plan) = store.apply_filters_to_message(&detail.header.id, false)
+                        && let Ok((plan, target_fld)) =
+                            store.apply_filters_to_message_with_target(&detail.header.id, false)
                         && plan.has_matches()
                     {
                         summary.filters_matched += 1;
                         if plan.mark_read || plan.move_to_trash || plan.move_to_junk {
                             notify_candidate = false;
+                        }
+                        let read_opt = if plan.mark_read {
+                            Some(true)
+                        } else if plan.mark_unread {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        let star_opt = plan.star.then_some(true);
+                        let move_target = target_fld
+                            .filter(|f| f.imap_name != imap_name)
+                            .map(|f| f.imap_name);
+                        if read_opt.is_some() || star_opt.is_some() || move_target.is_some() {
+                            pending_filter_ops.push(PendingFilterWriteback {
+                                uid,
+                                is_read: read_opt,
+                                is_starred: star_opt,
+                                target_imap: move_target,
+                            });
                         }
                     }
                     if notify_candidate {
@@ -369,12 +430,47 @@ where
                     return Err(e);
                 }
             }
+            // Enqueue remote IMAP writebacks for matched Inbox filters so next sync never re-fetches/reverts them.
+            for op in pending_filter_ops {
+                if op.is_read.is_some() || op.is_starred.is_some() {
+                    let payload = serde_json::json!({
+                        "is_read": op.is_read,
+                        "is_starred": op.is_starred,
+                    })
+                    .to_string();
+                    let _ = store.enqueue_imap_op(
+                        &account.id,
+                        "set_flags",
+                        &imap_name,
+                        None,
+                        op.uid,
+                        &payload,
+                        "",
+                    );
+                    filter_writebacks_enqueued = true;
+                }
+                if let Some(target_imap) = op.target_imap {
+                    let _ = store.enqueue_imap_op(
+                        &account.id,
+                        "move",
+                        &imap_name,
+                        Some(&target_imap),
+                        op.uid,
+                        "{}",
+                        "",
+                    );
+                    filter_writebacks_enqueued = true;
+                }
+            }
         }
 
         folder.last_uid = remote_max_uid;
         store
             .upsert_folder(&folder)
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        if filter_writebacks_enqueued {
+            let _ = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await;
+        }
         summary.folders_synced += 1;
     }
 

@@ -200,4 +200,71 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     doc.getElementById("l_js")!.click();
     expect(openedUrls).toEqual(["https://example.com/report"]);
   });
+
+  it("isolates remote image trust per sender in Conversation Mode", async () => {
+    const fetchedUrls: string[][] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "fetch_remote_images") {
+        const urls = (args as { urls: string[] }).urls;
+        fetchedUrls.push(urls);
+        return { "https://trusted.example.com/ok.png": "data:image/png;base64,AA==" };
+      }
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+
+    const base = sampleDetail();
+    const convDetail: RenderedMessage = {
+      ...base,
+      header: { ...base.header, id: "m_trusted", from_addr: "colleague@company.com" },
+      sanitized_html: '<p>Hi <img src="https://trusted.example.com/ok.png" /></p>',
+      thread: [
+        {
+          header: { ...base.header, id: "m_evil", from_addr: "tracker@evil.com" },
+          text_body: "promo",
+          sanitized_html: '<p>Promo <img src="https://evil.com/pixel.png" /></p>',
+          attachments: [],
+        },
+        {
+          header: { ...base.header, id: "m_trusted", from_addr: "colleague@company.com" },
+          text_body: "reply",
+          sanitized_html: '<p>Hi <img src="https://trusted.example.com/ok.png" /></p>',
+          attachments: [],
+        },
+      ],
+    };
+
+    const onTrustSender = vi.fn(async () => {});
+    render(
+      <ReadingPane
+        detail={convDetail}
+        allLabels={[]}
+        trustedSenders={["colleague@company.com"]}
+        resolvedTheme="light"
+        fontSize={14}
+        conversationMode
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={onTrustSender}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // Trusted sender's image loads, while untrusted sender's tracking pixel stays blocked
+    await waitFor(() =>
+      expect(fetchedUrls).toEqual([["https://trusted.example.com/ok.png"]]),
+    );
+    expect(await screen.findByText("已拦截 1 张远程图片以保护隐私")).toBeTruthy();
+
+    // Clicking "总是信任此发件人" must trust the blocked sender, NOT the already-trusted selected sender
+    fireEvent.click(screen.getByText("总是信任此发件人"));
+    expect(onTrustSender).toHaveBeenCalledWith("tracker@evil.com");
+  });
 });
