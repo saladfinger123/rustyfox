@@ -1,7 +1,7 @@
 # RustyFox Design System (`DESIGN.md`)
 
 > Desktop-native, operate-mode email client for Windows 11 ARM64.
-> Visual direction: Inspired by `macro-inc/macro`'s crisp 5-tier neutral surface/content ladder, ultra-clean structural chrome, optical icon weight compensation, and keyboard-first speed — adapted for a Thunderbird-style multi-tab email workbench with strict anti-AI-slop hygiene.
+> Visual direction: Inspired by macro-inc/macro's crisp 5-tier neutral surface/content ladder, ultra-clean structural chrome, optical icon weight compensation, and keyboard-first speed — adapted for a Thunderbird-style multi-tab email workbench with strict anti-AI-slop hygiene.
 
 ## 1. Visual Identity & Anti-AI-Slop Rules
 
@@ -46,7 +46,7 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
 
 - **UI Font**: `"Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif`
 - **Monospace Font**: `"Cascadia Mono", Consolas, monospace`
-- **Sidebar Geometry** (from Macro): row height `32px`, row gap `2px`, icon slot `20px`, icon size `15–16px` (`strokeWidth: 1.65` light / `1.8` dark).
+- **Sidebar Geometry** (from Macro): row height `32px`, row gap `2px`, icon slot `20px`, icon size `15–16px` (strokeWidth 1.65 light / 1.8 dark).
 - **Message List Density**:
   - **Compact (`46px` row)**: High-density 2-line scan (sender + time + subject + colored label dots).
   - **Comfortable (`74px` row)**: Spacious 3-line scan (sender + subject + snippet + colored label pills).
@@ -56,4 +56,20 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
 - **Frameless Titlebar (`38px`)**: Never place `data-tauri-drag-region` on an ancestor of interactive buttons, tabs, or inputs; place `data-tauri-drag-region` strictly on dedicated empty spacer elements. Do not use `decorum`'s injected overlay titlebar; invoke `plugin:decorum|show_snap_overlay` directly on Maximize hover for native Windows 11 Snap Layouts.
 - **Thunderbird-Style Multi-Tab Workspace**:
   - Pinned unclosable `邮件` tab + dynamic closable tabs: single-message reader (`message`), composer/draft editor (`compose` with dirty-close confirmation), Labels & Filters manager (`filters_labels`), Accounts & Archive settings (`accounts_archive`), and MCP Control & Audit (`mcp`).
-  - Supports middle-click close, right-click tab context menu (close current / others / right), overflow dropdown, and keyboard shortcuts (`Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+1..9`).
+  - Supports middle-click close, right-click tab context menu (close current / others / right), overflow dropdown, and keyboard shortcuts (`Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`, Ctrl+1–9).
+
+## 5. Brand Assets（用户确认）
+
+- **Selected Direction (2026-12-21, 用户确认)**: **方向 B · .eml 折角狐耳 (.eml Fold Mark)** — flat-base plain `.eml` document silhouette with architectural fox-ear top profile and a single Rust-Fox Copper right-ear fold (`#C2410C` light / `#EA580C` dark).
+- **Master Vector & Desktop Assets**:
+  - `assets/brand/rustyfox-icon.svg` — `64×64` Obsidian Tile app icon (`#161616` container, `#FFFFFF`/`#D4D4D4` sheet, `#EA580C` ear)
+  - `assets/brand/rustyfox-mark-light.svg` / `assets/brand/rustyfox-mark-dark.svg` — transparent bare marks for light and dark surfaces
+  - `assets/brand/rustyfox-tray-mono.svg` — `16×16` monochrome tray SVG (`currentColor`)
+  - `assets/brand/rustyfox-lockup-light.svg` / `assets/brand/rustyfox-lockup-dark.svg` — `264×56` horizontal lockups for `README.md` and `README.zh-CN.md`
+  - `apps/rustyfox-desktop/src-tauri/icons/icon.ico` — multi-resolution Windows icon (16–256px), plus `apps/rustyfox-desktop/src-tauri/icons/32x32.png`, `apps/rustyfox-desktop/src-tauri/icons/128x128.png`, `apps/rustyfox-desktop/src-tauri/icons/128x128@2x.png`, and `apps/rustyfox-desktop/src-tauri/icons/icon.png`
+  - `apps/rustyfox-desktop/src/components/BrandMark.tsx` & `apps/rustyfox-desktop/public/favicon.svg`
+- **Brand Tokens (`apps/rustyfox-desktop/src/styles/tokens.css`)**:
+  - `--brand-sheet-top` (`#161616` light / `#FFFFFF` dark)
+  - `--brand-sheet-base` (`#161616` light / `#D4D4D4` dark)
+  - `--brand-ear` (`#C2410C` light / `#EA580C` dark)
+- **Rules（用户确认）**: Strictly flat solid polygons with zero gradients or shadows; use `assets/brand/rustyfox-icon.svg` and `apps/rustyfox-desktop/src-tauri/icons/icon.ico` for OS taskbar/window/tray icons and the theme-adaptive `BrandMark` (`18px`) in the `38px` frameless titlebar.

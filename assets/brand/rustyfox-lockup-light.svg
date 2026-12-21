@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 56" width="264" height="56" role="img" aria-label="RustyFox">
+  <g transform="translate(0, 4) scale(0.75)">
+    <rect x="2" y="2" width="60" height="60" rx="14" fill="#161616"/>
+    <polygon points="12,10 24.5,21 52,21 52,27 32,40 12,27" fill="#FFFFFF"/>
+    <polygon points="39.5,18.5 52,9 52,18.5" fill="#EA580C"/>
+    <polygon points="12,30.5 32,43.5 52,30.5 52,54 12,54" fill="#D4D4D4"/>
+  </g>
+  <text x="60" y="29" fill="#161616" font-family="'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif" font-size="22" font-weight="600" letter-spacing="-0.4">RustyFox</text>
+  <text x="60" y="45" fill="#545454" font-family="'Cascadia Mono', Consolas, ui-monospace, monospace" font-size="10.5" letter-spacing="0.4">OPEN .EML MAIL · WINDOWS ARM64</text>
+</svg>

@@ -53,6 +53,11 @@
   --status-danger: #dc2626;
   --danger-hover: #c42b1c;
 
+  /* Brand mark tokens (Direction B · .eml Fold Mark) */
+  --brand-sheet-top: #161616;
+  --brand-sheet-base: #161616;
+  --brand-ear: #c2410c;
+
   /* Macro sidebar geometry */
   --sidebar-row-height: 32px;
   --sidebar-row-gap: 2px;
@@ -117,6 +122,10 @@
   --status-ok: #22c55e;
   --status-warn: #f59e0b;
   --status-danger: #ef4444;
+
+  --brand-sheet-top: #ffffff;
+  --brand-sheet-base: #d4d4d4;
+  --brand-ear: #ea580c;
 }
 
 :root[data-theme="dark"][data-mica="true"] {
@@ -220,6 +229,15 @@ input[type="checkbox"] {
   border-bottom: 1px solid var(--border-hairline);
   user-select: none;
   padding-left: 8px;
+  flex-shrink: 0;
+}
+
+.rf-brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
 }
 

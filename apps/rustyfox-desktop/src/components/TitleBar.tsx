@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import type { RefObject } from "react";
+import { BrandMark } from "./BrandMark";
 import { useI18n } from "../i18n";
 import type {
   AccentMode,
@@ -136,6 +137,10 @@ export function TitleBar({
         : t("theme.dark");
   return (
     <header className="rf-titlebar">
+      <span className="rf-brand-mark" title="RustyFox" aria-label="RustyFox">
+        <BrandMark size={18} />
+      </span>
+
       <button
         type="button"
         className="rf-btn-primary"

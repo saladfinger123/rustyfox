@@ -1,4 +1,8 @@
-# RustyFox
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/rustyfox-lockup-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/brand/rustyfox-lockup-light.svg" />
+  <img alt="RustyFox" src="assets/brand/rustyfox-lockup-light.svg" width="264" height="56" />
+</picture>
 
 [English](README.md) | 简体中文
 
