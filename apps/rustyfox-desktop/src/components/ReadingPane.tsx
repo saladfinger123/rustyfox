@@ -13,8 +13,11 @@ import {
   FileDown,
   FolderDown,
   Forward,
+  KeyRound,
   Loader2,
+  Mail,
   MailOpen,
+  MailX,
   Maximize2,
   Paperclip,
   Printer,
@@ -44,7 +47,7 @@ import type {
   ResolvedTheme,
   ThreadItem,
 } from "../types";
-import { buildReplySubject, formatSize } from "../utils/mail";
+import { buildReplySubject, extractHttpsHost, formatSize } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
@@ -426,7 +429,7 @@ export function buildSandboxedSrcDoc(
 <html lang="${lang}">
 <head>
 <meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" />
 <style>
   *, *::before, *::after { box-sizing: border-box; }
   ${darkBaseCss}
@@ -438,7 +441,7 @@ export function buildSandboxedSrcDoc(
   table { max-width: 100%; border-color: ${border}; border-collapse: collapse; }
   pre { overflow-x: auto; max-width: 100%; white-space: pre-wrap; padding: 10px 12px; border-radius: 4px; background: ${darkPaper ? "#242424" : "#f5f5f5"}; border: 1px solid ${border}; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.9em; }
   hr { border: 0; border-top: 1px solid ${border}; margin: 14px 0; }
-  .rf-plain-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .rf-plain-body { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 78ch; }
   blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${border}; color: ${muted}; }
   ${quoteCollapseCss}
   mark.rf-hl { background: ${markBg}; color: ${markFg}; padding: 0 2px; border-radius: 2px; }
@@ -505,11 +508,12 @@ export function safeEmlFilename(subject: string, id: string): string {
 
 function filterVisibleAttachments(attachments: AttachmentMeta[], htmlBody: string | null | undefined): AttachmentMeta[] {
   if (!attachments.length) return attachments;
-  const htmlLower = (htmlBody ?? "").toLowerCase();
+  const html = htmlBody ?? "";
   return attachments.filter((att) => {
-    const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim().toLowerCase();
+    const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim();
     if (!cid) return true;
-    return !htmlLower.includes(`cid:${cid}`);
+    const escaped = cid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return !new RegExp(`cid:${escaped}(?:$|["'\\s>/?#&])`, "i").test(html);
   });
 }
 
@@ -943,7 +947,24 @@ export function ReadingPane({
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<{ messageId: string; att: AttachmentMeta } | null>(null);
   const [localHydratingId, setLocalHydratingId] = useState<string | null>(null);
+  const [unsubConfirm, setUnsubConfirm] = useState<{ messageId: string; domain: string } | null>(null);
+  const [unsubBusy, setUnsubBusy] = useState(false);
+  const [unsubscribedIds, setUnsubscribedIds] = useState<Set<string>>(() => new Set());
+  const [otpCopiedKey, setOtpCopiedKey] = useState<string | null>(null);
+  const otpCopiedTimerRef = useRef<number | null>(null);
   const autoHydratedIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    return () => {
+      if (otpCopiedTimerRef.current !== null) {
+        window.clearTimeout(otpCopiedTimerRef.current);
+        otpCopiedTimerRef.current = null;
+      }
+      if (iframeRef.current) {
+        iframeCleanupRef.current.get(iframeRef.current)?.();
+      }
+    };
+  }, []);
   const draftTimerRef = useRef<number | null>(null);
   const hadQuickDraftRef = useRef(false);
   const quickEditedRef = useRef(false);
@@ -1123,14 +1144,16 @@ export function ReadingPane({
     }
     draftTimerRef.current = window.setTimeout(() => {
       hadQuickDraftRef.current = true;
-      void api.saveDraft({
-        id: `qr_${detail.header.id}`,
-        account_id: detail.header.account_id,
-        to_addrs: detail.reply_to?.trim() || detail.header.from_addr,
-        subject: buildReplySubject(detail.header.subject, "reply", lang),
-        text_body: quickReply,
-        in_reply_to: detail.header.rfc_message_id,
-      });
+      void api
+        .saveDraft({
+          id: `qr_${detail.header.id}`,
+          account_id: detail.header.account_id,
+          to_addrs: detail.reply_to?.trim() || detail.header.from_addr,
+          subject: buildReplySubject(detail.header.subject, "reply", lang),
+          text_body: quickReply,
+          in_reply_to: detail.header.rfc_message_id,
+        })
+        .catch(() => {});
     }, 200);
     return () => {
       if (draftTimerRef.current) window.clearTimeout(draftTimerRef.current);
@@ -1309,9 +1332,11 @@ export function ReadingPane({
 
       if (autoResize) {
         const updateHeight = () => {
-          iframe.style.height = "0px";
           const h = Math.max(doc.documentElement?.scrollHeight ?? 0, doc.body?.scrollHeight ?? 0, 90);
-          iframe.style.height = `${Math.min(h + 12, 20000)}px`;
+          const next = `${Math.min(h + 12, 20000)}px`;
+          if (iframe.style.height !== next) {
+            iframe.style.height = next;
+          }
         };
         updateHeight();
         const t1 = window.setTimeout(updateHeight, 120);
@@ -1348,7 +1373,12 @@ export function ReadingPane({
         evt.stopPropagation();
 
         if (href.startsWith("#")) {
-          const targetId = decodeURIComponent(href.slice(1));
+          let targetId = href.slice(1);
+          try {
+            targetId = decodeURIComponent(targetId);
+          } catch {
+            // Fall back to raw fragment when malformed percent-encoding is encountered.
+          }
           if (!targetId) {
             doc.documentElement?.scrollTo({ top: 0, behavior: "smooth" });
             return;
@@ -1515,7 +1545,7 @@ export function ReadingPane({
       })
       .join("<hr/>");
 
-    const printDoc = `<!doctype html><html><head><meta charset="utf-8" /><title>${esc(detail.header.subject)}</title>
+    const printDoc = `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" /><title>${esc(detail.header.subject)}</title>
       <style>
         body { font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; color: #161616; background: #fff; margin: 24px; font-size: 13px; line-height: 1.6; }
         h1 { font-size: 18px; margin: 0 0 12px; }
@@ -1533,12 +1563,25 @@ export function ReadingPane({
       printFrame.style.border = "0";
       printFrame.setAttribute("sandbox", "allow-same-origin allow-modals");
       printFrame.srcdoc = printDoc;
+      let removed = false;
+      const cleanup = () => {
+        if (removed) return;
+        removed = true;
+        printFrame.remove();
+      };
       printFrame.onload = () => {
+        const win = printFrame.contentWindow;
+        const fallbackTimer = window.setTimeout(cleanup, 60000);
+        win?.addEventListener("afterprint", () => {
+          window.clearTimeout(fallbackTimer);
+          cleanup();
+        }, { once: true });
         try {
-          printFrame.contentWindow?.focus();
-          printFrame.contentWindow?.print();
-        } finally {
-          window.setTimeout(() => printFrame.remove(), 1000);
+          win?.focus();
+          win?.print();
+        } catch {
+          window.clearTimeout(fallbackTimer);
+          cleanup();
         }
       };
       document.body.appendChild(printFrame);
@@ -1622,10 +1665,20 @@ export function ReadingPane({
     labels: item.header.id === detail.header.id ? detail.labels : [],
     thread: detail.thread,
     reply_to: item.header.id === detail.header.id ? detail.reply_to : null,
+    one_click_unsubscribe_url: item.header.id === detail.header.id ? detail.one_click_unsubscribe_url : null,
+    auth_info: item.header.id === detail.header.id ? detail.auth_info : null,
   });
 
+  const unsubscribeDomain = detail.one_click_unsubscribe_url
+    ? extractHttpsHost(detail.one_click_unsubscribe_url)
+    : "";
+  const isUnsubscribed = unsubscribedIds.has(detail.header.id);
+  const authOtp = detail.auth_info?.otp_code ?? null;
+  const authMagic = detail.auth_info?.magic_link ?? null;
+  const currentOtpKey = authOtp ? `${detail.header.id}:${authOtp}` : null;
+
   return (
-    <section className="rf-reading-pane">
+    <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
       <div className="rf-reading-toolbar">
         <div className="rf-reading-actions">
           <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply", detail)}>
@@ -1661,7 +1714,11 @@ export function ReadingPane({
             aria-label={detail.header.is_read ? t("ctx.markUnread") : t("ctx.markRead")}
             title={detail.header.is_read ? t("ctx.markUnread") : t("ctx.markRead")}
           >
-            <MailOpen size={14} strokeWidth={strokeW} />
+            {detail.header.is_read ? (
+              <Mail size={14} strokeWidth={strokeW} />
+            ) : (
+              <MailOpen size={14} strokeWidth={strokeW} />
+            )}
           </button>
 
           {/* Label Picker Trigger */}
@@ -1715,6 +1772,7 @@ export function ReadingPane({
                     value={quickLabelInput}
                     onChange={(e) => setQuickLabelInput(e.target.value)}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                       if (e.key === "Enter" && quickLabelInput.trim()) {
                         const name = quickLabelInput.trim();
                         setQuickLabelInput("");
@@ -1747,6 +1805,20 @@ export function ReadingPane({
           >
             <Trash2 size={14} strokeWidth={strokeW} />
           </button>
+          {unsubscribeDomain && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              disabled={isUnsubscribed || unsubBusy}
+              onClick={() =>
+                setUnsubConfirm({ messageId: detail.header.id, domain: unsubscribeDomain })
+              }
+              title={unsubscribeDomain}
+            >
+              <MailX size={13} strokeWidth={strokeW} />
+              <span>{isUnsubscribed ? t("reading.unsubscribedBtn") : t("reading.unsubscribeBtn")}</span>
+            </button>
+          )}
           <button
             type="button"
             className="rf-icon-btn"
@@ -1997,6 +2069,63 @@ export function ReadingPane({
                 </div>
               </button>
             ))}
+        </div>
+      )}
+
+      {(authOtp || authMagic) && (
+        <div className="rf-auth-banner" role="region" aria-label={authOtp ? t("otp.label") : t("otp.magicLinkLabel")}>
+          {authOtp && (
+            <div className="rf-auth-banner-group">
+              <KeyRound size={13} strokeWidth={strokeW} />
+              <span className="rf-auth-banner-label">{t("otp.label")}</span>
+              <span className="rf-auth-otp-code mono tabular">{authOtp}</span>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => {
+                  void navigator.clipboard
+                    ?.writeText(authOtp)
+                    .then(() => {
+                      if (otpCopiedTimerRef.current !== null) {
+                        window.clearTimeout(otpCopiedTimerRef.current);
+                      }
+                      setOtpCopiedKey(currentOtpKey);
+                      otpCopiedTimerRef.current = window.setTimeout(() => {
+                        otpCopiedTimerRef.current = null;
+                        setOtpCopiedKey(null);
+                      }, 2000);
+                      toast.success(t("otp.copiedToast", { code: authOtp }));
+                    })
+                    .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })));
+                }}
+              >
+                {otpCopiedKey === currentOtpKey ? <Check size={12} /> : null}
+                <span>{otpCopiedKey === currentOtpKey ? t("otp.copiedBtn") : t("otp.copyBtn")}</span>
+              </button>
+            </div>
+          )}
+          {authMagic && (
+            <div className="rf-auth-banner-group">
+              <ExternalLink size={13} strokeWidth={strokeW} />
+              <span className="rf-auth-banner-label">{t("otp.magicLinkLabel")}</span>
+              <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                {authMagic.domain}
+              </span>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                style={{ height: 24, fontSize: 11.5 }}
+                onClick={() => {
+                  void api
+                    .openExternalUrl(authMagic.url)
+                    .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })));
+                }}
+              >
+                {t("otp.openLinkBtn")}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -2300,6 +2429,41 @@ export function ReadingPane({
         menu={subjectMenu}
         header={detail.header}
         onDismiss={() => setSubjectMenu(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(unsubConfirm)}
+        title={t("reading.unsubscribeConfirmTitle")}
+        description={
+          unsubConfirm
+            ? t("reading.unsubscribeConfirmDesc", { domain: unsubConfirm.domain })
+            : ""
+        }
+        confirmLabel={t("reading.unsubscribeConfirmBtn")}
+        busy={unsubBusy}
+        onCancel={() => !unsubBusy && setUnsubConfirm(null)}
+        onConfirm={() => {
+          if (!unsubConfirm) return;
+          const target = unsubConfirm;
+          setUnsubBusy(true);
+          void api
+            .unsubscribeOneClick(target.messageId)
+            .then((res) => {
+              setUnsubscribedIds((prev) => {
+                const next = new Set(prev);
+                next.add(target.messageId);
+                return next;
+              });
+              toast.success(t("reading.unsubscribeSuccess", { domain: res.domain, status: res.status }));
+              setUnsubConfirm(null);
+            })
+            .catch((err) => {
+              toast.error(t("reading.unsubscribeFailed", { err: String(err) }));
+            })
+            .finally(() => {
+              setUnsubBusy(false);
+            });
+        }}
       />
     </section>
   );

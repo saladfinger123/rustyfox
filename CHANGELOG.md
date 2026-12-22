@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.1.3] - 2026-12-22
+
+### Added
+- **OTP & Magic-Link Detection**:
+  - Added `crates/rustyfox-core/src/otp.rs` (`detect_auth_info` returning `DetectedAuthInfo` with `otp_code` and `magic_link`) wired into `RenderedMessage.auth_info`.
+  - Added sticky OTP / magic-link action banner in `ReadingPane.tsx` and recent OTP micro-badge in `MailList.tsx`.
+- **RFC 8058 One-Click HTTPS Unsubscribe**:
+  - Added strict header-only `extract_one_click_unsubscribe_url` in `crates/rustyfox-core/src/eml.rs` and SSRF public-IP-guarded HTTPS POST sender in `crates/rustyfox-proto/src/unsubscribe.rs`.
+  - Added 2 typed IPC commands (`96` total in `apps/rustyfox-desktop/src/bindings.ts`): `get_message_unsubscribe_info` and `unsubscribe_one_click`, plus confirmation dialog and context-menu integration.
+- **Unified Command Palette & Live Sync Status Bar**:
+  - Expanded `CommandPalette.tsx` with category tabs (`All`, `Mail`, `Contacts`, `Attachments`), inline filter chips, `/` slash commands, plain-text live preview pane, and row action overlay.
+  - Added bottom `StatusBar.tsx` with `sync-progress` telemetry (`crates/rustyfox-proto/src/sync.rs`, `tray_idle.rs`, `commands/compose_sync.rs`), connection indicator, error jump action, and message counts.
+  - Added missing-attachment hint bar in `ComposeTab.tsx`, plus `StatusBar.test.tsx` and `Phase1To3Interactions.test.tsx`.
+
+### Fixed
+- **Frontend Security, Shortcut & State Hardening**:
+  - Added strict CSP (`base-uri 'none'; form-action 'none';`) to `printDoc`, `buildSandboxedSrcDoc`, and compose preserved-quote iframes; switched print iframe cleanup to `afterprint` with 60s fallback.
+  - Replaced random inline `data:image` CID minting in `ComposeTab.tsx` with deterministic hash-based deduplication to prevent duplicate attachments across autosave/send, and restricted pasted inline images to raster formats (excluding `image/svg+xml`).
+  - Escaped fallback plain-text draft body in `MailList.tsx`; guarded `decodeURIComponent` on `#` anchors, quick-reply `saveDraft` rejections, quick-label IME composition, and exact `cid:` boundary matching in `ReadingPane.tsx`.
+  - Moved `Ctrl+R`/`Ctrl+Shift+R`/`Ctrl+F`/`Ctrl+Q`/`Ctrl+U` below the `mail`/`message` tab guard and blocked mail shortcuts while popover/context menus are open (`useShortcuts.ts`).
+  - Fixed `CommandPalette.tsx` focus theft / `previousFocusRef` clobbering, `Tab` focus trap, `slashIndex` reset on filter shrink, `actionMenuOpen` arrow handling, and `previewCacheRef` invalidation on reopen.
+  - Added `ResizeObserver` menu clamping and `Tab` close / focus restoration in `WorkspaceContextMenus.tsx`, sibling collapse button in `Sidebar.tsx`, quote-safe `parseEmailList` + IME guard in `RecipientInput.tsx`, `try/catch` / `.catch()` guards on `lookupPreset`/`pickPath`/`onDeletePermanently`, and `import.meta.env.DEV` gating on `getPreviewQueryParam` and `buildInitialTabs`.
+- **Visual Contrast, Layout & Accessibility Polish**:
+  - Adjusted `DARK copper` `--accent-ink` to `#0e0e0e` (`5.42:1` contrast) and `LIGHT --status-danger` to `#c42b1c` (`>4.5:1`), aligned blue accent swatch to `#1b71bc`, and brightened dark borders (`#2c2c2c` / `#464646`).
+  - Removed `word-break: break-all` on `.rf-addr-link` to fix mid-word recipient wrapping, enabled horizontal scroll on `.rf-reading-toolbar`, added amber tint to missing-attachment hints and MCP token warnings, visually separated destructive MCP permissions with dirty-aware Save, collapsed Sync Policy during new-account creation, demoted secondary Filters run button, and flattened nested card borders to hairline dividers across secondary tabs.
+  - Prioritized persistent `errorStatus` in `StatusBar.tsx` with `aria-live="polite"`, fixed `Shift+Tab` container focus escape in `RawSourceModal.tsx` and `AttachmentPreviewModal.tsx`, added `role="table"` and right-aligned size in `AttachmentsTab.tsx`, linked `tablist`/`tabpanel` with arrow navigation and timer cleanup in `SettingsTab.tsx`, and added `scope="col"` on audit/shortcut tables.
+- **Startup Bundle & Runtime Performance**:
+  - Lazy-loaded 7 secondary workspace tabs (`ComposeTab`, `SettingsTab`, `AccountsAndArchiveTab`, `FiltersAndLabelsTab`, `McpTab`, `ContactsTab`, `AttachmentsTab`) via `React.lazy`, moving `vendor-tiptap` (`162.8 KB`) and `vendor-prosemirror` (`216.8 KB`) off initial preload (`index-*.js`: `628.9 KB` → `463.4 KB`, total eager JS ~`1.44 MB` → `894 KB`).
+  - Debounced `railWidth` `localStorage` persistence in `useSettings.ts`, skipped overwriting settings from preview URL params, narrowed `virtualizer.measure()` deps in `MailList.tsx`, cleaned up iframe listeners on unmount in `ReadingPane.tsx`, reused `SIG_SEPARATOR_HTML` in `App.tsx`, and removed dead `[cmdk-*]` CSS rules and duplicate selectors.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added

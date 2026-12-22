@@ -394,7 +394,32 @@ use crate::{
             last_full_reconcile: Mutex::new(HashMap::new()),
             sync_dirty: Mutex::new(HashSet::new()),
             account_statuses: Mutex::new(HashMap::new()),
+            recent_otps: Mutex::new(std::collections::VecDeque::new()),
         };
+
+        // In-memory recent OTP cache: dedup, newest-first, capped at 3.
+        for i in 1..=4 {
+            assert!(state.record_recent_otp(crate::state::RecentOtpEntry {
+                code: format!("10000{i}"),
+                source_name: format!("Svc{i}"),
+                received_ts: i,
+                message_id: format!("m{i}"),
+            }));
+        }
+        let otps = state.recent_otp_snapshots();
+        assert_eq!(otps.len(), 3);
+        assert_eq!(otps[0].code, "100004");
+        assert_eq!(otps[2].code, "100002");
+        assert_eq!(
+            crate::tray_idle::format_tray_otp_label(&otps[0], true),
+            "复制验证码 100004 · Svc4"
+        );
+        assert_eq!(
+            crate::tray_idle::format_tray_otp_label(&otps[0], false),
+            "Copy code 100004 · Svc4"
+        );
+        // Re-inserting identical head entry reports unchanged.
+        assert!(!state.record_recent_otp(otps[0].clone()));
 
         assert!(!state.take_sync_dirty("acc1"));
         state.mark_sync_dirty("acc1");

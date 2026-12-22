@@ -771,4 +771,14 @@ export const api = {
     if (isTauriRuntime()) return commands.openAttachmentWithSystemApp(messageId, partIndex, filename);
     return (await getPreviewApi()).openAttachmentWithSystemApp(messageId, partIndex, filename);
   },
+
+  async getMessageUnsubscribeInfo(messageId: string): Promise<{ url: string; domain: string } | null> {
+    if (isTauriRuntime()) return commands.getMessageUnsubscribeInfo(messageId);
+    return (await getPreviewApi()).getMessageUnsubscribeInfo(messageId);
+  },
+
+  async unsubscribeOneClick(messageId: string): Promise<{ status: number; domain: string }> {
+    if (isTauriRuntime()) return commands.unsubscribeOneClick(messageId);
+    return (await getPreviewApi()).unsubscribeOneClick(messageId);
+  },
 };

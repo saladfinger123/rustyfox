@@ -498,6 +498,104 @@ pub fn extract_reply_to(raw_eml: &[u8]) -> Option<String> {
     }
 }
 
+fn unfold_headers(raw_eml: &[u8]) -> Vec<(String, String)> {
+    let header_end = find_header_end(raw_eml);
+    let header_text = String::from_utf8_lossy(&raw_eml[..header_end]);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in header_text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some((_, val)) = headers.last_mut() {
+                if !val.is_empty() {
+                    val.push(' ');
+                }
+                val.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    headers
+}
+
+fn is_valid_https_header_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .as_bytes()
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case(b"https://"))
+        .map(|_| &trimmed[8..])
+    else {
+        return false;
+    };
+    let rest = rest.split('#').next().unwrap_or(rest);
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    let host = if authority.starts_with('[') {
+        let Some(end) = authority.find(']') else {
+            return false;
+        };
+        &authority[1..end]
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if port_str.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    !host.is_empty() && (host.contains('.') || host.contains(':'))
+}
+
+/// Extract an RFC 8058 One-Click Unsubscribe `https://` URL strictly from RFC 5322 headers.
+/// Returns `Some(url)` only when `List-Unsubscribe-Post` declares `List-Unsubscribe=One-Click`
+/// and `List-Unsubscribe` contains a valid `https://` URI. Never inspects the message body.
+pub fn extract_one_click_unsubscribe_url(raw_eml: &[u8]) -> Option<String> {
+    let headers = unfold_headers(raw_eml);
+    let has_one_click_post = headers.iter().any(|(k, v)| {
+        k == "list-unsubscribe-post"
+            && v.split(';').any(|part| {
+                if let Some((pk, pv)) = part.split_once('=') {
+                    pk.trim().eq_ignore_ascii_case("list-unsubscribe")
+                        && pv.trim().eq_ignore_ascii_case("one-click")
+                } else {
+                    false
+                }
+            })
+    });
+    if !has_one_click_post {
+        return None;
+    }
+    for (k, v) in headers {
+        if k != "list-unsubscribe" {
+            continue;
+        }
+        let mut cursor = v.as_str();
+        while let Some(open) = cursor.find('<') {
+            let after = &cursor[open + 1..];
+            let Some(close) = after.find('>') else {
+                break;
+            };
+            let candidate = after[..close].trim();
+            if is_valid_https_header_url(candidate) {
+                return Some(candidate.to_string());
+            }
+            cursor = &after[close + 1..];
+        }
+    }
+    None
+}
+
 pub fn strip_html_tags_for_text(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut cleaned = String::with_capacity(html.len());
@@ -724,6 +822,76 @@ mod tests {
         assert!(!detail.attachments[0].is_cached);
     }
 
+    #[test]
+    fn extracts_rfc8058_one_click_unsubscribe_strictly_from_headers() {
+        let valid = concat!(
+            "From: news@example.com\r\n",
+            "List-Unsubscribe: <mailto:unsub@example.com>,\r\n",
+            " <https://unsubscribe.example.com/oneclick?id=abc>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "Subject: Weekly Update\r\n\r\n",
+            "Body\r\n"
+        )
+        .as_bytes();
+        assert_eq!(
+            extract_one_click_unsubscribe_url(valid).as_deref(),
+            Some("https://unsubscribe.example.com/oneclick?id=abc")
+        );
+
+        let missing_post = concat!(
+            "From: news@example.com\r\n",
+            "List-Unsubscribe: <https://unsubscribe.example.com/oneclick>\r\n",
+            "Subject: Weekly\r\n\r\nBody"
+        )
+        .as_bytes();
+        assert!(extract_one_click_unsubscribe_url(missing_post).is_none());
+
+        let wrong_post = concat!(
+            "From: news@example.com\r\n",
+            "List-Unsubscribe: <https://unsubscribe.example.com/oneclick>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=Manual\r\n",
+            "Subject: Weekly\r\n\r\nBody"
+        )
+        .as_bytes();
+        assert!(extract_one_click_unsubscribe_url(wrong_post).is_none());
+
+        let http_only = concat!(
+            "From: news@example.com\r\n",
+            "List-Unsubscribe: <http://unsubscribe.example.com/oneclick>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "Subject: Weekly\r\n\r\nBody"
+        )
+        .as_bytes();
+        assert!(extract_one_click_unsubscribe_url(http_only).is_none());
+
+        let mailto_only = concat!(
+            "From: news@example.com\r\n",
+            "List-Unsubscribe: <mailto:unsub@example.com>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "Subject: Weekly\r\n\r\nBody"
+        )
+        .as_bytes();
+        assert!(extract_one_click_unsubscribe_url(mailto_only).is_none());
+
+        let userinfo_url = concat!(
+            "From: news@example.com\r\n",
+            "List-Unsubscribe: <https://good.com@127.0.0.1/unsub>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n",
+            "Subject: Weekly\r\n\r\nBody"
+        )
+        .as_bytes();
+        assert!(extract_one_click_unsubscribe_url(userinfo_url).is_none());
+
+        let body_spoof = concat!(
+            "From: news@example.com\r\n",
+            "Subject: Weekly\r\n\r\n",
+            "List-Unsubscribe: <https://evil.example.com/unsub>\r\n",
+            "List-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n"
+        )
+        .as_bytes();
+        assert!(extract_one_click_unsubscribe_url(body_spoof).is_none());
+    }
+
     proptest::proptest! {
         #[test]
         fn prop_eml_parsers_never_panic_on_arbitrary_bytes(
@@ -732,6 +900,7 @@ mod tests {
         ) {
             let _ = parse_x_mozilla_status(&raw);
             let _ = extract_reply_to(&raw);
+            let _ = extract_one_click_unsubscribe_url(&raw);
             let _ = extract_attachment_bytes(&raw, part_index);
             let detail = parse_eml_bytes(
                 &raw,

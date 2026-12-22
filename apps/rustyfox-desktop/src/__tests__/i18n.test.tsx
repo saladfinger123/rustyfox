@@ -218,7 +218,7 @@ describe("bilingual i18n dictionary & components", () => {
           shortcutScheme="default"
           fontSize={14}
           collapseQuotesDefault
-          markReadOnSelect="immediate"
+          markReadDelayMs={0}
           confirmShortcutSend={false}
           composeAutoSaveSecs={30}
           undoSendSecs={5}
@@ -235,7 +235,7 @@ describe("bilingual i18n dictionary & components", () => {
           onSetShortcutScheme={vi.fn()}
           onSetFontSize={vi.fn()}
           onSetCollapseQuotesDefault={vi.fn()}
-          onSetMarkReadOnSelect={vi.fn()}
+          onSetMarkReadDelayMs={vi.fn()}
           onSetConfirmShortcutSend={vi.fn()}
           onSetComposeAutoSaveSecs={vi.fn()}
           onSetUndoSendSecs={vi.fn()}

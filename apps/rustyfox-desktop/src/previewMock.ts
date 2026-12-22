@@ -258,7 +258,11 @@ let previewContacts: Contact[] = [
   },
 ];
 
-const previewDetails: Record<string, RenderedMessage> = {
+const previewDetails: Record<
+  string,
+  Omit<RenderedMessage, "one_click_unsubscribe_url" | "auth_info"> &
+    Partial<Pick<RenderedMessage, "one_click_unsubscribe_url" | "auth_info">>
+> = {
   demo_m1: {
     header: {
       id: "demo_m1",
@@ -836,6 +840,8 @@ export const previewApi = {
     const nextState = downloadFull ? "full" : item.header.sync_state === "full" ? "full" : "body_only";
     const updated: RenderedMessage = {
       ...item,
+      one_click_unsubscribe_url: item.one_click_unsubscribe_url ?? null,
+      auth_info: item.auth_info ?? null,
       header: {
         ...item.header,
         sync_state: nextState,
@@ -1142,7 +1148,13 @@ export const previewApi = {
           body_loaded: isSelected,
         };
       });
-    return { ...item, labels: previewLabelsFor(messageId), thread };
+    return {
+      ...item,
+      labels: previewLabelsFor(messageId),
+      thread,
+      one_click_unsubscribe_url: item.one_click_unsubscribe_url ?? null,
+      auth_info: item.auth_info ?? null,
+    };
   },
 
   async getThreadItemBody(messageId: string): Promise<ThreadItem | null> {
@@ -1873,9 +1885,30 @@ export const previewApi = {
     }
     return `%LOCALAPPDATA%\\RustyFox\\AttachmentCache\\${messageId}\\${filename}`;
   },
+
+  async getMessageUnsubscribeInfo(messageId: string): Promise<{ url: string; domain: string } | null> {
+    const item = previewDetails[messageId];
+    if (!item?.one_click_unsubscribe_url) return null;
+    try {
+      const parsed = new URL(item.one_click_unsubscribe_url);
+      if (parsed.protocol !== "https:") return null;
+      return { url: item.one_click_unsubscribe_url, domain: parsed.hostname.toLowerCase() };
+    } catch {
+      return null;
+    }
+  },
+
+  async unsubscribeOneClick(messageId: string): Promise<{ status: number; domain: string }> {
+    const info = await previewApi.getMessageUnsubscribeInfo(messageId);
+    if (!info) throw new Error("Message does not contain valid RFC 8058 one-click unsubscribe headers");
+    return { status: 200, domain: info.domain };
+  },
 };
 
-function evalPreviewCond(c: FilterCondition, d: RenderedMessage): boolean {
+function evalPreviewCond(
+  c: FilterCondition,
+  d: Pick<RenderedMessage, "header" | "text_body" | "sanitized_html">,
+): boolean {
   const val = c.value.trim().toLowerCase();
   if (c.field === "has_attachment") {
     return c.op === "is_false" ? !d.header.has_attachment : d.header.has_attachment;

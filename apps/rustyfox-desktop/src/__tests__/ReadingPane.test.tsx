@@ -46,6 +46,8 @@ function sampleDetail(overrides?: Partial<RenderedMessage>): RenderedMessage {
     labels: [],
     thread: [],
     reply_to: null,
+    one_click_unsubscribe_url: null,
+    auth_info: null,
     ...overrides,
   };
 }
@@ -82,7 +84,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       ["内容"],
     );
     expect(srcDoc).toContain(
-      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: cid:; style-src \'unsafe-inline\';" />',
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data: cid:; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\';" />',
     );
     expect(srcDoc).not.toContain("<script");
     expect(srcDoc).not.toContain("onclick");

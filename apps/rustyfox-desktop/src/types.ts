@@ -142,9 +142,40 @@ export type SettingsSection =
   | "privacy"
   | "shortcuts"
   | "storage_about";
-export type MarkReadOnSelectMode = "immediate" | "delay_1s" | "manual";
+export type MarkReadDelayMs = 0 | 2000 | 5000 | -1;
 export type ComposeAutoSaveSecs = 0 | 15 | 30 | 60;
 export type UndoSendSecs = 0 | 5 | 10;
+
+export type CommandPaletteTab = "all" | "mail" | "contacts" | "attachments";
+
+export type CommandPaletteFilterChip =
+  | { kind: "unread" }
+  | { kind: "starred" }
+  | { kind: "has_attachment" }
+  | { kind: "account"; accountId: string; label: string }
+  | { kind: "label"; name: string }
+  | { kind: "range"; range: "today" | "7d" | "30d" };
+
+export type RecentPaletteItem =
+  | {
+      kind: "mail";
+      id: string;
+      title: string;
+      subtitle: string;
+      accountId: string;
+      folderId: string;
+    }
+  | {
+      kind: "attachment";
+      messageId: string;
+      partIndex: number;
+      filename: string;
+      contentType: string;
+      sizeBytes: number;
+      subject: string;
+      accountId: string;
+      folderId: string;
+    };
 
 export interface DragMessagesPayload {
   accountId: string;
@@ -157,6 +188,18 @@ export interface UpdateProgressEvent {
   stage: "downloading" | "installing";
   downloaded: number;
   total: number | null;
+}
+
+export interface SyncProgressEvent {
+  account_id: string;
+  stage: "connecting" | "listing" | "syncing_folder" | "fetching" | "done" | "error";
+  folder_name: string | null;
+  folder_index: number;
+  folder_total: number;
+  fetched: number;
+  total: number;
+  host: string | null;
+  detail: string | null;
 }
 
 export interface ComposeAttachment {

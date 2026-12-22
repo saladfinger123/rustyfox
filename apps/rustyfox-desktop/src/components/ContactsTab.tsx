@@ -133,7 +133,12 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
   const handleImportVcf = async () => {
     let path: string | null = null;
     if (isTauriRuntime()) {
-      path = await api.pickPath("vcf-file");
+      try {
+        path = await api.pickPath("vcf-file");
+      } catch (err) {
+        toast.error(t("contacts.importFailed", { err: String(err) }));
+        return;
+      }
       if (!path) return;
     } else {
       path = "Contacts.vcf";
@@ -154,7 +159,12 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
     if (exporting) return;
     let path: string | null = null;
     if (isTauriRuntime()) {
-      path = await api.pickPath("save-vcf");
+      try {
+        path = await api.pickPath("save-vcf");
+      } catch (err) {
+        toast.error(t("contacts.exportFailed", { err: String(err) }));
+        return;
+      }
       if (!path) return;
     } else {
       path = "rustyfox-contacts.vcf";

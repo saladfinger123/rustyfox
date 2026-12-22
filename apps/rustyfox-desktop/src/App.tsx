@@ -1,17 +1,34 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster, toast } from "sonner";
 import { api, isTauriRuntime } from "./api";
-import { AccountsAndArchiveTab } from "./components/AccountsAndArchiveTab";
-import { AttachmentsTab } from "./components/AttachmentsTab";
-import { ComposeTab } from "./components/ComposeTab";
-import { ContactsTab } from "./components/ContactsTab";
-import { FiltersAndLabelsTab } from "./components/FiltersAndLabelsTab";
+import { recordRecentPaletteItem } from "./components/CommandPalette";
+import { ConfirmDialog } from "./components/ConfirmDialog";
 import { MailList } from "./components/MailList";
-import { McpTab } from "./components/McpTab";
 import { ReadingPane } from "./components/ReadingPane";
-import { SettingsTab } from "./components/SettingsTab";
+
+const AccountsAndArchiveTab = lazy(() =>
+  import("./components/AccountsAndArchiveTab").then((m) => ({ default: m.AccountsAndArchiveTab })),
+);
+const AttachmentsTab = lazy(() =>
+  import("./components/AttachmentsTab").then((m) => ({ default: m.AttachmentsTab })),
+);
+const ComposeTab = lazy(() =>
+  import("./components/ComposeTab").then((m) => ({ default: m.ComposeTab })),
+);
+const ContactsTab = lazy(() =>
+  import("./components/ContactsTab").then((m) => ({ default: m.ContactsTab })),
+);
+const FiltersAndLabelsTab = lazy(() =>
+  import("./components/FiltersAndLabelsTab").then((m) => ({ default: m.FiltersAndLabelsTab })),
+);
+const McpTab = lazy(() =>
+  import("./components/McpTab").then((m) => ({ default: m.McpTab })),
+);
+const SettingsTab = lazy(() =>
+  import("./components/SettingsTab").then((m) => ({ default: m.SettingsTab })),
+);
 import {
   Sidebar,
   buildFolderTreeRows,
@@ -19,6 +36,7 @@ import {
   moveFolderIdByOffset,
   sortByManualOrder,
 } from "./components/Sidebar";
+import { StatusBar } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
 import {
   WorkspaceContextMenus,
@@ -66,6 +84,7 @@ import {
   parseEmailList,
 } from "./utils/mail";
 import {
+  SIG_SEPARATOR_HTML,
   applySignatureToHtml,
   buildSignatureBlockText,
   extractSignatureIdFromHtml,
@@ -78,6 +97,9 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
   const base: WorkspaceTab[] = [
     { id: "mail", kind: "mail", title: translate(lang, "tab.mail"), closable: false },
   ];
+  if (!import.meta.env.DEV) {
+    return { tabs: base, activeId: "mail" };
+  }
   const tabParam = getPreviewQueryParam("tab");
   if (tabParam === "compose") {
     const title = translate(lang, "tab.previewComposeTitle");
@@ -261,6 +283,8 @@ export function App() {
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
   const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(false);
   const [permDeleteTarget, setPermDeleteTarget] = useState<{ ids: string[]; subject: string } | null>(null);
+  const [unsubConfirmTarget, setUnsubConfirmTarget] = useState<{ messageId: string; domain: string } | null>(null);
+  const [unsubConfirmBusy, setUnsubConfirmBusy] = useState(false);
   const [rawSourceTarget, setRawSourceTarget] = useState<{ id: string; subject: string } | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState(() => getPreviewQueryParam("cmdk") === "1");
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
@@ -268,6 +292,7 @@ export function App() {
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const composeTabSeqRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
   const markReadTimerRef = useRef<number | null>(null);
@@ -281,13 +306,11 @@ export function App() {
     onMessagesRemoved: (removedIds) => {
       if (removedIds.length === 0) return;
       const removedSet = new Set(removedIds);
-      setTabs((prev) => {
-        const next = prev.filter((t) => !(t.kind === "message" && removedSet.has(t.messageId)));
-        if (next.length !== prev.length) {
-          setActiveTabId((cur) => (next.some((t) => t.id === cur) ? cur : "mail"));
-        }
-        return next;
-      });
+      const next = tabsRef.current.filter((t) => !(t.kind === "message" && removedSet.has(t.messageId)));
+      if (next.length !== tabsRef.current.length) {
+        setTabs(next);
+        setActiveTabId((cur) => (next.some((t) => t.id === cur) ? cur : "mail"));
+      }
     },
     onDraftDeleted: (deletedDraftId) => {
       setTabs((prev) =>
@@ -314,7 +337,7 @@ export function App() {
     mailbox.specialView,
     mailbox.isDraftsView,
     activeTabId,
-    settings.markReadOnSelect,
+    settings.markReadDelayMs,
   ]);
 
   const selectMessageByUser = useCallback(
@@ -328,9 +351,9 @@ export function App() {
 
       const msg = mailbox.messages.find((m) => m.id === msgId);
       const alreadyRead = isReadHint ?? msg?.is_read ?? true;
-      if (alreadyRead || settings.markReadOnSelect === "manual") return;
+      if (alreadyRead || settings.markReadDelayMs < 0) return;
 
-      if (settings.markReadOnSelect === "immediate") {
+      if (settings.markReadDelayMs === 0) {
         void mailbox.handleToggleRead(msgId, true);
         return;
       }
@@ -339,9 +362,9 @@ export function App() {
         if (selectedIdRef.current === msgId) {
           void mailbox.handleToggleRead(msgId, true);
         }
-      }, 1000);
+      }, settings.markReadDelayMs);
     },
-    [mailbox, settings.markReadOnSelect],
+    [mailbox, settings.markReadDelayMs],
   );
 
   // Dismiss context & popover menus on outside click, blur, resize, or external scroll
@@ -506,7 +529,7 @@ export function App() {
         } else {
           const legacySig = mailbox.signaturesByAccount[chosenAcct]?.trim() ?? "";
           if (legacySig) {
-            const sigHtml = `<div data-rf-signature="1"><hr id="FMSigSeperator" style="width: 210px; height: 1px; border: 0; background-color: #d6d3cd; margin: 12px 0 8px 0;" /><p>${escapeHtmlInline(legacySig).replace(/\r?\n/g, "<br/>")}</p></div>`;
+            const sigHtml = `<div data-rf-signature="1">${SIG_SEPARATOR_HTML}<p>${escapeHtmlInline(legacySig).replace(/\r?\n/g, "<br/>")}</p></div>`;
             const sigText = `\r\n\r\n--------------\r\n${legacySig}`;
             if (!init?.htmlBody && !init?.textBody && !quotedHtml) {
               htmlBody = `<p></p>${sigHtml}`;
@@ -524,7 +547,7 @@ export function App() {
         }
       }
 
-      const id = init?.draftId ? `cmp_draft_${init.draftId}` : `cmp_${Date.now()}`;
+      const id = init?.draftId ? `cmp_draft_${init.draftId}` : `cmp_${Date.now()}_${++composeTabSeqRef.current}`;
       setTabs((prev) => {
         if (prev.some((t) => t.id === id)) return prev;
         return [
@@ -608,6 +631,17 @@ export function App() {
   );
 
   const openMessageTab = useCallback((messageId: string, subject: string) => {
+    const knownMsg = mailbox.messages.find((m) => m.id === messageId);
+    if (knownMsg) {
+      recordRecentPaletteItem({
+        kind: "mail",
+        id: knownMsg.id,
+        title: knownMsg.subject || translate(lang, "common.noSubject"),
+        subtitle: knownMsg.from_name || knownMsg.from_addr,
+        accountId: knownMsg.account_id,
+        folderId: knownMsg.folder_id,
+      });
+    }
     const id = `msg_tab_${messageId}`;
     setTabs((prev) => {
       if (prev.some((t) => t.id === id)) return prev;
@@ -617,21 +651,20 @@ export function App() {
       ];
     });
     setActiveTabId(id);
-  }, [lang]);
+  }, [lang, mailbox.messages]);
 
   const forceCloseTab = useCallback(
     (tabId: string) => {
-      const target = tabsRef.current.find((t) => t.id === tabId);
+      const prev = tabsRef.current;
+      const idx = prev.findIndex((t) => t.id === tabId);
+      if (idx <= 0) return;
+      const target = prev[idx];
       if (target?.kind === "message") {
         mailbox.evictTabDetails([target.messageId]);
       }
-      setTabs((prev) => {
-        const idx = prev.findIndex((t) => t.id === tabId);
-        if (idx <= 0) return prev;
-        const next = prev.filter((t) => t.id !== tabId);
-        setActiveTabId((cur) => (cur === tabId ? (next[Math.min(idx, next.length - 1)]?.id ?? "mail") : cur));
-        return next;
-      });
+      const next = prev.filter((t) => t.id !== tabId);
+      setTabs(next);
+      setActiveTabId((cur) => (cur === tabId ? (next[Math.min(idx, next.length - 1)]?.id ?? "mail") : cur));
     },
     [mailbox.evictTabDetails],
   );
@@ -1236,7 +1269,12 @@ export function App() {
   return (
     <I18nProvider locale={lang}>
       <div className="rf-app">
-      <Toaster position="bottom-right" theme={settings.resolvedTheme} richColors={false} />
+      <Toaster
+        position="bottom-right"
+        offset={{ bottom: 32 }}
+        theme={settings.resolvedTheme}
+        richColors={false}
+      />
 
       <TitleBar
         tabs={tabs}
@@ -1287,6 +1325,7 @@ export function App() {
 
       {/* Main Body — Keep each Compose tab mounted with its own key to preserve isolated editor & undo stack */}
       <div className="rf-body">
+        <Suspense fallback={<div className="rf-empty-state" role="status" aria-live="polite" />}>
         {tabs
           .filter((t): t is Extract<WorkspaceTab, { kind: "compose" }> => t.kind === "compose")
           .map((ctab) => (
@@ -1457,7 +1496,7 @@ export function App() {
             shortcutScheme={settings.shortcutScheme}
             fontSize={settings.fontSize}
             collapseQuotesDefault={settings.collapseQuotesDefault}
-            markReadOnSelect={settings.markReadOnSelect}
+            markReadDelayMs={settings.markReadDelayMs}
             confirmShortcutSend={settings.confirmShortcutSend}
             composeAutoSaveSecs={settings.composeAutoSaveSecs}
             undoSendSecs={settings.undoSendSecs}
@@ -1481,7 +1520,7 @@ export function App() {
             onSetShortcutScheme={settings.setShortcutScheme}
             onSetFontSize={settings.setFontSize}
             onSetCollapseQuotesDefault={settings.setCollapseQuotesDefault}
-            onSetMarkReadOnSelect={settings.setMarkReadOnSelect}
+            onSetMarkReadDelayMs={settings.setMarkReadDelayMs}
             onSetConfirmShortcutSend={settings.setConfirmShortcutSend}
             onSetComposeAutoSaveSecs={settings.setComposeAutoSaveSecs}
             onSetUndoSendSecs={settings.setUndoSendSecs}
@@ -1756,7 +1795,30 @@ export function App() {
             </Group>
           </>
         )}
+        </Suspense>
       </div>
+
+      <StatusBar
+        demoMode={Boolean(mailbox.status?.demo_mode)}
+        accounts={mailbox.accounts}
+        activeAccountId={mailbox.activeAccountId}
+        activeFolder={mailbox.activeFolder}
+        accountStatuses={mailbox.accountStatuses}
+        syncingAccounts={mailbox.syncingAccounts}
+        syncProgressByAccount={mailbox.syncProgressByAccount}
+        lastSyncDone={mailbox.lastSyncDone}
+        importProgress={mailbox.importProgress}
+        updateProgress={mailbox.updateProgress}
+        loadingMessages={mailbox.loadingMessages}
+        loadingOlder={loadingOlder}
+        isMailTab={activeTab.kind === "mail"}
+        isDraftsView={mailbox.isDraftsView}
+        showFolderUnread={!mailbox.specialView && !mailbox.debouncedQuery.trim() && !mailbox.isDraftsView}
+        totalMessages={mailbox.totalMessages}
+        checkedCount={mailbox.checkedIds.size}
+        strokeW={settings.strokeW}
+        onOpenAccounts={() => openSingletonTab("accounts_archive", "accounts")}
+      />
 
       <WorkspaceContextMenus
         tabContextMenu={tabContextMenu}
@@ -1783,6 +1845,7 @@ export function App() {
         onToggleLabel={mailbox.handleToggleLabel}
         onMoveRole={mailbox.handleMoveRole}
         onRejectSender={mailbox.handleRejectSender}
+        onRequestUnsubscribe={setUnsubConfirmTarget}
         onRequestPermDelete={setPermDeleteTarget}
         onOpenFolderNameModal={setFolderNameModal}
         onMarkFolderAllRead={mailbox.handleMarkFolderAllRead}
@@ -1921,7 +1984,9 @@ export function App() {
           await Promise.all([mailbox.refreshMessages(), mailbox.refreshDraftCounts()]);
         }}
         onDeletePermanently={mailbox.handleDeletePermanently}
-        onCompose={() => openComposeTab()}
+        accounts={mailbox.accounts}
+        labels={mailbox.labels}
+        onCompose={(init) => openComposeTab(init)}
         onSync={() => void mailbox.handleSyncActive()}
         onViewCurrentRawSource={() => {
           if (currentCommandDetail) {
@@ -1948,6 +2013,72 @@ export function App() {
         onCheckUpdate={() => {
           openSettingsTab("storage_about");
           setUpdateCheckTrigger((n) => n + 1);
+        }}
+        onLocateMessage={({ messageId, accountId, folderId }) => {
+          mailbox.setSpecialView(null);
+          mailbox.setSearchInput("");
+          mailbox.pendingSelectIdRef.current = messageId;
+          mailbox.setActiveAccountId(accountId);
+          mailbox.setActiveFolderId(folderId);
+          mailbox.setSelectedId(messageId);
+          setActiveTabId("mail");
+        }}
+        onApplySearchToMainList={(query, accountId) => {
+          mailbox.setSpecialView(accountId ? null : "all");
+          if (accountId) {
+            mailbox.setActiveAccountId(accountId);
+            mailbox.setActiveFolderId(null);
+          }
+          mailbox.setSearchInput(query);
+          setActiveTabId("mail");
+        }}
+        onReplyMessageById={(msgId, mode) => {
+          void api
+            .getMessageDetail(msgId)
+            .then((d) => {
+              if (d) handleReplyAction(mode, d);
+            })
+            .catch((err) => toast.error(translate(lang, "mailbox.loadDetailFailed", { err: String(err) })));
+        }}
+        onArchiveMessage={(msgId) => mailbox.handleMoveRole([msgId], "archive")}
+        onToggleReadMessage={mailbox.handleToggleRead}
+        onToggleLabelMessage={(msgId, labelName, attach) =>
+          mailbox.handleToggleLabel([msgId], labelName, attach)
+        }
+      />
+
+      <ConfirmDialog
+        open={Boolean(unsubConfirmTarget)}
+        title={translate(lang, "reading.unsubscribeConfirmTitle")}
+        description={
+          unsubConfirmTarget
+            ? translate(lang, "reading.unsubscribeConfirmDesc", { domain: unsubConfirmTarget.domain })
+            : ""
+        }
+        confirmLabel={translate(lang, "reading.unsubscribeConfirmBtn")}
+        busy={unsubConfirmBusy}
+        onCancel={() => !unsubConfirmBusy && setUnsubConfirmTarget(null)}
+        onConfirm={() => {
+          if (!unsubConfirmTarget) return;
+          const target = unsubConfirmTarget;
+          setUnsubConfirmBusy(true);
+          void api
+            .unsubscribeOneClick(target.messageId)
+            .then((res) => {
+              toast.success(
+                translate(lang, "reading.unsubscribeSuccess", {
+                  domain: res.domain,
+                  status: res.status,
+                }),
+              );
+              setUnsubConfirmTarget(null);
+            })
+            .catch((err) => {
+              toast.error(translate(lang, "reading.unsubscribeFailed", { err: String(err) }));
+            })
+            .finally(() => {
+              setUnsubConfirmBusy(false);
+            });
         }}
       />
       </div>

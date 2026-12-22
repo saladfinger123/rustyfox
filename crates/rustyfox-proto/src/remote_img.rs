@@ -58,15 +58,15 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-struct ParsedHttpUrl {
-    is_https: bool,
-    host: String,
-    port: u16,
-    path_and_query: String,
-    host_header: String,
+pub(crate) struct ParsedHttpUrl {
+    pub(crate) is_https: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) path_and_query: String,
+    pub(crate) host_header: String,
 }
 
-fn has_ctl_or_space(s: &str) -> bool {
+pub(crate) fn has_ctl_or_space(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x20 || b == 0x7f)
 }
 
@@ -84,7 +84,7 @@ fn sniff_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+pub(crate) fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || has_ctl_or_space(trimmed) {
         return Err("Remote image URL is empty or contains control/whitespace characters".to_string());

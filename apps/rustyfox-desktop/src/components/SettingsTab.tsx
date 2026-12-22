@@ -33,7 +33,7 @@ import type {
   Folder,
   LabelWithCounts,
   LanguagePreference,
-  MarkReadOnSelectMode,
+  MarkReadDelayMs,
   PaneLayout,
   SettingsSection,
   ShellStatus,
@@ -65,7 +65,7 @@ interface SettingsTabProps {
   shortcutScheme: ShortcutScheme;
   fontSize: number;
   collapseQuotesDefault: boolean;
-  markReadOnSelect: MarkReadOnSelectMode;
+  markReadDelayMs: MarkReadDelayMs;
   confirmShortcutSend: boolean;
   composeAutoSaveSecs: ComposeAutoSaveSecs;
   undoSendSecs: UndoSendSecs;
@@ -85,7 +85,7 @@ interface SettingsTabProps {
   onSetShortcutScheme: (v: ShortcutScheme) => void;
   onSetFontSize: (v: number) => void;
   onSetCollapseQuotesDefault: (v: boolean) => void;
-  onSetMarkReadOnSelect: (v: MarkReadOnSelectMode) => void;
+  onSetMarkReadDelayMs: (v: MarkReadDelayMs) => void;
   onSetConfirmShortcutSend: (v: boolean) => void;
   onSetComposeAutoSaveSecs: (v: ComposeAutoSaveSecs) => void;
   onSetUndoSendSecs: (v: UndoSendSecs) => void;
@@ -213,7 +213,7 @@ export function SettingsTab({
   shortcutScheme,
   fontSize,
   collapseQuotesDefault,
-  markReadOnSelect,
+  markReadDelayMs,
   confirmShortcutSend,
   composeAutoSaveSecs,
   undoSendSecs,
@@ -233,7 +233,7 @@ export function SettingsTab({
   onSetShortcutScheme,
   onSetFontSize,
   onSetCollapseQuotesDefault,
-  onSetMarkReadOnSelect,
+  onSetMarkReadDelayMs,
   onSetConfirmShortcutSend,
   onSetComposeAutoSaveSecs,
   onSetUndoSendSecs,
@@ -376,12 +376,22 @@ export function SettingsTab({
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const isSearching = normalizedSearch.length > 0;
 
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
   const copyText = (key: string, value: string, successMessage: string) => {
     void navigator.clipboard
       .writeText(value)
       .then(() => {
         setCopiedId(key);
-        window.setTimeout(() => setCopiedId(null), 1500);
+        if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1500);
         toast.success(successMessage);
       })
       .catch((err) => toast.error(t("raw.copyFailed", { err: String(err) })));
@@ -541,7 +551,7 @@ export function SettingsTab({
           shortcutScheme,
           fontSize,
           collapseQuotesDefault,
-          markReadOnSelect,
+          markReadDelayMs,
           confirmShortcutSend,
           composeAutoSaveSecs,
           hasDefaultSendAccount: Boolean(defaultSendAccountId),
@@ -583,18 +593,33 @@ export function SettingsTab({
 
       <div className="rf-settings-body">
         <nav className="rf-settings-nav" role="tablist" aria-orientation="vertical" aria-label={t("settings.categoriesAria")}>
-          {NAV_SECTIONS.map((nav) => {
+          {NAV_SECTIONS.map((nav, navIdx) => {
             const active = !isSearching && section === nav.id;
             return (
               <button
                 key={nav.id}
+                id={`rf-settings-tab-${nav.id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls="rf-settings-tabpanel"
                 className={`rf-nav-item${active ? " active" : ""}`}
                 onClick={() => {
                   setSearchQuery("");
                   onChangeSection(nav.id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    e.preventDefault();
+                    const nextIdx =
+                      e.key === "ArrowDown"
+                        ? (navIdx + 1) % NAV_SECTIONS.length
+                        : (navIdx - 1 + NAV_SECTIONS.length) % NAV_SECTIONS.length;
+                    const next = NAV_SECTIONS[nextIdx];
+                    setSearchQuery("");
+                    onChangeSection(next.id);
+                    document.getElementById(`rf-settings-tab-${next.id}`)?.focus();
+                  }
                 }}
               >
                 <span className="rf-nav-left">
@@ -606,7 +631,12 @@ export function SettingsTab({
           })}
         </nav>
 
-        <div className="rf-settings-content" role="tabpanel">
+        <div
+          id="rf-settings-tabpanel"
+          className="rf-settings-content"
+          role="tabpanel"
+          aria-labelledby={!isSearching ? `rf-settings-tab-${section}` : undefined}
+        >
           {!anyMatchAtAll ? (
             <div className="rf-empty-state">
               <div>{t("settings.noMatch", { query: searchQuery })}</div>
@@ -699,7 +729,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetAccent("blue")}
                         >
-                          <span className="rf-label-dot" style={{ background: "#3b6ec8" }} />
+                          <span className="rf-label-dot" style={{ background: "#1b71bc" }} />
                           <span>{t("accent.blue")}</span>
                         </button>
                         <button
@@ -937,18 +967,19 @@ export function SettingsTab({
                       <div className="rf-segmented" role="radiogroup" aria-label={t("settings.markReadAria")}>
                         {(
                           [
-                            ["immediate", t("settings.markReadImmediate")],
-                            ["delay_1s", t("settings.markReadDelay1s")],
-                            ["manual", t("settings.markReadManual")],
+                            [0, t("settings.markReadImmediate")],
+                            [2000, t("settings.markReadDelay2s")],
+                            [5000, t("settings.markReadDelay5s")],
+                            [-1, t("settings.markReadManual")],
                           ] as const
                         ).map(([val, label]) => (
                           <button
                             key={val}
                             type="button"
                             role="radio"
-                            aria-checked={markReadOnSelect === val}
+                            aria-checked={markReadDelayMs === val}
                             className="rf-segmented-btn"
-                            onClick={() => onSetMarkReadOnSelect(val)}
+                            onClick={() => onSetMarkReadDelayMs(val)}
                           >
                             {label}
                           </button>
@@ -1259,24 +1290,26 @@ export function SettingsTab({
                               <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--ink-tertiary)", marginBottom: 4 }}>
                                 {t(grpKey)}
                               </div>
-                              <table className="rf-shortcut-table">
-                                <thead>
-                                  <tr>
-                                    <th>{t("settings.shortcutColAction")}</th>
-                                    <th style={{ width: 210, textAlign: "right" }}>{t("settings.shortcutColKey")}</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {rows.map((item) => (
-                                    <tr key={item.actionKey}>
-                                      <td>{t(item.actionKey)}</td>
-                                      <td style={{ textAlign: "right" }}>
-                                        <span className="rf-search-kbd">{shortcutKeysDisplay(item, shortcutScheme, t)}</span>
-                                      </td>
+                              <div className="rf-table-scroll">
+                                <table className="rf-shortcut-table">
+                                  <thead>
+                                    <tr>
+                                      <th scope="col">{t("settings.shortcutColAction")}</th>
+                                      <th scope="col" style={{ width: 210, textAlign: "right" }}>{t("settings.shortcutColKey")}</th>
                                     </tr>
-                                  ))}
-                                </tbody>
-                              </table>
+                                  </thead>
+                                  <tbody>
+                                    {rows.map((item) => (
+                                      <tr key={item.actionKey}>
+                                        <td>{t(item.actionKey)}</td>
+                                        <td style={{ textAlign: "right" }}>
+                                          <span className="rf-search-kbd">{shortcutKeysDisplay(item, shortcutScheme, t)}</span>
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
                             </div>
                           );
                         })

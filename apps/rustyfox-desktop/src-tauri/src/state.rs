@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -8,6 +8,7 @@ use std::{
 use rustyfox_core::{
     filters::{FilterAction, FilterCondition, FilterMatchMode},
     model::{AccountSyncPolicy, AttachmentMeta, Label, MessageHeader, ThreadSummary},
+    otp::DetectedAuthInfo,
 };
 use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
 use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
@@ -75,6 +76,26 @@ pub(crate) struct MailtoPayload {
     pub(crate) body: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecentOtpEntry {
+    pub(crate) code: String,
+    pub(crate) source_name: String,
+    pub(crate) received_ts: i64,
+    pub(crate) message_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct UnsubscribeInfo {
+    pub(crate) url: String,
+    pub(crate) domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct UnsubscribeResult {
+    pub(crate) status: u16,
+    pub(crate) domain: String,
+}
+
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
     pub(crate) policy_path: PathBuf,
@@ -102,6 +123,7 @@ pub(crate) struct AppState {
     pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
     pub(crate) sync_dirty: Mutex<HashSet<String>>,
     pub(crate) account_statuses: Mutex<HashMap<String, AccountStatusEntry>>,
+    pub(crate) recent_otps: Mutex<VecDeque<RecentOtpEntry>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -297,6 +319,35 @@ impl AppState {
             .iter()
             .map(|(aid, entry)| entry.snapshot(aid))
             .collect()
+    }
+
+    /// Record an in-memory recent OTP code (max 3, deduplicated, never persisted to disk).
+    pub(crate) fn record_recent_otp(&self, entry: RecentOtpEntry) -> bool {
+        let mut guard = self.recent_otps.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.clone();
+        guard.retain(|item| !(item.message_id == entry.message_id && item.code == entry.code));
+        guard.push_front(entry);
+        while guard.len() > 3 {
+            guard.pop_back();
+        }
+        *guard != prev
+    }
+
+    pub(crate) fn recent_otp_snapshots(&self) -> Vec<RecentOtpEntry> {
+        self.recent_otps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn recent_otp_at(&self, index: usize) -> Option<RecentOtpEntry> {
+        self.recent_otps
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index)
+            .cloned()
     }
 
     pub(crate) fn approve_read_path(&self, path: &Path) -> Result<PathBuf, String> {
@@ -504,6 +555,8 @@ pub(crate) struct RenderedMessage {
     pub(crate) labels: Vec<Label>,
     pub(crate) thread: Vec<ThreadItem>,
     pub(crate) reply_to: Option<String>,
+    pub(crate) one_click_unsubscribe_url: Option<String>,
+    pub(crate) auth_info: Option<DetectedAuthInfo>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

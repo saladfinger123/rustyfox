@@ -252,18 +252,19 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
           <div className="rf-empty-state">{t("attach.empty")}</div>
         ) : (
           <div className="rf-table-scroll">
-            <div className="rf-attach-center-list">
-              <div className="rf-attach-center-header">
-                <span>{t("attach.colFilename")}</span>
-                <span>{t("attach.colMessageSender")}</span>
-                <span>{t("attach.colSize")}</span>
-                <span>{t("attach.colDate")}</span>
-                <span>{t("attach.colActions")}</span>
+            <div className="rf-attach-center-list" role="table" aria-label={t("tab.attachments")}>
+              <div className="rf-attach-center-header" role="row">
+                <span role="columnheader">{t("attach.colFilename")}</span>
+                <span role="columnheader">{t("attach.colMessageSender")}</span>
+                <span role="columnheader" style={{ textAlign: "right" }}>{t("attach.colSize")}</span>
+                <span role="columnheader">{t("attach.colDate")}</span>
+                <span role="columnheader">{t("attach.colActions")}</span>
               </div>
               {items.map((item) => (
                 <div
                   key={item.id}
                   className="rf-attach-center-row"
+                  role="row"
                   title={t("attachmentsTab.doubleClickHint")}
                   onDoubleClick={() => {
                     void api
@@ -271,9 +272,9 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                       .catch((err) => toast.error(t("reading.openAttachmentFailed", { err: String(err) })));
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                  <div role="cell" style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                     <span style={{ color: "var(--ink-secondary)", flexShrink: 0 }}>{attachmentIcon(item)}</span>
-                    <div style={{ minWidth: 0 }}>
+                    <div role="cell" style={{ minWidth: 0 }}>
                       <div
                         style={{
                           fontSize: 12.5,
@@ -292,7 +293,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                     </div>
                   </div>
 
-                  <div style={{ minWidth: 0 }}>
+                  <div role="cell" style={{ minWidth: 0 }}>
                     <div
                       style={{
                         fontSize: 12,
@@ -317,15 +318,15 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                     </div>
                   </div>
 
-                  <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                  <span role="cell" className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)", textAlign: "right" }}>
                     {formatSize(item.size_bytes)}
                   </span>
 
-                  <span className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                  <span role="cell" className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                     {formatShortDate(item.date_ts)}
                   </span>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <div role="cell" style={{ display: "flex", alignItems: "center", gap: 4 }}>
                     <button
                       type="button"
                       className="rf-btn-secondary"

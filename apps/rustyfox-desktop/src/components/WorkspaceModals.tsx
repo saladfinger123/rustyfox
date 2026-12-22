@@ -4,6 +4,7 @@ import { api, isTauriRuntime } from "../api";
 import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import type {
   AccentMode,
+  Account,
   ComposeData,
   DensityMode,
   Folder,
@@ -101,7 +102,9 @@ export interface WorkspaceModalsProps {
   onForceCloseTab: (tabId: string) => void;
   onRefreshMessages: () => Promise<void>;
   onDeletePermanently: (ids: string[]) => Promise<void>;
-  onCompose: () => void;
+  accounts?: Account[];
+  labels?: LabelWithCounts[];
+  onCompose: (init?: { to?: string; subject?: string }) => void;
   onSync: () => void;
   onViewCurrentRawSource: () => void;
   onCycleLanguage?: () => void;
@@ -119,6 +122,12 @@ export interface WorkspaceModalsProps {
   onOpenSettings: (section?: SettingsSection) => void;
   onRebuildIndex: () => void;
   onCheckUpdate?: () => void;
+  onLocateMessage?: (target: { messageId: string; accountId: string; folderId: string }) => void;
+  onApplySearchToMainList?: (query: string, accountId: string | null) => void;
+  onReplyMessageById?: (messageId: string, mode: "reply" | "reply_all") => void;
+  onArchiveMessage?: (messageId: string) => Promise<void> | void;
+  onToggleReadMessage?: (messageId: string, read: boolean) => Promise<void> | void;
+  onToggleLabelMessage?: (messageId: string, labelName: string, attach: boolean) => Promise<void> | void;
 }
 
 export function WorkspaceModals({
@@ -163,6 +172,8 @@ export function WorkspaceModals({
   onForceCloseTab,
   onRefreshMessages,
   onDeletePermanently,
+  accounts = [],
+  labels = [],
   onCompose,
   onSync,
   onViewCurrentRawSource,
@@ -181,6 +192,12 @@ export function WorkspaceModals({
   onOpenSettings,
   onRebuildIndex,
   onCheckUpdate,
+  onLocateMessage,
+  onApplySearchToMainList,
+  onReplyMessageById,
+  onArchiveMessage,
+  onToggleReadMessage,
+  onToggleLabelMessage,
 }: WorkspaceModalsProps) {
   const { t, lang } = useI18n();
   const [savingFolderModal, setSavingFolderModal] = useState(false);
@@ -640,6 +657,9 @@ export function WorkspaceModals({
             .then(() => {
               setPermDeleteTarget(null);
             })
+            .catch((err) => {
+              toast.error(String(err));
+            })
             .finally(() => {
               setDeletingPerm(false);
             });
@@ -862,6 +882,8 @@ export function WorkspaceModals({
         layout={layout}
         shortcutScheme={shortcutScheme}
         canViewRawSource={canViewRawSource}
+        accounts={accounts}
+        labels={labels}
         onCompose={onCompose}
         onSync={onSync}
         onViewRawSource={onViewCurrentRawSource}
@@ -880,6 +902,12 @@ export function WorkspaceModals({
         onOpenSettings={onOpenSettings}
         onRebuildIndex={onRebuildIndex}
         onCheckUpdate={onCheckUpdate}
+        onLocateMessage={onLocateMessage}
+        onApplySearchToMainList={onApplySearchToMainList}
+        onReplyMessageById={onReplyMessageById}
+        onArchiveMessage={onArchiveMessage}
+        onToggleReadMessage={onToggleReadMessage}
+        onToggleLabelMessage={onToggleLabelMessage}
       />
     </>
   );

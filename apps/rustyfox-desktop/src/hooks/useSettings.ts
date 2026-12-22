@@ -8,7 +8,7 @@ import type {
   FolderSortMode,
   LanguagePreference,
   MailSortBy,
-  MarkReadOnSelectMode,
+  MarkReadDelayMs,
   PaneLayout,
   PinnedSidebarItem,
   ResolvedLanguage,
@@ -51,6 +51,23 @@ function readFontSize(): number {
     // Ignore storage errors
   }
   return 14;
+}
+
+function readMarkReadDelayMs(): MarkReadDelayMs {
+  try {
+    const raw = localStorage.getItem("rf.markReadDelayMs");
+    if (raw !== null) {
+      const n = Number(raw);
+      if (n === 0 || n === 2000 || n === 5000 || n === -1) return n;
+    }
+    // Migrate from legacy rf.markReadOnSelect preference if present
+    const legacy = localStorage.getItem("rf.markReadOnSelect");
+    if (legacy === "manual") return -1;
+    if (legacy === "delay_1s") return 2000;
+  } catch {
+    // Ignore storage errors
+  }
+  return 0;
 }
 
 function readUndoSendSecs(): UndoSendSecs {
@@ -243,9 +260,7 @@ export function useSettings() {
   const [darkSafePaper, setDarkSafePaper] = useState<boolean>(() =>
     readBooleanStored("rf.darkSafePaper", false),
   );
-  const [markReadOnSelect, setMarkReadOnSelect] = useState<MarkReadOnSelectMode>(() =>
-    readStored("rf.markReadOnSelect", ["immediate", "delay_1s", "manual"] as const, "immediate"),
-  );
+  const [markReadDelayMs, setMarkReadDelayMs] = useState<MarkReadDelayMs>(readMarkReadDelayMs);
   const [confirmShortcutSend, setConfirmShortcutSend] = useState<boolean>(() =>
     readBooleanStored("rf.confirmShortcutSend", false),
   );
@@ -322,24 +337,24 @@ export function useSettings() {
     };
   }, []);
 
-  // Apply root attributes + persist localStorage preferences (without triggering irrelevant IPCs)
+  // Persist root attributes + non-drag localStorage preferences (skip overwriting URL preview overrides)
   useEffect(() => {
     document.documentElement.lang = resolvedLanguage;
     document.documentElement.setAttribute("data-theme", resolvedTheme);
     document.documentElement.setAttribute("data-accent", accent);
     document.documentElement.setAttribute("data-density", density);
     try {
-      localStorage.setItem("rf.language", languagePref);
-      localStorage.setItem("rf.themePref", themePref);
-      localStorage.setItem("rf.accent", accent);
-      localStorage.setItem("rf.density", density);
-      localStorage.setItem("rf.layout", layout);
+      if (!getPreviewQueryParam("lang")) localStorage.setItem("rf.language", languagePref);
+      if (!getPreviewQueryParam("theme")) localStorage.setItem("rf.themePref", themePref);
+      if (!getPreviewQueryParam("accent")) localStorage.setItem("rf.accent", accent);
+      if (!getPreviewQueryParam("density")) localStorage.setItem("rf.density", density);
+      if (!getPreviewQueryParam("layout")) localStorage.setItem("rf.layout", layout);
       localStorage.setItem("rf.shortcutScheme", shortcutScheme);
       localStorage.setItem("rf.fontSize", String(fontSize));
       localStorage.setItem("rf.collapseQuotesDefault", String(collapseQuotesDefault));
       localStorage.setItem("rf.headerExpanded", String(headerExpanded));
       localStorage.setItem("rf.darkSafePaper", String(darkSafePaper));
-      localStorage.setItem("rf.markReadOnSelect", markReadOnSelect);
+      localStorage.setItem("rf.markReadDelayMs", String(markReadDelayMs));
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
       localStorage.setItem("rf.undoSendSecs", String(undoSendSecs));
@@ -347,7 +362,6 @@ export function useSettings() {
       localStorage.setItem("rf.mailSort", mailSort);
       localStorage.setItem("rf.folderSortMode", folderSortMode);
       localStorage.setItem("rf.folderManualOrders", JSON.stringify(folderManualOrders));
-      localStorage.setItem("rf.railWidth", String(railWidth));
       localStorage.setItem("rf.collapsedAccounts", JSON.stringify(collapsedAccounts));
       localStorage.setItem("rf.collapsedParents", JSON.stringify(collapsedParents));
       localStorage.setItem("rf.viewsCollapsed", String(viewsCollapsed));
@@ -382,7 +396,7 @@ export function useSettings() {
     collapseQuotesDefault,
     headerExpanded,
     darkSafePaper,
-    markReadOnSelect,
+    markReadDelayMs,
     confirmShortcutSend,
     composeAutoSaveSecs,
     undoSendSecs,
@@ -390,7 +404,6 @@ export function useSettings() {
     mailSort,
     folderSortMode,
     folderManualOrders,
-    railWidth,
     collapsedAccounts,
     collapsedParents,
     viewsCollapsed,
@@ -406,6 +419,18 @@ export function useSettings() {
     autoCheckUpdates,
     defaultSendAccountId,
   ]);
+
+  // Debounce railWidth writes so dragging the sidebar resizer never thrashes localStorage per pixel.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem("rf.railWidth", String(railWidth));
+      } catch {
+        // ignore storage quota errors
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [railWidth]);
 
   // Targeted Tauri IPC syncs so sorting/zooming/density toggles never re-apply Mica or rebuild tray
   useEffect(() => {
@@ -564,7 +589,7 @@ export function useSettings() {
     setCollapseQuotesDefault(true);
     setHeaderExpanded(false);
     setDarkSafePaper(false);
-    setMarkReadOnSelect("immediate");
+    setMarkReadDelayMs(0);
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
     setUndoSendSecs(5);
@@ -603,7 +628,7 @@ export function useSettings() {
     collapseQuotesDefault,
     headerExpanded,
     darkSafePaper,
-    markReadOnSelect,
+    markReadDelayMs,
     confirmShortcutSend,
     composeAutoSaveSecs,
     undoSendSecs,
@@ -637,7 +662,7 @@ export function useSettings() {
     setHeaderExpanded,
     toggleHeaderExpanded,
     setDarkSafePaper,
-    setMarkReadOnSelect,
+    setMarkReadDelayMs,
     setConfirmShortcutSend,
     setComposeAutoSaveSecs,
     setUndoSendSecs,

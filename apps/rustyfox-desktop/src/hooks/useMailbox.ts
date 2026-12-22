@@ -9,6 +9,7 @@ import type {
   AccountSyncPolicy,
   Draft,
   Folder,
+  ImportProgress,
   Label,
   LabelWithCounts,
   MailSortBy,
@@ -17,9 +18,12 @@ import type {
   ResolvedLanguage,
   ShellStatus,
   Signature,
+  SyncProgressEvent,
   SyncSummary,
   ThreadSummary,
+  UpdateProgressEvent,
 } from "../types";
+import type { LastSyncDoneState } from "../components/StatusBar";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
 
 export function mergeHeadMessages(prev: MessageHeader[], incoming: MessageHeader[]): MessageHeader[] {
@@ -105,6 +109,14 @@ export function useMailbox({
   const [draftCountsByAccount, setDraftCountsByAccount] = useState<Record<string, number>>({});
   const [syncingAccounts, setSyncingAccounts] = useState<Record<string, boolean>>({});
   const syncCountRef = useRef<Record<string, number>>({});
+  const [syncProgressByAccount, setSyncProgressByAccount] = useState<Record<string, SyncProgressEvent>>({});
+  const [lastSyncDone, setLastSyncDone] = useState<LastSyncDoneState | null>(null);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const syncDoneTimerRef = useRef<number | null>(null);
+  const importDoneTimerRef = useRef<number | null>(null);
+  const pinnedUnreadMsgRef = useRef<{ msg: MessageHeader; index: number } | null>(null);
+  const pinnedUnreadThrRef = useRef<{ thr: ThreadSummary; index: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
 
   const shellReqSeqRef = useRef(0);
@@ -316,9 +328,38 @@ export function useMailbox({
     setCheckedIds(new Set());
   }, [activeAccountId, activeFolderId, specialView, isDraftsView]);
 
+  // Keep only the currently selected read row alive inside the Unread view;
+  // once selection moves away or view changes, prune stale read rows immediately.
+  useEffect(() => {
+    if (specialView !== "unread") {
+      pinnedUnreadMsgRef.current = null;
+      pinnedUnreadThrRef.current = null;
+      return;
+    }
+    const curSelected = selectedId;
+    if (pinnedUnreadMsgRef.current && pinnedUnreadMsgRef.current.msg.id !== curSelected) {
+      const staleId = pinnedUnreadMsgRef.current.msg.id;
+      pinnedUnreadMsgRef.current = null;
+      const hadReadStale = messagesRef.current.some((m) => m.id === staleId && m.is_read);
+      if (hadReadStale) {
+        setMessages((prev) => prev.filter((m) => !(m.id === staleId && m.is_read)));
+        setTotalMessages((prev) => Math.max(0, prev - 1));
+      }
+    }
+    if (pinnedUnreadThrRef.current && !pinnedUnreadThrRef.current.thr.message_ids.includes(curSelected ?? "")) {
+      const staleThrId = pinnedUnreadThrRef.current.thr.thread_id;
+      pinnedUnreadThrRef.current = null;
+      setThreads((prev) => prev.filter((t) => !(t.thread_id === staleThrId && t.unread_count === 0)));
+    }
+  }, [selectedId, specialView]);
+
   const refreshMessages = useCallback(
-    async (options?: { background?: boolean }) => {
+    async (options?: { background?: boolean; explicit?: boolean }) => {
       const background = Boolean(options?.background);
+      if (options?.explicit) {
+        pinnedUnreadMsgRef.current = null;
+        pinnedUnreadThrRef.current = null;
+      }
       const fgSeq = background ? messagesReqSeqRef.current : ++messagesReqSeqRef.current;
       const bgSeq = background ? ++bgRefreshSeqRef.current : bgRefreshSeqRef.current;
       if (!background) {
@@ -365,8 +406,41 @@ export function useMailbox({
         });
         if (messagesReqSeqRef.current !== fgSeq) return;
         if (background && bgRefreshSeqRef.current !== bgSeq) return;
-        const rows = page.items;
-        const incomingThreads = page.threads ?? [];
+        const keepPinnedUnread =
+          specialView === "unread" &&
+          !options?.explicit &&
+          selectedIdRef.current !== null;
+        let rows = page.items;
+        let incomingThreads = page.threads ?? [];
+        let pageTotal = page.total;
+        if (keepPinnedUnread) {
+          const sel = selectedIdRef.current;
+          const pinnedMsg = pinnedUnreadMsgRef.current;
+          if (pinnedMsg && pinnedMsg.msg.id === sel && !rows.some((r) => r.id === sel)) {
+            const nextRows = [...rows];
+            const insertAt = Math.min(pinnedMsg.index, nextRows.length);
+            nextRows.splice(insertAt, 0, { ...pinnedMsg.msg, is_read: true });
+            rows = nextRows;
+            pageTotal += 1;
+          }
+          const pinnedThr = pinnedUnreadThrRef.current;
+          if (
+            conversationMode &&
+            pinnedThr &&
+            sel !== null &&
+            pinnedThr.thr.message_ids.includes(sel) &&
+            !incomingThreads.some((th) => th.thread_id === pinnedThr.thr.thread_id)
+          ) {
+            const nextThrs = [...incomingThreads];
+            const insertAt = Math.min(pinnedThr.index, nextThrs.length);
+            nextThrs.splice(insertAt, 0, {
+              ...pinnedThr.thr,
+              unread_count: 0,
+              latest_message: { ...pinnedThr.thr.latest_message, is_read: true },
+            });
+            incomingThreads = nextThrs;
+          }
+        }
         const useHeadMerge = background && mailSort === "date_desc" && loadedCount > PAGE_SIZE;
 
         if (useHeadMerge) {
@@ -387,14 +461,14 @@ export function useMailbox({
 
           setMessages((prev) => mergeHeadMessages(prev, rows));
           setThreads((prev) => mergeHeadThreads(prev, incomingThreads));
-          setTotalMessages(page.total);
-          setHasMoreMessages(totalLoaded < page.total);
+          setTotalMessages(pageTotal);
+          setHasMoreMessages(totalLoaded < pageTotal);
           setDrafts([]);
           setSelectedId((prev) => prev ?? (rows[0]?.id ?? null));
         } else {
           setMessages(rows);
           setThreads(incomingThreads);
-          setTotalMessages(page.total);
+          setTotalMessages(pageTotal);
           setHasMoreMessages(page.has_more);
           setDrafts([]);
           setLoadedViewKey(viewKey);
@@ -621,6 +695,92 @@ export function useMailbox({
     };
   }, []);
 
+  // Listen for live sync, archive import, and software update progress for the bottom status bar
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let cancelled = false;
+    const unlisteners: (() => void)[] = [];
+    void Promise.all([
+      listen<SyncProgressEvent>("sync-progress", (evt) => {
+        const p = evt.payload;
+        if (!p?.account_id) return;
+        if (p.stage === "done") {
+          setSyncProgressByAccount((prev) => {
+            if (!(p.account_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[p.account_id];
+            return next;
+          });
+          setLastSyncDone({
+            accountId: p.account_id,
+            folders: p.folder_total,
+            fetched: p.fetched,
+            ts: Date.now(),
+          });
+          if (syncDoneTimerRef.current) window.clearTimeout(syncDoneTimerRef.current);
+          syncDoneTimerRef.current = window.setTimeout(() => {
+            syncDoneTimerRef.current = null;
+            setLastSyncDone(null);
+          }, 6000);
+        } else if (p.stage === "error") {
+          setSyncProgressByAccount((prev) => {
+            if (!(p.account_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[p.account_id];
+            return next;
+          });
+        } else {
+          if (syncDoneTimerRef.current) {
+            window.clearTimeout(syncDoneTimerRef.current);
+            syncDoneTimerRef.current = null;
+          }
+          setLastSyncDone(null);
+          setSyncProgressByAccount((prev) => ({ ...prev, [p.account_id]: p }));
+        }
+      }),
+      listen<ImportProgress>("import-progress", (evt) => {
+        const p = evt.payload;
+        if (!p) return;
+        setImportProgress(p);
+        if (importDoneTimerRef.current) {
+          window.clearTimeout(importDoneTimerRef.current);
+          importDoneTimerRef.current = null;
+        }
+        if (p.done) {
+          importDoneTimerRef.current = window.setTimeout(() => {
+            importDoneTimerRef.current = null;
+            setImportProgress(null);
+          }, 6000);
+        }
+      }),
+      listen<UpdateProgressEvent>("update-progress", (evt) => {
+        setUpdateProgress(evt.payload ?? null);
+      }),
+      listen<string>("otp-copied", (evt) => {
+        if (evt.payload) {
+          toast.success(t("otp.copiedToast", { code: evt.payload }));
+        }
+      }),
+    ])
+      .then((fns) => {
+        if (cancelled) fns.forEach((fn) => fn());
+        else unlisteners.push(...fns);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (syncDoneTimerRef.current) {
+        window.clearTimeout(syncDoneTimerRef.current);
+        syncDoneTimerRef.current = null;
+      }
+      if (importDoneTimerRef.current) {
+        window.clearTimeout(importDoneTimerRef.current);
+        importDoneTimerRef.current = null;
+      }
+      unlisteners.forEach((fn) => fn());
+    };
+  }, []);
+
   const refreshDetailIfVisible = useCallback(
     async (ids: string[]) => {
       const targetSelectedId = selectedIdRef.current;
@@ -699,6 +859,34 @@ export function useMailbox({
         null;
       const delta = targetMsg && targetMsg.is_read !== read ? (read ? -1 : 1) : 0;
 
+      if (specialView === "unread" && selectedIdRef.current === id) {
+        if (!read) {
+          if (pinnedUnreadMsgRef.current?.msg.id === id) pinnedUnreadMsgRef.current = null;
+          if (pinnedUnreadThrRef.current?.thr.message_ids.includes(id)) pinnedUnreadThrRef.current = null;
+        } else {
+          const msgIdx = messages.findIndex((m) => m.id === id);
+          if (msgIdx >= 0) {
+            pinnedUnreadMsgRef.current = { msg: { ...messages[msgIdx], is_read: true }, index: msgIdx };
+          } else if (targetMsg) {
+            pinnedUnreadMsgRef.current = { msg: { ...targetMsg, is_read: true }, index: 0 };
+          }
+          const thrIdx = threads.findIndex((thr) => thr.message_ids.includes(id));
+          if (thrIdx >= 0) {
+            pinnedUnreadThrRef.current = {
+              thr: {
+                ...threads[thrIdx],
+                unread_count: Math.max(0, threads[thrIdx].unread_count + delta),
+                latest_message:
+                  threads[thrIdx].latest_message.id === id
+                    ? { ...threads[thrIdx].latest_message, is_read: true }
+                    : threads[thrIdx].latest_message,
+              },
+              index: thrIdx,
+            };
+          }
+        }
+      }
+
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, is_read: read } : m)));
       if (delta !== 0) {
         setThreads((prev) =>
@@ -767,7 +955,7 @@ export function useMailbox({
         await refreshDetailIfVisible([id]);
       }
     },
-    [messages, detail, tabDetails, labelsByMsg, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
+    [messages, threads, specialView, detail, tabDetails, labelsByMsg, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
   );
 
   const handleToggleLabel = useCallback(
@@ -1341,6 +1529,10 @@ export function useMailbox({
     accountStatuses,
     draftCountsByAccount,
     syncingAccounts,
+    syncProgressByAccount,
+    lastSyncDone,
+    importProgress,
+    updateProgress,
     refreshSyncPolicies,
     refreshDraftCounts,
     hydrateMessage,

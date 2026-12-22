@@ -201,22 +201,32 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
         }}
         onChange={(e) => {
           const val = e.target.value;
-          if (/[,;，；\n]/.test(val)) {
-            const parts = val.split(/[,;，；\n]+/);
-            const tail = parts.pop() ?? "";
-            const head = parts.join(", ");
-            if (head.trim()) commitRawEntries(head);
-            updateDraftText(tail);
-          } else {
+          const nativeEvt = e.nativeEvent as InputEvent | undefined;
+          if (nativeEvt?.isComposing) {
             updateDraftText(val);
+            return;
           }
+          if (/[,;，；\n]/.test(val)) {
+            const normalized = val.replace(/\r?\n/g, ";");
+            const endsWithSep = /[,;，；]\s*$/.test(normalized);
+            const parts = parseEmailList(normalized);
+            if (parts.length > 1 || (endsWithSep && parts.length === 1)) {
+              const tail = endsWithSep ? "" : (parts.pop() ?? "");
+              const head = parts.join(", ");
+              if (head.trim()) commitRawEntries(head);
+              updateDraftText(tail);
+              return;
+            }
+          }
+          updateDraftText(val);
         }}
         onPaste={(e) => {
           const pasted = e.clipboardData.getData("text");
           if (/[,;，；\n]/.test(pasted)) {
             e.preventDefault();
             const pending = draftTextRef.current.trim();
-            commitRawEntries(pending ? `${pending}, ${pasted}` : pasted);
+            const merged = (pending ? `${pending}, ${pasted}` : pasted).replace(/\r?\n/g, ";");
+            commitRawEntries(merged);
             updateDraftText("");
           }
         }}

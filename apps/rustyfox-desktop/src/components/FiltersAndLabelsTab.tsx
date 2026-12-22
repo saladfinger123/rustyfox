@@ -516,7 +516,7 @@ export function FiltersAndLabelsTab({
                   <Eye size={13} />
                   <span>{t("filters.dryRunBtn")}</span>
                 </button>
-                <button type="button" className="rf-btn-primary" disabled={busy} onClick={() => void handleRunFilters(false)}>
+                <button type="button" className="rf-btn-secondary" disabled={busy} onClick={() => void handleRunFilters(false)}>
                   <Play size={13} />
                   <span>{t("filters.runEnabledBtn")}</span>
                 </button>
@@ -535,10 +535,10 @@ export function FiltersAndLabelsTab({
                       <table className="rf-audit-table">
                         <thead>
                           <tr>
-                            <th>{t("filters.colSubject")}</th>
-                            <th>{t("filters.colFrom")}</th>
-                            <th>{t("filters.colMatchedRules")}</th>
-                            <th>{t("filters.colActions")}</th>
+                            <th scope="col">{t("filters.colSubject")}</th>
+                            <th scope="col">{t("filters.colFrom")}</th>
+                            <th scope="col">{t("filters.colMatchedRules")}</th>
+                            <th scope="col">{t("filters.colActions")}</th>
                           </tr>
                         </thead>
                         <tbody>

@@ -121,7 +121,7 @@ export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceM
     }
     const first = focusables[0];
     const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
+    if (e.shiftKey && (document.activeElement === first || document.activeElement === box)) {
       e.preventDefault();
       last.focus();
     } else if (!e.shiftKey && document.activeElement === last) {
@@ -132,6 +132,10 @@ export function RawSourceModal({ open, messageId, subject, onClose }: RawSourceM
 
   const handleCopy = () => {
     if (!source) return;
+    if (!navigator.clipboard?.writeText) {
+      toast.error(t("raw.copyFailed", { err: "clipboard unavailable" }));
+      return;
+    }
     void navigator.clipboard
       .writeText(source)
       .then(() => {

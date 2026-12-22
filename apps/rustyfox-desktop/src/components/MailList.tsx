@@ -28,7 +28,7 @@ import type {
   MessageHeader,
   ThreadSummary,
 } from "../types";
-import { formatShortDate } from "../utils/mail";
+import { escapeHtmlInline, formatShortDate, hasRecentOtpHint } from "../utils/mail";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 function hasOperatorChip(input: string, chip: string): boolean {
@@ -249,7 +249,7 @@ export function MailList({
 
   useEffect(() => {
     virtualizer.measure();
-  }, [density, displayRows, virtualizer]);
+  }, [density, virtualizer]);
 
   useEffect(() => {
     scrollToIndexRef.current = (itemIdx: number) => {
@@ -671,7 +671,7 @@ export function MailList({
                     cc: d.cc_addrs,
                     bcc: d.bcc_addrs,
                     subject: d.subject,
-                    htmlBody: d.html_body || `<p>${d.text_body}</p>`,
+                    htmlBody: d.html_body || `<p>${escapeHtmlInline(d.text_body).replace(/\r?\n/g, "<br />")}</p>`,
                     textBody: d.text_body,
                     inReplyTo: d.in_reply_to,
                     title: d.subject || t("common.unnamedDraft"),
@@ -951,6 +951,9 @@ export function MailList({
 
                     <div className="rf-mail-subject-line">
                       <span className="rf-mail-subject">{m.subject}</span>
+                      {hasRecentOtpHint(m) && (
+                        <span className="rf-otp-badge mono">{t("otp.badge")}</span>
+                      )}
                       {msgLabels.slice(0, 2).map((lbl) => (
                         <span
                           key={lbl.id}
@@ -1100,6 +1103,9 @@ export function MailList({
 
                   <div className="rf-mail-subject-line">
                     <span className="rf-mail-subject">{m.subject}</span>
+                    {hasRecentOtpHint(m) && (
+                      <span className="rf-otp-badge mono">{t("otp.badge")}</span>
+                    )}
                     {msgLabels.slice(0, 2).map((lbl) => (
                       <span
                         key={lbl.id}

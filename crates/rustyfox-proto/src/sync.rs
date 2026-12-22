@@ -48,6 +48,28 @@ pub struct SyncSummary {
     pub newly_fetched_inbox_ids: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct SyncProgressEvent {
+    pub account_id: String,
+    /// "connecting" | "listing" | "syncing_folder" | "fetching" | "done" | "error"
+    pub stage: String,
+    pub folder_name: Option<String>,
+    pub folder_index: usize,
+    pub folder_total: usize,
+    pub fetched: usize,
+    pub total: usize,
+    pub host: Option<String>,
+    pub detail: Option<String>,
+}
+
+pub type SyncProgressCallback<'a> = &'a (dyn Fn(SyncProgressEvent) + Sync);
+
+fn emit_progress(cb: Option<SyncProgressCallback<'_>>, event: SyncProgressEvent) {
+    if let Some(f) = cb {
+        f(event);
+    }
+}
+
 fn flags_to_bools<'a>(flags: impl Iterator<Item = async_imap::types::Flag<'a>>) -> (bool, bool) {
     let mut is_read = false;
     let mut is_starred = false;
@@ -315,6 +337,56 @@ pub async fn sync_account_imap_with_policy(
     mode: SyncMode,
     policy: &AccountSyncPolicy,
 ) -> Result<SyncSummary, ImapError> {
+    sync_account_imap_with_policy_and_progress(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        mode,
+        policy,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_account_imap_with_progress(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    mode: SyncMode,
+    on_progress: Option<SyncProgressCallback<'_>>,
+) -> Result<SyncSummary, ImapError> {
+    let policy = store
+        .get_account_sync_policy(&account.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    sync_account_imap_with_policy_and_progress(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        mode,
+        &policy,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_account_imap_with_policy_and_progress(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    mode: SyncMode,
+    policy: &AccountSyncPolicy,
+    on_progress: Option<SyncProgressCallback<'_>>,
+) -> Result<SyncSummary, ImapError> {
     if account.kind != AccountKind::Imap {
         return Ok(SyncSummary {
             account_id: account.id.clone(),
@@ -325,6 +397,15 @@ pub async fn sync_account_imap_with_policy(
         });
     }
 
+    emit_progress(
+        on_progress,
+        SyncProgressEvent {
+            account_id: account.id.clone(),
+            stage: "connecting".to_string(),
+            host: Some(account.imap_host.clone()),
+            ..SyncProgressEvent::default()
+        },
+    );
     let client = connect_imap_tls(account).await?;
     let (mut session, mut caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
@@ -340,6 +421,7 @@ pub async fn sync_account_imap_with_policy(
         policy,
         None,
         Some(&mut reconnector),
+        on_progress,
     )
     .await?;
     logout_with_timeout(&mut session).await;
@@ -354,6 +436,28 @@ pub async fn sync_folders_imap(
     password: &str,
     max_per_folder: usize,
     folder_ids: &[String],
+) -> Result<SyncSummary, ImapError> {
+    sync_folders_imap_with_progress(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        folder_ids,
+        None,
+    )
+    .await
+}
+
+/// Sync explicitly selected folders belonging to `account`, emitting progress updates if provided.
+pub async fn sync_folders_imap_with_progress(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    folder_ids: &[String],
+    on_progress: Option<SyncProgressCallback<'_>>,
 ) -> Result<SyncSummary, ImapError> {
     if account.kind != AccountKind::Imap || folder_ids.is_empty() {
         return Ok(SyncSummary {
@@ -393,6 +497,15 @@ pub async fn sync_folders_imap(
     let policy = store
         .get_account_sync_policy(&account.id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    emit_progress(
+        on_progress,
+        SyncProgressEvent {
+            account_id: account.id.clone(),
+            stage: "connecting".to_string(),
+            host: Some(account.imap_host.clone()),
+            ..SyncProgressEvent::default()
+        },
+    );
     let client = connect_imap_tls(account).await?;
     let (mut session, mut caps) =
         login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
@@ -408,6 +521,7 @@ pub async fn sync_folders_imap(
         &policy,
         Some(&valid_ids),
         Some(&mut reconnector),
+        on_progress,
     )
     .await?;
     logout_with_timeout(&mut session).await;
@@ -491,6 +605,7 @@ where
         policy,
         None,
         None,
+        None,
     )
     .await
 }
@@ -507,6 +622,7 @@ async fn sync_session_imap_with_target<T, R>(
     policy: &AccountSyncPolicy,
     target_folder_ids: Option<&[String]>,
     mut reconnector: Option<&mut R>,
+    on_progress: Option<SyncProgressCallback<'_>>,
 ) -> Result<SyncSummary, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
@@ -564,6 +680,15 @@ where
                 vec![inbox]
             }
             SyncMode::Full => {
+                emit_progress(
+                    on_progress,
+                    SyncProgressEvent {
+                        account_id: account.id.clone(),
+                        stage: "listing".to_string(),
+                        host: Some(account.imap_host.clone()),
+                        ..SyncProgressEvent::default()
+                    },
+                );
                 let raw_folders: Vec<_> = {
                     let stream = with_imap_timeout("IMAP LIST", async {
                         session
@@ -619,12 +744,26 @@ where
     let mut synced_folder_ids: Vec<String> = Vec::new();
     let mut first_err: Option<ImapError> = None;
     let mut reconnect_budget: usize = MAX_FOLDER_RECONNECTS;
+    let active_folders: Vec<Folder> = folders_to_sync
+        .into_iter()
+        .filter(|folder| explicit_targets || !is_folder_excluded(policy, folder))
+        .collect();
+    let folder_total = active_folders.len();
 
-    for folder in folders_to_sync {
-        if !explicit_targets && is_folder_excluded(policy, &folder) {
-            continue;
-        }
+    for (folder_pos, folder) in active_folders.into_iter().enumerate() {
+        let folder_index = folder_pos + 1;
         let imap_name = folder.imap_name.clone();
+        emit_progress(
+            on_progress,
+            SyncProgressEvent {
+                account_id: account.id.clone(),
+                stage: "syncing_folder".to_string(),
+                folder_name: Some(folder.display_name.clone()),
+                folder_index,
+                folder_total,
+                ..SyncProgressEvent::default()
+            },
+        );
         let mut disable_bs = false;
         let mut retried_bs = false;
         loop {
@@ -641,6 +780,9 @@ where
                 cutoff_ts,
                 &pending_uids_by_folder,
                 disable_bs,
+                folder_index,
+                folder_total,
+                on_progress,
                 &mut summary,
             )
             .await
@@ -768,6 +910,9 @@ async fn sync_one_folder_with_policy<T>(
     cutoff_ts: Option<i64>,
     pending_uids_by_folder: &HashMap<String, HashSet<u32>>,
     disable_bodystructure: bool,
+    folder_index: usize,
+    folder_total: usize,
+    on_progress: Option<SyncProgressCallback<'_>>,
     summary: &mut SyncSummary,
 ) -> Result<bool, FolderStepError>
 where
@@ -1066,6 +1211,9 @@ where
         disable_bodystructure,
         false,
         false,
+        folder_index,
+        folder_total,
+        on_progress,
         summary,
     )
     .await?;
@@ -1319,6 +1467,9 @@ async fn fetch_and_store_uids_with_policy_inner<T>(
     disable_bodystructure: bool,
     suppress_notifications: bool,
     mark_manually_fetched: bool,
+    folder_index: usize,
+    folder_total: usize,
+    on_progress: Option<SyncProgressCallback<'_>>,
     summary: &mut SyncSummary,
 ) -> Result<(bool, bool), ImapError>
 where
@@ -1345,8 +1496,22 @@ where
     let mut had_partial_items = false;
     let fast_full_only =
         policy.download_scope == SyncDownloadScope::Full && policy.max_auto_download_mb == 0;
+    let total_uids = target_uids.len();
 
-    for chunk in target_uids.chunks(SYNC_BATCH_SIZE) {
+    for (chunk_idx, chunk) in target_uids.chunks(SYNC_BATCH_SIZE).enumerate() {
+        emit_progress(
+            on_progress,
+            SyncProgressEvent {
+                account_id: account.id.clone(),
+                stage: "fetching".to_string(),
+                folder_name: Some(display_name.to_string()),
+                folder_index,
+                folder_total,
+                fetched: (chunk_idx * SYNC_BATCH_SIZE + chunk.len()).min(total_uids),
+                total: total_uids,
+                ..SyncProgressEvent::default()
+            },
+        );
         let uid_set = format_uid_set(chunk);
 
         let mut full_fetch_uids: Vec<u32> = Vec::new();
@@ -2288,6 +2453,9 @@ where
         false,
         true,
         true,
+        1,
+        1,
+        None,
         &mut summary,
     )
     .await?;
@@ -3537,7 +3705,7 @@ mod tests {
 
         // Site 1: batch sync falls back to header-only on NIL BODYSTRUCTURE and still syncs INBOX first + refreshes unread.
         let sum = sync_session_imap_with_target(
-            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, None, Some(&mut recon),
+            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, None, Some(&mut recon), None,
         )
         .await
         .unwrap();
@@ -3874,6 +4042,11 @@ mod tests {
         let _ = c.read_response().await.unwrap();
         let (mut s, mut caps) = login_and_prepare_session(c, "s@x.com", "pw", false).await.unwrap();
         let target_ids = vec![inbox.id.clone(), other_inbox.id.clone()];
+        let events = Arc::new(Mutex::new(Vec::<SyncProgressEvent>::new()));
+        let events_cb = events.clone();
+        let progress_fn = move |ev: SyncProgressEvent| {
+            events_cb.lock().unwrap().push(ev);
+        };
         let sum = sync_session_imap_with_target::<TcpStream, NoReconnect>(
             &store,
             &eml_store,
@@ -3885,12 +4058,18 @@ mod tests {
             &pol,
             Some(&target_ids),
             None,
+            Some(&progress_fn),
         )
         .await
         .unwrap();
         assert_eq!(sum.folders_synced, 1);
         assert_eq!(sum.messages_fetched, 1);
         assert_eq!(store.count_folder_messages(&other_inbox.id).unwrap(), 0);
+        {
+            let recorded = events.lock().unwrap();
+            assert!(recorded.iter().any(|e| e.stage == "syncing_folder" && e.folder_index == 1 && e.folder_total == 1));
+            assert!(recorded.iter().any(|e| e.stage == "fetching" && e.fetched == 1 && e.total == 1));
+        }
         let _ = s.logout().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

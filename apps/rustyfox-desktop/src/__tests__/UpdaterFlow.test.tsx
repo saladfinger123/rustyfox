@@ -37,7 +37,7 @@ function renderSettings(overrides?: Partial<React.ComponentProps<typeof Settings
       shortcutScheme="default"
       fontSize={14}
       collapseQuotesDefault
-      markReadOnSelect="immediate"
+      markReadDelayMs={0}
       confirmShortcutSend={false}
       composeAutoSaveSecs={30}
       undoSendSecs={5}
@@ -53,7 +53,7 @@ function renderSettings(overrides?: Partial<React.ComponentProps<typeof Settings
       onSetShortcutScheme={vi.fn()}
       onSetFontSize={vi.fn()}
       onSetCollapseQuotesDefault={vi.fn()}
-      onSetMarkReadOnSelect={vi.fn()}
+      onSetMarkReadDelayMs={vi.fn()}
       onSetConfirmShortcutSend={vi.fn()}
       onSetComposeAutoSaveSecs={vi.fn()}
       onSetUndoSendSecs={vi.fn()}

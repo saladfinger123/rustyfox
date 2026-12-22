@@ -191,6 +191,9 @@ export function useShortcuts({
 
       if (inInput) return;
 
+      const hasOpenMenu = Boolean(document.querySelector('[role="menu"], .rf-popover-menu'));
+      if (hasOpenMenu) return;
+
       // Ctrl+A selects all loaded rows on Mail tab (never letting Chromium select page chrome text)
       if (ctrl && !e.shiftKey && !e.altKey && key === "a" && activeTab?.kind === "mail" && onSetCheckedIds) {
         e.preventDefault();
@@ -207,6 +210,9 @@ export function useShortcuts({
         onFocusSearch();
         return;
       }
+
+      // Single-key and modifier mail shortcuts only on Mail or standalone Message tab
+      if (activeTab?.kind !== "mail" && activeTab?.kind !== "message") return;
 
       // Modifier mail actions (Default / Outlook / Gmail)
       if (ctrl && !e.shiftKey && !e.altKey && key === "r" && currentDetail) {
@@ -234,9 +240,6 @@ export function useShortcuts({
         void onToggleRead(currentDetail.header.id, false);
         return;
       }
-
-      // Single-key shortcuts only on Mail or standalone Message tab
-      if (activeTab?.kind !== "mail" && activeTab?.kind !== "message") return;
 
       const navRows = conversationMode ? threads.map((t) => t.latest_message) : messages;
       const selectedNavIndex = conversationMode

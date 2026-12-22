@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type React from "react";
+import { api } from "../api";
 import { useI18n } from "../i18n";
 import type { Account, Folder, FolderRole, LabelWithCounts, MessageHeader } from "../types";
 import { ACCOUNT_DOT_SWATCHES, LABEL_SWATCHES } from "./Sidebar";
@@ -62,6 +63,7 @@ export interface WorkspaceContextMenusProps {
   onToggleLabel: (ids: string[], labelName: string, attach: boolean) => Promise<void>;
   onMoveRole: (ids: string[], role: "archive" | "trash" | "junk") => Promise<void>;
   onRejectSender: (msg: MessageHeader) => Promise<void>;
+  onRequestUnsubscribe?: (target: { messageId: string; domain: string }) => void;
   onRequestPermDelete: (target: { ids: string[]; subject: string }) => void;
   onOpenFolderNameModal: (modal: FolderNameModalState) => void;
   onMarkFolderAllRead: (folderId: string) => Promise<void>;
@@ -115,42 +117,63 @@ export function useClampedMenuPosition(
 
   useLayoutEffect(() => {
     if (anchorX === undefined || anchorY === undefined) return;
+    const clamp = () => {
+      const el = menuRef.current;
+      if (!el) {
+        setPos({ left: anchorX, top: anchorY });
+        return;
+      }
+      const pad = 8;
+      const rect = el.getBoundingClientRect();
+      const menuWidth = el.offsetWidth || rect.width;
+      const menuHeight = el.offsetHeight || rect.height;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let left = anchorX;
+      let top = anchorY;
+      if (left + menuWidth > vw - pad) {
+        left = Math.max(pad, vw - menuWidth - pad);
+      }
+      if (top + menuHeight > vh - pad) {
+        const flippedTop = anchorY - menuHeight;
+        top = flippedTop >= pad ? flippedTop : Math.max(pad, vh - menuHeight - pad);
+      }
+      setPos({ left: Math.max(pad, left), top: Math.max(pad, top) });
+    };
+    clamp();
     const el = menuRef.current;
-    if (!el) {
-      setPos({ left: anchorX, top: anchorY });
-      return;
-    }
-    const pad = 8;
-    const rect = el.getBoundingClientRect();
-    const menuWidth = el.offsetWidth || rect.width;
-    const menuHeight = el.offsetHeight || rect.height;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = anchorX;
-    let top = anchorY;
-    if (left + menuWidth > vw - pad) {
-      left = Math.max(pad, vw - menuWidth - pad);
-    }
-    if (top + menuHeight > vh - pad) {
-      const flippedTop = anchorY - menuHeight;
-      top = flippedTop >= pad ? flippedTop : Math.max(pad, vh - menuHeight - pad);
-    }
-    setPos({ left: Math.max(pad, left), top: Math.max(pad, top) });
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(clamp);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [anchorX, anchorY, menuRef]);
 
   useEffect(() => {
     if (anchorX === undefined || anchorY === undefined) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
     const focusTimer = window.setTimeout(() => {
-      const firstEnabled = menuRef.current?.querySelector<HTMLButtonElement>("button:not([disabled])");
+      const firstEnabled = menuRef.current?.querySelector<HTMLButtonElement>(
+        'button[role="menuitem"]:not([disabled]), button:not([disabled])',
+      );
       firstEnabled?.focus();
     }, 0);
-    return () => window.clearTimeout(focusTimer);
+    return () => {
+      window.clearTimeout(focusTimer);
+      const active = document.activeElement;
+      if (!active || active === document.body || menuRef.current?.contains(active)) {
+        prevFocus?.focus();
+      }
+    };
   }, [anchorX, anchorY, menuRef]);
 
   const handleMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
+      onDismiss();
+      return;
+    }
+    if (e.key === "Tab") {
       onDismiss();
       return;
     }
@@ -202,6 +225,7 @@ export function WorkspaceContextMenus({
   onToggleLabel,
   onMoveRole,
   onRejectSender,
+  onRequestUnsubscribe,
   onRequestPermDelete,
   onOpenFolderNameModal,
   onMarkFolderAllRead,
@@ -253,6 +277,28 @@ export function WorkspaceContextMenus({
   const folderMenuPos = useClampedMenuPosition(folderContextMenu?.x, folderContextMenu?.y, folderMenuRef, onDismissFolderMenu);
   const labelMenuPos = useClampedMenuPosition(labelContextMenu?.x, labelContextMenu?.y, labelMenuRef, onDismissLabelMenu);
   const accountMenuPos = useClampedMenuPosition(accountContextMenu?.x, accountContextMenu?.y, accountMenuRef, onDismissAccountMenu);
+  const [mailUnsubInfo, setMailUnsubInfo] = useState<{ messageId: string; domain: string } | null>(null);
+
+  useEffect(() => {
+    if (!mailContextMenu || !onRequestUnsubscribe) {
+      setMailUnsubInfo(null);
+      return;
+    }
+    let cancelled = false;
+    const mid = mailContextMenu.msg.id;
+    setMailUnsubInfo(null);
+    void api
+      .getMessageUnsubscribeInfo(mid)
+      .then((info) => {
+        if (!cancelled && info) {
+          setMailUnsubInfo({ messageId: mid, domain: info.domain });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [mailContextMenu, onRequestUnsubscribe]);
 
   const mailTargetIds = (() => {
     if (!mailContextMenu) return [];
@@ -449,6 +495,20 @@ export function WorkspaceContextMenus({
           >
             <span>{t("ctx.rejectSender")}</span>
           </button>
+          {mailUnsubInfo && mailUnsubInfo.messageId === mailContextMenu.msg.id && onRequestUnsubscribe && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const target = mailUnsubInfo;
+                onDismissMailMenu();
+                onRequestUnsubscribe(target);
+              }}
+            >
+              <span>{t("ctx.unsubscribe")}</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

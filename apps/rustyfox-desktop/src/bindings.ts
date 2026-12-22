@@ -40,6 +40,8 @@ export const commands = {
 	hydrateMessageContent: (messageId: string, downloadFull: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize>("hydrate_message_content", { messageId, downloadFull }, options),
 	getThreadItemBody: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<ThreadItem_Serialize | null>("get_thread_item_body", { messageId }, options),
 	getMessageRawSource: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("get_message_raw_source", { messageId }, options),
+	getMessageUnsubscribeInfo: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<UnsubscribeInfo | null>("get_message_unsubscribe_info", { messageId }, options),
+	unsubscribeOneClick: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<UnsubscribeResult>("unsubscribe_one_click", { messageId }, options),
 	exportMessageEml: (messageId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_message_eml", { messageId, destPath }, options),
 	setMessageFlags: (messageIds: string[], isRead: boolean | null, isStarred: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("set_message_flags", { messageIds, isRead, isStarred }, options),
 	moveMessagesToRole: (messageIds: string[], targetRole: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("move_messages_to_role", { messageIds, targetRole }, options),
@@ -412,6 +414,23 @@ export type ContactSuggestion = {
 	frequency: number,
 	last_used_at: number,
 	is_saved_contact: boolean,
+};
+
+export type DetectedAuthInfo = DetectedAuthInfo_Serialize | DetectedAuthInfo_Deserialize;
+
+export type DetectedAuthInfo_Deserialize = {
+	otp_code?: string | null,
+	magic_link?: DetectedMagicLink | null,
+};
+
+export type DetectedAuthInfo_Serialize = {
+	otp_code: string | null,
+	magic_link: DetectedMagicLink | null,
+};
+
+export type DetectedMagicLink = {
+	url: string,
+	domain: string,
 };
 
 export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize | DiscoveredMailConfig_Deserialize;
@@ -966,6 +985,8 @@ export type RenderedMessage_Deserialize = {
 	labels: Label[],
 	thread: ThreadItem_Deserialize[],
 	reply_to?: string | null,
+	one_click_unsubscribe_url?: string | null,
+	auth_info?: DetectedAuthInfo_Deserialize | null,
 };
 
 export type RenderedMessage_Serialize = {
@@ -976,6 +997,8 @@ export type RenderedMessage_Serialize = {
 	labels: Label[],
 	thread: ThreadItem_Serialize[],
 	reply_to: string | null,
+	one_click_unsubscribe_url: string | null,
+	auth_info: DetectedAuthInfo_Serialize | null,
 };
 
 export type RestoreFolderItem = {
@@ -1211,6 +1234,16 @@ export type ThreadSummary_Serialize = {
 };
 
 export type TlsMode = "implicit_tls" | "start_tls";
+
+export type UnsubscribeInfo = {
+	url: string,
+	domain: string,
+};
+
+export type UnsubscribeResult = {
+	status: number,
+	domain: string,
+};
 
 export type UpdateCheckResult = UpdateCheckResult_Serialize | UpdateCheckResult_Deserialize;
 

@@ -158,132 +158,134 @@ export function TitleBar({
         <span>{t("titlebar.compose")}</span>
       </button>
 
-      <div className="rf-tabstrip-wrap">
-        <div
-          ref={tabsContainerRef}
-          className="rf-tabs"
-          role="tablist"
-          aria-label={t("titlebar.tablistAria")}
-          onWheel={(e) => {
-            const el = tabsContainerRef.current;
-            if (!el) return;
-            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-              el.scrollLeft += e.deltaY;
-            }
-          }}
-        >
-          {tabs.map((tab) => (
-            <div
-              key={tab.id}
-              ref={(el) => {
-                tabItemRefs.current[tab.id] = el;
-              }}
-              className={`rf-tab${activeTabId === tab.id ? " active" : ""}`}
-              onMouseDown={(e) => {
-                if (e.button === 1 && tab.closable) {
+      {tabs.length > 1 && (
+        <div className="rf-tabstrip-wrap">
+          <div
+            ref={tabsContainerRef}
+            className="rf-tabs"
+            role="tablist"
+            aria-label={t("titlebar.tablistAria")}
+            onWheel={(e) => {
+              const el = tabsContainerRef.current;
+              if (!el) return;
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                el.scrollLeft += e.deltaY;
+              }
+            }}
+          >
+            {tabs.map((tab) => (
+              <div
+                key={tab.id}
+                ref={(el) => {
+                  tabItemRefs.current[tab.id] = el;
+                }}
+                className={`rf-tab${activeTabId === tab.id ? " active" : ""}`}
+                onMouseDown={(e) => {
+                  if (e.button === 1 && tab.closable) {
+                    e.preventDefault();
+                  }
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1 && tab.closable) {
+                    e.preventDefault();
+                    onRequestCloseTab(tab.id);
+                  }
+                }}
+                onContextMenu={(e) => {
                   e.preventDefault();
-                }
-              }}
-              onAuxClick={(e) => {
-                if (e.button === 1 && tab.closable) {
-                  e.preventDefault();
-                  onRequestCloseTab(tab.id);
-                }
-              }}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                onOpenTabContextMenu(tab.id, e.clientX, e.clientY);
-              }}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTabId === tab.id}
-                className="rf-tab-main"
-                onClick={() => onSelectTab(tab.id)}
-                title={tab.title}
+                  onOpenTabContextMenu(tab.id, e.clientX, e.clientY);
+                }}
               >
-                {tabIcon(tab, strokeW)}
-                <span className="rf-tab-title">{tab.title}</span>
-                {tab.kind === "compose" && tab.compose.dirty && (
-                  <span
-                    className="rf-tab-dirty"
-                    aria-label={t("titlebar.dirtyLabel")}
-                    title={t("titlebar.dirtyLabel")}
-                  />
-                )}
-              </button>
-              {tab.closable && (
                 <button
                   type="button"
-                  className="rf-tab-close"
-                  onClick={() => onRequestCloseTab(tab.id)}
-                  aria-label={t("titlebar.closeTabAria", { title: tab.title })}
-                  title={t("titlebar.closeTabTooltip")}
+                  role="tab"
+                  aria-selected={activeTabId === tab.id}
+                  className="rf-tab-main"
+                  onClick={() => onSelectTab(tab.id)}
+                  title={tab.title}
                 >
-                  <X size={11} />
+                  {tabIcon(tab, strokeW)}
+                  <span className="rf-tab-title">{tab.title}</span>
+                  {tab.kind === "compose" && tab.compose.dirty && (
+                    <span
+                      className="rf-tab-dirty"
+                      aria-label={t("titlebar.dirtyLabel")}
+                      title={t("titlebar.dirtyLabel")}
+                    />
+                  )}
                 </button>
+                {tab.closable && (
+                  <button
+                    type="button"
+                    className="rf-tab-close"
+                    onClick={() => onRequestCloseTab(tab.id)}
+                    aria-label={t("titlebar.closeTabAria", { title: tab.title })}
+                    title={t("titlebar.closeTabTooltip")}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {tabs.length > 2 && (
+            <div style={{ position: "relative" }}>
+              <button
+                type="button"
+                className="rf-icon-btn"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleOverflowMenu();
+                }}
+                aria-label={t("titlebar.allTabsAria")}
+                aria-expanded={overflowMenuOpen}
+                title={t("titlebar.allTabsAria")}
+              >
+                <ChevronDown size={13} />
+              </button>
+              {overflowMenuOpen && (
+                <div
+                  className="rf-popover-menu"
+                  role="menu"
+                  style={{ position: "absolute", top: 32, left: 0 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {tabs.map((tItem, idx) => {
+                    const shortcutHint =
+                      idx < 8 ? `Ctrl+${idx + 1}` : idx === tabs.length - 1 ? "Ctrl+9" : "";
+                    return (
+                      <button
+                        key={tItem.id}
+                        type="button"
+                        role="menuitem"
+                        className={`rf-popover-item${activeTabId === tItem.id ? " active" : ""}`}
+                        onClick={() => {
+                          onSelectTab(tItem.id);
+                          onCloseOverflowMenu();
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, overflow: "hidden" }}>
+                          {tabIcon(tItem, strokeW)}
+                          <span className="rf-tab-title">{tItem.title}</span>
+                          {tItem.kind === "compose" && tItem.compose.dirty && (
+                            <span className="rf-tab-dirty" aria-label={t("titlebar.dirtyLabel")} />
+                          )}
+                        </span>
+                        {shortcutHint && (
+                          <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>
+                            {shortcutHint}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
-          ))}
+          )}
         </div>
-
-        {tabs.length > 2 && (
-          <div style={{ position: "relative" }}>
-            <button
-              type="button"
-              className="rf-icon-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                onToggleOverflowMenu();
-              }}
-              aria-label={t("titlebar.allTabsAria")}
-              aria-expanded={overflowMenuOpen}
-              title={t("titlebar.allTabsAria")}
-            >
-              <ChevronDown size={13} />
-            </button>
-            {overflowMenuOpen && (
-              <div
-                className="rf-popover-menu"
-                role="menu"
-                style={{ position: "absolute", top: 32, left: 0 }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                {tabs.map((tItem, idx) => {
-                  const shortcutHint =
-                    idx < 8 ? `Ctrl+${idx + 1}` : idx === tabs.length - 1 ? "Ctrl+9" : "";
-                  return (
-                    <button
-                      key={tItem.id}
-                      type="button"
-                      role="menuitem"
-                      className={`rf-popover-item${activeTabId === tItem.id ? " active" : ""}`}
-                      onClick={() => {
-                        onSelectTab(tItem.id);
-                        onCloseOverflowMenu();
-                      }}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, overflow: "hidden" }}>
-                        {tabIcon(tItem, strokeW)}
-                        <span className="rf-tab-title">{tItem.title}</span>
-                        {tItem.kind === "compose" && tItem.compose.dirty && (
-                          <span className="rf-tab-dirty" aria-label={t("titlebar.dirtyLabel")} />
-                        )}
-                      </span>
-                      {shortcutHint && (
-                        <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>
-                          {shortcutHint}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      )}
 
       {/* Dedicated empty drag spacer — double click maximizes/restores naturally via Tauri */}
       <div className="rf-drag-spacer" data-tauri-drag-region />

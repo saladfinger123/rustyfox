@@ -156,6 +156,7 @@ export function AccountsAndArchiveTab({
   const [sigDrafts, setSigDrafts] = useState<Record<string, string>>({});
   const [savingSigId, setSavingSigId] = useState<string | null>(null);
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<AccountSyncPolicy>(() => makeDefaultSyncPolicy(""));
+  const [syncPolicyExpanded, setSyncPolicyExpanded] = useState(false);
   const [syncAdvancedOpen, setSyncAdvancedOpen] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const editPolicySeqRef = useRef(0);
@@ -352,7 +353,12 @@ export function AccountsAndArchiveTab({
       setAutoAppendSent(true);
     }
     if (val.includes("@")) {
-      const preset = await api.lookupPreset(val);
+      let preset: ProviderPreset | null = null;
+      try {
+        preset = await api.lookupPreset(val);
+      } catch {
+        return;
+      }
       if (presetSeqRef.current !== seq) return;
       setMatchedPreset(preset);
       if (preset && !manualTouchedRef.current) {
@@ -1125,25 +1131,45 @@ export function AccountsAndArchiveTab({
                 const acctFolders = editingAccount
                   ? folders.filter((f) => f.account_id === editingAccount.id)
                   : [];
+                const showPolicyBody = Boolean(editingAccount) || syncPolicyExpanded;
                 return (
                   <div
                     style={{
                       display: "flex",
                       flexDirection: "column",
                       gap: 10,
-                      padding: "10px 12px",
-                      border: "1px solid var(--edge)",
-                      borderRadius: 4,
-                      background: "var(--surface-1)",
+                      padding: "10px 0",
+                      borderTop: "1px solid var(--edge)",
+                      borderBottom: "1px solid var(--edge)",
                     }}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <div>
-                        <strong style={{ fontSize: 12.5 }}>{t("accounts.syncPolicyTitle")}</strong>
-                        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
-                          {t("accounts.syncPolicyDesc")}
+                      <button
+                        type="button"
+                        onClick={() => !editingAccount && setSyncPolicyExpanded((v) => !v)}
+                        aria-expanded={showPolicyBody}
+                        style={{
+                          border: 0,
+                          background: "transparent",
+                          padding: 0,
+                          cursor: editingAccount ? "default" : "pointer",
+                          color: "inherit",
+                          textAlign: "left",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        {!editingAccount && (
+                          showPolicyBody ? <ChevronDown size={13} /> : <ChevronRight size={13} />
+                        )}
+                        <div>
+                          <strong style={{ fontSize: 12.5 }}>{t("accounts.syncPolicyTitle")}</strong>
+                          <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                            {t("accounts.syncPolicyDesc")}
+                          </div>
                         </div>
-                      </div>
+                      </button>
                       {editingAccount && (
                         <button
                           type="button"
@@ -1170,6 +1196,8 @@ export function AccountsAndArchiveTab({
                       )}
                     </div>
 
+                    {showPolicyBody && (
+                    <>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                       {presets.map((p) => (
                         <button
@@ -1456,6 +1484,8 @@ export function AccountsAndArchiveTab({
                         </div>
                       </div>
                     )}
+                    </>
+                    )}
                   </div>
                 );
               })()}
@@ -1730,9 +1760,12 @@ export function AccountsAndArchiveTab({
                     className="rf-btn-secondary"
                     disabled={busy}
                     onClick={() => {
-                      void api.pickPath("mbox-file").then((picked) => {
-                        if (picked) setMboxSource(picked);
-                      });
+                      void api
+                        .pickPath("mbox-file")
+                        .then((picked) => {
+                          if (picked) setMboxSource(picked);
+                        })
+                        .catch((err) => toast.error(String(err)));
                     }}
                   >
                     <FolderOpen size={13} />
@@ -1743,9 +1776,12 @@ export function AccountsAndArchiveTab({
                     className="rf-btn-secondary"
                     disabled={busy}
                     onClick={() => {
-                      void api.pickPath("folder").then((picked) => {
-                        if (picked) setMboxSource(picked);
-                      });
+                      void api
+                        .pickPath("folder")
+                        .then((picked) => {
+                          if (picked) setMboxSource(picked);
+                        })
+                        .catch((err) => toast.error(String(err)));
                     }}
                   >
                     <FolderOpen size={13} />
@@ -1847,9 +1883,12 @@ export function AccountsAndArchiveTab({
                     className="rf-btn-secondary"
                     disabled={busy}
                     onClick={() => {
-                      void api.pickPath("save-mbox").then((picked) => {
-                        if (picked) setExportDestPath(picked);
-                      });
+                      void api
+                        .pickPath("save-mbox")
+                        .then((picked) => {
+                          if (picked) setExportDestPath(picked);
+                        })
+                        .catch((err) => toast.error(String(err)));
                     }}
                   >
                     <FolderOpen size={13} />

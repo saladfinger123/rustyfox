@@ -33,8 +33,8 @@ use demo::seed_demo_data;
 use mailto::{extract_mailto_from_args, parse_mailto_uri};
 use state::{AppState, default_data_dir, load_or_create_bearer_token};
 use tray_idle::{
-    TRAY_ID, build_tray_menu, compute_total_unread, format_tray_tooltip, reveal_main_window,
-    spawn_idle_for_account,
+    TRAY_ID, build_tray_menu, compute_total_unread, format_tray_tooltip, handle_tray_otp_click,
+    reveal_main_window, spawn_idle_for_account,
 };
 
 fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
@@ -74,6 +74,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::messages::hydrate_message_content,
             commands::messages::get_thread_item_body,
             commands::messages::get_message_raw_source,
+            commands::messages::get_message_unsubscribe_info,
+            commands::messages::unsubscribe_one_click,
             commands::messages::export_message_eml,
             commands::messages::set_message_flags,
             commands::messages::move_messages_to_role,
@@ -284,6 +286,7 @@ pub fn run() {
                 last_full_reconcile: Mutex::new(HashMap::new()),
                 sync_dirty: Mutex::new(HashSet::new()),
                 account_statuses: Mutex::new(initial_statuses),
+                recent_otps: Mutex::new(std::collections::VecDeque::new()),
             });
 
             let deep_link_handle = app.handle().clone();
@@ -306,6 +309,15 @@ pub fn run() {
                     .show_menu_on_left_click(false)
                     .tooltip(format_tray_tooltip(initial_unread, true))
                     .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                        "tray_otp_0" => {
+                            handle_tray_otp_click(app_handle, 0);
+                        }
+                        "tray_otp_1" => {
+                            handle_tray_otp_click(app_handle, 1);
+                        }
+                        "tray_otp_2" => {
+                            handle_tray_otp_click(app_handle, 2);
+                        }
                         "tray_show_hide" => {
                             if let Some(win) = app_handle.get_webview_window("main") {
                                 let visible = win.is_visible().unwrap_or(false);

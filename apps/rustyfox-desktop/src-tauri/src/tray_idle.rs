@@ -5,11 +5,14 @@ use std::{
     time::Duration,
 };
 
-use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader};
+use rustyfox_core::{
+    model::{Account, AccountKind, FolderRole, MessageHeader},
+    otp::detect_auth_info,
+};
 use rustyfox_mcp_core::{MailboxChangeEvent, policy::load_or_default_policy};
 use rustyfox_proto::{
     idle::{IdleConnectionState, is_auth_error_msg, run_account_idle_loop_with_status},
-    sync::{SyncMode, sync_account_imap_with_mode},
+    sync::{SyncMode, SyncProgressEvent, sync_account_imap_with_progress},
 };
 use rustyfox_storage::{EmlStore, SecretStore, StoragePool, WindowsCredentialStore};
 use tauri::{
@@ -20,7 +23,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use crate::state::{
     AccountConnectionStatus, AppState, MailtoPayload, NewMailArrivedEvent, NewMailTarget,
-    ShellStatus,
+    RecentOtpEntry, ShellStatus,
 };
 
 pub(crate) const TRAY_ID: &str = "rustyfox-tray";
@@ -69,7 +72,61 @@ pub(crate) fn set_window_theme(window: tauri::WebviewWindow, is_dark: bool) -> R
     Ok(())
 }
 
+pub(crate) fn format_tray_otp_label(entry: &RecentOtpEntry, is_zh: bool) -> String {
+    let source = if entry.source_name.trim().is_empty() {
+        if is_zh { "邮件" } else { "Mail" }
+    } else {
+        entry.source_name.trim()
+    };
+    if is_zh {
+        format!("复制验证码 {} · {}", entry.code, source)
+    } else {
+        format!("Copy code {} · {}", entry.code, source)
+    }
+}
+
+pub(crate) fn write_ascii_to_clipboard(text: &str) -> Result<(), String> {
+    if text.is_empty() || text.len() > 16 || !text.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err("Invalid clipboard code payload".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = Command::new("clip")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to spawn clip.exe: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|e| format!("Failed to write clipboard stdin: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("Failed waiting on clip.exe: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("clip.exe exited with {status}"))
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Clipboard write is only supported on Windows".to_string())
+    }
+}
+
 pub(crate) fn build_tray_menu(app: &tauri::AppHandle, is_zh: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let recent_otps = app
+        .try_state::<AppState>()
+        .map(|st| st.recent_otp_snapshots())
+        .unwrap_or_default();
     let (l_show, l_sync, l_compose, l_quit) = if is_zh {
         (
             "显示 / 隐藏 RustyFox",
@@ -85,14 +142,43 @@ pub(crate) fn build_tray_menu(app: &tauri::AppHandle, is_zh: bool) -> tauri::Res
             "Quit RustyFox",
         )
     };
+    let mut builder = MenuBuilder::new(app);
+    for (idx, entry) in recent_otps.iter().take(3).enumerate() {
+        let id = format!("tray_otp_{idx}");
+        let label = format_tray_otp_label(entry, is_zh);
+        let item = MenuItemBuilder::with_id(id, label).build(app)?;
+        builder = builder.item(&item);
+    }
+    if !recent_otps.is_empty() {
+        let otp_sep = PredefinedMenuItem::separator(app)?;
+        builder = builder.item(&otp_sep);
+    }
     let item_show = MenuItemBuilder::with_id("tray_show_hide", l_show).build(app)?;
     let item_sync = MenuItemBuilder::with_id("tray_sync_all", l_sync).build(app)?;
     let item_compose = MenuItemBuilder::with_id("tray_compose", l_compose).build(app)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let item_quit = MenuItemBuilder::with_id("tray_quit", l_quit).build(app)?;
-    MenuBuilder::new(app)
+    builder
         .items(&[&item_show, &item_sync, &item_compose, &sep, &item_quit])
         .build()
+}
+
+pub(crate) fn refresh_tray_menu(app: &tauri::AppHandle) {
+    let is_zh = app.state::<AppState>().is_zh();
+    if let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Ok(menu) = build_tray_menu(app, is_zh)
+    {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+pub(crate) fn handle_tray_otp_click(app: &tauri::AppHandle, index: usize) {
+    let Some(entry) = app.state::<AppState>().recent_otp_at(index) else {
+        return;
+    };
+    if write_ascii_to_clipboard(&entry.code).is_ok() {
+        let _ = app.emit("otp-copied", entry.code);
+    }
 }
 
 pub(crate) fn format_tray_tooltip(unread_total: u32, is_zh: bool) -> String {
@@ -209,12 +295,53 @@ pub(crate) fn notify_new_inbox_messages(app: &tauri::AppHandle, _data_dir: &Path
         return;
     };
     let mut unread_headers = Vec::new();
+    let mut detected_otps: Vec<RecentOtpEntry> = Vec::new();
     for id in new_ids {
         if let Ok(Some(detail)) = store.get_message_detail(id)
             && !detail.header.is_read
         {
+            let auth = detect_auth_info(
+                &detail.header.subject,
+                &detail.text_body,
+                detail.html_body.as_deref(),
+            );
+            if let Some(code) = auth.otp_code {
+                let source_name = detail
+                    .header
+                    .from_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        detail
+                            .header
+                            .from_addr
+                            .rsplit_once('@')
+                            .map(|(_, d)| d.to_string())
+                            .unwrap_or_else(|| detail.header.from_addr.clone())
+                    });
+                let source_short: String = source_name.chars().take(24).collect();
+                detected_otps.push(RecentOtpEntry {
+                    code,
+                    source_name: source_short,
+                    received_ts: detail.header.date_ts,
+                    message_id: detail.header.id.clone(),
+                });
+            }
             unread_headers.push(detail.header);
         }
+    }
+    drop(store);
+    detected_otps.sort_by_key(|e| e.received_ts);
+    let mut otp_changed = false;
+    for entry in detected_otps {
+        if st.record_recent_otp(entry) {
+            otp_changed = true;
+        }
+    }
+    if otp_changed {
+        refresh_tray_menu(app);
     }
     unread_headers.sort_by_key(|h| std::cmp::Reverse(h.date_ts));
     let is_zh = st.is_zh();
@@ -393,6 +520,7 @@ pub(crate) fn spawn_idle_for_account(
                         let dir_bg = dir2.clone();
                         let aid_bg = aid.clone();
                         let pool_bg = st.db_pool.clone();
+                        let app_prog = app2.clone();
                         let sync_res: Result<Option<rustyfox_proto::sync::SyncSummary>, String> =
                             tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
                                 let store = pool_bg.get().map_err(|e| e.to_string())?;
@@ -403,15 +531,19 @@ pub(crate) fn spawn_idle_for_account(
                                 let pw = WindowsCredentialStore
                                     .get(&format!("account:{}", acct.id))
                                     .map_err(|e| e.to_string())?;
+                                let on_progress = |ev: SyncProgressEvent| {
+                                    let _ = app_prog.emit("sync-progress", ev);
+                                };
                                 let rt = tokio::runtime::Handle::current();
                                 let sum = rt
-                                    .block_on(sync_account_imap_with_mode(
+                                    .block_on(sync_account_imap_with_progress(
                                         &store,
                                         &eml_store,
                                         &acct,
                                         &pw,
                                         max_per_folder,
                                         mode,
+                                        Some(&on_progress),
                                     ))
                                     .map_err(|e| e.to_string())?;
                                 Ok(Some(sum))
@@ -426,6 +558,18 @@ pub(crate) fn spawn_idle_for_account(
                                     &aid,
                                     Some(chrono::Utc::now().timestamp()),
                                     None,
+                                );
+                                let _ = app2.emit(
+                                    "sync-progress",
+                                    SyncProgressEvent {
+                                        account_id: aid.clone(),
+                                        stage: "done".to_string(),
+                                        folder_index: summary.folders_synced,
+                                        folder_total: summary.folders_synced,
+                                        fetched: summary.messages_fetched,
+                                        total: summary.messages_fetched,
+                                        ..SyncProgressEvent::default()
+                                    },
                                 );
                                 if mode == SyncMode::Full {
                                     st.record_full_reconcile(&aid);
@@ -464,6 +608,15 @@ pub(crate) fn spawn_idle_for_account(
                                     &aid,
                                     None,
                                     Some((next_state, err.clone())),
+                                );
+                                let _ = app2.emit(
+                                    "sync-progress",
+                                    SyncProgressEvent {
+                                        account_id: aid.clone(),
+                                        stage: "error".to_string(),
+                                        detail: Some(err.clone()),
+                                        ..SyncProgressEvent::default()
+                                    },
                                 );
                                 let _ = app2.emit(
                                     "sync-error",

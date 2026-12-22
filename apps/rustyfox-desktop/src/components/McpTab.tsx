@@ -150,7 +150,12 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
             <RefreshCw size={13} />
             <span>{t("mcp.refreshStatus")}</span>
           </button>
-          <button type="button" className="rf-btn-primary" disabled={saving || !policy} onClick={() => void handleSave()}>
+          <button
+            type="button"
+            className="rf-btn-primary"
+            disabled={saving || !policy || !snapshot || JSON.stringify(policy) === JSON.stringify(snapshot.policy)}
+            onClick={() => void handleSave()}
+          >
             {saving ? t("common.saving") : t("mcp.savePolicy")}
           </button>
         </div>
@@ -193,9 +198,9 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     role="alert"
                     style={{
                       padding: "8px 10px",
-                      border: "1px solid var(--edge)",
+                      border: "1px solid color-mix(in oklch, var(--status-warn) 42%, var(--edge))",
                       borderRadius: 4,
-                      background: "var(--surface-0)",
+                      background: "color-mix(in oklch, var(--status-warn) 10%, var(--surface-0))",
                       color: "var(--ink-primary)",
                       fontSize: 12,
                       lineHeight: 1.45,
@@ -308,16 +313,29 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_move_archive_label", e.target.checked)}
                   />
                 </label>
+                <div
+                  className="rf-toggle-row"
+                  style={{
+                    borderTop: "1px solid color-mix(in oklch, var(--status-warn) 35%, var(--edge))",
+                    marginTop: 4,
+                    paddingTop: 10,
+                  }}
+                >
+                  <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flex: 1, cursor: "pointer" }}>
+                    <span style={{ color: policy.permissions.allow_delete ? "var(--status-warn)" : "var(--ink-primary)" }}>
+                      {t("mcp.permAllowDelete")}
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={policy.permissions.allow_delete}
+                      onChange={(e) => updatePerm("allow_delete", e.target.checked)}
+                    />
+                  </label>
+                </div>
                 <label className="rf-toggle-row">
-                  <span>{t("mcp.permAllowDelete")}</span>
-                  <input
-                    type="checkbox"
-                    checked={policy.permissions.allow_delete}
-                    onChange={(e) => updatePerm("allow_delete", e.target.checked)}
-                  />
-                </label>
-                <label className="rf-toggle-row">
-                  <span>{t("mcp.permAllowPermDelete")}</span>
+                  <span style={{ color: policy.permissions.allow_permanent_delete ? "var(--status-danger)" : "var(--ink-primary)" }}>
+                    {t("mcp.permAllowPermDelete")}
+                  </span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_permanent_delete}
@@ -325,7 +343,9 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </label>
                 <label className="rf-toggle-row">
-                  <span>{t("mcp.permAllowSend")}</span>
+                  <span style={{ color: policy.permissions.allow_send ? "var(--status-warn)" : "var(--ink-primary)" }}>
+                    {t("mcp.permAllowSend")}
+                  </span>
                   <input
                     type="checkbox"
                     checked={policy.permissions.allow_send}
@@ -461,12 +481,12 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   <table className="rf-audit-table">
                     <thead>
                       <tr>
-                        <th>{t("mcp.colTime")}</th>
-                        <th>{t("mcp.colTransport")}</th>
-                        <th>{t("mcp.colTool")}</th>
-                        <th>{t("mcp.colArgs")}</th>
-                        <th>{t("mcp.colStatus")}</th>
-                        <th>{t("mcp.colDetail")}</th>
+                        <th scope="col">{t("mcp.colTime")}</th>
+                        <th scope="col">{t("mcp.colTransport")}</th>
+                        <th scope="col">{t("mcp.colTool")}</th>
+                        <th scope="col">{t("mcp.colArgs")}</th>
+                        <th scope="col">{t("mcp.colStatus")}</th>
+                        <th scope="col">{t("mcp.colDetail")}</th>
                       </tr>
                     </thead>
                     <tbody>

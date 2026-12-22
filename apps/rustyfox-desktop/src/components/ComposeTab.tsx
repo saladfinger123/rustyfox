@@ -47,7 +47,7 @@ import {
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
-import { formatSize, parseEmailList } from "../utils/mail";
+import { detectMissingAttachmentHint, formatSize, parseEmailList } from "../utils/mail";
 
 interface ComposeTabProps {
   tabId: string;
@@ -142,11 +142,34 @@ function toDraftAttachmentPayload(attachments: ComposeAttachment[]) {
   }));
 }
 
+function hashInlineData(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}_${input.length.toString(36)}`;
+}
+
+const RASTER_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+  "image/bmp",
+]);
+
 function convertRawDataImagesAndPrune(
   html: string,
   attachments: ComposeAttachment[],
 ): { html: string; attachments: ComposeAttachment[] } {
   if (typeof DOMParser === "undefined") {
+    return { html, attachments };
+  }
+  if (!html && !attachments.some((a) => a.is_inline)) {
     return { html, attachments };
   }
   const doc = new DOMParser().parseFromString(html || "<p></p>", "text/html");
@@ -161,18 +184,23 @@ function convertRawDataImagesAndPrune(
         const mime = match[1].toLowerCase();
         const b64 = match[2];
         const ext = mime.split("/")[1] === "jpeg" ? "jpg" : mime.split("/")[1] || "png";
-        const cid = `inline_${Date.now()}_${Math.random().toString(36).slice(2, 8)}@rustyfox.local`;
+        const cid = `inline_${hashInlineData(b64)}@rustyfox.local`;
         img.setAttribute("data-cid", cid);
-        nextAttachments.push({
-          id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-          filename: (img.getAttribute("alt")?.trim() || `image.${ext}`),
-          content_type: mime,
-          size_bytes: Math.floor((b64.length * 3) / 4),
-          base64: b64,
-          content_id: cid,
-          is_inline: true,
-          data_uri: src,
-        });
+        const alreadyExists = nextAttachments.some(
+          (a) => a.content_id?.trim().replace(/^<|>$/g, "").trim() === cid,
+        );
+        if (!alreadyExists) {
+          nextAttachments.push({
+            id: `att_${hashInlineData(b64)}`,
+            filename: (img.getAttribute("alt")?.trim() || `image.${ext}`),
+            content_type: mime,
+            size_bytes: Math.floor((b64.length * 3) / 4),
+            base64: b64,
+            content_id: cid,
+            is_inline: true,
+            data_uri: src,
+          });
+        }
       }
     }
   });
@@ -200,9 +228,21 @@ export function ComposeTab({
   onSent,
 }: ComposeTabProps) {
   const { t } = useI18n();
+  const [quoteThemeDark, setQuoteThemeDark] = useState(
+    () => typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark",
+  );
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    const sync = () => setQuoteThemeDark(document.documentElement.getAttribute("data-theme") === "dark");
+    const mo = new MutationObserver(sync);
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    return () => mo.disconnect();
+  }, []);
   const [sending, setSending] = useState(false);
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
+  const [confirmMissingAttachOpen, setConfirmMissingAttachOpen] = useState(false);
+  const [attachmentHintDismissed, setAttachmentHintDismissed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
   const [quoteExpanded, setQuoteExpanded] = useState(false);
@@ -672,7 +712,7 @@ export function ComposeTab({
     }
   }, [clearUndoTimers, flushPendingRecipients, validateRecipientsForSend, onSent, sendableAccounts, tabId, t]);
 
-  const handleSend = () => {
+  const handleSend = useCallback((skipMissingAttachCheck = false) => {
     if (sending || undoCountdown !== null) return;
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
@@ -680,6 +720,16 @@ export function ComposeTab({
       return;
     }
     if (!validateRecipientsForSend(snap)) return;
+    const hasRegularAttach = snap.attachments.some((a) => !a.is_inline);
+    if (
+      !skipMissingAttachCheck &&
+      !attachmentHintDismissed &&
+      !hasRegularAttach &&
+      detectMissingAttachmentHint(snap.subject, snap.htmlBody, snap.textBody)
+    ) {
+      setConfirmMissingAttachOpen(true);
+      return;
+    }
     if (undoSendSecs <= 0) {
       void executeSendNow();
       return;
@@ -708,7 +758,7 @@ export function ComposeTab({
         },
       },
     );
-  };
+  }, [sending, undoCountdown, flushPendingRecipients, canSendAccount, validateRecipientsForSend, attachmentHintDismissed, undoSendSecs, executeSendNow, clearUndoTimers, t]);
 
   const removeInlineImageByCid = (cidToRemove: string) => {
     if (!editor || isLocked) return;
@@ -735,15 +785,28 @@ export function ComposeTab({
       FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
       FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
     });
-    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    const isDark = quoteThemeDark;
     const bg = isDark ? "#191919" : "#ffffff";
     const fg = isDark ? "#e0e0e0" : "#1f1f1f";
     const border = isDark ? "#2f2f2f" : "#e5e5e5";
-    return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline';" /><style>body{margin:0;padding:12px 14px;background:${bg};color:${fg};font-family:"Segoe UI Variable Text","Microsoft YaHei UI",system-ui,sans-serif;font-size:12.5px;line-height:1.55;}img{max-width:100%;height:auto;}table{max-width:100%;border-collapse:collapse;}blockquote{margin:8px 0 0 0;padding-left:10px;border-left:2px solid ${border};}</style></head><body>${clean}</body></html>`;
-  }, [quoteExpanded, data.quotedHtml]);
+    const thBg = isDark ? "#242424" : "#f5f5f5";
+    const colorScheme = isDark ? "dark" : "light";
+    return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" /><style>:root{color-scheme:${colorScheme};}body{margin:0;padding:12px 14px;background:${bg};color:${fg};font-family:"Segoe UI Variable Text","Microsoft YaHei UI",system-ui,sans-serif;font-size:12.5px;line-height:1.55;}img{max-width:100%;height:auto;}table{max-width:100%;border-collapse:collapse;}th{background:${thBg};color:${fg};}blockquote{margin:8px 0 0 0;padding-left:10px;border-left:2px solid ${border};}</style></head><body>${clean}</body></html>`;
+  }, [quoteExpanded, data.quotedHtml, quoteThemeDark]);
 
   const regularAttachments = data.attachments.filter((a) => !a.is_inline);
   const inlineAttachments = data.attachments.filter((a) => a.is_inline);
+  const missingAttachmentHint = useMemo(
+    () =>
+      regularAttachments.length === 0 &&
+      detectMissingAttachmentHint(data.subject, data.htmlBody, data.textBody),
+    [regularAttachments.length, data.subject, data.htmlBody, data.textBody],
+  );
+  useEffect(() => {
+    if (regularAttachments.length > 0 && attachmentHintDismissed) {
+      setAttachmentHintDismissed(false);
+    }
+  }, [regularAttachments.length, attachmentHintDismissed]);
 
   return (
     <div
@@ -831,7 +894,7 @@ export function ComposeTab({
               type="button"
               className="rf-btn-primary"
               disabled={sending || sendableAccounts.length === 0 || !canSendAccount}
-              onClick={handleSend}
+              onClick={() => handleSend()}
             >
               <Send size={13} strokeWidth={1.75} />
               <span>{sending ? t("reading.sending") : t("compose.sendWithShortcut")}</span>
@@ -893,9 +956,13 @@ export function ComposeTab({
 
       <div className="rf-compose-fields">
         <div className="rf-compose-row">
-          <span className="rf-compose-label">{t("compose.fromAccount")}</span>
+          <label className="rf-compose-label" htmlFor={`compose-from-${tabId}`}>
+            {t("compose.fromAccount")}
+          </label>
           <select
+            id={`compose-from-${tabId}`}
             className="rf-compose-select"
+            style={{ maxWidth: 380, flex: "0 1 380px" }}
             disabled={isLocked}
             value={canSendAccount ? data.accountId : ""}
             onChange={(e) => handleSwitchAccount(e.target.value)}
@@ -947,8 +1014,11 @@ export function ComposeTab({
           />
         </div>
         <div className="rf-compose-row">
-          <span className="rf-compose-label">{t("compose.subjectLabel")}</span>
+          <label className="rf-compose-label" htmlFor={`compose-subj-${tabId}`}>
+            {t("compose.subjectLabel")}
+          </label>
           <input
+            id={`compose-subj-${tabId}`}
             className="rf-compose-input"
             disabled={isLocked}
             value={data.subject}
@@ -962,6 +1032,36 @@ export function ComposeTab({
           />
         </div>
       </div>
+
+      {missingAttachmentHint && !attachmentHintDismissed && (
+        <div className="rf-compose-hint-bar" role="status" aria-live="polite">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Paperclip size={13} strokeWidth={1.7} />
+            <span>{t("compose.missingAttachBanner")}</span>
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 24, fontSize: 11.5 }}
+              disabled={isLocked}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              {t("compose.missingAttachAddBtn")}
+            </button>
+            <button
+              type="button"
+              className="rf-icon-btn"
+              style={{ width: 22, height: 22 }}
+              aria-label={t("compose.missingAttachDismissBtn")}
+              title={t("compose.missingAttachDismissBtn")}
+              onClick={() => setAttachmentHintDismissed(true)}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {(regularAttachments.length > 0 || inlineAttachments.length > 0) && (
         <div className="rf-attachments" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border-hairline)" }}>
@@ -1257,7 +1357,7 @@ export function ComposeTab({
             if (item.kind !== "file") continue;
             const file = item.getAsFile();
             if (!file) continue;
-            if (file.type.startsWith("image/")) {
+            if (RASTER_IMAGE_TYPES.has(file.type.toLowerCase())) {
               imageFiles.push(file);
             } else {
               otherFiles.push(file);
@@ -1358,6 +1458,24 @@ export function ComposeTab({
         onConfirm={() => {
           setConfirmSendOpen(false);
           handleSend();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmMissingAttachOpen}
+        title={t("compose.missingAttachDialogTitle")}
+        description={t("compose.missingAttachDialogDesc")}
+        cancelLabel={t("compose.keepEditing")}
+        secondaryLabel={t("compose.missingAttachAddBtn")}
+        confirmLabel={t("compose.missingAttachSendAnyway")}
+        onCancel={() => setConfirmMissingAttachOpen(false)}
+        onSecondary={() => {
+          setConfirmMissingAttachOpen(false);
+          fileInputRef.current?.click();
+        }}
+        onConfirm={() => {
+          setConfirmMissingAttachOpen(false);
+          handleSend(true);
         }}
       />
     </div>

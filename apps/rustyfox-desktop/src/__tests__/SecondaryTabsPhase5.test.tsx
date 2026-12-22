@@ -519,6 +519,7 @@ describe("Phase 5 secondary tabs", () => {
     fireEvent.change(screen.getByPlaceholderText("邮箱密码、16 位授权码或 App Password"), {
       target: { value: "auth-code" },
     });
+    fireEvent.click(screen.getByRole("button", { name: /本地收信策略/ }));
     fireEvent.click(screen.getByRole("button", { name: "暂不拉取（已有本地邮件）" }));
     fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
 

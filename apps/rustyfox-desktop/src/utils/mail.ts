@@ -214,6 +214,93 @@ export function readStored<T extends string>(key: string, allowed: readonly T[],
 }
 
 export function getPreviewQueryParam(key: string): string | null {
-  if (isTauriRuntime() || typeof window === "undefined") return null;
+  if (!import.meta.env.DEV || isTauriRuntime() || typeof window === "undefined") return null;
   return new URLSearchParams(window.location.search).get(key);
+}
+
+/**
+ * Detect whether a compose draft mentions an attachment inside the subject or newly written body,
+ * stripping quoted reply blocks and signatures to avoid false positives.
+ */
+export function detectMissingAttachmentHint(
+  subject: string,
+  htmlBody: string,
+  textBody: string,
+): boolean {
+  let cleanBody = "";
+  if (htmlBody && typeof DOMParser !== "undefined") {
+    try {
+      const doc = new DOMParser().parseFromString(htmlBody, "text/html");
+      doc
+        .querySelectorAll(
+          "blockquote, .rf-sig-block, [data-rf-signature], .rf-preserved-quote-card, .rf-quote-wrap, .rf-quote-divider, .gmail_quote, .yahoo_quoted, #divRplyFwdMsg, style, script",
+        )
+        .forEach((el) => el.remove());
+      cleanBody = doc.body.textContent ?? "";
+    } catch {
+      cleanBody = textBody;
+    }
+  } else {
+    cleanBody = textBody;
+  }
+
+  const freshLines: string[] = [];
+  for (const rawLine of cleanBody.replace(/\r\n/g, "\n").split("\n")) {
+    const trimmed = rawLine.trim();
+    if (
+      /^-{4,}\s*(?:原始邮件|Original Message)\s*-{4,}/i.test(trimmed) ||
+      /^-{8,}$/.test(trimmed) ||
+      /^On .+ wrote:\s*$/i.test(trimmed) ||
+      /^在 .+写道[:：]\s*$/.test(trimmed)
+    ) {
+      break;
+    }
+    if (trimmed.startsWith(">")) continue;
+    freshLines.push(rawLine);
+  }
+
+  const haystack = `${subject}\n${freshLines.join("\n")}`;
+  if (!haystack.trim()) return false;
+  if (/(?:附件|附上|随信附|见附|附表|附图|详见附)/.test(haystack)) {
+    return true;
+  }
+  return /\b(?:attached|attachment|attachments|enclosed|find attached|see attached)\b/i.test(haystack);
+}
+
+const RECENT_OTP_WINDOW_SECS = 15 * 60;
+const OTP_PREVIEW_KW_ZH = /(?:验证码|动态码|校验码|授权码|登录码|确认码|一次性密码|安全码)/;
+const OTP_PREVIEW_KW_EN = /\b(?:verification code|security code|sign-in code|login code|one-time password|one-time code|passcode|auth code|otp|2fa code)\b/i;
+
+/**
+ * Lightweight list-level check for displaying a minimal monospace OTP badge
+ * on messages received within the last 15 minutes.
+ */
+export function hasRecentOtpHint(
+  msg: { date_ts: number; subject: string; snippet: string },
+  nowSec = Math.floor(Date.now() / 1000),
+): boolean {
+  const age = nowSec - msg.date_ts;
+  if (age < -300 || age > RECENT_OTP_WINDOW_SECS) return false;
+  const text = `${msg.subject} ${msg.snippet}`;
+  if (!OTP_PREVIEW_KW_ZH.test(text) && !OTP_PREVIEW_KW_EN.test(text)) return false;
+  const tokens = text.match(/(?<![A-Za-z0-9$¥￥€£+#/.@])[A-Za-z0-9]{4,8}(?![A-Za-z0-9%/.@])/g) ?? [];
+  return tokens.some((tok) => {
+    if (/^\d{4}$/.test(tok)) {
+      const n = Number(tok);
+      if (n >= 1900 && n <= 2099) return false;
+      return true;
+    }
+    if (/^\d{5,8}$/.test(tok)) return true;
+    return tok.length >= 5 && /\d/.test(tok) && /[A-Z]/.test(tok);
+  });
+}
+
+export function extractHttpsHost(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return "";
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return "";
+  }
 }

@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Search,
   Send,
+  Server,
   Settings,
   ShieldAlert,
   Star,
@@ -918,9 +919,9 @@ export function Sidebar({
                           aria-label={formatAccountStatusTip(acct)}
                         />
                       )}
-                      <span className="rf-badge-tag">
-                        {acct.kind === "local_archive" ? t("sidebar.archiveBadge") : "IMAP"}
-                      </span>
+                      {acct.kind === "local_archive" && (
+                        <span className="rf-badge-tag">{t("sidebar.archiveBadge")}</span>
+                      )}
                       {acct.kind === "imap" && onSyncAccount && (
                         <button
                           type="button"
@@ -1022,6 +1023,136 @@ export function Sidebar({
                       .filter(Boolean)
                       .join(" ");
 
+                    const rowTitle =
+                      fld.role === "drafts"
+                        ? t("sidebar.draftCountTitle", {
+                            account: acct.display_name,
+                            folder: leafLabel,
+                            count: displayCount,
+                          })
+                        : displayCount > 0
+                          ? `${acct.display_name} / ${leafLabel} (${displayCount})`
+                          : `${acct.display_name} / ${leafLabel}`;
+                    const dragProps = {
+                      draggable: Boolean(onReorderAccountFolders && !railCollapsed && !draggingPayload),
+                      onDragStart: (e: React.DragEvent<HTMLElement>) => {
+                        if (!onReorderAccountFolders || railCollapsed || draggingPayload) return;
+                        e.dataTransfer.setData(FOLDER_DRAG_MIME, fld.id);
+                        e.dataTransfer.effectAllowed = "move";
+                        setDraggingFolder({
+                          accountId: acct.id,
+                          folderId: fld.id,
+                          parentKey,
+                          siblingIds,
+                        });
+                      },
+                      onDragEnd: () => {
+                        setDraggingFolder(null);
+                        setFolderDropHint(null);
+                      },
+                      onContextMenu: (e: React.MouseEvent<HTMLElement>) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onOpenFolderContextMenu(acct, fld, e.clientX, e.clientY);
+                      },
+                      onDragOver: (e: React.DragEvent<HTMLElement>) => {
+                        if (canDropFolder) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = "move";
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const position: "before" | "after" =
+                            e.clientY - rect.top < rect.height / 2 ? "before" : "after";
+                          if (
+                            folderDropHint?.folderId !== fld.id ||
+                            folderDropHint.position !== position
+                          ) {
+                            setFolderDropHint({ folderId: fld.id, position });
+                          }
+                          return;
+                        }
+                        if (!canDropMail) return;
+                        e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
+                        if (dropFolderId !== fld.id) setDropFolderId(fld.id);
+                      },
+                      onDragLeave: (e: React.DragEvent<HTMLElement>) => {
+                        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                        if (dropFolderId === fld.id) setDropFolderId(null);
+                        if (folderDropHint?.folderId === fld.id) setFolderDropHint(null);
+                      },
+                      onDrop: (e: React.DragEvent<HTMLElement>) => {
+                        if (canDropFolder && draggingFolder && onReorderAccountFolders) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          const position: "before" | "after" =
+                            folderDropHint?.folderId === fld.id
+                              ? folderDropHint.position
+                              : e.clientY - rect.top < rect.height / 2
+                                ? "before"
+                                : "after";
+                          const nextSiblings = reorderFolderIds(
+                            draggingFolder.siblingIds,
+                            draggingFolder.folderId,
+                            fld.id,
+                            position,
+                          );
+                          const updatedOrder = computeUpdatedAccountFolderOrder(
+                            rawFolders,
+                            manualOrder,
+                            folderSortMode,
+                            nextSiblings,
+                            lang,
+                          );
+                          setDraggingFolder(null);
+                          setFolderDropHint(null);
+                          onReorderAccountFolders(acct.id, updatedOrder);
+                          return;
+                        }
+                        if (!canDropMail || !draggingPayload) return;
+                        e.preventDefault();
+                        setDropFolderId(null);
+                        onDropMessagesToFolder(draggingPayload.ids, fld.id);
+                      },
+                    };
+
+                    if (!railCollapsed && hasChildren) {
+                      return (
+                        <div
+                          key={fld.id}
+                          className={`${itemClasses} rf-nav-item-split`}
+                          style={depth > 0 ? { paddingLeft: 6 + depth * 12 } : { paddingLeft: 6 }}
+                          {...dragProps}
+                        >
+                          <button
+                            type="button"
+                            className="rf-nav-chevron-btn"
+                            aria-expanded={!isParentCollapsed}
+                            aria-label={leafLabel}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleParent(collapseKey);
+                            }}
+                          >
+                            {isParentCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                          </button>
+                          <button
+                            type="button"
+                            className="rf-nav-main-btn"
+                            aria-current={isCurrent ? "page" : undefined}
+                            onClick={() => onSelectFolder(acct.id, fld.id)}
+                            title={rowTitle}
+                          >
+                            <span className="rf-nav-left">
+                              {roleIcon(fld.role, strokeW)}
+                              <span className="rf-nav-label">{leafLabel}</span>
+                            </span>
+                            {displayCount > 0 && <span className="rf-badge-count">{displayCount}</span>}
+                          </button>
+                        </div>
+                      );
+                    }
+
                     return (
                       <button
                         key={fld.id}
@@ -1029,112 +1160,12 @@ export function Sidebar({
                         className={itemClasses}
                         style={!railCollapsed && depth > 0 ? { paddingLeft: 10 + depth * 12 } : undefined}
                         aria-current={isCurrent ? "page" : undefined}
-                        draggable={Boolean(onReorderAccountFolders && !railCollapsed && !draggingPayload)}
-                        onDragStart={(e) => {
-                          if (!onReorderAccountFolders || railCollapsed || draggingPayload) return;
-                          e.dataTransfer.setData(FOLDER_DRAG_MIME, fld.id);
-                          e.dataTransfer.effectAllowed = "move";
-                          setDraggingFolder({
-                            accountId: acct.id,
-                            folderId: fld.id,
-                            parentKey,
-                            siblingIds,
-                          });
-                        }}
-                        onDragEnd={() => {
-                          setDraggingFolder(null);
-                          setFolderDropHint(null);
-                        }}
+                        aria-label={railCollapsed ? rowTitle : undefined}
+                        {...dragProps}
                         onClick={() => onSelectFolder(acct.id, fld.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          onOpenFolderContextMenu(acct, fld, e.clientX, e.clientY);
-                        }}
-                        onDragOver={(e) => {
-                          if (canDropFolder) {
-                            e.preventDefault();
-                            e.dataTransfer.dropEffect = "move";
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const position: "before" | "after" =
-                              e.clientY - rect.top < rect.height / 2 ? "before" : "after";
-                            if (
-                              folderDropHint?.folderId !== fld.id ||
-                              folderDropHint.position !== position
-                            ) {
-                              setFolderDropHint({ folderId: fld.id, position });
-                            }
-                            return;
-                          }
-                          if (!canDropMail) return;
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = "move";
-                          if (dropFolderId !== fld.id) setDropFolderId(fld.id);
-                        }}
-                        onDragLeave={(e) => {
-                          if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-                          if (dropFolderId === fld.id) setDropFolderId(null);
-                          if (folderDropHint?.folderId === fld.id) setFolderDropHint(null);
-                        }}
-                        onDrop={(e) => {
-                          if (canDropFolder && draggingFolder && onReorderAccountFolders) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const position: "before" | "after" =
-                              folderDropHint?.folderId === fld.id
-                                ? folderDropHint.position
-                                : e.clientY - rect.top < rect.height / 2
-                                  ? "before"
-                                  : "after";
-                            const nextSiblings = reorderFolderIds(
-                              draggingFolder.siblingIds,
-                              draggingFolder.folderId,
-                              fld.id,
-                              position,
-                            );
-                            const updatedOrder = computeUpdatedAccountFolderOrder(
-                              rawFolders,
-                              manualOrder,
-                              folderSortMode,
-                              nextSiblings,
-                              lang,
-                            );
-                            setDraggingFolder(null);
-                            setFolderDropHint(null);
-                            onReorderAccountFolders(acct.id, updatedOrder);
-                            return;
-                          }
-                          if (!canDropMail || !draggingPayload) return;
-                          e.preventDefault();
-                          setDropFolderId(null);
-                          onDropMessagesToFolder(draggingPayload.ids, fld.id);
-                        }}
-                        title={
-                          fld.role === "drafts"
-                            ? t("sidebar.draftCountTitle", {
-                                account: acct.display_name,
-                                folder: leafLabel,
-                                count: displayCount,
-                              })
-                            : displayCount > 0
-                              ? `${acct.display_name} / ${leafLabel} (${displayCount})`
-                              : `${acct.display_name} / ${leafLabel}`
-                        }
+                        title={rowTitle}
                       >
                         <span className="rf-nav-left">
-                          {!railCollapsed && hasChildren && (
-                            <span
-                              role="presentation"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleParent(collapseKey);
-                              }}
-                              style={{ display: "inline-flex", alignItems: "center" }}
-                            >
-                              {isParentCollapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
-                            </span>
-                          )}
                           {roleIcon(fld.role, strokeW)}
                           {!railCollapsed && <span className="rf-nav-label">{leafLabel}</span>}
                         </span>
@@ -1311,7 +1342,7 @@ export function Sidebar({
                   aria-label={t("sidebar.accounts")}
                   title={t("sidebar.accountsTip")}
                 >
-                  <Plus size={14} strokeWidth={strokeW} />
+                  <Server size={14} strokeWidth={strokeW} />
                 </button>
                 <button
                   type="button"

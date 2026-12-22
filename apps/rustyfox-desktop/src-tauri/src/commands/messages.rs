@@ -2,22 +2,30 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use rustyfox_core::{
-    eml::{ParseEmlParams, extract_attachments_by_indices, extract_reply_to, parse_eml_bytes},
+    eml::{
+        ParseEmlParams, extract_attachments_by_indices, extract_one_click_unsubscribe_url,
+        extract_reply_to, parse_eml_bytes,
+    },
     html::{build_reply_quote, percent_decode_cid, resolve_cid_images, sanitize_email_html},
     model::{
         Account, AccountKind, AttachmentCenterPage, AttachmentMeta, FolderRole, MessageDetail,
         MessageHeader, MessageSortBy, MessageSyncState,
     },
+    otp::detect_auth_info,
 };
 use rustyfox_proto::{
     imap::{imap_delete_permanently, imap_move_messages, imap_set_flags},
     remote_img::fetch_remote_images_data_uris,
     sync::hydrate_message_from_imap,
+    unsubscribe::{extract_https_domain, send_one_click_unsubscribe},
 };
 use rustyfox_storage::{EmlStore, SecretStore, WindowsCredentialStore};
 use tauri::State;
 
-use crate::state::{AppState, MessageListPage, RenderedMessage, RestoreFolderItem, ThreadItem};
+use crate::state::{
+    AppState, MessageListPage, RenderedMessage, RestoreFolderItem, ThreadItem, UnsubscribeInfo,
+    UnsubscribeResult,
+};
 
 fn local_today_bounds_ts() -> Option<(i64, i64)> {
     use chrono::TimeZone;
@@ -388,6 +396,16 @@ fn build_rendered_message_sync(
         })
         .flatten();
     let reply_to = raw_main.as_deref().and_then(extract_reply_to);
+    let one_click_unsubscribe_url = raw_main
+        .as_deref()
+        .and_then(extract_one_click_unsubscribe_url)
+        .filter(|u| extract_https_domain(u).is_some());
+    let detected = detect_auth_info(
+        &detail.header.subject,
+        &detail.text_body,
+        detail.html_body.as_deref(),
+    );
+    let auth_info = (detected.otp_code.is_some() || detected.magic_link.is_some()).then_some(detected);
 
     let labels_map = store
         .get_labels_for_messages(std::slice::from_ref(&detail.header.id))
@@ -440,7 +458,90 @@ fn build_rendered_message_sync(
         labels,
         thread,
         reply_to,
+        one_click_unsubscribe_url,
+        auth_info,
     }))
+}
+
+#[tauri::command]
+pub(crate) async fn get_message_unsubscribe_info(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<Option<UnsubscribeInfo>, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let Some(detail) = store.get_message_detail(&message_id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if detail.header.eml_rel_path.is_empty() {
+            return Ok(None);
+        }
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let Ok(raw) = eml_store.read_eml(&detail.header.eml_rel_path) else {
+            return Ok(None);
+        };
+        let Some(url) = extract_one_click_unsubscribe_url(&raw) else {
+            return Ok(None);
+        };
+        let Some(domain) = extract_https_domain(&url) else {
+            return Ok(None);
+        };
+        Ok(Some(UnsubscribeInfo { url, domain }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn unsubscribe_one_click(
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<UnsubscribeResult, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
+    let (url, domain) = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&message_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                if is_zh { "找不到邮件".to_string() } else { "Message not found".to_string() }
+            })?;
+        if detail.header.eml_rel_path.is_empty() {
+            return Err(if is_zh {
+                "本地缺少原始 .eml 文件，请先下载完整邮件".to_string()
+            } else {
+                "Raw .eml file is not cached locally; download full message first".to_string()
+            });
+        }
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let raw = eml_store
+            .read_eml(&detail.header.eml_rel_path)
+            .map_err(|e| e.to_string())?;
+        let url = extract_one_click_unsubscribe_url(&raw).ok_or_else(|| {
+            if is_zh {
+                "该邮件不包含有效的 RFC 8058 一键退订头".to_string()
+            } else {
+                "Message does not contain valid RFC 8058 one-click unsubscribe headers".to_string()
+            }
+        })?;
+        let domain = extract_https_domain(&url).ok_or_else(|| {
+            if is_zh {
+                "退订地址必须是合法的 HTTPS 链接".to_string()
+            } else {
+                "Unsubscribe URL must be a valid HTTPS address".to_string()
+            }
+        })?;
+        Ok::<_, String>((url, domain))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let status = send_one_click_unsubscribe(&url).await?;
+    Ok(UnsubscribeResult { status, domain })
 }
 
 pub(crate) async fn ensure_full_eml_for_message(

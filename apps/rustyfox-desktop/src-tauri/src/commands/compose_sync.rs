@@ -12,8 +12,9 @@ use rustyfox_proto::{
     imap::imap_append_message,
     smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
     sync::{
-        SyncMode, SyncSummary, sync_account_imap_with_mode, sync_folder_older_messages,
-        sync_folders_imap,
+        SyncMode, SyncProgressEvent, SyncSummary, sync_account_imap_with_mode,
+        sync_account_imap_with_progress, sync_folder_older_messages,
+        sync_folders_imap_with_progress,
     },
 };
 use rustyfox_storage::{
@@ -547,17 +548,22 @@ pub(crate) async fn sync_account_ui(
     let pool = state.db_pool.clone();
     let acct_for_sync = account.clone();
     let pw_for_sync = password.clone();
+    let app_prog = app.clone();
     let sync_res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        rt.block_on(sync_account_imap_with_mode(
+        let on_progress = |ev: SyncProgressEvent| {
+            let _ = app_prog.emit("sync-progress", ev);
+        };
+        rt.block_on(sync_account_imap_with_progress(
             &store,
             &eml_store,
             &acct_for_sync,
             &pw_for_sync,
             max_per_folder,
             SyncMode::Full,
+            Some(&on_progress),
         ))
         .map_err(|e| e.to_string())
     })
@@ -573,6 +579,15 @@ pub(crate) async fn sync_account_ui(
                 "error"
             };
             state.finish_account_sync(&app, &account.id, None, Some((next_st, err.clone())));
+            let _ = app.emit(
+                "sync-progress",
+                SyncProgressEvent {
+                    account_id: account.id.clone(),
+                    stage: "error".to_string(),
+                    detail: Some(err.clone()),
+                    ..SyncProgressEvent::default()
+                },
+            );
             return Err(err);
         }
     };
@@ -610,6 +625,18 @@ pub(crate) async fn sync_account_ui(
         }
     }
     state.finish_account_sync(&app, &account.id, Some(Utc::now().timestamp()), None);
+    let _ = app.emit(
+        "sync-progress",
+        SyncProgressEvent {
+            account_id: account.id.clone(),
+            stage: "done".to_string(),
+            folder_index: summary.folders_synced,
+            folder_total: summary.folders_synced,
+            fetched: summary.messages_fetched,
+            total: summary.messages_fetched,
+            ..SyncProgressEvent::default()
+        },
+    );
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);
@@ -691,17 +718,22 @@ pub(crate) async fn sync_folder_ui(
     let dir_after = data_dir.clone();
     let pool = state.db_pool.clone();
     let acct_c = account.clone();
+    let app_prog = app.clone();
     let sync_res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        rt.block_on(sync_folders_imap(
+        let on_progress = |ev: SyncProgressEvent| {
+            let _ = app_prog.emit("sync-progress", ev);
+        };
+        rt.block_on(sync_folders_imap_with_progress(
             &store,
             &eml_store,
             &acct_c,
             &password,
             max_per_folder,
             &target_ids,
+            Some(&on_progress),
         ))
         .map_err(|e| e.to_string())
     })
@@ -712,6 +744,18 @@ pub(crate) async fn sync_folder_ui(
     let summary = match sync_res {
         Ok(s) => {
             state.finish_account_sync(&app, &account.id, Some(Utc::now().timestamp()), None);
+            let _ = app.emit(
+                "sync-progress",
+                SyncProgressEvent {
+                    account_id: account.id.clone(),
+                    stage: "done".to_string(),
+                    folder_index: s.folders_synced,
+                    folder_total: s.folders_synced,
+                    fetched: s.messages_fetched,
+                    total: s.messages_fetched,
+                    ..SyncProgressEvent::default()
+                },
+            );
             s
         }
         Err(err) => {
@@ -721,6 +765,15 @@ pub(crate) async fn sync_folder_ui(
                 "error"
             };
             state.finish_account_sync(&app, &account.id, None, Some((next_st, err.clone())));
+            let _ = app.emit(
+                "sync-progress",
+                SyncProgressEvent {
+                    account_id: account.id.clone(),
+                    stage: "error".to_string(),
+                    detail: Some(err.clone()),
+                    ..SyncProgressEvent::default()
+                },
+            );
             return Err(err);
         }
     };
