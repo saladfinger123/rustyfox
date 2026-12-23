@@ -10,9 +10,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ammonia"
-version = "4.2.6"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89ff51a816ac1c26ca15222a619c97b5a88a6b5ffc6884d3c4fdd72bb210b7be"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "clap",
@@ -1884,7 +1884,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ammonia",
  "divan",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-mcp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "rmcp",
  "rustyfox-mcp-core",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-mcp-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1933,7 +1933,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-proto"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-storage"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "chrono",
  "divan",

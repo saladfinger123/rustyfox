@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.1.4] - 2026-12-23
 
 ### Fixed
 - **Inline Attachment Classification, Move/Undo & Workspace Hardening**:
