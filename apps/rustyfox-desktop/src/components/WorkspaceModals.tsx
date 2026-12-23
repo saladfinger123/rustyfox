@@ -100,6 +100,7 @@ export interface WorkspaceModalsProps {
   onDeleteFolder: (folderId: string) => Promise<void>;
   onEmptyTrashFolder: (folderId: string) => Promise<void>;
   onForceCloseTab: (tabId: string) => void;
+  onFlushPendingSends?: () => Promise<void>;
   onRefreshMessages: () => Promise<void>;
   onDeletePermanently: (ids: string[]) => Promise<void>;
   accounts?: Account[];
@@ -170,6 +171,7 @@ export function WorkspaceModals({
   onDeleteFolder,
   onEmptyTrashFolder,
   onForceCloseTab,
+  onFlushPendingSends,
   onRefreshMessages,
   onDeletePermanently,
   accounts = [],
@@ -591,47 +593,73 @@ export function WorkspaceModals({
         }}
       />
 
-      {/* Window Close Unsaved Drafts Confirmation */}
-      <ConfirmDialog
-        open={windowCloseConfirmOpen}
-        title={t("modal.unsavedExitTitle")}
-        description={t("modal.unsavedExitDesc", {
-          count: tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length,
-        })}
-        cancelLabel={t("common.cancel")}
-        secondaryLabel={t("modal.discardAllAndQuit")}
-        secondaryDanger
-        confirmLabel={savingWindowClose ? t("common.saving") : t("modal.saveAllAndQuit")}
-        busy={savingWindowClose}
-        onCancel={() => setWindowCloseConfirmOpen(false)}
-        onSecondary={() => {
-          allowWindowCloseRef.current = true;
-          setWindowCloseConfirmOpen(false);
-          if (isTauriRuntime()) void api.quitApp();
-        }}
-        onConfirm={() => {
-          const dirtyCompose = tabs.filter(
-            (t): t is Extract<WorkspaceTab, { kind: "compose" }> =>
-              t.kind === "compose" && t.compose.dirty,
-          );
-          setSavingWindowClose(true);
-          void (async () => {
-            try {
-              for (const tab of dirtyCompose) {
-                const savedId = await saveComposeDataAsDraft(tab.compose);
-                onMarkComposeTabSaved?.(tab.id, savedId);
-              }
+      {/* Window Close Unsaved Drafts / Pending Sends Confirmation */}
+      {(() => {
+        const pendingSendCount = tabs.filter(
+          (t) => t.kind === "compose" && Boolean(t.compose.sendingPending),
+        ).length;
+        const dirtyCount = tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length;
+        const hasPendingSends = pendingSendCount > 0;
+        return (
+          <ConfirmDialog
+            open={windowCloseConfirmOpen}
+            title={
+              hasPendingSends
+                ? t("modal.quitPendingSendTitle", { count: pendingSendCount })
+                : t("modal.unsavedExitTitle")
+            }
+            description={
+              hasPendingSends
+                ? t("modal.quitPendingSendDesc")
+                : t("modal.unsavedExitDesc", { count: dirtyCount })
+            }
+            cancelLabel={t("common.cancel")}
+            secondaryLabel={
+              hasPendingSends ? t("modal.discardPendingAndQuit") : t("modal.discardAllAndQuit")
+            }
+            secondaryDanger
+            confirmLabel={
+              savingWindowClose
+                ? t("common.saving")
+                : hasPendingSends
+                  ? t("modal.flushAndQuit")
+                  : t("modal.saveAllAndQuit")
+            }
+            busy={savingWindowClose}
+            onCancel={() => setWindowCloseConfirmOpen(false)}
+            onSecondary={() => {
               allowWindowCloseRef.current = true;
               setWindowCloseConfirmOpen(false);
-              if (isTauriRuntime()) await api.quitApp();
-            } catch (err) {
-              toast.error(t("modal.saveDraftQuitFailed", { err: String(err) }));
-            } finally {
-              setSavingWindowClose(false);
-            }
-          })();
-        }}
-      />
+              if (isTauriRuntime()) void api.quitApp();
+            }}
+            onConfirm={() => {
+              const dirtyCompose = tabs.filter(
+                (t): t is Extract<WorkspaceTab, { kind: "compose" }> =>
+                  t.kind === "compose" && t.compose.dirty && !t.compose.sendingPending,
+              );
+              setSavingWindowClose(true);
+              void (async () => {
+                try {
+                  if (hasPendingSends && onFlushPendingSends) {
+                    await onFlushPendingSends();
+                  }
+                  for (const tab of dirtyCompose) {
+                    const savedId = await saveComposeDataAsDraft(tab.compose);
+                    onMarkComposeTabSaved?.(tab.id, savedId);
+                  }
+                  allowWindowCloseRef.current = true;
+                  setWindowCloseConfirmOpen(false);
+                  if (isTauriRuntime()) await api.quitApp();
+                } catch (err) {
+                  toast.error(t("modal.saveDraftQuitFailed", { err: String(err) }));
+                } finally {
+                  setSavingWindowClose(false);
+                }
+              })();
+            }}
+          />
+        );
+      })()}
 
       {/* Permanent Delete Confirmation (Shift+Delete / Trash Context Menu) */}
       <ConfirmDialog

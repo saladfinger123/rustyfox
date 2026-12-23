@@ -365,7 +365,7 @@ pub(crate) async fn pick_dialog_path(
     Ok(Some(approved.to_string_lossy().to_string()))
 }
 
-async fn resolve_attachment_bytes(
+pub(crate) async fn resolve_attachment_bytes(
     state: &AppState,
     message_id: &str,
     part_index: usize,
@@ -591,16 +591,11 @@ pub(crate) async fn extract_all_attachments_to_dir(
     let (detail, raw) =
         crate::commands::messages::ensure_full_eml_for_message(&state, &message_id).await?;
     tokio::task::spawn_blocking(move || {
-        let non_inline: Vec<&AttachmentMeta> = detail
+        let targets: Vec<&AttachmentMeta> = detail
             .attachments
             .iter()
-            .filter(|a| a.content_id.is_none())
+            .filter(|a| !a.is_hidden_inline(detail.html_body.as_deref(), detail.header.sync_state))
             .collect();
-        let targets: Vec<&AttachmentMeta> = if non_inline.is_empty() {
-            detail.attachments.iter().collect()
-        } else {
-            non_inline
-        };
         if targets.is_empty() {
             return Err(if is_zh {
                 "该邮件没有可保存的附件"

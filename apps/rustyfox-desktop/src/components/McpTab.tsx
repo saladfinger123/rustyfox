@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, Copy, Eye, EyeOff, RefreshCw, Shield } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -17,6 +17,9 @@ function fmtTs(ts: number): string {
 
 export function McpTab({ onPolicySaved }: McpTabProps) {
   const { t } = useI18n();
+  const tokenInputId = useId();
+  const accountsInputId = useId();
+  const domainsInputId = useId();
   const [snapshot, setSnapshot] = useState<McpSettingsSnapshot | null>(null);
   const [policy, setPolicy] = useState<McpPolicy | null>(null);
   const [audits, setAudits] = useState<AuditLogEntry[]>([]);
@@ -211,9 +214,10 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                 )}
 
                 <div className="rf-field">
-                  <label>{t("mcp.tokenLabel")}</label>
+                  <label htmlFor={tokenInputId}>{t("mcp.tokenLabel")}</label>
                   <div style={{ display: "flex", gap: 6 }}>
                     <input
+                      id={tokenInputId}
                       className="rf-input mono"
                       style={{ flex: 1 }}
                       readOnly
@@ -227,6 +231,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       type="button"
                       className="rf-btn-secondary"
                       onClick={() => setShowToken((v) => !v)}
+                      aria-label={showToken ? t("mcp.hide") : t("mcp.show")}
                       title={showToken ? t("mcp.hide") : t("mcp.show")}
                     >
                       {showToken ? <EyeOff size={13} /> : <Eye size={13} />}
@@ -352,7 +357,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_send", e.target.checked)}
                   />
                 </label>
-                <div className="rf-toggle-row">
+                <label className="rf-toggle-row">
                   <span>{t("mcp.limitMaxSendsHour")}</span>
                   <input
                     type="number"
@@ -370,8 +375,8 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       );
                     }}
                   />
-                </div>
-                <div className="rf-toggle-row">
+                </label>
+                <label className="rf-toggle-row">
                   <span>{t("mcp.limitMaxRecipients")}</span>
                   <input
                     type="number"
@@ -394,8 +399,8 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       );
                     }}
                   />
-                </div>
-                <div className="rf-toggle-row">
+                </label>
+                <label className="rf-toggle-row">
                   <span>{t("mcp.limitMaxAttachReadMb")}</span>
                   <input
                     type="number"
@@ -418,10 +423,11 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       );
                     }}
                   />
-                </div>
+                </label>
                 <div className="rf-field" style={{ marginTop: 8 }}>
-                  <label>{t("mcp.limitAccountsLabel")}</label>
+                  <label htmlFor={accountsInputId}>{t("mcp.limitAccountsLabel")}</label>
                   <input
+                    id={accountsInputId}
                     className="rf-input mono"
                     placeholder={t("mcp.limitAccountsPlaceholder")}
                     value={accountsDraft}
@@ -435,8 +441,9 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   />
                 </div>
                 <div className="rf-field" style={{ marginTop: 8 }}>
-                  <label>{t("mcp.limitDomainsLabel")}</label>
+                  <label htmlFor={domainsInputId}>{t("mcp.limitDomainsLabel")}</label>
                   <input
+                    id={domainsInputId}
                     className="rf-input mono"
                     placeholder={t("mcp.limitDomainsPlaceholder")}
                     value={domainsDraft}

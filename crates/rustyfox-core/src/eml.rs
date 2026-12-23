@@ -1,8 +1,11 @@
-use mail_parser::{Address, Encoding, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
+use std::collections::HashSet;
+
+use mail_parser::{Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 
 use crate::{
+    html::html_references_cid,
     mime::{decode_bytes_with_charset, decode_rfc2047_header, sanitize_windows_filename},
-    model::{AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState},
+    model::{AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState, is_image_attachment},
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -115,18 +118,69 @@ fn recover_part_text(raw_eml: &[u8], part: &MessagePart<'_>, decoded: &str, is_h
     decoded.to_string()
 }
 
-fn is_inline_cid_only(att_part: &MessagePart<'_>, content_id: Option<&str>, html_body: Option<&str>) -> bool {
-    let Some(cid) = content_id.filter(|c| !c.is_empty()) else {
-        return false;
-    };
-    if matches!(att_part.body, PartType::InlineBinary(_)) {
-        return true;
+fn collect_multipart_related_part_ids(msg: &Message<'_>) -> HashSet<u32> {
+    let mut related_ids = HashSet::new();
+    if msg.parts.is_empty() {
+        return related_ids;
     }
-    let Some(html) = html_body else {
+    let mut stack: Vec<(u32, bool)> = vec![(0, false)];
+    let mut visited = HashSet::new();
+    while let Some((part_id, parent_related)) = stack.pop() {
+        if !visited.insert(part_id) {
+            continue;
+        }
+        let Some(part) = msg.parts.get(part_id as usize) else {
+            continue;
+        };
+        let is_related = parent_related
+            || part.content_type().is_some_and(|ct| {
+                ct.ctype().eq_ignore_ascii_case("multipart")
+                    && ct
+                        .subtype()
+                        .is_some_and(|sub| sub.eq_ignore_ascii_case("related"))
+            });
+        if parent_related {
+            related_ids.insert(part_id);
+        }
+        if let PartType::Multipart(children) = &part.body {
+            for &child_id in children {
+                stack.push((child_id, is_related));
+            }
+        }
+    }
+    related_ids
+}
+
+fn is_inline_image_part(
+    att_part: &MessagePart<'_>,
+    content_type: &str,
+    filename: &str,
+    content_id: Option<&str>,
+    in_related: bool,
+    html_body: Option<&str>,
+) -> bool {
+    if !is_image_attachment(content_type, filename) {
         return false;
-    };
-    let needle = format!("cid:{}", cid.to_ascii_lowercase());
-    html.to_ascii_lowercase().contains(&needle)
+    }
+    let disp_ty = att_part
+        .content_disposition()
+        .map(|d| d.ctype().to_ascii_lowercase())
+        .unwrap_or_default();
+    let disp_is_inline = disp_ty == "inline";
+    let disp_is_attachment = disp_ty == "attachment";
+    let has_cid = content_id.is_some_and(|c| !c.trim().is_empty());
+    let has_content_loc = att_part
+        .content_location()
+        .is_some_and(|s| !s.trim().is_empty());
+    let cid_in_html = content_id
+        .zip(html_body)
+        .is_some_and(|(cid, html)| html_references_cid(html, cid));
+
+    cid_in_html
+        || (in_related && (!disp_is_attachment || has_cid || has_content_loc))
+        || (has_cid && !disp_is_attachment)
+        || (disp_is_inline
+            && (has_cid || has_content_loc || matches!(att_part.body, PartType::InlineBinary(_))))
 }
 
 fn extract_first_sender(addr: Option<&Address<'_>>) -> (Option<String>, String) {
@@ -230,9 +284,13 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
         };
         let snippet = build_snippet(&text_body);
 
+        let related_part_ids = collect_multipart_related_part_ids(&msg);
         let mut attachments = Vec::new();
         let mut has_regular_attachment = false;
-        for (idx, att) in msg.attachments().enumerate() {
+        for (idx, &part_id) in msg.attachments.iter().enumerate() {
+            let Some(att) = msg.parts.get(part_id as usize) else {
+                continue;
+            };
             let raw_name = att
                 .attachment_name()
                 .map(decode_rfc2047_header)
@@ -257,7 +315,15 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
                 .content_id()
                 .map(|s| s.trim().trim_matches(['<', '>']).trim().to_string())
                 .filter(|s| !s.is_empty());
-            if !is_inline_cid_only(att, content_id.as_deref(), html_body.as_deref()) {
+            let is_inline = is_inline_image_part(
+                att,
+                &content_type,
+                &filename,
+                content_id.as_deref(),
+                related_part_ids.contains(&part_id),
+                html_body.as_deref(),
+            );
+            if !is_inline {
                 has_regular_attachment = true;
             }
             attachments.push(AttachmentMeta {
@@ -270,6 +336,7 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
                 part_index: idx,
                 imap_section: None,
                 is_cached: true,
+                is_inline,
             });
         }
 
@@ -381,7 +448,7 @@ pub fn parse_header_only_bytes(
         let references = extract_references(msg.references());
         let has_regular_attachment = attachments
             .iter()
-            .any(|a| a.content_id.as_deref().is_none_or(|c| c.trim().is_empty()));
+            .any(|a| !a.is_hidden_inline(None, MessageSyncState::HeadersOnly));
         let thread_id = references
             .first()
             .map(String::as_str)
@@ -423,7 +490,7 @@ pub fn parse_header_only_bytes(
 
     let has_regular_attachment = attachments
         .iter()
-        .any(|a| a.content_id.as_deref().is_none_or(|c| c.trim().is_empty()));
+        .any(|a| !a.is_hidden_inline(None, MessageSyncState::HeadersOnly));
     MessageDetail {
         header: MessageHeader {
             id: params.id.clone(),
@@ -796,6 +863,7 @@ mod tests {
             part_index: 0,
             imap_section: Some("2".into()),
             is_cached: false,
+            is_inline: false,
         }];
         let detail = parse_header_only_bytes(
             raw_hdr,
@@ -820,6 +888,125 @@ mod tests {
         assert!(detail.text_body.is_empty());
         assert_eq!(detail.attachments[0].imap_section.as_deref(), Some("2"));
         assert!(!detail.attachments[0].is_cached);
+    }
+
+    #[test]
+    fn classifies_body_and_signature_images_as_inline_and_keeps_regular_attachments() {
+        let raw = concat!(
+            "From: sender@corp.com\r\n",
+            "To: me@corp.com\r\n",
+            "Subject: Re: PO Update\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"MIX\"\r\n\r\n",
+            "--MIX\r\n",
+            "Content-Type: multipart/related; boundary=\"REL\"\r\n\r\n",
+            "--REL\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>See logo <img src=\"cid:image001.png@01DC\"/></p><!--[if gte vml 1]><v:imagedata src=\"cid:vml%40corp.com\"/></v:shape><![endif]-->\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png; name=\"image001.png\"\r\n",
+            "Content-Disposition: inline; filename=\"image001.png\"\r\n",
+            "Content-ID: <image001.png@01DC>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png; name=\"image002.png\"\r\n",
+            "Content-Disposition: attachment; filename=\"image002.png\"\r\n",
+            "Content-ID: <image002.png@01DC>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--REL\r\n",
+            "Content-Type: image/png; name=\"image.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--REL--\r\n",
+            "--MIX\r\n",
+            "Content-Type: image/png; name=\"vml_sig.png\"\r\n",
+            "Content-Disposition: attachment; filename=\"vml_sig.png\"\r\n",
+            "Content-ID: <vml@corp.com>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--MIX\r\n",
+            "Content-Type: image/png; name=\"site_photo.png\"\r\n",
+            "Content-Disposition: attachment; filename=\"site_photo.png\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--MIX\r\n",
+            "Content-Type: application/pdf; name=\"drawing.pdf\"\r\n",
+            "Content-Disposition: attachment; filename=\"drawing.pdf\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "JVBERi0xLjQK\r\n",
+            "--MIX--\r\n"
+        )
+        .as_bytes();
+
+        let detail = parse_eml_bytes(
+            raw,
+            ParseEmlParams {
+                id: "m_sig".into(),
+                account_id: "acc1",
+                folder_id: "fld1",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc1/INBOX/2026-12/1_m_sig.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        assert!(detail.header.has_attachment);
+        let inline_names: Vec<&str> = detail
+            .attachments
+            .iter()
+            .filter(|a| a.is_inline)
+            .map(|a| a.filename.as_str())
+            .collect();
+        let regular_names: Vec<&str> = detail
+            .attachments
+            .iter()
+            .filter(|a| !a.is_inline)
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(
+            inline_names,
+            vec!["image001.png", "image002.png", "image.png", "vml_sig.png"]
+        );
+        assert_eq!(regular_names, vec!["site_photo.png", "drawing.pdf"]);
+
+        // Signature-only message (no regular attachments) must have has_attachment == false.
+        let sig_only = concat!(
+            "From: sender@corp.com\r\n",
+            "To: me@corp.com\r\n",
+            "Subject: Thanks\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=\"R1\"\r\n\r\n",
+            "--R1\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>Thanks</p><img src=\"cid:sig@corp.com\"/>\r\n",
+            "--R1\r\n",
+            "Content-Type: image/png; name=\"image001.png\"\r\n",
+            "Content-Disposition: inline; filename=\"image001.png\"\r\n",
+            "Content-ID: <sig@corp.com>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "iVBORw0KGgo=\r\n",
+            "--R1--\r\n"
+        )
+        .as_bytes();
+        let sig_detail = parse_eml_bytes(
+            sig_only,
+            ParseEmlParams {
+                id: "m_sig_only".into(),
+                account_id: "acc1",
+                folder_id: "fld1",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc1/INBOX/2026-12/1_m_sig_only.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        assert!(!sig_detail.header.has_attachment);
+        assert_eq!(sig_detail.attachments.len(), 1);
+        assert!(sig_detail.attachments[0].is_inline);
     }
 
     #[test]

@@ -5,8 +5,10 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Cloud,
   Download,
+  Edit3,
   ExternalLink,
   Eye,
   FileCode,
@@ -19,10 +21,12 @@ import {
   MailOpen,
   MailX,
   Maximize2,
+  MoreHorizontal,
   Paperclip,
   Printer,
   Reply,
   ReplyAll,
+  Search,
   ShieldAlert,
   Star,
   Sun,
@@ -34,6 +38,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { translate, useI18n } from "../i18n";
 import type {
   Account,
@@ -81,10 +86,15 @@ interface ReadingPaneProps {
   conversationMode?: boolean;
   highlightQuery?: string;
   isStandaloneTab?: boolean;
+  paneLayout?: "right" | "bottom";
   labelMenuTrigger?: number;
+  findTrigger?: number;
   syncPolicy?: AccountSyncPolicy | null;
   hydratingId?: string | null;
+  hydrationError?: string | null;
   onHydrateMessage?: (messageId: string, downloadFull: boolean) => Promise<RenderedMessage | null | void>;
+  onRetryDetail?: () => void;
+  onEditRemoteDraft?: (detail: RenderedMessage) => void;
   onZoom: (delta: number) => void;
   onSelectMessage: (id: string, isReadHint?: boolean) => void;
   onOpenInTab?: (id: string, subject: string) => void;
@@ -282,7 +292,10 @@ export function adaptHtmlForDarkPaper(doc: Document): void {
         if (el.hasAttribute("bgcolor")) el.removeAttribute("bgcolor");
         childPreserved = false;
       } else if (lum > 0.55 || sat >= 0.25) {
-        // Keep brand CTA button / colored alert background and its original contrasting ink
+        // Keep brand CTA button / colored alert background and ensure light preserved surfaces don't inherit white dark-paper ink
+        if (lum > 0.55 && !el.style.color && !(el.tagName === "FONT" && el.hasAttribute("color"))) {
+          el.style.color = "#161616";
+        }
         childPreserved = true;
       } else if (lum < 0.12 && sat < 0.2) {
         el.style.backgroundColor = "#1f1f1f";
@@ -311,10 +324,19 @@ export function adaptHtmlForDarkPaper(doc: Document): void {
         }
       }
 
-      if (el.style.borderColor) {
-        const bc = parseCssColor(el.style.borderColor);
-        if (bc && relativeLuminance(bc.r, bc.g, bc.b) > 0.72) {
-          el.style.borderColor = "#2e2e2e";
+      for (const prop of [
+        "borderColor",
+        "borderTopColor",
+        "borderRightColor",
+        "borderBottomColor",
+        "borderLeftColor",
+      ] as const) {
+        const rawBorder = el.style[prop];
+        if (rawBorder) {
+          const bc = parseCssColor(rawBorder);
+          if (bc && relativeLuminance(bc.r, bc.g, bc.b) > 0.72) {
+            el.style[prop] = "#2e2e2e";
+          }
         }
       }
     }
@@ -411,6 +433,7 @@ export function buildSandboxedSrcDoc(
   const fg = darkPaper ? "#eaeaea" : "#161616";
   const muted = darkPaper ? "#adadad" : "#666666";
   const border = darkPaper ? "#2c2c2c" : "#e4e4e4";
+  const quoteBorder = darkPaper ? "#464646" : "#e4e4e4";
   const linkColor = darkPaper ? "#78a6f2" : "#2e64c5";
   const markBg = darkPaper ? "#664d03" : "#fef08a";
   const markFg = darkPaper ? "#fff8dc" : "#161616";
@@ -421,7 +444,7 @@ export function buildSandboxedSrcDoc(
     ? `html { color-scheme: dark; }
   th { background-color: #242424; font-weight: 600; }
   .rf-quote-meta, .rf-quote-divider { color: ${muted} !important; }
-  blockquote.rf-quote { border-left-color: ${border} !important; }`
+  blockquote.rf-quote { border-left-color: ${quoteBorder} !important; }`
     : `html { color-scheme: light; }
   .rf-quote-meta { color: #57534e; }`;
 
@@ -442,7 +465,7 @@ export function buildSandboxedSrcDoc(
   pre { overflow-x: auto; max-width: 100%; white-space: pre-wrap; padding: 10px 12px; border-radius: 4px; background: ${darkPaper ? "#242424" : "#f5f5f5"}; border: 1px solid ${border}; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.9em; }
   hr { border: 0; border-top: 1px solid ${border}; margin: 14px 0; }
   .rf-plain-body { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 78ch; }
-  blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${border}; color: ${muted}; }
+  blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${quoteBorder}; color: ${muted}; }
   ${quoteCollapseCss}
   mark.rf-hl { background: ${markBg}; color: ${markFg}; padding: 0 2px; border-radius: 2px; }
   code { font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.92em; padding: 1px 4px; border-radius: 3px; background: ${darkPaper ? "#242424" : "#f2f2f2"}; }
@@ -510,6 +533,7 @@ function filterVisibleAttachments(attachments: AttachmentMeta[], htmlBody: strin
   if (!attachments.length) return attachments;
   const html = htmlBody ?? "";
   return attachments.filter((att) => {
+    if (att.is_inline) return false;
     const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim();
     if (!cid) return true;
     const escaped = cid.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -527,7 +551,11 @@ interface AttachmentStripProps {
 
 function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview }: AttachmentStripProps) {
   const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
   const clickTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    setExpanded(false);
+  }, [messageId]);
   useEffect(() => {
     return () => {
       if (clickTimerRef.current !== null) {
@@ -540,6 +568,13 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
     [attachments, htmlBody],
   );
   if (visibleAttachments.length === 0) return null;
+  const COLLAPSE_THRESHOLD = 4;
+  const hiddenCount =
+    !expanded && visibleAttachments.length > COLLAPSE_THRESHOLD
+      ? visibleAttachments.length - COLLAPSE_THRESHOLD
+      : 0;
+  const displayedAttachments =
+    hiddenCount > 0 ? visibleAttachments.slice(0, COLLAPSE_THRESHOLD) : visibleAttachments;
 
   const handleOpenSystemApp = (att: AttachmentMeta) => {
     void api
@@ -571,7 +606,7 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
 
   return (
     <div className="rf-attachments">
-      {visibleAttachments.map((att) => (
+      {displayedAttachments.map((att) => (
         <div key={att.id} className="rf-attach-chip-group">
           <button
             type="button"
@@ -646,6 +681,26 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
           </button>
         </div>
       ))}
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          className="rf-btn-secondary"
+          style={{ height: 26, fontSize: 11.5 }}
+          onClick={() => setExpanded(true)}
+        >
+          <span>{t("reading.showMoreAttach", { count: hiddenCount })}</span>
+        </button>
+      )}
+      {expanded && visibleAttachments.length > COLLAPSE_THRESHOLD && (
+        <button
+          type="button"
+          className="rf-btn-secondary"
+          style={{ height: 26, fontSize: 11.5 }}
+          onClick={() => setExpanded(false)}
+        >
+          <span>{t("reading.collapseAttach")}</span>
+        </button>
+      )}
       {visibleAttachments.length > 1 && (
         <button type="button" className="rf-btn-secondary" style={{ height: 26, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
           <FolderDown size={12} />
@@ -724,6 +779,10 @@ function StackedThreadCard({
   const { t, lang } = useI18n();
   const cardIframeRef = useRef<HTMLIFrameElement | null>(null);
   const [headerExpanded, setHeaderExpanded] = useState(false);
+  const visibleThreadAttachments = useMemo(
+    () => filterVisibleAttachments(item.attachments, item.sanitized_html),
+    [item.attachments, item.sanitized_html],
+  );
   const srcDoc = useMemo(() => {
     if (!expanded || !item.body_loaded) return "";
     const { html, isPlainText } = prepareBodyHtmlWithRemoteImages(
@@ -773,10 +832,10 @@ function StackedThreadCard({
           )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {(item.attachments.length > 0 || (!item.body_loaded && item.header.has_attachment)) && (
+          {(visibleThreadAttachments.length > 0 || (!item.body_loaded && item.header.has_attachment)) && (
             <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 2 }}>
               <Paperclip size={11} />
-              {item.attachments.length > 0 ? item.attachments.length : null}
+              {visibleThreadAttachments.length > 0 ? visibleThreadAttachments.length : null}
             </span>
           )}
           <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
@@ -835,11 +894,11 @@ function StackedThreadCard({
             </div>
           </div>
 
-          {filterVisibleAttachments(item.attachments, item.sanitized_html).length > 0 && (
+          {visibleThreadAttachments.length > 0 && (
             <div style={{ padding: "6px 14px", borderBottom: "1px solid var(--edge)" }}>
               <AttachmentStrip
                 messageId={item.header.id}
-                attachments={item.attachments}
+                attachments={visibleThreadAttachments}
                 htmlBody={item.sanitized_html}
                 strokeW={strokeW}
                 onPreview={onPreviewAttachment}
@@ -898,10 +957,15 @@ export function ReadingPane({
   conversationMode = false,
   highlightQuery = "",
   isStandaloneTab = false,
+  paneLayout = "right",
   labelMenuTrigger = 0,
+  findTrigger = 0,
   syncPolicy = null,
   hydratingId = null,
+  hydrationError = null,
   onHydrateMessage,
+  onRetryDetail,
+  onEditRemoteDraft,
   onZoom,
   onSelectMessage,
   onOpenInTab,
@@ -933,12 +997,23 @@ export function ReadingPane({
     onToggleHeaderExpanded ?? (() => setLocalHeaderExpanded((v) => !v));
   const [subjectMenu, setSubjectMenu] = useState<SubjectMenuState | null>(null);
   const [collapseQuotes, setCollapseQuotes] = useState(collapseQuotesDefault);
-  const [showThreadList, setShowThreadList] = useState(true);
+  const [showThreadList, setShowThreadList] = useState(paneLayout !== "bottom");
+  useEffect(() => {
+    setShowThreadList(paneLayout !== "bottom");
+  }, [paneLayout]);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [loadedItems, setLoadedItems] = useState<Record<string, ThreadItem>>({});
   const [loadingItemIds, setLoadingItemIds] = useState<Record<string, boolean>>({});
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [quickLabelInput, setQuickLabelInput] = useState("");
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatchCount, setFindMatchCount] = useState(0);
+  const [findActiveIndex, setFindActiveIndex] = useState(0);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const findMarksRef = useRef<HTMLElement[]>([]);
+  const paneRef = useRef<HTMLElement | null>(null);
   const [quickReply, setQuickReply] = useState("");
   const [sendingQuick, setSendingQuick] = useState(false);
   const [confirmQuickSendOpen, setConfirmQuickSendOpen] = useState(false);
@@ -947,6 +1022,7 @@ export function ReadingPane({
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<{ messageId: string; att: AttachmentMeta } | null>(null);
   const [localHydratingId, setLocalHydratingId] = useState<string | null>(null);
+  const [localHydrationErrors, setLocalHydrationErrors] = useState<Record<string, string>>({});
   const [unsubConfirm, setUnsubConfirm] = useState<{ messageId: string; domain: string } | null>(null);
   const [unsubBusy, setUnsubBusy] = useState(false);
   const [unsubscribedIds, setUnsubscribedIds] = useState<Set<string>>(() => new Set());
@@ -969,7 +1045,6 @@ export function ReadingPane({
   const hadQuickDraftRef = useRef(false);
   const quickEditedRef = useRef(false);
   const quickLabelInputRef = useRef<HTMLInputElement | null>(null);
-  const labelPopoverWrapRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeCleanupRef = useRef<WeakMap<HTMLIFrameElement, () => void>>(new WeakMap());
   const onMailtoRef = useRef(onMailto);
@@ -984,27 +1059,160 @@ export function ReadingPane({
   const activeThreadIdRef = useRef<string | null>(null);
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
 
+  const closeLabelMenu = useCallback(() => setLabelMenuOpen(false), []);
+  const closeMoreMenu = useCallback(() => setMoreMenuOpen(false), []);
+
+  const labelPopover = useAnchoredPopover({
+    open: labelMenuOpen,
+    onClose: closeLabelMenu,
+    menuWidth: 210,
+    menuHeight: 240,
+    align: "left",
+  });
+
+  const morePopover = useAnchoredPopover({
+    open: moreMenuOpen,
+    onClose: closeMoreMenu,
+    menuWidth: 248,
+    menuHeight: 300,
+    align: "right",
+    keyboardNavigation: true,
+  });
+
+  const clearFindMarks = useCallback(() => {
+    const iframes: HTMLIFrameElement[] = [];
+    if (iframeRef.current) iframes.push(iframeRef.current);
+    if (paneRef.current) {
+      paneRef.current.querySelectorAll("iframe.rf-conv-iframe").forEach((el) => {
+        if (el instanceof HTMLIFrameElement) iframes.push(el);
+      });
+    }
+    for (const frame of iframes) {
+      try {
+        const doc = frame.contentDocument;
+        if (!doc) continue;
+        doc.querySelectorAll("mark[data-rf-find='1']").forEach((mark) => {
+          const parent = mark.parentNode;
+          if (!parent) return;
+          parent.replaceChild(doc.createTextNode(mark.textContent ?? ""), mark);
+          parent.normalize();
+        });
+      } catch {
+        // Ignore cross-origin / unloaded frames
+      }
+    }
+    findMarksRef.current = [];
+  }, []);
+
+  const runInMessageFind = useCallback(
+    (query: string, focusIndex = 0) => {
+      clearFindMarks();
+      const q = query.trim();
+      if (!q) {
+        setFindMatchCount(0);
+        setFindActiveIndex(0);
+        return;
+      }
+      const lowerQ = q.toLowerCase();
+      const iframes: HTMLIFrameElement[] = [];
+      if (iframeRef.current) iframes.push(iframeRef.current);
+      if (paneRef.current) {
+        paneRef.current.querySelectorAll("iframe.rf-conv-iframe").forEach((el) => {
+          if (el instanceof HTMLIFrameElement) iframes.push(el);
+        });
+      }
+      const marks: HTMLElement[] = [];
+      for (const frame of iframes) {
+        try {
+          const doc = frame.contentDocument;
+          if (!doc?.body) continue;
+          const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+          const textNodes: Text[] = [];
+          let cur = walker.nextNode();
+          while (cur) {
+            const parentTag = cur.parentElement?.tagName;
+            if (parentTag !== "STYLE" && parentTag !== "SCRIPT" && (cur.nodeValue ?? "").toLowerCase().includes(lowerQ)) {
+              textNodes.push(cur as Text);
+            }
+            cur = walker.nextNode();
+          }
+          for (const node of textNodes) {
+            const text = node.nodeValue ?? "";
+            const lower = text.toLowerCase();
+            let cursor = 0;
+            let idx = lower.indexOf(lowerQ, cursor);
+            if (idx < 0) continue;
+            const frag = doc.createDocumentFragment();
+            while (idx >= 0) {
+              if (idx > cursor) frag.appendChild(doc.createTextNode(text.slice(cursor, idx)));
+              const m = doc.createElement("mark");
+              m.setAttribute("data-rf-find", "1");
+              m.style.background = "#fde047";
+              m.style.color = "#161616";
+              m.style.padding = "0 1px";
+              m.style.borderRadius = "2px";
+              m.textContent = text.slice(idx, idx + q.length);
+              frag.appendChild(m);
+              marks.push(m);
+              cursor = idx + q.length;
+              idx = lower.indexOf(lowerQ, cursor);
+            }
+            if (cursor < text.length) frag.appendChild(doc.createTextNode(text.slice(cursor)));
+            node.parentNode?.replaceChild(frag, node);
+          }
+        } catch {
+          // Ignore unloaded frames
+        }
+      }
+      findMarksRef.current = marks;
+      setFindMatchCount(marks.length);
+      if (marks.length > 0) {
+        const clamped = ((focusIndex % marks.length) + marks.length) % marks.length;
+        setFindActiveIndex(clamped);
+        marks.forEach((m, i) => {
+          m.style.background = i === clamped ? "#f97316" : "#fde047";
+          m.style.color = i === clamped ? "#ffffff" : "#161616";
+        });
+        marks[clamped].scrollIntoView({ block: "center", behavior: "smooth" });
+      } else {
+        setFindActiveIndex(0);
+      }
+    },
+    [clearFindMarks],
+  );
+
+  const stepFindMatch = useCallback((delta: number) => {
+    const marks = findMarksRef.current;
+    if (marks.length === 0) return;
+    setFindActiveIndex((prev) => {
+      const next = ((prev + delta) % marks.length + marks.length) % marks.length;
+      marks.forEach((m, i) => {
+        m.style.background = i === next ? "#f97316" : "#fde047";
+        m.style.color = i === next ? "#ffffff" : "#161616";
+      });
+      marks[next].scrollIntoView({ block: "center", behavior: "smooth" });
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
-    if (!labelMenuOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (labelPopoverWrapRef.current && !labelPopoverWrapRef.current.contains(e.target as Node)) {
-        setLabelMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setLabelMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onMouseDown, true);
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => {
-      window.removeEventListener("mousedown", onMouseDown, true);
-      window.removeEventListener("keydown", onKeyDown, true);
-    };
-  }, [labelMenuOpen]);
+    if (findTrigger <= 0) return;
+    setFindOpen(true);
+    window.setTimeout(() => {
+      findInputRef.current?.focus();
+      findInputRef.current?.select();
+    }, 0);
+  }, [findTrigger]);
+
+  useEffect(() => {
+    if (!findOpen) {
+      clearFindMarks();
+      setFindMatchCount(0);
+      setFindActiveIndex(0);
+      return;
+    }
+    runInMessageFind(findQuery, 0);
+  }, [findOpen, findQuery, detail?.header.id, runInMessageFind, clearFindMarks]);
 
   const isStackedConv = Boolean(conversationMode && detail && detail.thread.length > 1);
   const highlightTerms = useMemo(() => extractHighlightTerms(highlightQuery), [highlightQuery]);
@@ -1094,6 +1302,7 @@ export function ReadingPane({
 
   useEffect(() => {
     if (labelMenuTrigger <= 0 || !detail) return;
+    setMoreMenuOpen(false);
     setLabelMenuOpen(true);
     window.setTimeout(() => quickLabelInputRef.current?.focus(), 0);
   }, [labelMenuTrigger, detail]);
@@ -1101,6 +1310,7 @@ export function ReadingPane({
   useEffect(() => {
     setQuickReply("");
     setLabelMenuOpen(false);
+    setMoreMenuOpen(false);
     setSubjectMenu(null);
     setAllowRemoteForMsg(false);
     setResolvedImages({});
@@ -1191,17 +1401,27 @@ export function ReadingPane({
   );
 
   const triggerHydrate = useCallback(
-    async (messageId: string, downloadFull: boolean) => {
+    async (messageId: string, downloadFull: boolean): Promise<boolean> => {
       if (onHydrateMessage) {
-        await onHydrateMessage(messageId, downloadFull);
-        return;
+        const res = await onHydrateMessage(messageId, downloadFull);
+        return Boolean(res);
       }
       setLocalHydratingId(messageId);
+      setLocalHydrationErrors((prev) => {
+        if (!(messageId in prev)) return prev;
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
       try {
         await api.hydrateMessageContent(messageId, downloadFull);
         toast.success(t("reading.hydrateSuccess"));
+        return true;
       } catch (err) {
-        toast.error(t("reading.hydrateFailed", { err: String(err) }));
+        const msg = String(err);
+        setLocalHydrationErrors((prev) => ({ ...prev, [messageId]: msg }));
+        toast.error(t("reading.hydrateFailed", { err: msg }));
+        return false;
       } finally {
         setLocalHydratingId((prev) => (prev === messageId ? null : prev));
       }
@@ -1216,8 +1436,29 @@ export function ReadingPane({
     if (!syncPolicy || syncPolicy.hydrate_on_open === "manual") return;
     if (autoHydratedIdsRef.current.has(curId)) return;
     autoHydratedIdsRef.current.add(curId);
-    void triggerHydrate(curId, syncPolicy.hydrate_on_open === "auto_full");
+    void triggerHydrate(curId, syncPolicy.hydrate_on_open === "auto_full").then((ok) => {
+      if (!ok) {
+        autoHydratedIdsRef.current.delete(curId);
+      }
+    });
   }, [detail?.header.id, detail?.header.sync_state, syncPolicy, triggerHydrate]);
+
+  const effectiveHydrationError = detail
+    ? (hydrationError ?? localHydrationErrors[detail.header.id] ?? null)
+    : null;
+  const preferFullHydrateFallback = Boolean(
+    effectiveHydrationError &&
+      /bodystructure|no body sections|auto-hydration cap/i.test(effectiveHydrationError),
+  );
+  const unresolvedCidCount = useMemo(() => {
+    if (!detail || detail.header.sync_state !== "body_only" || !detail.sanitized_html) return 0;
+    const matches = detail.sanitized_html.match(/<img\b[^>]*\bsrc\s*=\s*["']cid:[^"']+["']/gi);
+    return matches ? matches.length : 0;
+  }, [detail]);
+  const isRemoteDraftMsg = useMemo(() => {
+    if (!detail) return false;
+    return folders.some((f) => f.id === detail.header.folder_id && f.role === "drafts");
+  }, [detail, folders]);
 
   const isHydratingCurrent = Boolean(
     detail && (hydratingId === detail.header.id || localHydratingId === detail.header.id),
@@ -1450,6 +1691,9 @@ export function ReadingPane({
         }
         const ctrl = evt.ctrlKey || evt.metaKey;
         const lower = evt.key.toLowerCase();
+        if (evt.key === "Enter" && !ctrl && !evt.altKey && targetEl?.closest("a, area, button, summary")) {
+          return;
+        }
         const isSingleKey =
           !ctrl &&
           !evt.altKey &&
@@ -1633,10 +1877,15 @@ export function ReadingPane({
   if (error && !detail) {
     return (
       <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
-        <div className="rf-empty-state" role="alert">
+        <div className="rf-empty-state" role="alert" style={{ gap: 10 }}>
           <div style={{ color: "var(--status-danger)" }}>
             {t("mailbox.loadDetailFailed", { err: error })}
           </div>
+          {onRetryDetail && (
+            <button type="button" className="rf-btn-secondary" onClick={onRetryDetail}>
+              {t("reading.retryLoad")}
+            </button>
+          )}
         </div>
       </section>
     );
@@ -1677,21 +1926,62 @@ export function ReadingPane({
   const authMagic = detail.auth_info?.magic_link ?? null;
   const currentOtpKey = authOtp ? `${detail.header.id}:${authOtp}` : null;
 
+  const allThreadExpanded = isStackedConv && effectiveThread.every((thr) => expandedCards[thr.header.id]);
+
+  const handleToggleThreadAll = () => {
+    const next: Record<string, boolean> = {};
+    if (allThreadExpanded) {
+      effectiveThread.forEach((thr, idx) => {
+        next[thr.header.id] = idx === effectiveThread.length - 1;
+      });
+      setExpandedCards(next);
+      return;
+    }
+    let unloadedBudget = MAX_EXPAND_ALL_LOAD;
+    const toLoad: ThreadItem[] = [];
+    for (let i = effectiveThread.length - 1; i >= 0; i--) {
+      const thr = effectiveThread[i];
+      if (thr.body_loaded) {
+        next[thr.header.id] = true;
+      } else if (unloadedBudget > 0) {
+        next[thr.header.id] = true;
+        unloadedBudget -= 1;
+        toLoad.push(thr);
+      }
+    }
+    setExpandedCards(next);
+    for (const thr of toLoad) {
+      void ensureItemLoaded(thr);
+    }
+  };
+
   return (
-    <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
+    <section ref={paneRef} className="rf-reading-pane" aria-label={t("reading.paneAria")}>
       <div className="rf-reading-toolbar">
         <div className="rf-reading-actions">
           <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply", detail)}>
             <Reply size={13} strokeWidth={strokeW} />
             <span>{t("reading.reply")}</span>
           </button>
-          <button type="button" className="rf-btn-secondary" onClick={() => onReply("reply_all", detail)}>
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            aria-label={t("reading.replyAll")}
+            title={t("reading.replyAll")}
+            onClick={() => onReply("reply_all", detail)}
+          >
             <ReplyAll size={13} strokeWidth={strokeW} />
-            <span>{t("reading.replyAll")}</span>
+            <span className="rf-toolbar-label">{t("reading.replyAll")}</span>
           </button>
-          <button type="button" className="rf-btn-secondary" onClick={() => onReply("forward", detail)}>
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            aria-label={t("reading.forward")}
+            title={t("reading.forward")}
+            onClick={() => onReply("forward", detail)}
+          >
             <Forward size={13} strokeWidth={strokeW} />
-            <span>{t("reading.forward")}</span>
+            <span className="rf-toolbar-label">{t("reading.forward")}</span>
           </button>
           <button
             type="button"
@@ -1722,25 +2012,30 @@ export function ReadingPane({
           </button>
 
           {/* Label Picker Trigger */}
-          <div ref={labelPopoverWrapRef} style={{ position: "relative" }}>
+          <div ref={labelPopover.wrapRef} style={{ position: "relative" }}>
             <button
+              ref={labelPopover.triggerRef}
               type="button"
               className={`rf-btn-secondary${labelMenuOpen ? " active" : ""}`}
+              aria-label={t("reading.labelBtn")}
+              aria-haspopup="menu"
               aria-expanded={labelMenuOpen}
               onClick={(e) => {
                 e.stopPropagation();
+                setMoreMenuOpen(false);
                 setLabelMenuOpen((v) => !v);
               }}
               title={t("reading.labelKeyTip")}
             >
               <Tag size={12} strokeWidth={strokeW} />
-              <span>{t("reading.labelBtn")}</span>
+              <span className="rf-toolbar-label">{t("reading.labelBtn")}</span>
             </button>
-            {labelMenuOpen && (
+            {labelMenuOpen && labelPopover.pos && (
               <div
+                ref={labelPopover.menuRef}
                 className="rf-popover-menu"
                 role="menu"
-                style={{ position: "absolute", top: 30, left: 0, width: 210 }}
+                style={{ position: "fixed", top: labelPopover.pos.y, left: labelPopover.pos.x, width: 210 }}
                 onClick={(e) => e.stopPropagation()}
               >
                 {allLabels.map((lbl) => {
@@ -1778,7 +2073,8 @@ export function ReadingPane({
                         setQuickLabelInput("");
                         void onToggleLabel(detail.header.id, name, true);
                       } else if (e.key === "Escape") {
-                        setLabelMenuOpen(false);
+                        e.stopPropagation();
+                        labelPopover.closeAndFocusTrigger();
                       }
                     }}
                   />
@@ -1810,53 +2106,16 @@ export function ReadingPane({
               type="button"
               className="rf-btn-secondary"
               disabled={isUnsubscribed || unsubBusy}
+              aria-label={isUnsubscribed ? t("reading.unsubscribedBtn") : t("reading.unsubscribeBtn")}
               onClick={() =>
                 setUnsubConfirm({ messageId: detail.header.id, domain: unsubscribeDomain })
               }
               title={unsubscribeDomain}
             >
               <MailX size={13} strokeWidth={strokeW} />
-              <span>{isUnsubscribed ? t("reading.unsubscribedBtn") : t("reading.unsubscribeBtn")}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="rf-icon-btn"
-            onClick={() => void handleExportEml(detail.header.id, detail.header.subject)}
-            aria-label={t("reading.exportEml")}
-            title={t("reading.exportEml")}
-          >
-            <FileDown size={14} strokeWidth={strokeW} />
-          </button>
-          <button
-            type="button"
-            className="rf-icon-btn"
-            onClick={handlePrint}
-            aria-label={t("reading.printAria")}
-            title={t("reading.printKeyTip")}
-          >
-            <Printer size={14} strokeWidth={strokeW} />
-          </button>
-          {onViewSource && (
-            <button
-              type="button"
-              className="rf-icon-btn"
-              onClick={() => onViewSource(detail)}
-              aria-label={t("ctx.viewRawSource")}
-              title={t("reading.viewSourceKeyTip")}
-            >
-              <FileCode size={14} strokeWidth={strokeW} />
-            </button>
-          )}
-          {!isStandaloneTab && onOpenInTab && (
-            <button
-              type="button"
-              className="rf-icon-btn"
-              onClick={() => onOpenInTab(detail.header.id, detail.header.subject)}
-              aria-label={t("reading.openInTab")}
-              title={t("reading.openInTab")}
-            >
-              <ExternalLink size={14} strokeWidth={strokeW} />
+              <span className="rf-toolbar-label">
+                {isUnsubscribed ? t("reading.unsubscribedBtn") : t("reading.unsubscribeBtn")}
+              </span>
             </button>
           )}
         </div>
@@ -1864,93 +2123,290 @@ export function ReadingPane({
         <div className="rf-reading-actions">
           {highlightTerms.length > 0 && (
             <span
-              className="rf-badge-tag"
+              className="rf-badge-tag rf-toolbar-hl-badge"
               title={t("reading.highlightTitle", { terms: highlightTerms.join(t("reading.keywordSep")) })}
             >
               {t("reading.highlightBadge", { count: highlightTerms.length })}
             </span>
           )}
-          {isStackedConv && (
+          <div ref={morePopover.wrapRef} style={{ position: "relative" }}>
             <button
+              ref={morePopover.triggerRef}
               type="button"
-              className="rf-btn-secondary"
-              onClick={() => {
-                const allOpen = effectiveThread.every((thr) => expandedCards[thr.header.id]);
-                const next: Record<string, boolean> = {};
-                if (allOpen) {
-                  effectiveThread.forEach((thr, idx) => {
-                    next[thr.header.id] = idx === effectiveThread.length - 1;
-                  });
-                  setExpandedCards(next);
-                  return;
-                }
-                let unloadedBudget = MAX_EXPAND_ALL_LOAD;
-                const toLoad: ThreadItem[] = [];
-                for (let i = effectiveThread.length - 1; i >= 0; i--) {
-                  const thr = effectiveThread[i];
-                  if (thr.body_loaded) {
-                    next[thr.header.id] = true;
-                  } else if (unloadedBudget > 0) {
-                    next[thr.header.id] = true;
-                    unloadedBudget -= 1;
-                    toLoad.push(thr);
-                  }
-                }
-                setExpandedCards(next);
-                for (const thr of toLoad) {
-                  void ensureItemLoaded(thr);
+              className={`rf-icon-btn${moreMenuOpen ? " active" : ""}`}
+              aria-label={t("reading.moreActions")}
+              title={t("reading.moreActions")}
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={(e) => {
+                e.stopPropagation();
+                setLabelMenuOpen(false);
+                setMoreMenuOpen((v) => !v);
+              }}
+              onKeyDown={(e) => {
+                if (!moreMenuOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+                  e.preventDefault();
+                  setLabelMenuOpen(false);
+                  setMoreMenuOpen(true);
                 }
               }}
             >
-              {effectiveThread.every((thr) => expandedCards[thr.header.id])
-                ? t("reading.collapseHistory")
-                : t("reading.expandAll")}
+              <MoreHorizontal size={15} strokeWidth={strokeW} />
             </button>
-          )}
-          {hasQuote && (
-            <button
-              type="button"
-              className={`rf-btn-secondary${!collapseQuotes ? " active" : ""}`}
-              onClick={() => setCollapseQuotes((v) => !v)}
-            >
-              {collapseQuotes ? t("reading.expandQuotes") : t("reading.collapseQuotes")}
-            </button>
-          )}
-          {resolvedTheme === "dark" && (
-            <button
-              type="button"
-              className={`rf-btn-secondary${darkSafePaper ? " active" : ""}`}
-              aria-pressed={darkSafePaper}
-              onClick={toggleDarkSafePaper}
-              title={t("reading.paperToggleTip")}
-            >
-              <Sun size={12} />
-              <span>{t("reading.paperLight")}</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="rf-icon-btn"
-            onClick={() => onZoom(-1)}
-            aria-label={t("reading.zoomOutTip")}
-            title={t("reading.zoomOutTip")}
-          >
-            <ZoomOut size={13} />
-          </button>
-          <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 28, textAlign: "center" }}>
-            {fontSize}px
+            {moreMenuOpen && morePopover.pos && (
+              <div
+                ref={morePopover.menuRef}
+                className="rf-popover-menu"
+                role="menu"
+                aria-label={t("reading.moreActions")}
+                style={{ position: "fixed", top: morePopover.pos.y, left: morePopover.pos.x, width: 248 }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="rf-popover-section">{t("reading.menuSectionDisplay")}</div>
+                {hasQuote && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`rf-popover-item${!collapseQuotes ? " active" : ""}`}
+                    onClick={() => {
+                      setCollapseQuotes((v) => !v);
+                      morePopover.closeAndFocusTrigger();
+                    }}
+                  >
+                    <span>{collapseQuotes ? t("reading.expandQuotes") : t("reading.collapseQuotes")}</span>
+                    {!collapseQuotes && <Check size={12} />}
+                  </button>
+                )}
+                {isStackedConv && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="rf-popover-item"
+                    onClick={() => {
+                      handleToggleThreadAll();
+                      morePopover.closeAndFocusTrigger();
+                    }}
+                  >
+                    <span>{allThreadExpanded ? t("reading.collapseHistory") : t("reading.expandAll")}</span>
+                  </button>
+                )}
+                {resolvedTheme === "dark" && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={darkSafePaper}
+                    className={`rf-popover-item${darkSafePaper ? " active" : ""}`}
+                    title={t("reading.paperToggleTip")}
+                    onClick={() => {
+                      toggleDarkSafePaper();
+                      morePopover.closeAndFocusTrigger();
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Sun size={13} strokeWidth={strokeW} />
+                      <span>{t("reading.paperLight")}</span>
+                    </span>
+                    {darkSafePaper && <Check size={12} />}
+                  </button>
+                )}
+                <div className="rf-popover-zoom-row">
+                  <span>{t("reading.fontSizeLabel")}</span>
+                  <div className="rf-popover-zoom-controls">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="rf-icon-btn"
+                      style={{ width: 24, height: 22 }}
+                      onClick={() => onZoom(-1)}
+                      aria-label={t("reading.zoomOutTip")}
+                      title={t("reading.zoomOutTip")}
+                    >
+                      <ZoomOut size={13} />
+                    </button>
+                    <span
+                      className="mono tabular"
+                      style={{ fontSize: 11, color: "var(--ink-secondary)", minWidth: 30, textAlign: "center" }}
+                    >
+                      {fontSize}px
+                    </span>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="rf-icon-btn"
+                      style={{ width: 24, height: 22 }}
+                      onClick={() => onZoom(1)}
+                      aria-label={t("reading.zoomInTip")}
+                      title={t("reading.zoomInTip")}
+                    >
+                      <ZoomIn size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rf-popover-sep" />
+                <div className="rf-popover-section">{t("reading.menuSectionMessage")}</div>
+                {!isStandaloneTab && onOpenInTab && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="rf-popover-item"
+                    onClick={() => {
+                      closeMoreMenu();
+                      onOpenInTab(detail.header.id, detail.header.subject);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <ExternalLink size={13} strokeWidth={strokeW} />
+                      <span>{t("reading.openInTab")}</span>
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    morePopover.closeAndFocusTrigger();
+                    void handleExportEml(detail.header.id, detail.header.subject);
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <FileDown size={13} strokeWidth={strokeW} />
+                    <span>{t("reading.exportEml")}</span>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="rf-popover-item"
+                  onClick={() => {
+                    morePopover.closeAndFocusTrigger();
+                    handlePrint();
+                  }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Printer size={13} strokeWidth={strokeW} />
+                    <span>{t("reading.printMenu")}</span>
+                  </span>
+                  <span className="rf-popover-kbd">Ctrl+P</span>
+                </button>
+                {onViewSource && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="rf-popover-item"
+                    onClick={() => {
+                      closeMoreMenu();
+                      onViewSource(detail);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <FileCode size={13} strokeWidth={strokeW} />
+                      <span>{t("ctx.viewRawSource")}</span>
+                    </span>
+                    <span className="rf-popover-kbd">Ctrl+Alt+U</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {findOpen && (
+        <div className="rf-find-bar" role="search">
+          <Search size={13} strokeWidth={strokeW} style={{ color: "var(--ink-tertiary)", flexShrink: 0 }} />
+          <input
+            ref={findInputRef}
+            type="text"
+            className="rf-input rf-find-input"
+            placeholder={t("reading.findPlaceholder")}
+            aria-label={t("reading.findPlaceholder")}
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                stepFindMatch(e.shiftKey ? -1 : 1);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setFindOpen(false);
+              }
+            }}
+          />
+          <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", minWidth: 46 }}>
+            {findQuery.trim()
+              ? findMatchCount > 0
+                ? t("reading.findCounter", { current: findActiveIndex + 1, total: findMatchCount })
+                : t("reading.findNoMatch")
+              : ""}
           </span>
           <button
             type="button"
             className="rf-icon-btn"
-            onClick={() => onZoom(1)}
-            aria-label={t("reading.zoomInTip")}
-            title={t("reading.zoomInTip")}
+            style={{ width: 22, height: 22 }}
+            disabled={findMatchCount === 0}
+            title={t("reading.findPrev")}
+            aria-label={t("reading.findPrev")}
+            onClick={() => stepFindMatch(-1)}
           >
-            <ZoomIn size={13} />
+            <ChevronUp size={13} />
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            style={{ width: 22, height: 22 }}
+            disabled={findMatchCount === 0}
+            title={t("reading.findNext")}
+            aria-label={t("reading.findNext")}
+            onClick={() => stepFindMatch(1)}
+          >
+            <ChevronDown size={13} />
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            style={{ width: 22, height: 22 }}
+            title={t("reading.findClose")}
+            aria-label={t("reading.findClose")}
+            onClick={() => setFindOpen(false)}
+          >
+            <X size={13} />
           </button>
         </div>
-      </div>
+      )}
+
+      {isRemoteDraftMsg && onEditRemoteDraft && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 16px",
+            background: "var(--surface-1)",
+            borderBottom: "1px solid var(--border-hairline)",
+            fontSize: 12,
+            color: "var(--ink-secondary)",
+          }}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <Cloud size={13} strokeWidth={strokeW} />
+            <span>{t("reading.remoteDraftBanner")}</span>
+          </span>
+          <button
+            type="button"
+            className="rf-btn-primary"
+            onClick={() => onEditRemoteDraft(detail)}
+          >
+            <Edit3 size={12} />
+            <span>{t("reading.editRemoteDraftBtn")}</span>
+          </button>
+        </div>
+      )}
 
       <div className="rf-reading-head">
         <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
@@ -2150,22 +2606,39 @@ export function ReadingPane({
               <div style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
                 {t("reading.headersOnlyBannerTitle")}
               </div>
-              <div style={{ fontSize: 11.5 }}>{t("reading.headersOnlyBannerDesc")}</div>
+              <div
+                style={{
+                  fontSize: 11.5,
+                  color: effectiveHydrationError ? "var(--status-danger)" : undefined,
+                }}
+              >
+                {effectiveHydrationError
+                  ? preferFullHydrateFallback
+                    ? t("reading.hydrateFallbackHint", { err: effectiveHydrationError })
+                    : t("reading.hydrateFailed", { err: effectiveHydrationError })
+                  : t("reading.headersOnlyBannerDesc")}
+              </div>
             </div>
           </div>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
-              className="rf-btn-primary"
+              className={preferFullHydrateFallback ? "rf-btn-secondary" : "rf-btn-primary"}
               disabled={isHydratingCurrent}
               onClick={() => void triggerHydrate(detail.header.id, false)}
             >
               {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
-              <span>{isHydratingCurrent ? t("reading.hydratingBtn") : t("reading.downloadBodyBtn")}</span>
+              <span>
+                {isHydratingCurrent
+                  ? t("reading.hydratingBtn")
+                  : effectiveHydrationError
+                    ? t("reading.retryLoad")
+                    : t("reading.downloadBodyBtn")}
+              </span>
             </button>
             <button
               type="button"
-              className="rf-btn-secondary"
+              className={preferFullHydrateFallback ? "rf-btn-primary" : "rf-btn-secondary"}
               disabled={isHydratingCurrent}
               onClick={() => void triggerHydrate(detail.header.id, true)}
             >
@@ -2193,16 +2666,26 @@ export function ReadingPane({
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <Cloud size={13} strokeWidth={strokeW} />
-            <span>{t("reading.bodyOnlyBanner")}</span>
+            <span>
+              {unresolvedCidCount > 0
+                ? t("reading.missingInlineBanner", { count: unresolvedCidCount })
+                : t("reading.bodyOnlyBanner")}
+            </span>
           </span>
           <button
             type="button"
-            className="rf-btn-secondary"
+            className={unresolvedCidCount > 0 ? "rf-btn-primary" : "rf-btn-secondary"}
             disabled={isHydratingCurrent}
             onClick={() => void triggerHydrate(detail.header.id, true)}
           >
             {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <FileDown size={12} />}
-            <span>{isHydratingCurrent ? t("reading.hydratingBtn") : t("reading.downloadFullEmlBtn")}</span>
+            <span>
+              {isHydratingCurrent
+                ? t("reading.hydratingBtn")
+                : unresolvedCidCount > 0
+                  ? t("reading.loadMissingInlineBtn")
+                  : t("reading.downloadFullEmlBtn")}
+            </span>
           </button>
         </div>
       )}

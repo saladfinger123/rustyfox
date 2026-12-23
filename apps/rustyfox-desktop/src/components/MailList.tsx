@@ -189,7 +189,14 @@ export function MailList({
 
   const displayRows: DisplayRow[] = useMemo(() => {
     if (isDraftsView) {
-      return drafts.map((d) => ({ kind: "draft", id: d.id, draft: d }));
+      const localRows: DisplayRow[] = drafts.map((d) => ({ kind: "draft", id: d.id, draft: d }));
+      const remoteRows: DisplayRow[] = messages.map((m, idx) => ({
+        kind: "message",
+        id: m.id,
+        msg: m,
+        itemIndex: idx,
+      }));
+      return [...localRows, ...remoteRows];
     }
     const rows: DisplayRow[] = [];
     let lastGroup = "";
@@ -1052,6 +1059,24 @@ export function MailList({
                         aria-label={t("list.selectMsgAria", { subject: m.subject })}
                       />
                       {!m.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
+                      {isDraftsView && (
+                        <span
+                          className="rf-label-pill"
+                          style={{
+                            fontSize: 10,
+                            padding: "0 5px",
+                            height: 16,
+                            lineHeight: "16px",
+                            flexShrink: 0,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 2,
+                          }}
+                        >
+                          <Cloud size={9} />
+                          <span>{t("mailList.remoteDraftBadge")}</span>
+                        </span>
+                      )}
                       <span className="rf-mail-sender">{m.from_name || m.from_addr}</span>
                     </div>
 

@@ -34,7 +34,7 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
 - Interactive tints: hover `3%`, active `6%`, selected `8%` accent tint
 
 ### Restrained Accent Options (User-Selectable, Persisted)
-- **Macro Blue (Default)**: Light `oklch(0.56 0.13 250deg)` (`#3B6EC8`) / Dark `oklch(0.70 0.12 250deg)` (`#6C9BE8`)
+- **Macro Blue (Default)**: Light `oklch(0.51 0.14 250deg)` (`#0B68B2`) / Dark `oklch(0.70 0.12 250deg)` (`#6C9BE8`)
 - **Rust-Fox Copper (Optional)**: Light `#C2410C` / Dark `#EA580C`
 
 ### Colored Label Badges (Macro `color-mix` Formula)

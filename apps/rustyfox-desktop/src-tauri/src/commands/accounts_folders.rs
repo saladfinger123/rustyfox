@@ -23,8 +23,8 @@ use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 use crate::state::{
-    AddImapAccountInput, AppState, ImapConnectionTestResult, TestImapConnectionInput,
-    UpdateImapAccountInput,
+    AddImapAccountInput, AppState, ImapConnectionTestResult, RestoreFolderItem,
+    TestImapConnectionInput, UpdateImapAccountInput,
 };
 
 #[tauri::command]
@@ -1168,14 +1168,14 @@ pub(crate) async fn move_messages_to_folder(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
     target_folder_id: String,
-) -> Result<usize, String> {
+) -> Result<Vec<RestoreFolderItem>, String> {
     let is_zh = state.is_zh();
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
     type ImapMoveGroup = (Account, String, String, Vec<u32>, Vec<i64>);
-    let (moved, groups) = tokio::task::spawn_blocking(
-        move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
+    let (moved_items, groups) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<RestoreFolderItem>, Vec<ImapMoveGroup>), String> {
             let store = pool.get().map_err(|e| e.to_string())?;
             let target = store
                 .get_folder(&target_folder_id)
@@ -1186,7 +1186,7 @@ pub(crate) async fn move_messages_to_folder(
                         if is_zh { "目标文件夹不存在" } else { "Target folder not found" }
                     )
                 })?;
-            let mut moved = 0usize;
+            let mut moved_items: Vec<RestoreFolderItem> = Vec::new();
             let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
             let mut deferred_moves: Vec<rustyfox_storage::PendingEmlMove> = Vec::new();
@@ -1203,7 +1203,10 @@ pub(crate) async fn move_messages_to_folder(
                         .move_message_db_only(id, &target.id, true)
                         .map_err(|e| e.to_string())?;
                     if was_moved {
-                        moved += 1;
+                        moved_items.push(RestoreFolderItem {
+                            message_id: id.clone(),
+                            folder_id: detail.header.folder_id.clone(),
+                        });
                         if let Some(mv) = mv_plan {
                             deferred_moves.push(mv);
                         }
@@ -1276,7 +1279,7 @@ pub(crate) async fn move_messages_to_folder(
                     return Err(e);
                 }
             }
-            Ok((moved, grouped.into_values().collect()))
+            Ok((moved_items, grouped.into_values().collect()))
         })
         .await
         .map_err(|e| e.to_string())??;
@@ -1300,7 +1303,7 @@ pub(crate) async fn move_messages_to_folder(
         }
     }
 
-    Ok(moved)
+    Ok(moved_items)
 }
 
 #[tauri::command]

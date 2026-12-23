@@ -28,16 +28,27 @@ pub const IMAP_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 pub const IMAP_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 pub const IMAP_STREAM_MAX_TOTAL: Duration = Duration::from_secs(10 * 60);
 
+pub(crate) async fn with_imap_timeout_dur<T, F>(
+    ctx: &str,
+    dur: Duration,
+    fut: F,
+) -> Result<T, ImapError>
+where
+    F: Future<Output = Result<T, ImapError>>,
+{
+    timeout(dur, fut).await.map_err(|_| {
+        ImapError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{ctx}: timed out after {}s", dur.as_secs()),
+        ))
+    })?
+}
+
 pub(crate) async fn with_imap_timeout<T, F>(ctx: &str, fut: F) -> Result<T, ImapError>
 where
     F: Future<Output = Result<T, ImapError>>,
 {
-    timeout(IMAP_IO_TIMEOUT, fut).await.map_err(|_| {
-        ImapError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("{ctx}: timed out after {}s", IMAP_IO_TIMEOUT.as_secs()),
-        ))
-    })?
+    with_imap_timeout_dur(ctx, IMAP_IO_TIMEOUT, fut).await
 }
 
 pub(crate) async fn logout_with_timeout<T>(session: &mut Session<T>)
@@ -638,7 +649,8 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
     let flags = if seen { Some("(\\Seen)") } else { None };
-    with_imap_timeout("IMAP APPEND", async {
+    let append_secs = ((raw_eml.len() as u64) / (64 * 1024)).clamp(60, 600);
+    with_imap_timeout_dur("IMAP APPEND", Duration::from_secs(append_secs), async {
         session
             .append(folder_imap_name, flags, None, raw_eml)
             .await
@@ -837,6 +849,49 @@ where
         if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
             // Keep dead-lettered ops in `imap_pending_ops` so `pending_uids_by_folder`
             // continues protecting local deletes/moves from sync resurrection.
+            continue;
+        }
+        if op.op_kind == "append_sent" {
+            let payload: serde_json::Value =
+                serde_json::from_str(&op.payload_json).unwrap_or_default();
+            let rel_path = payload
+                .get("eml_rel_path")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let target = op
+                .target_folder_imap
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&op.src_folder_imap);
+            match store.read_eml_bytes(rel_path) {
+                Ok(Some(raw_eml)) => {
+                    match imap_append_message_on_session(session, target, &raw_eml, true).await {
+                        Ok(()) => {
+                            let _ = store.delete_pending_imap_op(op.id);
+                            flushed += 1;
+                        }
+                        Err(e) => {
+                            let err_msg = e.to_string();
+                            let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
+                            if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
+                                eprintln!(
+                                    "[imap] dead-lettered pending append_sent op {} (folder={}) after reaching max attempts ({}): {}",
+                                    op.id, target, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
+                                );
+                            }
+                            if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let _ = store.delete_pending_imap_op(op.id);
+                }
+                Err(e) => {
+                    let _ = store.mark_pending_imap_op_failed(op.id, &e.to_string());
+                }
+            }
             continue;
         }
         if op.op_kind == "move"

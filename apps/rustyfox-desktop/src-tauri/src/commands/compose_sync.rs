@@ -31,6 +31,24 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
     let is_zh = state.is_zh();
+    let mut prefetched_src_atts: HashMap<(String, usize), Vec<u8>> = HashMap::new();
+    if let Some(ref att_inputs) = input.attachments {
+        for att in att_inputs {
+            if att.draft_attachment_id.is_none()
+                && att.base64.is_none()
+                && let (Some(src_mid), Some(part_idx)) =
+                    (att.source_message_id.as_deref(), att.source_part_index)
+            {
+                let key = (src_mid.to_string(), part_idx);
+                if let std::collections::hash_map::Entry::Vacant(e) = prefetched_src_atts.entry(key) {
+                    let (_, _, bytes) =
+                        crate::commands::attachments::resolve_attachment_bytes(&state, src_mid, part_idx)
+                            .await?;
+                    e.insert(bytes);
+                }
+            }
+        }
+    }
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let draft = Draft {
@@ -85,27 +103,31 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
                 } else if let (Some(src_mid), Some(part_idx)) =
                     (att.source_message_id.as_deref(), att.source_part_index)
                 {
-                    let src_detail = store
-                        .get_message_detail(src_mid)
-                        .map_err(|e| e.to_string())?
-                        .ok_or_else(|| {
+                    if let Some(bytes) = prefetched_src_atts.get(&(src_mid.to_string(), part_idx)) {
+                        bytes.clone()
+                    } else {
+                        let src_detail = store
+                            .get_message_detail(src_mid)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| {
+                                if is_zh {
+                                    format!("找不到源邮件 {src_mid}")
+                                } else {
+                                    format!("Source message not found: {src_mid}")
+                                }
+                            })?;
+                        let raw_src = eml_store
+                            .read_eml(&src_detail.header.eml_rel_path)
+                            .map_err(|e| e.to_string())?;
+                        let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx).ok_or_else(|| {
                             if is_zh {
-                                format!("找不到源邮件 {src_mid}")
+                                format!("源邮件缺少附件索引 {part_idx}")
                             } else {
-                                format!("Source message not found: {src_mid}")
+                                format!("Source message missing attachment part #{part_idx}")
                             }
                         })?;
-                    let raw_src = eml_store
-                        .read_eml(&src_detail.header.eml_rel_path)
-                        .map_err(|e| e.to_string())?;
-                    let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx).ok_or_else(|| {
-                        if is_zh {
-                            format!("源邮件缺少附件索引 {part_idx}")
-                        } else {
-                            format!("Source message missing attachment part #{part_idx}")
-                        }
-                    })?;
-                    bytes
+                        bytes
+                    }
                 } else {
                     continue;
                 };
@@ -239,6 +261,25 @@ pub(crate) async fn send_email_ui(
     let demo_mode = state.demo_mode;
     let account_id = input.account_id.clone();
 
+    let mut prefetched_src_atts: HashMap<(String, usize), Vec<u8>> = HashMap::new();
+    if let Some(ref att_inputs) = input.attachments {
+        for att in att_inputs {
+            if att.base64.is_none()
+                && att.draft_attachment_id.is_none()
+                && let (Some(src_mid), Some(part_idx)) =
+                    (att.source_message_id.as_deref(), att.source_part_index)
+            {
+                let key = (src_mid.to_string(), part_idx);
+                if let std::collections::hash_map::Entry::Vacant(e) = prefetched_src_atts.entry(key) {
+                    let (_, _, bytes) =
+                        crate::commands::attachments::resolve_attachment_bytes(&state, src_mid, part_idx)
+                            .await?;
+                    e.insert(bytes);
+                }
+            }
+        }
+    }
+
     let (account, attachments) = tokio::task::spawn_blocking(move || -> Result<(Account, Vec<OutgoingAttachment>), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
@@ -302,27 +343,31 @@ pub(crate) async fn send_email_ui(
             } else if let (Some(src_mid), Some(part_idx)) =
                 (att.source_message_id.as_deref(), att.source_part_index)
             {
-                let src_detail = store
-                    .get_message_detail(src_mid)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| {
+                if let Some(bytes) = prefetched_src_atts.get(&(src_mid.to_string(), part_idx)) {
+                    bytes.clone()
+                } else {
+                    let src_detail = store
+                        .get_message_detail(src_mid)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| {
+                            if is_zh {
+                                format!("找不到转发源邮件 {src_mid}")
+                            } else {
+                                format!("Forward source message not found: {src_mid}")
+                            }
+                        })?;
+                    let raw_src = eml_store
+                        .read_eml(&src_detail.header.eml_rel_path)
+                        .map_err(|e| e.to_string())?;
+                    let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx).ok_or_else(|| {
                         if is_zh {
-                            format!("找不到转发源邮件 {src_mid}")
+                            format!("源邮件缺少附件索引 {part_idx}")
                         } else {
-                            format!("Forward source message not found: {src_mid}")
+                            format!("Source message missing attachment part #{part_idx}")
                         }
                     })?;
-                let raw_src = eml_store
-                    .read_eml(&src_detail.header.eml_rel_path)
-                    .map_err(|e| e.to_string())?;
-                let (_, bytes) = extract_attachment_bytes(&raw_src, part_idx).ok_or_else(|| {
-                    if is_zh {
-                        format!("源邮件缺少附件索引 {part_idx}")
-                    } else {
-                        format!("Source message missing attachment part #{part_idx}")
-                    }
-                })?;
-                bytes
+                    bytes
+                }
             } else {
                 return Err(if is_zh {
                     format!("附件 {} 缺少内容", att.filename)
@@ -401,8 +446,15 @@ pub(crate) async fn send_email_ui(
     let cc_for_contacts = input.cc.clone().unwrap_or_default();
     let bcc_for_contacts = input.bcc.clone().unwrap_or_default();
 
+    let should_append_sent = !demo_mode
+        && account.kind == AccountKind::Imap
+        && account.auto_append_sent
+        && std::env::var("SMTP_HOST").is_err()
+        && password_opt.is_some();
+
     let pool_c = state.db_pool.clone();
-    let (rel_path, sent_imap_name) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
+    let (rel_path, sent_imap_name, append_op_id) =
+        tokio::task::spawn_blocking(move || -> Result<(String, String, Option<i64>), String> {
         let store = pool_c.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir_c).map_err(|e| e.to_string())?;
 
@@ -432,7 +484,7 @@ pub(crate) async fn send_email_ui(
         let mut detail = parse_eml_bytes(
             &raw_eml,
             ParseEmlParams {
-                id: msg_id_c,
+                id: msg_id_c.clone(),
                 account_id: &acct_id_c,
                 folder_id: &sent_folder.id,
                 imap_uid: None,
@@ -446,6 +498,23 @@ pub(crate) async fn send_email_ui(
             detail.header.date_ts = now_ts;
         }
         store.insert_message(&detail).map_err(|e| e.to_string())?;
+        let append_op_id = if should_append_sent {
+            let payload = serde_json::json!({ "eml_rel_path": rel_path }).to_string();
+            store
+                .enqueue_imap_op_for_message(
+                    &acct_id_c,
+                    "append_sent",
+                    &sent_folder.imap_name,
+                    Some(&sent_folder.imap_name),
+                    0,
+                    &payload,
+                    "",
+                    Some(&msg_id_c),
+                )
+                .ok()
+        } else {
+            None
+        };
         let mut all_rcpts = Vec::new();
         all_rcpts.extend(to_for_contacts);
         all_rcpts.extend(cc_for_contacts);
@@ -454,38 +523,55 @@ pub(crate) async fn send_email_ui(
         if let Some(ref did) = draft_id {
             let _ = store.delete_draft(did);
         }
-        Ok((rel_path, sent_folder.imap_name))
+        Ok((rel_path, sent_folder.imap_name, append_op_id))
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    let mut warning = None;
-    if !demo_mode
-        && account.kind == AccountKind::Imap
-        && account.auto_append_sent
-        && std::env::var("SMTP_HOST").is_err()
-        && let Some(pw) = password_opt
-    {
-        let _global_guard = state.global_storage_lock.read().await;
-        let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
-        if let Err(e) =
-            imap_append_message(&account, &pw, &sent_imap_name, &raw_for_append, true).await
-        {
-            warning = Some(format!(
-                "{}: {e}",
-                state.tr(
-                    "邮件已发送，但同步写入远端「已发送」失败",
-                    "Email sent, but appending to remote Sent folder failed",
-                )
-            ));
-        }
+    if should_append_sent && let Some(pw) = password_opt {
+        let global_lock = state.global_storage_lock.clone();
+        let sync_lock = state.account_sync_lock(&account.id);
+        let bg_pool = state.db_pool.clone();
+        let bg_account = account.clone();
+        let bg_sent_imap = sent_imap_name.clone();
+        tokio::spawn(async move {
+            let _global_guard = global_lock.read().await;
+            let _sync_guard = sync_lock.lock_owned().await;
+            let res = imap_append_message(
+                &bg_account,
+                &pw,
+                &bg_sent_imap,
+                &raw_for_append,
+                true,
+            )
+            .await;
+            if let Some(op_id) = append_op_id {
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(store) = bg_pool.get() {
+                        match res {
+                            Ok(()) => {
+                                let _ = store.delete_pending_imap_op(op_id);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[imap] background APPEND to '{}' failed (queued for retry): {e}",
+                                    bg_sent_imap
+                                );
+                                let _ = store.mark_pending_imap_op_failed(op_id, &e.to_string());
+                            }
+                        }
+                    }
+                })
+                .await;
+            }
+        });
     }
 
     Ok(SendEmailOutput {
         message_id: msg_id,
         eml_rel_path: rel_path,
         mode,
-        warning,
+        warning: None,
     })
 }
 

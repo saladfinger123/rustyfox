@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -132,7 +132,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     });
 
     const onMailto = vi.fn();
-    const { rerender } = render(
+    const { container, rerender } = render(
       <ReadingPane
         detail={sampleDetail()}
         allLabels={[]}
@@ -418,6 +418,19 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           part_index: 0,
           imap_section: null,
           is_cached: true,
+          is_inline: true,
+        },
+        {
+          id: "att_inline_no_cid",
+          message_id: "msg_rp_1",
+          filename: "image001.png",
+          content_type: "image/png",
+          size_bytes: 379,
+          content_id: null,
+          part_index: 1,
+          imap_section: "1.2",
+          is_cached: false,
+          is_inline: true,
         },
         {
           id: "att_pdf",
@@ -426,9 +439,10 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           content_type: "application/pdf",
           size_bytes: 2048,
           content_id: null,
-          part_index: 1,
+          part_index: 2,
           imap_section: null,
           is_cached: true,
+          is_inline: false,
         },
       ],
     });
@@ -455,6 +469,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
 
     expect(screen.getByText("contract.pdf")).toBeTruthy();
     expect(screen.queryByText("sig.png")).toBeNull();
+    expect(screen.queryByText("image001.png")).toBeNull();
 
     const iframe = screen.getByTitle("邮件正文") as HTMLIFrameElement;
     const doc = iframe.contentDocument!;
@@ -512,7 +527,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       sanitized_html: null,
     });
 
-    const { rerender } = render(
+    const { container, rerender } = render(
       <ReadingPane
         detail={headersOnly}
         allLabels={[]}
@@ -557,6 +572,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           part_index: 0,
           imap_section: "2",
           is_cached: false,
+          is_inline: false,
         },
       ],
     });
@@ -779,7 +795,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     const onUntrustSender = vi.fn(async () => {});
     const onRejectSender = vi.fn(async () => {});
 
-    const { rerender } = render(
+    const { container, rerender } = render(
       <ReadingPane
         detail={detailMulti}
         allLabels={[]}
@@ -891,5 +907,249 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     expect(screen.getByRole("menu")).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("collapses long attachment strips, promotes full .eml on BODYSTRUCTURE failure, and opens in-message find bar", () => {
+    const manyAtts = Array.from({ length: 6 }, (_, i) => ({
+      id: `att_many_${i}`,
+      message_id: "msg_phase_a",
+      filename: `spec_${i + 1}.pdf`,
+      content_type: "application/pdf",
+      size_bytes: 1024 * (i + 1),
+      content_id: null,
+      part_index: i,
+      imap_section: `${i + 2}`,
+      is_cached: false,
+      is_inline: false,
+    }));
+    const onEditRemoteDraft = vi.fn();
+    const d = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_phase_a",
+        folder_id: "fld_drafts",
+        sync_state: "headers_only",
+        eml_rel_path: "",
+      },
+      attachments: manyAtts,
+      sanitized_html: null,
+    });
+    render(
+      <ReadingPane
+        detail={d}
+        allLabels={[]}
+        trustedSenders={[]}
+        folders={[
+          {
+            id: "fld_drafts",
+            account_id: "acc1",
+            imap_name: "Drafts",
+            display_name: "草稿箱",
+            role: "drafts",
+            uid_validity: 1,
+            last_uid: 1,
+            unread_count: 0,
+          },
+        ]}
+        resolvedTheme="dark"
+        fontSize={14}
+        findTrigger={1}
+        hydrationError="imap protocol error: missing BODYSTRUCTURE on server"
+        onEditRemoteDraft={onEditRemoteDraft}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // 1. Attachment strip collapses >4 items and expands on click
+    expect(screen.getByText("spec_1.pdf")).toBeTruthy();
+    expect(screen.queryByText("spec_6.pdf")).toBeNull();
+    fireEvent.click(screen.getByText("展开其余 2 个"));
+    expect(screen.getByText("spec_6.pdf")).toBeTruthy();
+
+    // 2. Sync badge accurately shows 仅信头 (not 已同步), and full .eml button is promoted to primary
+    expect(screen.getByText("仅信头")).toBeTruthy();
+    const fullBtn = screen.getByRole("button", { name: "下载完整原件 (.eml)" });
+    expect(fullBtn.className).toContain("rf-btn-primary");
+
+    // 3. Remote draft read-only banner triggers edit callback
+    fireEvent.click(screen.getByRole("button", { name: "编辑此草稿" }));
+    expect(onEditRemoteDraft).toHaveBeenCalledTimes(1);
+
+    // 4. Ctrl+F find bar is visible
+    expect(screen.getByPlaceholderText("在邮件正文中查找...")).toBeTruthy();
+  });
+
+  it("manages More actions overflow menu with keyboard navigation, focus return, persistent zoom, and conditional items", async () => {
+    const exportedPaths: string[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "pick_dialog_path") return "C:\\tmp\\out.eml";
+      if (cmd === "export_message_eml") {
+        exportedPaths.push(String((args as { destPath?: string }).destPath ?? ""));
+        return "C:\\tmp\\out.eml";
+      }
+      return null;
+    });
+
+    const onZoom = vi.fn();
+    const onOpenInTab = vi.fn();
+    const onViewSource = vi.fn();
+    const onToggleDarkSafePaper = vi.fn();
+
+    const base = sampleDetail({
+      sanitized_html: "<p>正文</p><blockquote>历史引用</blockquote>",
+      one_click_unsubscribe_url: "https://lists.example.com/unsub",
+    });
+    const convDetail: RenderedMessage = {
+      ...base,
+      thread: [
+        {
+          header: { ...base.header, id: "m_prev", is_read: true, from_name: "早先发件人" },
+          text_body: "早先内容",
+          sanitized_html: "<p>早先内容</p>",
+          attachments: [],
+          body_loaded: true,
+        },
+        {
+          header: base.header,
+          text_body: base.text_body,
+          sanitized_html: base.sanitized_html,
+          attachments: [],
+          body_loaded: true,
+        },
+      ],
+    };
+
+    const { container, rerender } = render(
+      <ReadingPane
+        detail={convDetail}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="dark"
+        darkSafePaper={false}
+        onToggleDarkSafePaper={onToggleDarkSafePaper}
+        fontSize={14}
+        conversationMode
+        onZoom={onZoom}
+        onSelectMessage={vi.fn()}
+        onOpenInTab={onOpenInTab}
+        onViewSource={onViewSource}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // Icon-only collapsible toolbar buttons always expose explicit aria-label
+    const toolbar = container.querySelector(".rf-reading-toolbar") as HTMLElement;
+    expect(within(toolbar).getByRole("button", { name: "全部回复" }).getAttribute("aria-label")).toBe("全部回复");
+    expect(within(toolbar).getByRole("button", { name: "转发" }).getAttribute("aria-label")).toBe("转发");
+    expect(within(toolbar).getByRole("button", { name: "标签" }).getAttribute("aria-label")).toBe("标签");
+    expect(within(toolbar).getByRole("button", { name: "退订" }).getAttribute("aria-label")).toBe("退订");
+
+    // Open More actions menu
+    const moreBtn = screen.getByRole("button", { name: "更多操作" });
+    expect(moreBtn.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(moreBtn);
+    expect(moreBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("menu", { name: "更多操作" })).toBeTruthy();
+
+    // Conditional display & message items are all present
+    expect(screen.getByRole("menuitem", { name: "展开引用" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "全部展开" })).toBeTruthy();
+    expect(screen.getByRole("menuitemcheckbox", { name: "原色白底" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "在独立标签页中打开" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "导出为 .eml" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /打印/ })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /查看原始源码/ })).toBeTruthy();
+
+    // ArrowDown moves focus between menuitems
+    const quoteItem = screen.getByRole("menuitem", { name: "展开引用" });
+    const expandAllItem = screen.getByRole("menuitem", { name: "全部展开" });
+    quoteItem.focus();
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(expandAllItem);
+    fireEvent.keyDown(window, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(quoteItem);
+
+    // Zoom buttons do NOT close menu so user can adjust repeatedly
+    fireEvent.click(screen.getByRole("menuitem", { name: "放大正文 (Ctrl+Shift+>)" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "缩小正文 (Ctrl+Shift+<)" }));
+    expect(onZoom).toHaveBeenNthCalledWith(1, 1);
+    expect(onZoom).toHaveBeenNthCalledWith(2, -1);
+    expect(screen.getByRole("menu", { name: "更多操作" })).toBeTruthy();
+
+    // Escape closes menu and returns focus to trigger button
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "更多操作" })).toBeNull();
+    expect(document.activeElement).toBe(moreBtn);
+
+    // Trigger dark paper toggle
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "原色白底" }));
+    expect(onToggleDarkSafePaper).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("menu", { name: "更多操作" })).toBeNull();
+
+    // Trigger open in tab, view source, and export .eml callbacks
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: "在独立标签页中打开" }));
+    expect(onOpenInTab).toHaveBeenCalledWith("msg_rp_1", "增值税发票与远程图片测试");
+
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: /查看原始源码/ }));
+    expect(onViewSource).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(moreBtn);
+    fireEvent.click(screen.getByRole("menuitem", { name: "导出为 .eml" }));
+    await waitFor(() => expect(exportedPaths).toEqual(["C:\\tmp\\out.eml"]));
+
+    // Conditional items hide when light theme, no quotes, non-conversation, standalone tab, and no onViewSource
+    const plainDetail = sampleDetail({ sanitized_html: "<p>纯正文无引用</p>", text_body: "纯正文无引用" });
+    rerender(
+      <ReadingPane
+        detail={plainDetail}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        isStandaloneTab
+        onZoom={onZoom}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    expect(screen.queryByRole("menuitem", { name: "展开引用" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "全部展开" })).toBeNull();
+    expect(screen.queryByRole("menuitemcheckbox", { name: "原色白底" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "在独立标签页中打开" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /查看原始源码/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "导出为 .eml" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: /打印/ })).toBeTruthy();
   });
 });

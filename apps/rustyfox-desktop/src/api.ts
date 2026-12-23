@@ -298,12 +298,15 @@ export const api = {
   async moveMessagesToRole(
     messageIds: string[],
     targetRole: "archive" | "trash" | "inbox" | "junk",
-  ): Promise<number> {
+  ): Promise<{ message_id: string; folder_id: string }[]> {
     if (isTauriRuntime()) return commands.moveMessagesToRole(messageIds, targetRole);
     return (await getPreviewApi()).moveMessagesToRole(messageIds, targetRole);
   },
 
-  async moveMessagesToFolder(messageIds: string[], targetFolderId: string): Promise<number> {
+  async moveMessagesToFolder(
+    messageIds: string[],
+    targetFolderId: string,
+  ): Promise<{ message_id: string; folder_id: string }[]> {
     if (isTauriRuntime()) return commands.moveMessagesToFolder(messageIds, targetFolderId);
     return (await getPreviewApi()).moveMessagesToFolder(messageIds, targetFolderId);
   },

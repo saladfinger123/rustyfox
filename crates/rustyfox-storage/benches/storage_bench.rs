@@ -76,6 +76,7 @@ impl BenchFixture {
                     part_index: 0,
                     imap_section: None,
                     is_cached: true,
+                    is_inline: false,
                 }]
             } else {
                 Vec::new()

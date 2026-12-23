@@ -249,6 +249,7 @@ impl Scale50kFixture {
                                 part_index: p,
                                 imap_section: None,
                                 is_cached: true,
+                                is_inline: false,
                             })
                             .collect()
                     } else {

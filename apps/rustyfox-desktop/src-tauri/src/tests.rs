@@ -574,6 +574,7 @@ use crate::{
                 part_index: 0,
                 imap_section: None,
                 is_cached: true,
+                is_inline: false,
             },
             AttachmentMeta {
                 id: "att_1".into(),
@@ -585,6 +586,7 @@ use crate::{
                 part_index: 1,
                 imap_section: None,
                 is_cached: true,
+                is_inline: false,
             },
             AttachmentMeta {
                 id: "att_2".into(),
@@ -596,10 +598,11 @@ use crate::{
                 part_index: 2,
                 imap_section: None,
                 is_cached: true,
+                is_inline: false,
             },
         ];
 
-        // Full message: inline cid image is replaced with data URI and stripped; unreferenced cid & PDF stay.
+        // Full message: inline cid image is replaced with data URI and stripped; unreferenced explicit-attachment cid & PDF stay.
         let full_detail = MessageDetail {
             header: make_header(MessageSyncState::Full),
             text_body: String::new(),
@@ -614,15 +617,49 @@ use crate::{
         let names: Vec<&str> = visible.iter().map(|a| a.filename.as_str()).collect();
         assert_eq!(names, vec!["unused.png", "contract.pdf"]);
 
-        // BodyOnly message: cid was already replaced with data URI during IMAP hydration.
+        // Full message with Outlook VML-only cid reference (stripped by sanitizer): still hidden from attachments.
+        let vml_detail = MessageDetail {
+            header: make_header(MessageSyncState::Full),
+            text_body: String::new(),
+            html_body: Some(
+                "<p>Sig</p><!--[if gte vml 1]><v:imagedata src=\"cid:img1@corp.cn\"/></v:shape><![endif]-->"
+                    .into(),
+            ),
+            attachments: vec![atts[0].clone(), atts[2].clone()],
+        };
+        let (_vml_html, vml_visible) =
+            render_html_and_visible_attachments(None, &vml_detail, Some(raw_eml));
+        let vml_names: Vec<&str> = vml_visible.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(vml_names, vec!["contract.pdf"]);
+
+        // BodyOnly message: hidden even when html_body has no data:image/ (e.g. inline_kb=0 or >5 inline images).
         let body_only_detail = MessageDetail {
             header: make_header(MessageSyncState::BodyOnly),
             text_body: String::new(),
-            html_body: Some("<p>Body <img src=\"data:image/png;base64,iVBORw0KGgo=\" /></p>".into()),
+            html_body: Some("<p>Plain HTML without resolved data URI</p>".into()),
             attachments: vec![atts[0].clone(), atts[2].clone()],
         };
         let (_bo_html, bo_visible) =
             render_html_and_visible_attachments(None, &body_only_detail, None);
         let bo_names: Vec<&str> = bo_visible.iter().map(|a| a.filename.as_str()).collect();
         assert_eq!(bo_names, vec!["contract.pdf"]);
+
+        // HeadersOnly message (html_body == None): inline CID & is_inline signature images must stay hidden.
+        let mut related_no_cid = atts[0].clone();
+        related_no_cid.id = "att_related_sig".into();
+        related_no_cid.filename = "image001.png".into();
+        related_no_cid.content_id = None;
+        related_no_cid.is_inline = true;
+        related_no_cid.is_cached = false;
+        let headers_only_detail = MessageDetail {
+            header: make_header(MessageSyncState::HeadersOnly),
+            text_body: String::new(),
+            html_body: None,
+            attachments: vec![atts[0].clone(), related_no_cid, atts[2].clone()],
+        };
+        let (ho_html, ho_visible) =
+            render_html_and_visible_attachments(None, &headers_only_detail, None);
+        assert!(ho_html.is_none());
+        let ho_names: Vec<&str> = ho_visible.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(ho_names, vec!["contract.pdf"]);
     }

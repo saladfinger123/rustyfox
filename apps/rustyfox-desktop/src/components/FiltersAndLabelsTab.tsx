@@ -782,6 +782,8 @@ export function FiltersAndLabelsTab({
                         type="button"
                         className="rf-icon-btn"
                         disabled={conditions.length <= 1}
+                        aria-label={t("filters.removeConditionAria")}
+                        title={t("filters.removeConditionAria")}
                         onClick={() => setConditions((prev) => prev.filter((_, i) => i !== idx))}
                       >
                         <Trash2 size={12} />
@@ -865,6 +867,8 @@ export function FiltersAndLabelsTab({
                         type="button"
                         className="rf-icon-btn"
                         disabled={actions.length <= 1}
+                        aria-label={t("filters.removeActionAria")}
+                        title={t("filters.removeActionAria")}
                         onClick={() => setActions((prev) => prev.filter((_, i) => i !== idx))}
                       >
                         <Trash2 size={12} />

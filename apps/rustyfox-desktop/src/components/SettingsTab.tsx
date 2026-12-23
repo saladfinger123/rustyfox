@@ -729,7 +729,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetAccent("blue")}
                         >
-                          <span className="rf-label-dot" style={{ background: "#1b71bc" }} />
+                          <span className="rf-label-dot" style={{ background: "#0b68b2" }} />
                           <span>{t("accent.blue")}</span>
                         </button>
                         <button

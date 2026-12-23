@@ -169,6 +169,16 @@ function readRailWidth(): number {
   return 224;
 }
 
+function readSplitRatio(key: string, fallback: number): number {
+  try {
+    const n = Number(localStorage.getItem(key));
+    if (Number.isFinite(n) && n >= 22 && n <= 65) return Math.round(n * 10) / 10;
+  } catch {
+    // Ignore storage errors
+  }
+  return fallback;
+}
+
 const PINNABLE_VIEWS = new Set(["all", "unread", "starred", "has_attachment", "today"]);
 
 function readPinnedItems(): PinnedSidebarItem[] {
@@ -614,6 +624,47 @@ export function useSettings() {
     setDefaultSendAccountId(null);
   }, []);
 
+  const [railCollapsed, setRailCollapsedState] = useState<boolean>(() =>
+    readBooleanStored("rf.railCollapsed", false),
+  );
+  const setRailCollapsed = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
+    setRailCollapsedState((prev) => {
+      const val = typeof next === "function" ? next(prev) : next;
+      try {
+        localStorage.setItem("rf.railCollapsed", String(val));
+      } catch {
+        // Ignore storage errors
+      }
+      return val;
+    });
+  }, []);
+
+  const [splitRatioRight, setSplitRatioRightState] = useState<number>(() =>
+    readSplitRatio("rf.splitRatio.right", 35),
+  );
+  const setSplitRatioRight = useCallback((pct: number) => {
+    const clamped = Math.round(Math.min(65, Math.max(22, pct)) * 10) / 10;
+    setSplitRatioRightState(clamped);
+    try {
+      localStorage.setItem("rf.splitRatio.right", String(clamped));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const [splitRatioBottom, setSplitRatioBottomState] = useState<number>(() =>
+    readSplitRatio("rf.splitRatio.bottom", 42),
+  );
+  const setSplitRatioBottom = useCallback((pct: number) => {
+    const clamped = Math.round(Math.min(65, Math.max(22, pct)) * 10) / 10;
+    setSplitRatioBottomState(clamped);
+    try {
+      localStorage.setItem("rf.splitRatio.bottom", String(clamped));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
   return {
     languagePref,
     resolvedLanguage,
@@ -623,6 +674,9 @@ export function useSettings() {
     accent,
     density,
     layout,
+    railCollapsed,
+    splitRatioRight,
+    splitRatioBottom,
     shortcutScheme,
     fontSize,
     collapseQuotesDefault,
@@ -656,6 +710,9 @@ export function useSettings() {
     setAccent,
     setDensity,
     setLayout,
+    setRailCollapsed,
+    setSplitRatioRight,
+    setSplitRatioBottom,
     setShortcutScheme,
     setFontSize,
     setCollapseQuotesDefault,

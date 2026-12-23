@@ -242,6 +242,53 @@ pub fn percent_decode_cid(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Returns `true` if `html` references `cid:<raw_cid>` (case-insensitive, handling `<cid>`,
+/// RFC 2392 `%xx` decoding, and `%40` encoding of `@`) on a token boundary.
+pub fn html_references_cid(html: &str, raw_cid: &str) -> bool {
+    let clean = raw_cid
+        .trim()
+        .trim_matches(['<', '>'])
+        .trim()
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    let decoded = percent_decode_cid(&clean);
+    let encoded_at = clean.replace('@', "%40");
+    let html_lower = html.to_ascii_lowercase();
+    for token in [&clean, &decoded, &encoded_at] {
+        if token.is_empty() {
+            continue;
+        }
+        let needle = format!("cid:{token}");
+        let mut cursor = 0usize;
+        while let Some(rel) = html_lower[cursor..].find(&needle) {
+            let end = cursor + rel + needle.len();
+            let boundary_ok = html_lower[end..].bytes().next().is_none_or(|b| {
+                matches!(
+                    b,
+                    b'"' | b'\''
+                        | b')'
+                        | b'>'
+                        | b' '
+                        | b'\t'
+                        | b'\r'
+                        | b'\n'
+                        | b'/'
+                        | b'?'
+                        | b'#'
+                        | b'&'
+                )
+            });
+            if boundary_ok {
+                return true;
+            }
+            cursor = end;
+        }
+    }
+    false
+}
+
 /// Replace `src="cid:<id>"` references with resolved `data:` URIs for inline images.
 /// Skips empty CIDs, matches case-insensitively and handles RFC 2392 `%xx` encodings
 /// on token boundaries while bounding total expansion to prevent memory amplification DoS.

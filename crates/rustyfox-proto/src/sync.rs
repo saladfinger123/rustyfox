@@ -265,6 +265,16 @@ fn is_bodystructure_parse_error(err: &ImapError) -> bool {
     }
 }
 
+fn is_bodystructure_missing_or_empty(err: &ImapError) -> bool {
+    match err {
+        ImapError::Protocol(msg) => {
+            msg.contains("missing BODYSTRUCTURE on server")
+                || msg.contains("returned no body sections")
+        }
+        _ => false,
+    }
+}
+
 fn parse_mime_transfer_encoding(raw_mime_hdr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(raw_mime_hdr);
     for line in text.lines() {
@@ -1297,6 +1307,7 @@ fn attachments_from_parsed_bs(
             part_index: idx,
             imap_section: Some(spec.section.clone()),
             is_cached: false,
+            is_inline: spec.is_inline,
         })
         .collect()
 }
@@ -1355,13 +1366,15 @@ where
     let inline_cap = u64::from(inline_limit_kb) * 1024;
     let mut inline_total_est = 0u64;
     for cid_part in &parsed_bs.inline_cids {
-        if wanted_inline.len() >= 5 || inline_cap == 0 {
+        if wanted_inline.len() >= 24 || inline_cap == 0 {
             break;
         }
         if cid_part.content_type.to_ascii_lowercase().contains("svg") {
             continue;
         }
-        if cid_part.octets <= inline_cap && inline_total_est.saturating_add(cid_part.octets) <= 2 * 1024 * 1024 {
+        if cid_part.octets <= inline_cap
+            && inline_total_est.saturating_add(cid_part.octets) <= 8 * 1024 * 1024
+        {
             inline_total_est += cid_part.octets;
             section_tokens.push(format!("BODY.PEEK[{}]", cid_part.section));
             wanted_inline.push(cid_part);
@@ -1558,7 +1571,8 @@ where
                 };
 
                 let can_fetch_full_eml = if disable_bodystructure {
-                    false
+                    policy.download_scope == SyncDownloadScope::Full
+                        && (max_bytes_cap == 0 || size_bytes <= max_bytes_cap)
                 } else {
                     match policy.download_scope {
                         SyncDownloadScope::HeadersOnly => false,
@@ -1959,7 +1973,11 @@ where
     .await
     {
         Ok(detail) => Ok(detail),
-        Err(err) if !download_full && is_bodystructure_parse_error(&err) && reconnector.is_some() => {
+        Err(err)
+            if !download_full
+                && (is_bodystructure_missing_or_empty(&err)
+                    || (is_bodystructure_parse_error(&err) && reconnector.is_some())) =>
+        {
             let cap = if policy.max_auto_download_mb > 0 {
                 u64::from(policy.max_auto_download_mb) * 1024 * 1024
             } else {
@@ -1971,12 +1989,19 @@ where
                     existing.header.size_bytes, cap
                 )));
             }
-            eprintln!(
-                "[imap] hydrate BODYSTRUCTURE failed for message {}, reconnecting with full fetch fallback: {err}",
-                existing.header.id
-            );
-            let (new_sess, _caps) = reconnector.as_mut().expect("checked is_some").reconnect().await?;
-            *session = new_sess;
+            if is_bodystructure_parse_error(&err) {
+                eprintln!(
+                    "[imap] hydrate BODYSTRUCTURE failed for message {}, reconnecting with full fetch fallback: {err}",
+                    existing.header.id
+                );
+                let (new_sess, _caps) = reconnector.as_mut().expect("checked is_some").reconnect().await?;
+                *session = new_sess;
+            } else {
+                eprintln!(
+                    "[imap] hydrate BODYSTRUCTURE missing/empty for message {}, falling back to full fetch on current session: {err}",
+                    existing.header.id
+                );
+            }
             hydrate_message_on_session(
                 store,
                 eml_store,
@@ -4071,6 +4096,94 @@ mod tests {
             assert!(recorded.iter().any(|e| e.stage == "fetching" && e.fetched == 1 && e.total == 1));
         }
         let _ = s.logout().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hydrate_falls_back_to_full_when_server_omits_bodystructure() {
+        let now_rfc = Utc::now().to_rfc2822();
+        let raw = format!(
+            "From: a@example.com\r\nTo: b@example.com\r\nMessage-ID: <nobs@example.com>\r\nSubject: No BS\r\nDate: {now_rfc}\r\n\r\nFull fallback body\r\n"
+        );
+        // Mock server returns NO BODYSTRUCTURE by default unless registered in `bad_bs_uids`.
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![(
+                "INBOX".into(),
+                "\\HasNoChildren".into(),
+                10,
+                vec![MockMsg {
+                    uid: 7,
+                    seen: false,
+                    flagged: false,
+                    raw: raw.into_bytes(),
+                }],
+            )],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state).await;
+        let dir = std::env::temp_dir().join(format!("rustyfox_miss_bs_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_nobs".into(),
+            kind: AccountKind::Imap,
+            email: "b@example.com".into(),
+            display_name: "B".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "b@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let inbox = store.get_or_create_folder("acc_nobs", "INBOX", FolderRole::Inbox).unwrap();
+        let mut pol = AccountSyncPolicy::default_for_account("acc_nobs");
+        pol.download_scope = SyncDownloadScope::HeadersOnly;
+        store.upsert_account_sync_policy(&pol).unwrap();
+
+        let hdr_detail = parse_header_only_bytes(
+            b"From: a@example.com\r\nSubject: No BS\r\n",
+            ParseEmlParams {
+                id: "m_nobs".into(),
+                account_id: "acc_nobs",
+                folder_id: &inbox.id,
+                imap_uid: Some(7),
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                is_read: false,
+                is_starred: false,
+            },
+            512,
+            vec![],
+        );
+        store.insert_message(&hdr_detail).unwrap();
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, _caps) = login_and_prepare_session(c, "b@example.com", "pw", false).await.unwrap();
+
+        // Even with reconnector = None, missing BODYSTRUCTURE falls back on the same session to full BODY.PEEK[].
+        let hydrated = hydrate_message_with_reconnect::<TcpStream, NoReconnect>(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s,
+            &hdr_detail,
+            &inbox,
+            &pol,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = s.logout().await;
+        assert_eq!(hydrated.header.sync_state, MessageSyncState::Full);
+        assert!(hydrated.text_body.contains("Full fallback body"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

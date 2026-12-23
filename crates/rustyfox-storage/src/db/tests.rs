@@ -80,8 +80,9 @@ use crate::EmlStore;
                     size_bytes: 18_000,
                     content_id: None,
                     part_index: 0,
-                imap_section: None,
-                is_cached: true,
+                    imap_section: None,
+                    is_cached: true,
+                    is_inline: false,
                 }],
             },
             MessageDetail {
@@ -888,8 +889,9 @@ use crate::EmlStore;
                     size_bytes: 200_000,
                     content_id: None,
                     part_index: 0,
-                imap_section: None,
-                is_cached: true,
+                    imap_section: None,
+                    is_cached: true,
+                    is_inline: false,
                 }],
             ))
             .unwrap();
@@ -913,8 +915,9 @@ use crate::EmlStore;
                     size_bytes: 80_000,
                     content_id: None,
                     part_index: 0,
-                imap_section: None,
-                is_cached: true,
+                    imap_section: None,
+                    is_cached: true,
+                    is_inline: false,
                 }],
             ))
             .unwrap();
@@ -941,6 +944,7 @@ use crate::EmlStore;
                         part_index: 0,
                         imap_section: None,
                         is_cached: true,
+                        is_inline: false,
                     },
                     AttachmentMeta {
                         id: "att_inline_body".into(),
@@ -952,6 +956,7 @@ use crate::EmlStore;
                         part_index: 1,
                         imap_section: None,
                         is_cached: true,
+                        is_inline: true,
                     },
                     AttachmentMeta {
                         id: "att_inline_sig_octet".into(),
@@ -963,6 +968,7 @@ use crate::EmlStore;
                         part_index: 2,
                         imap_section: None,
                         is_cached: true,
+                        is_inline: true,
                     },
                     AttachmentMeta {
                         id: "att_doc_with_cid".into(),
@@ -974,6 +980,7 @@ use crate::EmlStore;
                         part_index: 3,
                         imap_section: None,
                         is_cached: true,
+                        is_inline: false,
                     },
                 ],
             ))
@@ -1149,7 +1156,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 9);
+        assert_eq!(ver, 10);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1711,6 +1718,7 @@ use crate::EmlStore;
                 part_index: 0,
                 imap_section: Some("2".into()),
                 is_cached: false,
+                is_inline: false,
             }],
         };
         store.insert_message(&hdr_msg).unwrap();
@@ -1852,7 +1860,7 @@ use crate::EmlStore;
         }
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 9);
+        assert_eq!(ver, 10);
         assert!(store.is_folder_sync_initialized("f_uv").unwrap());
         assert!(store.is_folder_sync_initialized("f_msg").unwrap());
         assert!(!store.is_folder_sync_initialized("f_empty").unwrap());
@@ -2197,4 +2205,89 @@ use crate::EmlStore;
             .unwrap();
         assert_eq!(t_total, 2);
         assert_eq!(threads.len(), 2);
+    }
+
+    #[test]
+    fn migration_0010_backfills_inline_images_and_has_attachment() {
+        let db_path = std::env::temp_dir().join(format!(
+            "rustyfox_mig10_{}.db",
+            uuid::Uuid::new_v4().simple()
+        ));
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_0001).unwrap();
+            conn.execute_batch(MIGRATION_0002).unwrap();
+            conn.execute_batch(MIGRATION_0003).unwrap();
+            conn.execute_batch(MIGRATION_0004).unwrap();
+            conn.execute_batch(MIGRATION_0005).unwrap();
+            conn.execute_batch(MIGRATION_0006).unwrap();
+            conn.execute_batch(MIGRATION_0007).unwrap();
+            conn.execute_batch(MIGRATION_0008).unwrap();
+            conn.execute_batch(MIGRATION_0009).unwrap();
+            conn.execute_batch("PRAGMA user_version = 9;").unwrap();
+
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, created_at) VALUES ('a1', 'imap', 'u@corp.com', 'U', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role) VALUES ('f1', 'a1', 'INBOX', 'INBOX', 'inbox')",
+                [],
+            )
+            .unwrap();
+            // Message 1: only inline signature image (previously marked has_attachment = 1)
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_id, thread_id, subject, from_addr, to_addrs, date_ts, has_attachment, sync_state)
+                 VALUES ('m_sig_only', 'a1', 'f1', 't1', 'Re: Hello', 'x@corp.com', 'u@corp.com', 100, 1, 'headers_only')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached)
+                 VALUES ('att_sig', 'm_sig_only', 'image001.png', 'image/png', 1024, 'image001.png@01DC', 0, '1.2', 0)",
+                [],
+            )
+            .unwrap();
+            // Message 2: inline signature image + real PDF attachment
+            conn.execute(
+                "INSERT INTO messages (id, account_id, folder_id, thread_id, subject, from_addr, to_addrs, date_ts, has_attachment, sync_state)
+                 VALUES ('m_mixed', 'a1', 'f1', 't2', 'PO', 'x@corp.com', 'u@corp.com', 200, 1, 'headers_only')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached)
+                 VALUES ('att_sig2', 'm_mixed', 'image.png', 'application/octet-stream', 379, 'img@01DC', 0, '1.2', 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached)
+                 VALUES ('att_pdf', 'm_mixed', 'drawing.pdf', 'application/pdf', 9000, NULL, 1, '2', 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let m1 = store.get_message_detail("m_sig_only").unwrap().unwrap();
+        assert!(!m1.header.has_attachment);
+        assert_eq!(m1.attachments.len(), 1);
+        assert!(m1.attachments[0].is_inline);
+
+        let m2 = store.get_message_detail("m_mixed").unwrap().unwrap();
+        assert!(m2.header.has_attachment);
+        assert!(m2.attachments[0].is_inline);
+        assert!(!m2.attachments[1].is_inline);
+
+        let center = store
+            .list_attachments_center("", Some("all"), Some("a1"), None, 20, 0)
+            .unwrap();
+        assert_eq!(center.total, 1);
+        assert_eq!(center.items[0].filename, "drawing.pdf");
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
     }

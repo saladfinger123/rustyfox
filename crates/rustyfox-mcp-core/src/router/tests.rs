@@ -903,6 +903,7 @@ use uuid::Uuid;
                     part_index: 0,
                     imap_section: Some("2".into()),
                     is_cached: false,
+                    is_inline: false,
                 }],
             })
             .unwrap();

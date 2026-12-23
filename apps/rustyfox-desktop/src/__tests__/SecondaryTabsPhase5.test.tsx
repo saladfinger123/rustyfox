@@ -543,4 +543,80 @@ describe("Phase 5 secondary tabs", () => {
     });
     expect(onPolicySaved).toHaveBeenCalled();
   });
+
+  it("exposes accessible labels and names for MCP, Filters, and Local Archive controls (D5)", async () => {
+    const snapshot: McpSettingsSnapshot = {
+      policy: {
+        server: { http_enabled: true, http_bind: "127.0.0.1:47291", require_bearer_token: true },
+        permissions: {
+          allow_read: true,
+          allow_draft: false,
+          allow_attachment_write: false,
+          allow_mark_read_flag: false,
+          allow_move_archive_label: false,
+          allow_delete: false,
+          allow_permanent_delete: false,
+          allow_send: false,
+        },
+        limits: {
+          max_sends_per_hour: 20,
+          max_attachment_read_mb: 10,
+          max_recipients_per_send: 20,
+          allowed_accounts: [],
+          allowed_recipient_domains: [],
+        },
+      },
+      bearer_token: "rfx_test_1234567890abcdef",
+      token_warning: null,
+      endpoint: "127.0.0.1:47291",
+      running: true,
+      mode_badge: "RO",
+      policy_path: "C:\\demo\\mcp_policy.toml",
+      stdio_config_json: "{}",
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "get_mcp_settings") return snapshot;
+      if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_filters") return [];
+      return null;
+    });
+
+    render(<McpTab onPolicySaved={vi.fn()} />);
+    expect(await screen.findByLabelText(/Bearer Token/)).toBeTruthy();
+    expect(screen.getByLabelText(/每小时发信上限/)).toBeTruthy();
+    expect(screen.getByLabelText(/单封最大收件人数/)).toBeTruthy();
+    expect(screen.getByLabelText(/附件导出单次大小上限/)).toBeTruthy();
+    expect(screen.getByLabelText(/允许操作的账户 ID/)).toBeTruthy();
+    expect(screen.getByLabelText(/允许的外发收件人域名白名单/)).toBeTruthy();
+
+    cleanup();
+
+    render(
+      <FiltersAndLabelsTab
+        accounts={SAMPLE_ACCOUNTS}
+        folders={SAMPLE_FOLDERS}
+        labels={SAMPLE_LABELS}
+        onDataChanged={vi.fn()}
+        onJumpToLabel={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "删除此条件" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "删除此动作" })).toBeTruthy();
+
+    cleanup();
+
+    render(
+      <AccountsAndArchiveTab
+        section="archive"
+        accounts={SAMPLE_ACCOUNTS}
+        folders={SAMPLE_FOLDERS}
+        signatures={{}}
+        onChangeSection={vi.fn()}
+        onDataChanged={vi.fn()}
+        onSignatureSaved={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText("本地归档账户名称")).toBeTruthy();
+  });
 });

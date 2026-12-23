@@ -32,6 +32,7 @@ const MIGRATION_0006: &str = include_str!("../../migrations/0006_perf_indexes.sq
 const MIGRATION_0007: &str = include_str!("../../migrations/0007_account_sync_policy.sql");
 const MIGRATION_0008: &str = include_str!("../../migrations/0008_folders_sync_init.sql");
 const MIGRATION_0009: &str = include_str!("../../migrations/0009_pending_op_origin.sql");
+const MIGRATION_0010: &str = include_str!("../../migrations/0010_attachments_is_inline.sql");
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -83,7 +84,7 @@ impl StorageStore {
             conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 9 {
+        if version < 10 {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -196,6 +197,10 @@ impl StorageStore {
                     conn.execute_batch(MIGRATION_0009)?;
                     conn.execute_batch("PRAGMA user_version = 9;")?;
                 }
+                if cur < 10 {
+                    conn.execute_batch(MIGRATION_0010)?;
+                    conn.execute_batch("PRAGMA user_version = 10;")?;
+                }
                 Ok(())
             })();
             match migrate {
@@ -213,6 +218,20 @@ impl StorageStore {
         self.data_dir
             .as_ref()
             .and_then(|dir| EmlStore::new(dir).ok())
+    }
+
+    pub fn read_eml_bytes(&self, eml_rel_path: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        if eml_rel_path.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(eml_store) = self.eml_store() else {
+            return Ok(None);
+        };
+        match eml_store.read_eml(eml_rel_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub fn is_autocommit(&self) -> bool {

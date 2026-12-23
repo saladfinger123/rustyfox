@@ -2,7 +2,10 @@ use async_imap::imap_proto::types::{
     BodyParams, BodyStructure, ContentEncoding, MessageSection, SectionPath,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rustyfox_core::mime::{decode_rfc2047_header, sanitize_windows_filename};
+use rustyfox_core::{
+    mime::{decode_rfc2047_header, sanitize_windows_filename},
+    model::is_image_attachment,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MimePartSpec {
@@ -14,6 +17,7 @@ pub struct MimePartSpec {
     pub octets: u64,
     pub content_id: Option<String>,
     pub filename: String,
+    pub is_inline: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -134,22 +138,25 @@ fn decode_quoted_printable_bytes(input: &[u8]) -> Vec<u8> {
 pub fn parse_bodystructure(bs: &BodyStructure<'_>) -> ParsedBodyStructure {
     let mut out = ParsedBodyStructure::default();
     let mut attach_counter = 0usize;
-    walk_bodystructure(bs, &[], &mut attach_counter, &mut out);
+    walk_bodystructure(bs, &[], false, &mut attach_counter, &mut out);
     out
 }
 
 fn walk_bodystructure(
     node: &BodyStructure<'_>,
     prefix: &[u32],
+    in_related: bool,
     attach_counter: &mut usize,
     out: &mut ParsedBodyStructure,
 ) {
     match node {
-        BodyStructure::Multipart { bodies, .. } => {
+        BodyStructure::Multipart { common, bodies, .. } => {
+            let child_related =
+                in_related || common.ty.subtype.eq_ignore_ascii_case("related");
             for (idx, child) in bodies.iter().enumerate() {
                 let mut child_path = prefix.to_vec();
                 child_path.push((idx + 1) as u32);
-                walk_bodystructure(child, &child_path, attach_counter, out);
+                walk_bodystructure(child, &child_path, child_related, attach_counter, out);
             }
         }
         BodyStructure::Text { common, other, .. } => {
@@ -196,6 +203,7 @@ fn walk_bodystructure(
                     octets,
                     content_id,
                     filename: String::new(),
+                    is_inline: false,
                 });
                 return;
             }
@@ -209,6 +217,7 @@ fn walk_bodystructure(
                     octets,
                     content_id,
                     filename: String::new(),
+                    is_inline: false,
                 });
                 return;
             }
@@ -229,6 +238,7 @@ fn walk_bodystructure(
                     octets,
                     content_id,
                     filename: fname,
+                    is_inline: false,
                 });
             }
         }
@@ -246,6 +256,12 @@ fn walk_bodystructure(
                 .unwrap_or_else(|| "utf-8".to_string());
             let encoding = encoding_name(&other.transfer_encoding);
             let octets = estimated_decoded_size(other.octets, &encoding);
+            let disp_ty = common
+                .disposition
+                .as_ref()
+                .map(|d| d.ty.to_ascii_lowercase())
+                .unwrap_or_default();
+            let disp_is_attachment = disp_ty == "attachment";
             let disp_name = common
                 .disposition
                 .as_ref()
@@ -264,6 +280,10 @@ fn walk_bodystructure(
                 .map(|n| decode_rfc2047_header(&n))
                 .unwrap_or_else(|| format!("attachment_{idx}"));
             let filename = sanitize_windows_filename(&raw_name);
+            let is_img = is_image_attachment(&content_type, &filename);
+            let is_inline = is_img
+                && ((in_related && (!disp_is_attachment || content_id.is_some()))
+                    || (content_id.is_some() && !disp_is_attachment));
             let spec = MimePartSpec {
                 section,
                 section_path,
@@ -273,8 +293,9 @@ fn walk_bodystructure(
                 octets,
                 content_id: content_id.clone(),
                 filename,
+                is_inline,
             };
-            if content_id.is_some() && ty == "image" {
+            if content_id.is_some() && is_img {
                 out.inline_cids.push(spec.clone());
             }
             out.attachments.push(spec);
@@ -322,6 +343,7 @@ fn walk_bodystructure(
                 octets,
                 content_id: None,
                 filename,
+                is_inline: false,
             });
         }
     }
@@ -512,8 +534,113 @@ mod tests {
         assert_eq!(parsed.inline_cids[0].section, "1.2");
         assert_eq!(parsed.inline_cids[0].content_id.as_deref(), Some("logo@cid"));
         assert_eq!(parsed.attachments.len(), 2);
+        assert!(parsed.attachments[0].is_inline);
+        assert!(!parsed.attachments[1].is_inline);
         assert_eq!(parsed.attachments[1].section, "2");
         assert_eq!(parsed.attachments[1].filename, "报价.pdf");
         assert_eq!(parsed.attachments[1].octets, 3000);
+    }
+
+    #[test]
+    fn marks_related_and_cid_images_inline_but_keeps_mixed_image_attachments() {
+        let related_no_cid = BodyStructure::Basic {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("IMAGE"),
+                    subtype: Cow::Borrowed("PNG"),
+                    params: Some(vec![(Cow::Borrowed("NAME"), Cow::Borrowed("image.png"))]),
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: None,
+                md5: None,
+                description: None,
+                transfer_encoding: ContentEncoding::Base64,
+                octets: 500,
+            },
+            extension: None,
+        };
+        let related_att_disp_cid = BodyStructure::Basic {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("IMAGE"),
+                    subtype: Cow::Borrowed("PNG"),
+                    params: None,
+                },
+                disposition: Some(ContentDisposition {
+                    ty: Cow::Borrowed("ATTACHMENT"),
+                    params: Some(vec![(Cow::Borrowed("FILENAME"), Cow::Borrowed("image001.png"))]),
+                }),
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: Some(Cow::Borrowed("<image001.png@01DC>")),
+                md5: None,
+                description: None,
+                transfer_encoding: ContentEncoding::Base64,
+                octets: 1200,
+            },
+            extension: None,
+        };
+        let mixed_photo = BodyStructure::Basic {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("IMAGE"),
+                    subtype: Cow::Borrowed("JPEG"),
+                    params: None,
+                },
+                disposition: Some(ContentDisposition {
+                    ty: Cow::Borrowed("ATTACHMENT"),
+                    params: Some(vec![(Cow::Borrowed("FILENAME"), Cow::Borrowed("photo.jpg"))]),
+                }),
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: None,
+                md5: None,
+                description: None,
+                transfer_encoding: ContentEncoding::Base64,
+                octets: 8000,
+            },
+            extension: None,
+        };
+        let related = BodyStructure::Multipart {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("MULTIPART"),
+                    subtype: Cow::Borrowed("RELATED"),
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![related_no_cid, related_att_disp_cid],
+            extension: None,
+        };
+        let root = BodyStructure::Multipart {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("MULTIPART"),
+                    subtype: Cow::Borrowed("MIXED"),
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![related, mixed_photo],
+            extension: None,
+        };
+        let parsed = parse_bodystructure(&root);
+        assert_eq!(parsed.attachments.len(), 3);
+        assert!(parsed.attachments[0].is_inline);
+        assert!(parsed.attachments[1].is_inline);
+        assert!(!parsed.attachments[2].is_inline);
     }
 }

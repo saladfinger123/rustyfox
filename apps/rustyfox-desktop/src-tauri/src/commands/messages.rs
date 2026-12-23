@@ -78,7 +78,7 @@ pub(crate) async fn search_messages(
             Some("all" | "unread" | "starred" | "has_attachment" | "today")
         ) || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
 
-        let effective_account = if is_global_view || !trimmed.is_empty() {
+        let effective_account = if is_global_view {
             None
         } else {
             account_id.as_deref().filter(|s| !s.is_empty())
@@ -268,12 +268,26 @@ pub(crate) fn render_html_and_visible_attachments(
     detail: &MessageDetail,
     raw_eml_opt: Option<&[u8]>,
 ) -> (Option<String>, Vec<AttachmentMeta>) {
-    let Some(sanitized) = detail.html_body.as_deref().map(sanitize_email_html) else {
-        return (None, detail.attachments.clone());
+    let raw_html_opt = detail.html_body.as_deref();
+    let Some(raw_html) = raw_html_opt else {
+        let visible = detail
+            .attachments
+            .iter()
+            .filter(|att| !att.is_hidden_inline(None, detail.header.sync_state))
+            .cloned()
+            .collect();
+        return (None, visible);
     };
+    let sanitized = sanitize_email_html(raw_html);
     let has_cids = detail.attachments.iter().any(|a| a.content_id.is_some());
     if !has_cids {
-        return (Some(sanitized), detail.attachments.clone());
+        let visible = detail
+            .attachments
+            .iter()
+            .filter(|att| !att.is_hidden_inline(Some(raw_html), detail.header.sync_state))
+            .cloned()
+            .collect();
+        return (Some(sanitized), visible);
     }
 
     let owned_raw = match raw_eml_opt {
@@ -353,26 +367,12 @@ pub(crate) fn render_html_and_visible_attachments(
         sanitized
     };
 
-    let has_data_img = resolved.to_ascii_lowercase().contains("data:image/");
     let visible_attachments = detail
         .attachments
         .iter()
         .filter(|att| {
-            if inlined_part_indices.contains(&att.part_index) {
-                return false;
-            }
-            // BodyOnly HTML has already had `cid:` replaced with `data:image/` during IMAP hydration.
-            if detail.header.sync_state == MessageSyncState::BodyOnly
-                && att
-                    .content_id
-                    .as_deref()
-                    .is_some_and(|c| !clean_cid_token(c).is_empty())
-                && att.content_type.to_ascii_lowercase().starts_with("image/")
-                && has_data_img
-            {
-                return false;
-            }
-            true
+            !inlined_part_indices.contains(&att.part_index)
+                && !att.is_hidden_inline(Some(raw_html), detail.header.sync_state)
         })
         .cloned()
         .collect();
@@ -1009,7 +1009,7 @@ pub(crate) async fn move_messages_to_role(
     state: State<'_, AppState>,
     message_ids: Vec<String>,
     target_role: String,
-) -> Result<usize, String> {
+) -> Result<Vec<RestoreFolderItem>, String> {
     let is_zh = state.is_zh();
     let (imap_name, display_name, role) = match target_role.as_str() {
         "archive" => ("Archive", if is_zh { "归档" } else { "Archive" }, FolderRole::Archive),
@@ -1027,9 +1027,9 @@ pub(crate) async fn move_messages_to_role(
     let demo_mode = state.demo_mode;
 
     type ImapMoveGroup = (Account, String, String, Vec<u32>, Vec<i64>);
-    let (moved, groups) = tokio::task::spawn_blocking(move || -> Result<(usize, Vec<ImapMoveGroup>), String> {
+    let (moved_items, groups) = tokio::task::spawn_blocking(move || -> Result<(Vec<RestoreFolderItem>, Vec<ImapMoveGroup>), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
-        let mut moved = 0usize;
+        let mut moved_items: Vec<RestoreFolderItem> = Vec::new();
         let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
         let mut deferred_moves: Vec<rustyfox_storage::PendingEmlMove> = Vec::new();
@@ -1056,7 +1056,10 @@ pub(crate) async fn move_messages_to_role(
                     .move_message_db_only(id, &target.id, true)
                     .map_err(|e| e.to_string())?;
                 if was_moved {
-                    moved += 1;
+                    moved_items.push(RestoreFolderItem {
+                        message_id: id.clone(),
+                        folder_id: detail.header.folder_id.clone(),
+                    });
                     if let Some(mv) = mv_plan {
                         deferred_moves.push(mv);
                     }
@@ -1123,7 +1126,7 @@ pub(crate) async fn move_messages_to_role(
                 return Err(e);
             }
         }
-        Ok((moved, grouped.into_values().collect()))
+        Ok((moved_items, grouped.into_values().collect()))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1147,7 +1150,7 @@ pub(crate) async fn move_messages_to_role(
         }
     }
 
-    Ok(moved)
+    Ok(moved_items)
 }
 
 #[tauri::command]

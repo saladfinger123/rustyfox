@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Check,
@@ -160,6 +160,7 @@ export function AccountsAndArchiveTab({
   const [syncAdvancedOpen, setSyncAdvancedOpen] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
   const editPolicySeqRef = useRef(0);
+  const localArchiveNameId = useId();
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -1802,8 +1803,8 @@ export function AccountsAndArchiveTab({
               </div>
               {!mergeAccountId && (
                 <div className="rf-field">
-                  <label>{t("acct.localArchiveNameLabel")}</label>
-                  <input className="rf-input" value={archiveName} onChange={(e) => setArchiveName(e.target.value)} />
+                  <label htmlFor={localArchiveNameId}>{t("acct.localArchiveNameLabel")}</label>
+                  <input id={localArchiveNameId} className="rf-input" value={archiveName} onChange={(e) => setArchiveName(e.target.value)} />
                 </div>
               )}
               <div style={{ display: "flex", gap: 8 }}>

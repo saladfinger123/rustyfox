@@ -580,7 +580,7 @@ pub(crate) struct AttachmentPreviewPayload {
     pub(crate) message: Option<String>,
 }
 
-#[derive(Debug, Deserialize, specta::Type)]
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
 pub(crate) struct RestoreFolderItem {
     pub(crate) message_id: String,
     pub(crate) folder_id: String,

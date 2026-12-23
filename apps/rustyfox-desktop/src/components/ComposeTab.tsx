@@ -46,6 +46,7 @@ import {
   resolveDefaultSignature,
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { adaptHtmlForDarkPaper } from "./ReadingPane";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
 import { detectMissingAttachmentHint, formatSize, parseEmailList } from "../utils/mail";
 
@@ -59,6 +60,7 @@ interface ComposeTabProps {
   undoSendSecs?: UndoSendSecs;
   onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
+  registerFlushSend?: (tabId: string, fn: (() => Promise<void>) | null) => void;
 }
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -226,6 +228,7 @@ export function ComposeTab({
   undoSendSecs = 5,
   onChange,
   onSent,
+  registerFlushSend,
 }: ComposeTabProps) {
   const { t } = useI18n();
   const [quoteThemeDark, setQuoteThemeDark] = useState(
@@ -760,6 +763,18 @@ export function ComposeTab({
     );
   }, [sending, undoCountdown, flushPendingRecipients, canSendAccount, validateRecipientsForSend, attachmentHintDismissed, undoSendSecs, executeSendNow, clearUndoTimers, t]);
 
+  useEffect(() => {
+    if (!registerFlushSend) return;
+    if (undoCountdown !== null) {
+      registerFlushSend(tabId, executeSendNow);
+    } else {
+      registerFlushSend(tabId, null);
+    }
+    return () => {
+      registerFlushSend(tabId, null);
+    };
+  }, [registerFlushSend, tabId, undoCountdown, executeSendNow]);
+
   const removeInlineImageByCid = (cidToRemove: string) => {
     if (!editor || isLocked) return;
     const { state, dispatch } = editor.view;
@@ -780,15 +795,24 @@ export function ComposeTab({
 
   const quotePreviewDoc = useMemo(() => {
     if (!quoteExpanded || !data.quotedHtml) return "";
-    const clean = DOMPurify.sanitize(data.quotedHtml, {
+    let clean = DOMPurify.sanitize(data.quotedHtml, {
       USE_PROFILES: { html: true },
       FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
       FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
     });
     const isDark = quoteThemeDark;
+    if (isDark && typeof DOMParser !== "undefined") {
+      try {
+        const doc = new DOMParser().parseFromString(clean, "text/html");
+        adaptHtmlForDarkPaper(doc);
+        clean = doc.body.innerHTML;
+      } catch {
+        // Fallback to raw sanitized quote if DOMParser fails
+      }
+    }
     const bg = isDark ? "#191919" : "#ffffff";
     const fg = isDark ? "#e0e0e0" : "#1f1f1f";
-    const border = isDark ? "#2f2f2f" : "#e5e5e5";
+    const border = isDark ? "#464646" : "#e5e5e5";
     const thBg = isDark ? "#242424" : "#f5f5f5";
     const colorScheme = isDark ? "dark" : "light";
     return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" /><style>:root{color-scheme:${colorScheme};}body{margin:0;padding:12px 14px;background:${bg};color:${fg};font-family:"Segoe UI Variable Text","Microsoft YaHei UI",system-ui,sans-serif;font-size:12.5px;line-height:1.55;}img{max-width:100%;height:auto;}table{max-width:100%;border-collapse:collapse;}th{background:${thBg};color:${fg};}blockquote{margin:8px 0 0 0;padding-left:10px;border-left:2px solid ${border};}</style></head><body>${clean}</body></html>`;
@@ -1064,7 +1088,7 @@ export function ComposeTab({
       )}
 
       {(regularAttachments.length > 0 || inlineAttachments.length > 0) && (
-        <div className="rf-attachments" style={{ padding: "8px 16px", borderBottom: "1px solid var(--border-hairline)" }}>
+        <div className="rf-attachments rf-attachments-compose" style={{ padding: "8px 16px", marginTop: 0, borderBottom: "1px solid var(--border-hairline)" }}>
           {regularAttachments.map((att) => (
             <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }}>
               <Paperclip size={12} strokeWidth={1.7} />

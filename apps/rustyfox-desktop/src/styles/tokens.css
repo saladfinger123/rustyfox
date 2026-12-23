@@ -42,7 +42,7 @@
   --ink-tertiary: var(--content-3);
 
   /* Default Macro muted blue accent */
-  --accent: oklch(0.54 0.14 250deg);
+  --accent: oklch(0.51 0.14 250deg);
   --accent-hover: oklch(0.47 0.15 250deg);
   --accent-soft: color-mix(in oklch, var(--accent) 10%, transparent);
   --surface-selected: color-mix(in oklch, var(--accent) 9%, transparent);
@@ -200,7 +200,8 @@ textarea {
   font-family: inherit;
 }
 
-input[type="checkbox"] {
+input[type="checkbox"],
+input[type="range"] {
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -308,6 +309,7 @@ input[type="checkbox"] {
 .rf-btn-primary {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   height: 26px;
   padding: 0 10px;
@@ -338,6 +340,7 @@ input[type="checkbox"] {
 .rf-btn-secondary {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   height: 26px;
   padding: 0 9px;
@@ -375,6 +378,7 @@ input[type="checkbox"] {
 .rf-btn-danger {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   height: 26px;
   padding: 0 9px;
@@ -517,8 +521,7 @@ input[type="checkbox"] {
 /* Search Bar */
 .rf-search-bar {
   width: 240px;
-  min-width: 160px;
-  flex-shrink: 1;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1374,7 +1377,7 @@ button.rf-label-pill {
   white-space: nowrap;
 }
 
-:root[data-density="compact"] .rf-mail-snippet {
+:root[data-density="compact"] .rf-mail-row:not(.rf-thread-child-row) .rf-mail-snippet {
   display: none;
 }
 
@@ -1390,6 +1393,8 @@ button.rf-label-pill {
 }
 
 .rf-reading-toolbar {
+  container-type: inline-size;
+  container-name: reading-toolbar;
   height: 38px;
   padding: 0 14px;
   border-bottom: 1px solid var(--border-hairline);
@@ -1402,6 +1407,18 @@ button.rf-label-pill {
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: thin;
+}
+
+@container reading-toolbar (max-width: 639px) {
+  .rf-toolbar-label {
+    display: none;
+  }
+}
+
+@container reading-toolbar (max-width: 759px) {
+  .rf-toolbar-hl-badge {
+    display: none;
+  }
 }
 
 .rf-reading-actions {
@@ -1832,6 +1849,35 @@ button.rf-label-pill {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.rf-attachments-compose {
+  max-height: 92px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.rf-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 10px;
+}
+
+.rf-find-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.rf-find-input {
+  height: 24px;
+  width: 220px;
+  max-width: 45vw;
+  font-size: 12px;
 }
 
 .rf-attach-chip {
@@ -2266,6 +2312,39 @@ select option,
   height: 1px;
   margin: 3px 4px;
   background: var(--border-hairline);
+}
+
+.rf-popover-section {
+  padding: 4px 9px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-tertiary);
+  user-select: none;
+}
+
+.rf-popover-kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-tertiary);
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.rf-popover-zoom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 12px;
+  color: var(--ink-primary);
+}
+
+.rf-popover-zoom-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 /* Dirty-Close Confirmation Dialog */
@@ -3041,14 +3120,17 @@ select option,
   background: var(--surface-2);
   overflow: hidden;
   min-width: 720px;
+  display: grid;
+  grid-template-columns: minmax(180px, 2fr) minmax(180px, 2fr) 76px 86px max-content;
+  column-gap: 10px;
 }
 
 .rf-attach-center-header,
 .rf-attach-center-row {
   display: grid;
-  grid-template-columns: minmax(180px, 2fr) minmax(180px, 2fr) 76px 86px minmax(188px, auto);
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   align-items: center;
-  gap: 10px;
   padding: 8px 12px;
 }
 

@@ -297,8 +297,8 @@ const previewDetails: Record<
       `<tr><td>ARM64 适配与验收支持</td><td align="right">¥42,000.00</td><td align="right">¥2,520.00</td></tr></table>` +
       `<p>参考对账入口：<a href="https://example.com/invoice-check">打开对账页面</a>（外链由系统默认浏览器打开，远程追踪像素已被严格 CSP 拦截）。</p></div>`,
     attachments: [
-      { id: "att_1", message_id: "demo_m1", filename: "2026预算清单.csv", content_type: "text/csv", size_bytes: 94, content_id: null, part_index: 0, imap_section: null, is_cached: true },
-      { id: "att_2", message_id: "demo_m1", filename: "增值税发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 45, content_id: null, part_index: 1, imap_section: null, is_cached: true },
+      { id: "att_1", message_id: "demo_m1", filename: "2026预算清单.csv", content_type: "text/csv", size_bytes: 94, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
+      { id: "att_2", message_id: "demo_m1", filename: "增值税发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 45, content_id: null, part_index: 1, imap_section: null, is_cached: true, is_inline: false },
     ],
     labels: [],
     thread: [],
@@ -474,7 +474,7 @@ const previewDetails: Record<
       `<blockquote class="rf-quote" style="border-left:2px solid #94a3b8;padding-left:10px;color:#475569;">Previous weekly summary archived cleanly.</blockquote></div>` +
       `</div>`,
     attachments: [
-      { id: "att_6", message_id: "demo_m6", filename: "architecture-diagram.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0, imap_section: null, is_cached: true },
+      { id: "att_6", message_id: "demo_m6", filename: "architecture-diagram.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
     ],
     labels: [],
     thread: [],
@@ -544,7 +544,7 @@ const previewDetails: Record<
     sanitized_html:
       "<div><p>已整理 <strong>Q4 云资源扩容报价汇总</strong>。当前处于 <code>body_only</code> 状态，点击下方按钮可补全完整 <code>.eml</code>。</p></div>",
     attachments: [
-      { id: "att_8", message_id: "demo_m8", filename: "Q4扩容预算明细_2.5MB.pdf", content_type: "application/pdf", size_bytes: 2580000, content_id: null, part_index: 0, imap_section: "2", is_cached: false },
+      { id: "att_8", message_id: "demo_m8", filename: "Q4扩容预算明细_2.5MB.pdf", content_type: "application/pdf", size_bytes: 2580000, content_id: null, part_index: 0, imap_section: "2", is_cached: false, is_inline: false },
     ],
     labels: [],
     thread: [],
@@ -1182,7 +1182,7 @@ export const previewApi = {
   async moveMessagesToRole(
     messageIds: string[],
     targetRole: "archive" | "trash" | "inbox" | "junk",
-  ): Promise<number> {
+  ): Promise<{ message_id: string; folder_id: string }[]> {
     const targetFolder =
       targetRole === "archive"
         ? "demo_archive"
@@ -1191,18 +1191,25 @@ export const previewApi = {
           : targetRole === "junk"
             ? "demo_junk"
             : "demo_inbox";
-    for (const id of messageIds) {
-      if (previewDetails[id]) previewDetails[id].header.folder_id = targetFolder;
-    }
-    return messageIds.length;
-  },
-
-  async moveMessagesToFolder(messageIds: string[], targetFolderId: string): Promise<number> {
-    let moved = 0;
+    const moved: { message_id: string; folder_id: string }[] = [];
     for (const id of messageIds) {
       if (previewDetails[id]) {
+        moved.push({ message_id: id, folder_id: previewDetails[id].header.folder_id });
+        previewDetails[id].header.folder_id = targetFolder;
+      }
+    }
+    return moved;
+  },
+
+  async moveMessagesToFolder(
+    messageIds: string[],
+    targetFolderId: string,
+  ): Promise<{ message_id: string; folder_id: string }[]> {
+    const moved: { message_id: string; folder_id: string }[] = [];
+    for (const id of messageIds) {
+      if (previewDetails[id]) {
+        moved.push({ message_id: id, folder_id: previewDetails[id].header.folder_id });
         previewDetails[id].header.folder_id = targetFolderId;
-        moved += 1;
       }
     }
     return moved;

@@ -377,7 +377,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
               ))}
 
               {hasMore && (
-                <div style={{ display: "flex", justifyContent: "center", padding: "12px 0" }}>
+                <div style={{ gridColumn: "1 / -1", display: "flex", justifyContent: "center", padding: "12px 0" }}>
                   <button
                     type="button"
                     className="rf-btn-secondary"

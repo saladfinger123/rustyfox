@@ -250,7 +250,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
             return;
           }
           if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
-            if (suggestions.length > 0 && draftTextRef.current.trim().length > 0) {
+            if (suggestions.length > 0) {
               e.preventDefault();
               pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
               return;
@@ -263,7 +263,7 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
             }
           }
           if (e.key === "Tab" && !e.ctrlKey && !e.metaKey) {
-            if (suggestions.length > 0 && draftTextRef.current.trim().length > 0) {
+            if (suggestions.length > 0 && (draftTextRef.current.trim().length > 0 || highlightIdx > 0)) {
               e.preventDefault();
               pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
               return;

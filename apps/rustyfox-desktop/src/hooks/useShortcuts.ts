@@ -38,6 +38,7 @@ interface UseShortcutsParams {
   onZoomFont: (delta: number) => void;
   onSyncActive: () => Promise<void> | void;
   onFocusSearch: () => void;
+  onFindInMessage?: () => void;
   onSelectMessage: (id: string) => void;
   onScrollToIndex: (index: number) => void;
   onReplyAction: (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage) => void;
@@ -77,6 +78,7 @@ export function useShortcuts({
   onZoomFont,
   onSyncActive,
   onFocusSearch,
+  onFindInMessage,
   onSelectMessage,
   onScrollToIndex,
   onReplyAction,
@@ -226,6 +228,11 @@ export function useShortcuts({
         return;
       }
       if (ctrl && !e.shiftKey && !e.altKey && key === "f" && currentDetail) {
+        e.preventDefault();
+        onFindInMessage?.();
+        return;
+      }
+      if (ctrl && e.shiftKey && !e.altKey && key === "f" && currentDetail) {
         e.preventDefault();
         onReplyAction("forward", currentDetail);
         return;

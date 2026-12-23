@@ -228,7 +228,24 @@ export function App() {
   const settings = useSettings();
   const lang = settings.resolvedLanguage;
   const isZh = lang === "zh-CN";
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const railCollapsed = settings.railCollapsed;
+  const setRailCollapsed = settings.setRailCollapsed;
+  const [findInMessageTrigger, setFindInMessageTrigger] = useState(0);
+  const composeFlushMapRef = useRef<Map<string, () => Promise<void>>>(new Map());
+  const registerComposeFlushSend = useCallback(
+    (tabId: string, fn: (() => Promise<void>) | null) => {
+      if (fn) {
+        composeFlushMapRef.current.set(tabId, fn);
+      } else {
+        composeFlushMapRef.current.delete(tabId);
+      }
+    },
+    [],
+  );
+  const flushAllPendingSends = useCallback(async () => {
+    const fns = Array.from(composeFlushMapRef.current.values());
+    await Promise.all(fns.map((fn) => fn()));
+  }, []);
 
   // Thunderbird-style Workspace Tabs
   const initialTabs = useMemo(() => {
@@ -716,83 +733,93 @@ export function App() {
   };
 
   const handleReplyAction = useCallback(
-    (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage, overrideTo?: string) => {
-      const subject = buildReplySubject(msg.header.subject, mode, lang);
-      const replyTarget = overrideTo?.trim() || msg.reply_to?.trim() || msg.header.from_addr;
-      const chosenImap =
-        mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
-        mailbox.accounts.find((a) => a.kind === "imap");
-      const selfAddr = chosenImap?.email.trim().toLowerCase() ?? "";
-      const replyTargetBare = extractBareEmail(replyTarget);
-
-      let to = "";
-      let cc = "";
-      if (mode === "reply") {
-        to = replyTarget;
-      } else if (mode === "reply_all") {
-        to = replyTarget;
-        const seen = new Set<string>();
-        const mergedCc: string[] = [];
-        for (const entry of [
-          ...parseEmailList(msg.header.to_addrs),
-          ...parseEmailList(msg.header.cc_addrs),
-        ]) {
-          const bare = extractBareEmail(entry);
-          if (!bare || bare === selfAddr || bare === replyTargetBare || seen.has(bare)) continue;
-          seen.add(bare);
-          mergedCc.push(entry);
+    (mode: "reply" | "reply_all" | "forward", initialMsg: RenderedMessage, overrideTo?: string) => {
+      void (async () => {
+        let msg = initialMsg;
+        const needsFullForForward =
+          mode === "forward" &&
+          msg.header.sync_state === "body_only" &&
+          /<img\b[^>]*\bsrc\s*=\s*["']cid:/i.test(msg.sanitized_html ?? "");
+        if (msg.header.sync_state === "headers_only" || needsFullForForward) {
+          const hydrated = await mailbox.hydrateMessage(msg.header.id, mode === "forward");
+          if (hydrated) msg = hydrated;
         }
-        cc = mergedCc.join(", ");
-      }
+        const subject = buildReplySubject(msg.header.subject, mode, lang);
+        const replyTarget = overrideTo?.trim() || msg.reply_to?.trim() || msg.header.from_addr;
+        const chosenImap =
+          mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
+          mailbox.accounts.find((a) => a.kind === "imap");
+        const selfAddr = chosenImap?.email.trim().toLowerCase() ?? "";
+        const replyTargetBare = extractBareEmail(replyTarget);
 
-      const references =
-        mode === "forward"
-          ? []
-          : Array.from(
-              new Set([
-                ...(msg.header.references ?? []),
-                ...(msg.header.rfc_message_id ? [msg.header.rfc_message_id] : []),
-              ]),
-            );
+        let to = "";
+        let cc = "";
+        if (mode === "reply") {
+          to = replyTarget;
+        } else if (mode === "reply_all") {
+          to = replyTarget;
+          const seen = new Set<string>();
+          const mergedCc: string[] = [];
+          for (const entry of [
+            ...parseEmailList(msg.header.to_addrs),
+            ...parseEmailList(msg.header.cc_addrs),
+          ]) {
+            const bare = extractBareEmail(entry);
+            if (!bare || bare === selfAddr || bare === replyTargetBare || seen.has(bare)) continue;
+            seen.add(bare);
+            mergedCc.push(entry);
+          }
+          cc = mergedCc.join(", ");
+        }
 
-      const htmlLower = (msg.sanitized_html ?? "").toLowerCase();
-      const attachments =
-        mode === "forward"
-          ? msg.attachments
-              .filter((att) => {
-                const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim().toLowerCase();
-                return !cid || !htmlLower.includes(`cid:${cid}`);
-              })
-              .map((att) => ({
-                id: `fwd_${msg.header.id}_${att.part_index}`,
-                filename: att.filename,
-                content_type: att.content_type,
-                size_bytes: att.size_bytes,
-                source_message_id: msg.header.id,
-                source_part_index: att.part_index,
-              }))
-          : [];
+        const references =
+          mode === "forward"
+            ? []
+            : Array.from(
+                new Set([
+                  ...(msg.header.references ?? []),
+                  ...(msg.header.rfc_message_id ? [msg.header.rfc_message_id] : []),
+                ]),
+              );
 
-      const fromDisplay = msg.header.from_name
-        ? `${msg.header.from_name} <${msg.header.from_addr}>`
-        : msg.header.from_addr;
-      const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString(lang);
-      const plainHeader = translate(lang, "app.plainQuoteHeader", {
-        date: dateDisplay,
-        from: fromDisplay,
-      });
+        const htmlLower = (msg.sanitized_html ?? "").toLowerCase();
+        const attachments =
+          mode === "forward"
+            ? msg.attachments
+                .filter((att) => {
+                  if (att.is_inline) return false;
+                  const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim().toLowerCase();
+                  return !cid || !htmlLower.includes(`cid:${cid}`);
+                })
+                .map((att) => ({
+                  id: `fwd_${msg.header.id}_${att.part_index}`,
+                  filename: att.filename,
+                  content_type: att.content_type,
+                  size_bytes: att.size_bytes,
+                  source_message_id: msg.header.id,
+                  source_part_index: att.part_index,
+                }))
+            : [];
 
-      void api
-        .buildReplyQuote({
-          chinese_locale: isZh,
+        const fromDisplay = msg.header.from_name
+          ? `${msg.header.from_name} <${msg.header.from_addr}>`
+          : msg.header.from_addr;
+        const dateDisplay = new Date(msg.header.date_ts * 1000).toLocaleString(lang);
+        const plainHeader = translate(lang, "app.plainQuoteHeader", {
+          date: dateDisplay,
           from: fromDisplay,
-          date_display: dateDisplay,
-          to: msg.header.to_addrs,
-          subject: msg.header.subject,
-          original_html: msg.sanitized_html,
-          original_text: msg.text_body,
-        })
-        .then((quoteFragment) => {
+        });
+
+        try {
+          const quoteFragment = await api.buildReplyQuote({
+            chinese_locale: isZh,
+            from: fromDisplay,
+            date_display: dateDisplay,
+            to: msg.header.to_addrs,
+            subject: msg.header.subject,
+            original_html: msg.sanitized_html,
+            original_text: msg.text_body,
+          });
           const cleanQuote = DOMPurify.sanitize(quoteFragment, {
             USE_PROFILES: { html: true },
             FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
@@ -812,12 +839,55 @@ export function App() {
             attachments,
             composeKind: mode === "forward" ? "forward" : "reply",
           });
-        })
-        .catch((err) => {
+        } catch (err) {
           toast.error(translate(lang, "app.quoteError", { err: String(err) }));
-        });
+        }
+      })();
     },
-    [isZh, lang, mailbox.accounts, openComposeTab],
+    [isZh, lang, mailbox, openComposeTab],
+  );
+
+  const handleEditRemoteDraft = useCallback(
+    (initialMsg: RenderedMessage) => {
+      void (async () => {
+        let msg = initialMsg;
+        if (msg.header.sync_state === "headers_only") {
+          const hydrated = await mailbox.hydrateMessage(msg.header.id, true);
+          if (hydrated) msg = hydrated;
+        }
+        const chosenImap =
+          mailbox.accounts.find((a) => a.id === msg.header.account_id && a.kind === "imap") ??
+          mailbox.accounts.find((a) => a.kind === "imap");
+        const attachments: ComposeAttachment[] = msg.attachments
+          .filter((att) => !att.is_inline)
+          .map((att) => ({
+            id: `rd_${msg.header.id}_${att.part_index}`,
+            filename: att.filename,
+            content_type: att.content_type,
+            size_bytes: att.size_bytes,
+            source_message_id: msg.header.id,
+            source_part_index: att.part_index,
+          }));
+        const rawHtml =
+          msg.sanitized_html ||
+          `<p>${escapeHtmlInline(msg.text_body).replace(/\r?\n/g, "<br/>")}</p>`;
+        openComposeTab({
+          accountId: chosenImap?.id ?? msg.header.account_id,
+          to: msg.header.to_addrs,
+          cc: msg.header.cc_addrs,
+          bcc: "",
+          subject: msg.header.subject,
+          htmlBody: rawHtml,
+          textBody: msg.text_body,
+          inReplyTo: msg.header.in_reply_to,
+          references: msg.header.references ?? [],
+          attachments,
+          title: msg.header.subject || translate(lang, "common.unnamedDraft"),
+          dirty: true,
+        });
+      })();
+    },
+    [lang, mailbox, openComposeTab],
   );
 
   const handlePopOutQuickReply = useCallback(
@@ -1222,6 +1292,7 @@ export function App() {
       setActiveTabId("mail");
       window.setTimeout(() => searchInputRef.current?.focus(), 0);
     },
+    onFindInMessage: () => setFindInMessageTrigger((n) => n + 1),
     onSelectMessage: (id) => selectMessageByUser(id),
     onScrollToIndex: (idx) => scrollToIndexRef.current?.(idx),
     onReplyAction: handleReplyAction,
@@ -1271,7 +1342,7 @@ export function App() {
       <div className="rf-app">
       <Toaster
         position="bottom-right"
-        offset={{ bottom: 32 }}
+        offset={{ bottom: 84 }}
         theme={settings.resolvedTheme}
         richColors={false}
       />
@@ -1360,6 +1431,7 @@ export function App() {
                   void mailbox.refreshMessages();
                   void mailbox.refreshDraftCounts();
                 }}
+                registerFlushSend={registerComposeFlushSend}
               />
             </div>
           ))}
@@ -1382,14 +1454,18 @@ export function App() {
             conversationMode={settings.conversationMode}
             highlightQuery={mailbox.debouncedQuery}
             isStandaloneTab
+            paneLayout="right"
             labelMenuTrigger={singleLabelMenuTrigger}
+            findTrigger={activeTab.kind === "message" ? findInMessageTrigger : 0}
             syncPolicy={
               mailbox.tabDetails[activeTab.messageId]
                 ? (mailbox.syncPolicies[mailbox.tabDetails[activeTab.messageId].header.account_id] ?? null)
                 : null
             }
             hydratingId={mailbox.hydratingId}
+            hydrationError={mailbox.hydrationErrors[activeTab.messageId] ?? null}
             onHydrateMessage={mailbox.hydrateMessage}
+            onEditRemoteDraft={handleEditRemoteDraft}
             onZoom={settings.zoomFont}
             onSelectMessage={(id) => {
               setTabs((prev) =>
@@ -1537,9 +1613,18 @@ export function App() {
             onRebuildIndex={mailbox.handleRebuildIndex}
             onJumpToWorkspaceTab={openSingletonTab}
           />
-        ) : (
-          /* Pinned Main Mail Tab */
-          <>
+        ) : null}
+
+        {/* Pinned Main Mail Tab — kept mounted to preserve scroll position, expanded threads, and split state */}
+        <div
+          style={{
+            display: activeTab.kind === "mail" ? "flex" : "none",
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            overflow: "hidden",
+          }}
+        >
             <Sidebar
               railCollapsed={railCollapsed}
               railWidth={settings.railWidth}
@@ -1641,8 +1726,23 @@ export function App() {
               key={settings.layout}
               orientation={settings.layout === "right" ? "horizontal" : "vertical"}
               className="rf-split-root"
+              onLayoutChanged={(layoutMap) => {
+                const pct = layoutMap["mail-list"];
+                if (typeof pct === "number") {
+                  if (settings.layout === "right") {
+                    settings.setSplitRatioRight(pct);
+                  } else {
+                    settings.setSplitRatioBottom(pct);
+                  }
+                }
+              }}
             >
-              <Panel defaultSize={settings.layout === "right" ? "35%" : "42%"} minSize="22%" maxSize="65%">
+              <Panel
+                id="mail-list"
+                defaultSize={`${settings.layout === "right" ? settings.splitRatioRight : settings.splitRatioBottom}%`}
+                minSize="22%"
+                maxSize="65%"
+              >
                 <MailList
                   viewKey={mailbox.viewKey}
                   hasActiveFilter={Boolean(mailbox.debouncedQuery.trim() || mailbox.specialView)}
@@ -1753,14 +1853,21 @@ export function App() {
                   confirmShortcutSend={settings.confirmShortcutSend}
                   conversationMode={settings.conversationMode}
                   highlightQuery={mailbox.debouncedQuery}
+                  paneLayout={settings.layout}
                   labelMenuTrigger={singleLabelMenuTrigger}
+                  findTrigger={activeTab.kind === "mail" ? findInMessageTrigger : 0}
                   syncPolicy={
                     mailbox.detail
                       ? (mailbox.syncPolicies[mailbox.detail.header.account_id] ?? null)
                       : null
                   }
                   hydratingId={mailbox.hydratingId}
+                  hydrationError={
+                    mailbox.detail ? (mailbox.hydrationErrors[mailbox.detail.header.id] ?? null) : null
+                  }
                   onHydrateMessage={mailbox.hydrateMessage}
+                  onRetryDetail={mailbox.reloadDetail}
+                  onEditRemoteDraft={handleEditRemoteDraft}
                   onZoom={settings.zoomFont}
                   onSelectMessage={(id, isReadHint) => selectMessageByUser(id, isReadHint)}
                   onOpenInTab={openMessageTab}
@@ -1793,8 +1900,7 @@ export function App() {
                 />
               </Panel>
             </Group>
-          </>
-        )}
+        </div>
         </Suspense>
       </div>
 
@@ -1980,6 +2086,7 @@ export function App() {
         onDeleteFolder={mailbox.handleDeleteFolder}
         onEmptyTrashFolder={mailbox.handleEmptyTrashFolder}
         onForceCloseTab={forceCloseTab}
+        onFlushPendingSends={flushAllPendingSends}
         onRefreshMessages={async () => {
           await Promise.all([mailbox.refreshMessages(), mailbox.refreshDraftCounts()]);
         }}

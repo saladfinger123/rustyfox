@@ -226,6 +226,7 @@ impl StorageStore {
         let att_names: String = detail
             .attachments
             .iter()
+            .filter(|a| !a.is_inline)
             .map(|a| a.filename.as_str())
             .collect::<Vec<_>>()
             .join(" ");
@@ -367,8 +368,8 @@ impl StorageStore {
         }
         if !detail.attachments.is_empty() {
             let mut ins_att = self.conn.prepare_cached(
-                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached, is_inline)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for att in &detail.attachments {
                 ins_att.execute(params![
@@ -381,6 +382,7 @@ impl StorageStore {
                     att.part_index as i64,
                     att.imap_section,
                     i32::from(att.is_cached),
+                    i32::from(att.is_inline),
                 ])?;
             }
         }
@@ -1126,8 +1128,10 @@ impl StorageStore {
         let archive_cond = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
 
         let mut wheres: Vec<String> = vec![
-            // Exclude inline CID body/signature images regardless of size while keeping regular attachments.
-            format!("(a.content_id IS NULL OR TRIM(a.content_id) = '' OR NOT {image_cond})"),
+            // Exclude inline body/signature images regardless of size while keeping regular attachments.
+            format!(
+                "a.is_inline = 0 AND (a.content_id IS NULL OR TRIM(a.content_id) = '' OR NOT {image_cond})"
+            ),
         ];
         let mut args: Vec<Value> = Vec::new();
 
@@ -1221,7 +1225,7 @@ impl StorageStore {
 
     pub fn list_attachments(&self, message_id: &str) -> Result<Vec<AttachmentMeta>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached
+            "SELECT id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached, is_inline
              FROM attachments WHERE message_id = ?1 ORDER BY part_index ASC",
         )?;
         let rows = stmt.query_map(params![message_id], |r| {
@@ -1235,6 +1239,7 @@ impl StorageStore {
                 part_index: r.get::<_, i64>(6)?.max(0) as usize,
                 imap_section: r.get(7)?,
                 is_cached: r.get::<_, i32>(8)? != 0,
+                is_inline: r.get::<_, i32>(9)? != 0,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -1247,7 +1252,7 @@ impl StorageStore {
     ) -> Result<Option<AttachmentMeta>, StorageError> {
         self.conn
             .query_row(
-                "SELECT id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached
+                "SELECT id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached, is_inline
                  FROM attachments WHERE message_id = ?1 AND part_index = ?2",
                 params![message_id, part_index as i64],
                 |r| {
@@ -1261,6 +1266,7 @@ impl StorageStore {
                         part_index: r.get::<_, i64>(6)?.max(0) as usize,
                         imap_section: r.get(7)?,
                         is_cached: r.get::<_, i32>(8)? != 0,
+                        is_inline: r.get::<_, i32>(9)? != 0,
                     })
                 },
             )
@@ -1292,14 +1298,20 @@ impl StorageStore {
             let Some((msg_rowid, subject, from_name, from_addr, to_addrs, cc_addrs)) = meta else {
                 return Ok(());
             };
+            let mut updated_has_attachment: Option<bool> = None;
             if let Some(atts) = attachments {
+                updated_has_attachment = Some(
+                    atts.iter().any(|a| {
+                        !a.is_hidden_inline(html_body, rustyfox_core::model::MessageSyncState::BodyOnly)
+                    }),
+                );
                 self.conn
                     .prepare_cached("DELETE FROM attachments WHERE message_id = ?1")?
                     .execute(params![message_id])?;
                 if !atts.is_empty() {
                     let mut ins_att = self.conn.prepare_cached(
-                        "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached, is_inline)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     )?;
                     for att in atts {
                         ins_att.execute(params![
@@ -1312,6 +1324,7 @@ impl StorageStore {
                             att.part_index as i64,
                             att.imap_section,
                             i32::from(att.is_cached),
+                            i32::from(att.is_inline),
                         ])?;
                     }
                 }
@@ -1319,6 +1332,7 @@ impl StorageStore {
             let att_names: String = self
                 .list_attachments(message_id)?
                 .into_iter()
+                .filter(|a| !a.is_inline)
                 .map(|a| a.filename)
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -1333,10 +1347,17 @@ impl StorageStore {
                 att_names
             )
             .to_lowercase();
-            self.conn.execute(
-                "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2 WHERE id = ?3",
-                params![snippet, search_norm, message_id],
-            )?;
+            if let Some(has_att) = updated_has_attachment {
+                self.conn.execute(
+                    "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2, has_attachment = ?3 WHERE id = ?4",
+                    params![snippet, search_norm, i32::from(has_att), message_id],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2 WHERE id = ?3",
+                    params![snippet, search_norm, message_id],
+                )?;
+            }
             self.conn.execute(
                 "INSERT OR REPLACE INTO message_bodies (message_id, text_body, html_body) VALUES (?1, ?2, ?3)",
                 params![message_id, text_body, html_body],
@@ -1396,6 +1417,7 @@ impl StorageStore {
             let att_names: String = detail
                 .attachments
                 .iter()
+                .filter(|a| !a.is_inline)
                 .map(|a| a.filename.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -1452,8 +1474,8 @@ impl StorageStore {
                 .execute(params![message_id])?;
             if !detail.attachments.is_empty() {
                 let mut ins_att = self.conn.prepare_cached(
-                    "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
+                    "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, content_id, part_index, imap_section, is_cached, is_inline)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
                 )?;
                 for att in &detail.attachments {
                     ins_att.execute(params![
@@ -1465,6 +1487,7 @@ impl StorageStore {
                         att.content_id,
                         att.part_index as i64,
                         att.imap_section,
+                        i32::from(att.is_inline),
                     ])?;
                 }
             }

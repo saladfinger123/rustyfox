@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Inline Attachment Classification, Move/Undo & Workspace Hardening**:
+  - Added SQLite migration `0010_attachments_is_inline.sql` and MIME/BODYSTRUCTURE `is_inline` detection across `rustyfox-core`, `rustyfox-proto`, `rustyfox-storage`, `rustyfox-mcp-core`, and `ReadingPane.tsx` so inline body/signature images are accurately excluded from attachment counts and strips.
+  - Hardened `move_messages_to_role` / `move_messages_to_folder` to return per-message `RestoreFolderItem[]` for reliable multi-folder undo, hardened compose/draft/sync IMAP flows, and persisted sidebar collapse and reading-pane split ratios (`useSettings.ts`, `useMailbox.ts`, `WorkspaceModals.tsx`).
+- **Desktop UI Layout, Accessibility & Contrast Polish (D1–D8)**:
+  - **Reading Pane Toolbar Overflow (`ReadingPane.tsx`, `useAnchoredPopover.ts`, `tokens.css`)**: Kept primary actions (`Reply`, `Reply All`, `Forward`, `Star`, `Read/Unread`, `Label`, `Archive`, `Trash`, conditional `Unsubscribe`) on the toolbar and consolidated secondary display/message controls (quote toggle, thread expand/collapse, dark-mode `Light Paper`, persistent font zoom controls, open in tab, `.eml` export, `Print`, `View Raw Source` with shortcuts) into a keyboard-accessible `More actions` popover menu; added `@container reading-toolbar` breakpoints (`<640px` icon-only secondary labels with `aria-label`, `<760px` highlight badge collapse) and extracted shared `useAnchoredPopover` hook.
+  - **Toast & Quick Reply Clearance (`App.tsx`)**: Raised bottom-right Sonner toast offset from `32px` to `84px` so notifications no longer cover the quick-reply Send / Pop Out buttons.
+  - **Attachments Center Column Alignment (`tokens.css`, `AttachmentsTab.tsx`)**: Unified header and data rows via CSS Grid `subgrid` with `max-content` actions track and full-row `grid-column: 1 / -1` for the "Load More" footer.
+  - **Titlebar Search Box & Button Alignment (`tokens.css`)**: Locked `.rf-search-bar` width (`flex-shrink: 0`), centered `.rf-btn-primary` / `.rf-btn-secondary` / `.rf-btn-danger` labels, and styled `input[type="range"]` with `accent-color: var(--accent)`.
+  - **Accessible Control Names (`McpTab.tsx`, `AccountsAndArchiveTab.tsx`, `FiltersAndLabelsTab.tsx`)**: Associated `<label htmlFor>` / wrapper `<label>` with MCP token, numeric limits, allowlist, and local archive name inputs; added localized `aria-label` / `title` to filter condition/action delete buttons.
+  - **Light Blue Accent Contrast (`tokens.css`, `SettingsTab.tsx`, `docs/DESIGN.md`)**: Darkened light-mode Macro Blue `--accent` from `oklch(0.54 0.14 250deg)` to `oklch(0.51 0.14 250deg)` (`#0B68B2`), bringing active tinted chip/badge text contrast above WCAG AA `4.5:1` across `#FFFFFF`, `#FCFCFC`, and `#F5F5F5` surfaces.
+
 ## [0.1.3] - 2026-12-22
 
 ### Added

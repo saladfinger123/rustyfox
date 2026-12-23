@@ -44,8 +44,8 @@ export const commands = {
 	unsubscribeOneClick: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<UnsubscribeResult>("unsubscribe_one_click", { messageId }, options),
 	exportMessageEml: (messageId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_message_eml", { messageId, destPath }, options),
 	setMessageFlags: (messageIds: string[], isRead: boolean | null, isStarred: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("set_message_flags", { messageIds, isRead, isStarred }, options),
-	moveMessagesToRole: (messageIds: string[], targetRole: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("move_messages_to_role", { messageIds, targetRole }, options),
-	moveMessagesToFolder: (messageIds: string[], targetFolderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("move_messages_to_folder", { messageIds, targetFolderId }, options),
+	moveMessagesToRole: (messageIds: string[], targetRole: string, options?: InvokeOptions) => __TAURI_INVOKE<RestoreFolderItem[]>("move_messages_to_role", { messageIds, targetRole }, options),
+	moveMessagesToFolder: (messageIds: string[], targetFolderId: string, options?: InvokeOptions) => __TAURI_INVOKE<RestoreFolderItem[]>("move_messages_to_folder", { messageIds, targetFolderId }, options),
 	restoreMessagesToFolders: (items: RestoreFolderItem[], options?: InvokeOptions) => __TAURI_INVOKE<number>("restore_messages_to_folders", { items }, options),
 	deleteMessagesPermanently: (messageIds: string[], options?: InvokeOptions) => __TAURI_INVOKE<number>("delete_messages_permanently", { messageIds }, options),
 	listLabels: (options?: InvokeOptions) => __TAURI_INVOKE<LabelWithCounts[]>("list_labels", undefined, options),
@@ -311,6 +311,8 @@ export type AttachmentMeta_Deserialize = {
 	imap_section?: string | null,
 	/**  Whether the attachment bytes are cached locally inside `eml_rel_path`. */
 	is_cached?: boolean,
+	/**  Whether this MIME part is an inline body/signature image rather than a regular attachment. */
+	is_inline?: boolean,
 };
 
 export type AttachmentMeta_Serialize = {
@@ -326,6 +328,8 @@ export type AttachmentMeta_Serialize = {
 	imap_section: string | null,
 	/**  Whether the attachment bytes are cached locally inside `eml_rel_path`. */
 	is_cached: boolean,
+	/**  Whether this MIME part is an inline body/signature image rather than a regular attachment. */
+	is_inline: boolean,
 };
 
 export type AttachmentPreviewPayload = AttachmentPreviewPayload_Serialize | AttachmentPreviewPayload_Deserialize;

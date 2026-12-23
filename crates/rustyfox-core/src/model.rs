@@ -219,6 +219,58 @@ pub struct AttachmentMeta {
     /// Whether the attachment bytes are cached locally inside `eml_rel_path`.
     #[serde(default = "default_true")]
     pub is_cached: bool,
+    /// Whether this MIME part is an inline body/signature image rather than a regular attachment.
+    #[serde(default)]
+    pub is_inline: bool,
+}
+
+/// Returns `true` when the MIME content type (or filename fallback for generic binary parts)
+/// represents an image.
+pub fn is_image_attachment(content_type: &str, filename: &str) -> bool {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if ct.starts_with("image/") {
+        return true;
+    }
+    if ct.is_empty() || ct == "application/octet-stream" {
+        let lower = filename.trim().to_ascii_lowercase();
+        return [
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".tif", ".tiff",
+            ".avif", ".heic",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext));
+    }
+    false
+}
+
+impl AttachmentMeta {
+    /// Returns `true` when this part is an inline body/signature image that should not be
+    /// surfaced as a regular downloadable attachment.
+    pub fn is_hidden_inline(&self, raw_html: Option<&str>, sync_state: MessageSyncState) -> bool {
+        if self.is_inline {
+            return true;
+        }
+        if !is_image_attachment(&self.content_type, &self.filename) {
+            return false;
+        }
+        let Some(cid) = self
+            .content_id
+            .as_deref()
+            .map(|c| c.trim().trim_matches(['<', '>']).trim())
+            .filter(|c| !c.is_empty())
+        else {
+            return false;
+        };
+        if sync_state != MessageSyncState::Full {
+            return true;
+        }
+        raw_html.is_some_and(|html| crate::html::html_references_cid(html, cid))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]

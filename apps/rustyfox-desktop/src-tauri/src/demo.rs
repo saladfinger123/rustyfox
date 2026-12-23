@@ -168,6 +168,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                         part_index: 0,
                         imap_section: None,
                         is_cached: true,
+                        is_inline: false,
                     },
                     AttachmentMeta {
                         id: "att_2".into(),
@@ -179,6 +180,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                         part_index: 1,
                         imap_section: None,
                         is_cached: true,
+                        is_inline: false,
                     },
                 ],
             },
@@ -390,6 +392,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                 part_index: 0,
                 imap_section: Some("2".into()),
                 is_cached: false,
+                is_inline: false,
             }],
         })
         .map_err(|e| e.to_string())?;

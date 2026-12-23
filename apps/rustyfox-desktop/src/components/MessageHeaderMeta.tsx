@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  Cloud,
   Copy,
   Folder as FolderIcon,
   Search,
@@ -672,10 +673,22 @@ export function MessageHeaderMeta({
                 {header.size_bytes > 0 && (
                   <span className="tabular mono">{formatSize(header.size_bytes)}</span>
                 )}
-                <span className="mono">
-                  {header.imap_uid === null
-                    ? t("reading.localArchiveTag")
-                    : t("reading.syncedTag")}
+                <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                  {header.imap_uid === null ? (
+                    t("reading.localArchiveTag")
+                  ) : header.sync_state === "headers_only" ? (
+                    <>
+                      <Cloud size={11} strokeWidth={strokeW} />
+                      <span>{t("reading.headersOnlyTag")}</span>
+                    </>
+                  ) : header.sync_state === "body_only" ? (
+                    <>
+                      <Cloud size={11} strokeWidth={strokeW} />
+                      <span>{t("reading.bodyOnlyTag")}</span>
+                    </>
+                  ) : (
+                    t("reading.syncedTag")
+                  )}
                 </span>
               </div>
             )}
@@ -834,10 +847,22 @@ export function MessageHeaderMeta({
                     <span>{localizeFolderName(matchedFolder.role, matchedFolder.display_name, lang)}</span>
                   </button>
                 )}
-                <span className="mono" style={{ color: "var(--ink-tertiary)" }}>
-                  {header.imap_uid === null
-                    ? t("reading.localArchiveTag")
-                    : t("reading.syncedTag")}
+                <span className="mono" style={{ color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                  {header.imap_uid === null ? (
+                    t("reading.localArchiveTag")
+                  ) : header.sync_state === "headers_only" ? (
+                    <>
+                      <Cloud size={11} strokeWidth={strokeW} />
+                      <span>{t("reading.headersOnlyTag")}</span>
+                    </>
+                  ) : header.sync_state === "body_only" ? (
+                    <>
+                      <Cloud size={11} strokeWidth={strokeW} />
+                      <span>{t("reading.bodyOnlyTag")}</span>
+                    </>
+                  ) : (
+                    t("reading.syncedTag")
+                  )}
                 </span>
                 {header.rfc_message_id && (
                   <button
