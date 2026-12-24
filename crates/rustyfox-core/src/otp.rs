@@ -228,7 +228,7 @@ fn is_currency_or_unit_adjacent(text: &str, tok_start: usize, tok_end: usize) ->
         return true;
     }
     let after_slice = text[tok_end..].trim_start();
-    if after_slice.starts_with('%')
+    after_slice.starts_with('%')
         || after_slice.starts_with("元")
         || after_slice.starts_with("块")
         || after_slice.starts_with("USD")
@@ -241,10 +241,6 @@ fn is_currency_or_unit_adjacent(text: &str, tok_start: usize, tok_end: usize) ->
         || after_slice.starts_with("eur")
         || after_slice.starts_with("GBP")
         || after_slice.starts_with("gbp")
-    {
-        return true;
-    }
-    false
 }
 
 fn is_part_of_phone_or_date(text: &str, tok_start: usize, tok_end: usize) -> bool {

@@ -50,15 +50,11 @@ impl ProgressThrottler {
         }
         let now_ms = self.started_at.elapsed().as_millis() as u64;
         let prev = self.last_emit_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) >= PROGRESS_EMIT_INTERVAL_MS
+        now_ms.saturating_sub(prev) >= PROGRESS_EMIT_INTERVAL_MS
             && self
                 .last_emit_ms
                 .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
-        {
-            return true;
-        }
-        false
     }
 }
 
