@@ -1,5 +1,7 @@
 import { useEffect } from "react";
+import { triggerStarBurst } from "../motion/microInteractions";
 import type {
+  BulkQueryAction,
   LabelWithCounts,
   MessageHeader,
   RenderedMessage,
@@ -8,6 +10,7 @@ import type {
   ThreadSummary,
   WorkspaceTab,
 } from "../types";
+import { findRowIndex, type ListItemEntry } from "./listSelection";
 
 interface UseShortcutsParams {
   activeTab: WorkspaceTab | undefined;
@@ -17,8 +20,10 @@ interface UseShortcutsParams {
   conversationMode?: boolean;
   messages: MessageHeader[];
   threads?: ThreadSummary[];
+  listItems?: ListItemEntry[];
   selectedId: string | null;
   checkedIds: Set<string>;
+  allMatchingSelected?: boolean;
   labels: LabelWithCounts[];
   detail: RenderedMessage | null;
   tabDetails: Record<string, RenderedMessage>;
@@ -40,10 +45,17 @@ interface UseShortcutsParams {
   onFocusSearch: () => void;
   onFindInMessage?: () => void;
   onSelectMessage: (id: string) => void;
+  onMoveActiveByDelta?: (delta: number, extendRange?: boolean) => void;
+  onMoveActiveToEdge?: (edge: "start" | "end", extendRange?: boolean) => void;
+  onSelectAllLoaded?: () => void;
+  onClearSelection?: () => void;
+  onUndo?: () => Promise<void> | void;
+  onBulkQueryAction?: (action: BulkQueryAction, labelName?: string, opts?: { repeat?: boolean }) => Promise<void> | void;
   onScrollToIndex: (index: number) => void;
   onReplyAction: (mode: "reply" | "reply_all" | "forward", msg: RenderedMessage) => void;
-  onMoveRole: (ids: string[], role: "archive" | "trash") => Promise<void> | void;
-  onRequestPermanentDelete: (ids: string[], subject: string) => void;
+  onOpenMoveTo?: () => void;
+  onMoveRole: (ids: string[], role: "archive" | "trash", opts?: { repeat?: boolean }) => Promise<void> | void;
+  onRequestPermanentDelete: (ids: string[], subject: string, allMatching?: boolean) => void;
   onToggleStar: (id: string, starred: boolean) => Promise<void> | void;
   onToggleRead: (id: string, read: boolean) => Promise<void> | void;
   onSetCheckedIds?: (next: Set<string>) => void;
@@ -60,8 +72,10 @@ export function useShortcuts({
   conversationMode = false,
   messages,
   threads = [],
+  listItems,
   selectedId,
   checkedIds,
+  allMatchingSelected = false,
   labels,
   detail,
   tabDetails,
@@ -80,8 +94,15 @@ export function useShortcuts({
   onFocusSearch,
   onFindInMessage,
   onSelectMessage,
+  onMoveActiveByDelta,
+  onMoveActiveToEdge,
+  onSelectAllLoaded,
+  onClearSelection,
+  onUndo,
+  onBulkQueryAction,
   onScrollToIndex,
   onReplyAction,
+  onOpenMoveTo,
   onMoveRole,
   onRequestPermanentDelete,
   onToggleStar,
@@ -182,6 +203,12 @@ export function useShortcuts({
           onDismissOverlays();
           return;
         }
+        if (activeTab?.kind === "mail" && (checkedIds.size > 0 || allMatchingSelected)) {
+          e.preventDefault();
+          if (onClearSelection) onClearSelection();
+          else onSetCheckedIds?.(new Set());
+          return;
+        }
         if (activeTab?.kind === "compose" && !inInput) {
           e.preventDefault();
           onRequestCloseTab(activeTab.id);
@@ -196,12 +223,30 @@ export function useShortcuts({
       const hasOpenMenu = Boolean(document.querySelector('[role="menu"], .rf-popover-menu'));
       if (hasOpenMenu) return;
 
-      // Ctrl+A selects all loaded rows on Mail tab (never letting Chromium select page chrome text)
-      if (ctrl && !e.shiftKey && !e.altKey && key === "a" && activeTab?.kind === "mail" && onSetCheckedIds) {
+      // Ctrl+Z in non-input areas undoes the latest mail action (move/delete/archive/read/star).
+      if (
+        ctrl &&
+        !e.shiftKey &&
+        !e.altKey &&
+        key === "z" &&
+        (activeTab?.kind === "mail" || activeTab?.kind === "message") &&
+        onUndo
+      ) {
         e.preventDefault();
-        const allIds = conversationMode ? threads.flatMap((t) => t.message_ids) : messages.map((m) => m.id);
-        if (allIds.length > 0) {
-          onSetCheckedIds(new Set(allIds));
+        void onUndo();
+        return;
+      }
+
+      // Ctrl+A selects all loaded rows on Mail tab (never letting Chromium select page chrome text)
+      if (ctrl && !e.shiftKey && !e.altKey && key === "a" && activeTab?.kind === "mail") {
+        e.preventDefault();
+        if (onSelectAllLoaded) {
+          onSelectAllLoaded();
+        } else if (onSetCheckedIds) {
+          const allIds = conversationMode ? threads.flatMap((t) => t.message_ids) : messages.map((m) => m.id);
+          if (allIds.length > 0) {
+            onSetCheckedIds(new Set(allIds));
+          }
         }
         return;
       }
@@ -249,14 +294,34 @@ export function useShortcuts({
       }
 
       const navRows = conversationMode ? threads.map((t) => t.latest_message) : messages;
-      const selectedNavIndex = conversationMode
-        ? threads.findIndex((t) => selectedId !== null && t.message_ids.includes(selectedId))
-        : messages.findIndex((m) => m.id === selectedId);
-      const inNonListRegion = Boolean(target?.closest(".rf-rail, .rf-reading-pane"));
+      const effectiveItems: ListItemEntry[] =
+        listItems ??
+        (conversationMode
+          ? threads.map((t) => ({ key: t.latest_message.id, ids: t.message_ids }))
+          : messages.map((m) => ({ key: m.id, ids: [m.id] })));
+      const selectedNavIndex = findRowIndex(effectiveItems, selectedId);
+      const inNonListRegion =
+        target instanceof Element && Boolean(target.closest(".rf-rail, .rf-reading-pane"));
+      const hasMulti = activeTab.kind === "mail" && (checkedIds.size > 0 || allMatchingSelected);
+
+      const activeMessageHeader = (() => {
+        if (selectedId) {
+          const fromList = navRows.find((m) => m.id === selectedId);
+          if (fromList) return fromList;
+          const fromMessages = messages.find((m) => m.id === selectedId);
+          if (fromMessages) return fromMessages;
+        }
+        return currentDetail?.header ?? null;
+      })();
 
       const activeTargetIds = (): string[] => {
         if (activeTab.kind === "mail" && checkedIds.size > 0) {
           return Array.from(checkedIds);
+        }
+        if (activeTab.kind === "mail" && selectedId) {
+          const idx = findRowIndex(effectiveItems, selectedId);
+          if (idx >= 0) return [...effectiveItems[idx].ids];
+          return [selectedId];
         }
         if (conversationMode && currentDetail) {
           const thr = threads.find((t) => t.message_ids.includes(currentDetail.header.id));
@@ -281,10 +346,15 @@ export function useShortcuts({
         activeTab.kind === "mail"
       ) {
         e.preventDefault();
-        const nextIdx = selectedNavIndex < 0 ? 0 : Math.min(navRows.length - 1, selectedNavIndex + 1);
-        if (navRows[nextIdx]) {
-          onSelectMessage(navRows[nextIdx].id);
-          onScrollToIndex(nextIdx);
+        const extend = e.key === "ArrowDown" && e.shiftKey;
+        if (onMoveActiveByDelta) {
+          onMoveActiveByDelta(1, extend);
+        } else {
+          const nextIdx = selectedNavIndex < 0 ? 0 : Math.min(navRows.length - 1, selectedNavIndex + 1);
+          if (navRows[nextIdx]) {
+            onSelectMessage(navRows[nextIdx].id);
+            onScrollToIndex(nextIdx);
+          }
         }
       } else if (
         (key === "k" || (e.key === "ArrowUp" && !inNonListRegion)) &&
@@ -293,73 +363,150 @@ export function useShortcuts({
         activeTab.kind === "mail"
       ) {
         e.preventDefault();
-        const prevIdx = selectedNavIndex <= 0 ? 0 : selectedNavIndex - 1;
-        if (navRows[prevIdx]) {
-          onSelectMessage(navRows[prevIdx].id);
-          onScrollToIndex(prevIdx);
+        const extend = e.key === "ArrowUp" && e.shiftKey;
+        if (onMoveActiveByDelta) {
+          onMoveActiveByDelta(-1, extend);
+        } else {
+          const prevIdx = selectedNavIndex <= 0 ? 0 : selectedNavIndex - 1;
+          if (navRows[prevIdx]) {
+            onSelectMessage(navRows[prevIdx].id);
+            onScrollToIndex(prevIdx);
+          }
+        }
+      } else if (
+        (e.key === "Home" || e.key === "End") &&
+        !ctrl &&
+        !e.altKey &&
+        !inNonListRegion &&
+        activeTab.kind === "mail"
+      ) {
+        e.preventDefault();
+        const edge = e.key === "Home" ? "start" : "end";
+        if (onMoveActiveToEdge) {
+          onMoveActiveToEdge(edge, e.shiftKey);
+        } else if (navRows.length > 0) {
+          const idx = edge === "start" ? 0 : navRows.length - 1;
+          onSelectMessage(navRows[idx].id);
+          onScrollToIndex(idx);
+        }
+      } else if (
+        (e.key === "PageDown" || e.key === "PageUp") &&
+        !ctrl &&
+        !e.altKey &&
+        !inNonListRegion &&
+        activeTab.kind === "mail"
+      ) {
+        e.preventDefault();
+        const step = e.key === "PageDown" ? 10 : -10;
+        if (onMoveActiveByDelta) {
+          onMoveActiveByDelta(step, e.shiftKey);
+        } else if (navRows.length > 0) {
+          const base = selectedNavIndex < 0 ? 0 : selectedNavIndex;
+          const idx = Math.max(0, Math.min(navRows.length - 1, base + step));
+          onSelectMessage(navRows[idx].id);
+          onScrollToIndex(idx);
         }
       } else if (
         (e.key === "Enter" || (shortcutScheme === "gmail" && key === "o")) &&
         !ctrl &&
         !e.altKey &&
         activeTab.kind === "mail" &&
-        currentDetail &&
+        activeMessageHeader &&
         target?.tagName !== "BUTTON"
       ) {
         e.preventDefault();
-        onOpenMessageTab(currentDetail.header.id, currentDetail.header.subject);
+        onOpenMessageTab(activeMessageHeader.id, activeMessageHeader.subject);
       } else if (
         ((shortcutScheme !== "outlook" && key === "s") || (shortcutScheme === "outlook" && e.key === "Insert")) &&
         !ctrl &&
         !e.altKey &&
-        currentDetail
+        (activeMessageHeader || hasMulti)
       ) {
         e.preventDefault();
-        const ids = activeTargetIds();
-        const nextStar = !currentDetail.header.is_starred;
-        for (const id of ids) void onToggleStar(id, nextStar);
+        if (activeTab.kind === "mail" && allMatchingSelected && onBulkQueryAction) {
+          void onBulkQueryAction("star");
+        } else {
+          const ids = activeTargetIds();
+          const nextStar = !(activeMessageHeader?.is_starred ?? false);
+          if (nextStar && activeTab.kind === "mail" && typeof document !== "undefined") {
+            const activeRow = document.querySelector<HTMLElement>('.rf-mail-row[data-active="true"]');
+            const starTarget =
+              activeRow?.querySelector<HTMLElement>(".rf-row-star, .rf-row-meta") ?? activeRow;
+            if (starTarget) triggerStarBurst(starTarget);
+          }
+          for (const id of ids) void onToggleStar(id, nextStar);
+        }
+      } else if (
+        key === "v" &&
+        !ctrl &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (activeMessageHeader || hasMulti) &&
+        onOpenMoveTo
+      ) {
+        e.preventDefault();
+        onOpenMoveTo();
       } else if (
         ((shortcutScheme !== "outlook" && key === "e") || (shortcutScheme === "outlook" && e.key === "Backspace")) &&
         !ctrl &&
         !e.altKey &&
-        (currentDetail || checkedIds.size > 0)
+        (activeMessageHeader || hasMulti)
       ) {
-        const ids = activeTargetIds();
-        if (ids.length > 0) {
+        if (activeTab.kind === "mail" && allMatchingSelected && onBulkQueryAction) {
           e.preventDefault();
-          void onMoveRole(ids, "archive");
+          if (e.repeat) void onBulkQueryAction("archive", undefined, { repeat: true });
+          else void onBulkQueryAction("archive");
+        } else {
+          const ids = activeTargetIds();
+          if (ids.length > 0) {
+            e.preventDefault();
+            if (e.repeat) void onMoveRole(ids, "archive", { repeat: true });
+            else void onMoveRole(ids, "archive");
+          }
         }
-      } else if (e.key === "Delete" && e.shiftKey && (currentDetail || checkedIds.size > 0)) {
-        const ids = activeTargetIds();
-        if (ids.length > 0) {
+      } else if (e.key === "Delete" && e.shiftKey && (activeMessageHeader || hasMulti)) {
+        if (activeTab.kind === "mail" && allMatchingSelected) {
           e.preventDefault();
-          onRequestPermanentDelete(ids, currentDetail?.header.subject ?? "");
+          onRequestPermanentDelete([], "", true);
+        } else {
+          const ids = activeTargetIds();
+          if (ids.length > 0) {
+            e.preventDefault();
+            onRequestPermanentDelete(ids, activeMessageHeader?.subject ?? "", false);
+          }
         }
       } else if (
         (e.key === "Delete" || (shortcutScheme === "gmail" && e.key === "#")) &&
         !ctrl &&
         !e.altKey &&
-        (currentDetail || checkedIds.size > 0)
+        (activeMessageHeader || hasMulti)
       ) {
-        const ids = activeTargetIds();
-        if (ids.length > 0) {
+        if (activeTab.kind === "mail" && allMatchingSelected && onBulkQueryAction) {
           e.preventDefault();
-          void onMoveRole(ids, "trash");
+          if (e.repeat) void onBulkQueryAction("trash", undefined, { repeat: true });
+          else void onBulkQueryAction("trash");
+        } else {
+          const ids = activeTargetIds();
+          if (ids.length > 0) {
+            e.preventDefault();
+            if (e.repeat) void onMoveRole(ids, "trash", { repeat: true });
+            else void onMoveRole(ids, "trash");
+          }
         }
-      } else if (key === "r" && !ctrl && !e.altKey && currentDetail && shortcutScheme !== "outlook") {
+      } else if (key === "r" && !ctrl && !e.altKey && currentDetail && !hasMulti && shortcutScheme !== "outlook") {
         e.preventDefault();
         onReplyAction("reply", currentDetail);
-      } else if (key === "a" && !ctrl && !e.altKey && currentDetail && shortcutScheme !== "outlook") {
+      } else if (key === "a" && !ctrl && !e.altKey && currentDetail && !hasMulti && shortcutScheme !== "outlook") {
         e.preventDefault();
         onReplyAction("reply_all", currentDetail);
-      } else if (key === "f" && !ctrl && !e.altKey && currentDetail && shortcutScheme !== "outlook") {
+      } else if (key === "f" && !ctrl && !e.altKey && currentDetail && !hasMulti && shortcutScheme !== "outlook") {
         e.preventDefault();
         onReplyAction("forward", currentDetail);
       } else if (key === "l" && !ctrl && !e.altKey && !e.shiftKey) {
         e.preventDefault();
-        if (checkedIds.size > 0 && labels.length > 0 && activeTab.kind === "mail") {
+        if (hasMulti && labels.length > 0 && activeTab.kind === "mail") {
           onToggleBulkLabelMenu();
-        } else if (currentDetail) {
+        } else if (currentDetail && !hasMulti) {
           onOpenSingleLabelMenu();
         } else {
           onOpenSingletonTab("filters_labels");
@@ -371,14 +518,21 @@ export function useShortcuts({
   }, [
     activeTab,
     activeTabId,
+    allMatchingSelected,
     checkedIds,
     conversationMode,
     detail,
     hasModalOpen,
     labels.length,
+    listItems,
     messages,
+    onBulkQueryAction,
+    onClearSelection,
     onDismissOverlays,
     onFocusSearch,
+    onMoveActiveByDelta,
+    onMoveActiveToEdge,
+    onOpenMoveTo,
     onMoveRole,
     onOpenCompose,
     onOpenMessageTab,
@@ -390,6 +544,7 @@ export function useShortcuts({
     onRequestCloseTab,
     onRequestPermanentDelete,
     onScrollToIndex,
+    onSelectAllLoaded,
     onSelectMessage,
     onSelectTab,
     onSetCheckedIds,
@@ -399,6 +554,7 @@ export function useShortcuts({
     onToggleLayout,
     onToggleRead,
     onToggleStar,
+    onUndo,
     onZoomFont,
     selectedId,
     shortcutScheme,

@@ -181,7 +181,6 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
     St: Fn(String, IdleConnectionState) + Send + Sync + 'static,
 {
     let mut backoff = cfg.initial_backoff;
-    let mut has_connected_once = false;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -220,6 +219,8 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
         if !supports_idle {
             let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
             on_status(account.id.clone(), IdleConnectionState::Polling);
+            // Trigger immediate startup catch-up before waiting for the first poll interval.
+            on_change(account.id.clone());
             // Stay in polling mode without re-logging in on every interval solely to re-check CAPABILITY.
             loop {
                 if sleep_interruptible(cfg.poll_fallback_interval, &mut shutdown_rx).await {
@@ -247,12 +248,9 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
 
         on_status(account.id.clone(), IdleConnectionState::Connected);
 
-        // After reconnecting from a dropped session, trigger catch-up sync so messages
-        // that arrived during the offline gap are fetched even if no new IDLE push occurs.
-        if has_connected_once {
-            on_change(account.id.clone());
-        }
-        has_connected_once = true;
+        // Trigger catch-up sync on every successful connection (initial startup and reconnect)
+        // so messages that arrived while offline are fetched without waiting for a new IDLE push.
+        on_change(account.id.clone());
 
         loop {
             if *shutdown_rx.borrow() {
@@ -495,16 +493,16 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if !changes.lock().unwrap().is_empty() && idle_round.load(Ordering::SeqCst) >= 2 {
+                if changes.lock().unwrap().len() >= 2 && idle_round.load(Ordering::SeqCst) >= 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("received EXISTS push and entered second IDLE round");
+        .expect("received initial catch-up + EXISTS push and entered second IDLE round");
 
-        assert_eq!(changes.lock().unwrap().as_slice(), &["acc_idle"]);
+        assert_eq!(changes.lock().unwrap().as_slice(), &["acc_idle", "acc_idle"]);
         let _ = tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
@@ -829,16 +827,16 @@ mod tests {
 
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if !changes.lock().unwrap().is_empty() && attempts.load(Ordering::SeqCst) >= 2 {
+                if changes.lock().unwrap().len() >= 2 && attempts.load(Ordering::SeqCst) >= 2 {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
         })
         .await
-        .expect("reconnect triggers catch-up on_change even without EXISTS push");
+        .expect("initial connect and reconnect both trigger catch-up on_change without EXISTS push");
 
-        assert_eq!(changes.lock().unwrap().as_slice(), &["acc_idle"]);
+        assert_eq!(changes.lock().unwrap().as_slice(), &["acc_idle", "acc_idle"]);
         let _ = tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), handle)
             .await
@@ -977,5 +975,183 @@ mod tests {
         assert!(is_auth_error_msg("NO [AUTHENTICATIONFAILED] Invalid credentials"));
         assert!(is_auth_error_msg("未找到 IMAP 授权码"));
         assert!(is_auth_error_msg("error: 530 Must issue a STARTTLS command first"));
+    }
+
+    #[tokio::test]
+    async fn idle_loop_triggers_catchup_on_initial_connect_without_push() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let srv = tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr
+                .write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] Ready\r\n")
+                .await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut parts = line.trim().splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = wr
+                            .write_all(
+                                format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n")
+                                    .as_bytes(),
+                            )
+                            .await;
+                    }
+                    "SELECT" => {
+                        let _ = wr
+                            .write_all(format!("* 5 EXISTS\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes())
+                            .await;
+                    }
+                    "IDLE" => {
+                        let _ = wr.write_all(b"+ idling\r\n").await;
+                        // Intentionally send NO EXISTS push; wait for DONE.
+                        let mut done = String::new();
+                        let _ = reader.read_line(&mut done).await;
+                        let _ = wr
+                            .write_all(format!("{tag} OK IDLE terminated\r\n").as_bytes())
+                            .await;
+                    }
+                    "LOGOUT" => {
+                        let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                        break;
+                    }
+                    _ => {
+                        let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = watch::channel(false);
+        let changes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes_cb = Arc::clone(&changes);
+        let handle = tokio::spawn(run_idle_loop_with_connector(
+            test_account(),
+            "pw".into(),
+            rx,
+            move |aid| {
+                changes_cb.lock().unwrap().push(aid);
+            },
+            IdleLoopConfig {
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(50),
+                idle_renew_interval: Duration::from_secs(30),
+                poll_fallback_interval: Duration::from_secs(30),
+            },
+            move || connect_plain_imap(addr),
+        ));
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while changes.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("initial connect must trigger catch-up sync even without EXISTS push");
+
+        assert_eq!(changes.lock().unwrap().as_slice(), &["acc_idle"]);
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown timely")
+            .expect("task clean");
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn non_idle_server_triggers_immediate_catchup_before_first_poll_tick() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] Ready\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut parts = line.trim().splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = wr
+                            .write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                            .await;
+                    }
+                    "LOGOUT" => {
+                        let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                        break;
+                    }
+                    _ => {
+                        let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let (tx, rx) = watch::channel(false);
+        let changes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let changes_cb = Arc::clone(&changes);
+        let handle = tokio::spawn(run_idle_loop_with_connector(
+            test_account(),
+            "pw".into(),
+            rx,
+            move |aid| {
+                changes_cb.lock().unwrap().push(aid);
+            },
+            IdleLoopConfig {
+                initial_backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(40),
+                idle_renew_interval: Duration::from_secs(60),
+                poll_fallback_interval: Duration::from_secs(60),
+            },
+            move || connect_plain_imap(addr),
+        ));
+
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while changes.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("non-IDLE polling mode must trigger immediate catch-up on startup");
+
+        assert_eq!(changes.lock().unwrap().as_slice(), &["acc_idle"]);
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("shutdown timely")
+            .expect("task clean");
+        srv.abort();
     }
 }

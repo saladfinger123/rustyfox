@@ -30,6 +30,8 @@ import {
   X,
 } from "lucide-react";
 import { localizeFolderName, useI18n } from "../i18n";
+import { RollingNumber, useVerticalRowGlide } from "../motion/microInteractions";
+import { animateFolderAbsorb } from "../motion/signatureMotion";
 import type {
   Account,
   AccountConnectionStatus,
@@ -80,13 +82,14 @@ export const LABEL_SWATCHES = [
   "#64748b",
 ] as const;
 
-type QuickViewId = "all" | "unread" | "starred" | "has_attachment" | "today";
+type QuickViewId = "unified_inbox" | "all" | "unread" | "starred" | "has_attachment" | "today";
 
 interface SidebarProps {
   railCollapsed: boolean;
   railWidth?: number;
   specialView: string | null;
   activeFolderId: string | null;
+  suppressFolderHighlight?: boolean;
   activeTabKind?: WorkspaceTab["kind"];
   activeAccountsSection?: "accounts" | "archive";
   settingsActive?: boolean;
@@ -170,6 +173,8 @@ function roleIcon(role: Folder["role"], strokeW: number) {
 
 function viewIcon(view: QuickViewId, strokeW: number) {
   switch (view) {
+    case "unified_inbox":
+      return <Inbox size={15} strokeWidth={strokeW} />;
     case "all":
       return <Mail size={15} strokeWidth={strokeW} />;
     case "unread":
@@ -388,6 +393,7 @@ export function Sidebar({
   railWidth = 224,
   specialView,
   activeFolderId,
+  suppressFolderHighlight = false,
   activeTabKind,
   activeAccountsSection,
   settingsActive = false,
@@ -560,6 +566,16 @@ export function Sidebar({
   );
   const showFolderFilter = !railCollapsed && totalFolders >= 12;
 
+  const unifiedInboxUnread = useMemo(() => {
+    let sum = 0;
+    for (const list of Object.values(foldersByAccount)) {
+      for (const f of list) {
+        if (f.role === "inbox") sum += f.unread_count || 0;
+      }
+    }
+    return sum;
+  }, [foldersByAccount]);
+
   const totalUnread = useMemo(() => {
     let sum = 0;
     for (const list of Object.values(foldersByAccount)) {
@@ -573,6 +589,8 @@ export function Sidebar({
 
   const viewLabel = (id: QuickViewId): string => {
     switch (id) {
+      case "unified_inbox":
+        return t("sidebar.unifiedInbox");
       case "all":
         return t("sidebar.allMail");
       case "unread":
@@ -669,15 +687,27 @@ export function Sidebar({
     window.addEventListener("blur", cleanup);
   };
 
-  const quickViews: QuickViewId[] = ["all", "unread", "starred", "has_attachment", "today"];
+  const quickViews: QuickViewId[] = ["unified_inbox", "all", "unread", "starred", "has_attachment", "today"];
+  const railRef = useRef<HTMLElement | null>(null);
+  const railGlideRef = useRef<HTMLDivElement | null>(null);
+  const activeNavKey = suppressFolderHighlight
+    ? null
+    : specialView
+      ? `view:${specialView}`
+      : activeFolderId
+        ? `folder:${activeFolderId}`
+        : activeTabKind ?? null;
+  useVerticalRowGlide(railRef, railGlideRef, ".rf-nav-item.active", activeNavKey, !railCollapsed);
 
   return (
     <>
       <aside
+        ref={railRef}
         className={`rf-rail${railCollapsed ? " collapsed" : ""}`}
         style={!railCollapsed ? { width: railWidth } : undefined}
         aria-label={t("sidebar.navAria")}
       >
+        <div ref={railGlideRef} className="rf-rail-glide" aria-hidden="true" />
         <div>
           {/* Views heading */}
           <div className="rf-rail-section-title" style={{ paddingTop: 2 }}>
@@ -706,8 +736,13 @@ export function Sidebar({
 
           {(!viewsCollapsed || railCollapsed) &&
             quickViews.map((vid) => {
-              const isActive = specialView === vid;
-              const badge = vid === "unread" ? totalUnread : 0;
+              const isActive = !suppressFolderHighlight && specialView === vid;
+              const badge =
+                vid === "unified_inbox"
+                  ? unifiedInboxUnread
+                  : vid === "unread"
+                    ? totalUnread
+                    : 0;
               return (
                 <button
                   key={vid}
@@ -728,7 +763,11 @@ export function Sidebar({
                     {viewIcon(vid, strokeW)}
                     {!railCollapsed && <span className="rf-nav-label">{viewLabel(vid)}</span>}
                   </span>
-                  {!railCollapsed && badge > 0 && <span className="rf-badge-count">{badge}</span>}
+                  {!railCollapsed && badge > 0 && (
+                    <span className="rf-badge-count">
+                      <RollingNumber value={badge} />
+                    </span>
+                  )}
                   {railCollapsed && badge > 0 && <span className="rf-collapsed-dot" />}
                 </button>
               );
@@ -769,7 +808,7 @@ export function Sidebar({
                   );
                 }
                 if (pin.kind === "folder") {
-                  const isActive = !specialView && activeFolderId === pin.folder.id;
+                  const isActive = !suppressFolderHighlight && !specialView && activeFolderId === pin.folder.id;
                   const count =
                     pin.folder.role === "drafts"
                       ? (draftCountsByAccount[pin.account.id] ?? 0)
@@ -791,7 +830,11 @@ export function Sidebar({
                         {roleIcon(pin.folder.role, strokeW)}
                         <span className="rf-nav-label">{pin.label}</span>
                       </span>
-                      {count > 0 && <span className="rf-badge-count">{count}</span>}
+                      {count > 0 && (
+                        <span className="rf-badge-count">
+                          <RollingNumber value={count} />
+                        </span>
+                      )}
                     </button>
                   );
                 }
@@ -980,7 +1023,7 @@ export function Sidebar({
 
                 {!acctCollapsed &&
                   treeRows.map(({ folder: fld, depth, leafLabel, hasChildren, parentKey, siblingIds }) => {
-                    const isCurrent = !specialView && activeFolderId === fld.id;
+                    const isCurrent = !suppressFolderHighlight && !specialView && activeFolderId === fld.id;
                     const displayCount =
                       fld.role === "drafts"
                         ? (draftCountsByAccount[acct.id] ?? 0)
@@ -1112,6 +1155,7 @@ export function Sidebar({
                         if (!canDropMail || !draggingPayload) return;
                         e.preventDefault();
                         setDropFolderId(null);
+                        animateFolderAbsorb(e.currentTarget);
                         onDropMessagesToFolder(draggingPayload.ids, fld.id);
                       },
                     };
@@ -1121,6 +1165,9 @@ export function Sidebar({
                         <div
                           key={fld.id}
                           className={`${itemClasses} rf-nav-item-split`}
+                          data-folder-id={fld.id}
+                          data-folder-role={fld.role}
+                          data-account-id={acct.id}
                           style={depth > 0 ? { paddingLeft: 6 + depth * 12 } : { paddingLeft: 6 }}
                           {...dragProps}
                         >
@@ -1147,7 +1194,11 @@ export function Sidebar({
                               {roleIcon(fld.role, strokeW)}
                               <span className="rf-nav-label">{leafLabel}</span>
                             </span>
-                            {displayCount > 0 && <span className="rf-badge-count">{displayCount}</span>}
+                            {displayCount > 0 && (
+                              <span className="rf-badge-count">
+                                <RollingNumber value={displayCount} />
+                              </span>
+                            )}
                           </button>
                         </div>
                       );
@@ -1158,6 +1209,9 @@ export function Sidebar({
                         key={fld.id}
                         type="button"
                         className={itemClasses}
+                        data-folder-id={fld.id}
+                        data-folder-role={fld.role}
+                        data-account-id={acct.id}
                         style={!railCollapsed && depth > 0 ? { paddingLeft: 10 + depth * 12 } : undefined}
                         aria-current={isCurrent ? "page" : undefined}
                         aria-label={railCollapsed ? rowTitle : undefined}
@@ -1170,7 +1224,9 @@ export function Sidebar({
                           {!railCollapsed && <span className="rf-nav-label">{leafLabel}</span>}
                         </span>
                         {!railCollapsed && displayCount > 0 && (
-                          <span className="rf-badge-count">{displayCount}</span>
+                          <span className="rf-badge-count">
+                            <RollingNumber value={displayCount} />
+                          </span>
                         )}
                         {railCollapsed && displayCount > 0 && <span className="rf-collapsed-dot" />}
                       </button>

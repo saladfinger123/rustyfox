@@ -40,6 +40,8 @@ pub struct GetMessageInput {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GetThreadInput {
     pub thread_id: String,
+    #[serde(default)]
+    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]

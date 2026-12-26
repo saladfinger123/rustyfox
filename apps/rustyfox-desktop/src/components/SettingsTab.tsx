@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   ArrowRight,
@@ -25,6 +25,8 @@ import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
 import { useI18n, type I18nKey, type TranslateFn } from "../i18n";
 import { localizeFolderName } from "../i18n";
+import { useSegmentedThumbGlide } from "../motion/microInteractions";
+import { animateDirectionalPanel, type PointOrigin } from "../motion/spatialTransitions";
 import type {
   AccentMode,
   Account,
@@ -34,6 +36,7 @@ import type {
   LabelWithCounts,
   LanguagePreference,
   MarkReadDelayMs,
+  MotionPreference,
   PaneLayout,
   SettingsSection,
   ShellStatus,
@@ -59,6 +62,7 @@ interface SettingsTabProps {
   strokeW: number;
   languagePref?: LanguagePreference;
   themePref: ThemePreference;
+  motionPref?: MotionPreference;
   accent: AccentMode;
   density: DensityMode;
   layout: PaneLayout;
@@ -78,7 +82,8 @@ interface SettingsTabProps {
   updateCheckTrigger?: number;
   onChangeSection: (section: SettingsSection) => void;
   onSetLanguagePref?: (v: LanguagePreference) => void;
-  onSetThemePref: (v: ThemePreference) => void;
+  onSetThemePref: (v: ThemePreference, origin?: PointOrigin) => void;
+  onSetMotionPref?: (v: MotionPreference) => void;
   onSetAccent: (v: AccentMode) => void;
   onSetDensity: (v: DensityMode) => void;
   onSetLayout: (v: PaneLayout) => void;
@@ -130,6 +135,7 @@ const SHORTCUT_ITEMS: ShortcutItem[] = [
   { groupKey: "settings.shortcutGroupList", actionKey: "settings.scStar", keys: { default: "S", outlook: "Insert", gmail: "S" } },
   { groupKey: "settings.shortcutGroupList", actionKey: "settings.scLabel", keys: { default: "L", outlook: "L", gmail: "L" } },
   { groupKey: "settings.shortcutGroupList", actionKey: "settings.scArchive", keys: { default: "E", outlook: "Backspace", gmail: "E" } },
+  { groupKey: "settings.shortcutGroupList", actionKey: "settings.scMoveTo", keys: { default: "V", outlook: "V", gmail: "V" } },
   { groupKey: "settings.shortcutGroupList", actionKey: "settings.scTrash", keys: { default: "Delete", outlook: "Delete", gmail: "# / Delete" } },
   { groupKey: "settings.shortcutGroupList", actionKey: "settings.scPermDelete", keys: { default: "Shift+Delete", outlook: "Shift+Delete", gmail: "Shift+Delete" } },
   { groupKey: "settings.shortcutGroupList", actionKey: "settings.scReply", keys: { default: "R / Ctrl+R", outlook: "Ctrl+R", gmail: "R / Ctrl+R" } },
@@ -207,6 +213,7 @@ export function SettingsTab({
   strokeW,
   languagePref = "system",
   themePref,
+  motionPref = "system",
   accent,
   density,
   layout,
@@ -227,6 +234,7 @@ export function SettingsTab({
   onChangeSection,
   onSetLanguagePref,
   onSetThemePref,
+  onSetMotionPref,
   onSetAccent,
   onSetDensity,
   onSetLayout,
@@ -269,6 +277,22 @@ export function SettingsTab({
   const [confirmUpdateRestartOpen, setConfirmUpdateRestartOpen] = useState(false);
   const lastTriggerRef = useRef(0);
   const speedTrackerRef = useRef({ startedAt: 0, lastAt: 0, lastBytes: 0, speedBps: 0 });
+  const settingsColumnRef = useRef<HTMLDivElement | null>(null);
+  const prevSectionIdxRef = useRef<number>(NAV_SECTIONS.findIndex((s) => s.id === section));
+
+  useSegmentedThumbGlide(
+    settingsColumnRef,
+    `${languagePref}|${themePref}|${motionPref}|${accent}|${density}|${layout}|${markReadDelayMs}|${undoSendSecs}|${composeAutoSaveSecs}|${shortcutScheme}`,
+  );
+
+  useLayoutEffect(() => {
+    const nextIdx = NAV_SECTIONS.findIndex((s) => s.id === section);
+    const prevIdx = prevSectionIdxRef.current;
+    prevSectionIdxRef.current = nextIdx;
+    if (prevIdx >= 0 && nextIdx >= 0 && prevIdx !== nextIdx) {
+      animateDirectionalPanel(settingsColumnRef.current, "y", nextIdx > prevIdx ? 1 : -1);
+    }
+  }, [section]);
 
   useEffect(() => {
     if (initialUpdateInfo) {
@@ -443,6 +467,7 @@ export function SettingsTab({
   // Visibility checks per row so global search works seamlessly across all sections
   const showLanguageRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwLanguage"));
   const showThemeRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwTheme"));
+  const showMotionRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwMotion"));
   const showAccentRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwAccent"));
   const showDensityRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwDensity"));
   const showLayoutRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwLayout"));
@@ -498,6 +523,7 @@ export function SettingsTab({
   const anyGeneralVisible =
     showLanguageRow ||
     showThemeRow ||
+    showMotionRow ||
     showAccentRow ||
     showDensityRow ||
     showLayoutRow ||
@@ -545,6 +571,7 @@ export function SettingsTab({
         preferences: {
           languagePref,
           themePref,
+          motionPref,
           accent,
           density,
           layout,
@@ -645,7 +672,7 @@ export function SettingsTab({
               </button>
             </div>
           ) : (
-            <div className="rf-settings-column">
+            <div ref={settingsColumnRef} className="rf-settings-column">
               {isSearching && (
                 <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-tertiary)", marginBottom: 4 }}>
                   {t("settings.searchingBanner", { query: searchQuery.trim() })}
@@ -706,7 +733,40 @@ export function SettingsTab({
                             role="radio"
                             aria-checked={themePref === val}
                             className="rf-segmented-btn"
-                            onClick={() => onSetThemePref(val)}
+                            onClick={(e) => {
+                              const r = e.currentTarget.getBoundingClientRect();
+                              onSetThemePref(val, { x: r.left + r.width / 2, y: r.top + r.height / 2 });
+                            }}
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {showMotionRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">{t("settings.motionTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.motionDesc")}</span>
+                      </div>
+                      <div className="rf-segmented" role="radiogroup" aria-label={t("settings.motionAria")}>
+                        {(
+                          [
+                            ["system", t("motion.system")],
+                            ["full", t("motion.full")],
+                            ["reduced", t("motion.reduced")],
+                            ["off", t("motion.off")],
+                          ] as const
+                        ).map(([val, label]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            role="radio"
+                            aria-checked={motionPref === val}
+                            className="rf-segmented-btn"
+                            onClick={() => onSetMotionPref?.(val)}
                           >
                             {label}
                           </button>
@@ -1717,9 +1777,20 @@ export function SettingsTab({
                       <button
                         type="button"
                         className="rf-btn-secondary"
-                        onClick={() =>
-                          copyText("diagnostics", buildDiagnosticsPayload(), t("settings.diagnosticsCopied"))
-                        }
+                        onClick={() => {
+                          void (async () => {
+                            let backendDiag = "";
+                            try {
+                              backendDiag = await api.getDiagnosticsSummary();
+                            } catch {
+                              backendDiag = "";
+                            }
+                            const payload = backendDiag
+                              ? `${backendDiag}\n--- ui_state ---\n${buildDiagnosticsPayload()}`
+                              : buildDiagnosticsPayload();
+                            copyText("diagnostics", payload, t("settings.diagnosticsCopied"));
+                          })();
+                        }}
                       >
                         {copiedId === "diagnostics" ? <Check size={12} /> : <Copy size={12} />}
                         <span>{t("settings.copyDiagnosticsBtn")}</span>

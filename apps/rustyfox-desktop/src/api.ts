@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { commands } from "./bindings";
 import type {
   Account,
@@ -10,6 +11,8 @@ import type {
   AttachmentPreviewPayload,
   AttachmentSortBy,
   AuditLogEntry,
+  BulkQueryAction,
+  BulkQueryActionResult,
   Contact,
   ContactSuggestion,
   DiscoveredMailConfig,
@@ -32,8 +35,12 @@ import type {
   McpSettingsSnapshot,
   MessageHeader,
   MessageListPage,
+  OutboxMessage,
+  OutboxSendEvent,
+  PendingImapOp,
   ProviderPreset,
   RenderedMessage,
+  ScheduledSendOutput,
   ShellStatus,
   Signature,
   SyncSummary,
@@ -247,9 +254,9 @@ export const api = {
     return (await getPreviewApi()).searchMessages(params);
   },
 
-  async listThreadHeaders(threadId: string): Promise<MessageHeader[]> {
-    if (isTauriRuntime()) return commands.listThreadHeaders(threadId);
-    return (await getPreviewApi()).listThreadHeaders(threadId);
+  async listThreadHeaders(threadId: string, accountId?: string | null): Promise<MessageHeader[]> {
+    if (isTauriRuntime()) return commands.listThreadHeaders(threadId, accountId ?? null);
+    return (await getPreviewApi()).listThreadHeaders(threadId, accountId ?? null);
   },
 
   async listAttachmentsCenter(params: {
@@ -319,6 +326,29 @@ export const api = {
   async deleteMessagesPermanently(messageIds: string[]): Promise<number> {
     if (isTauriRuntime()) return commands.deleteMessagesPermanently(messageIds);
     return (await getPreviewApi()).deleteMessagesPermanently(messageIds);
+  },
+
+  async bulkActionByQuery(params: {
+    query: string;
+    accountId?: string | null;
+    folderId?: string | null;
+    specialView?: string | null;
+    action: BulkQueryAction;
+    labelName?: string | null;
+    targetFolderId?: string | null;
+  }): Promise<BulkQueryActionResult> {
+    if (isTauriRuntime()) {
+      return commands.bulkActionByQuery(
+        params.query,
+        params.accountId ?? null,
+        params.folderId ?? null,
+        params.specialView ?? null,
+        params.action,
+        params.labelName ?? null,
+        params.targetFolderId ?? null,
+      );
+    }
+    return (await getPreviewApi()).bulkActionByQuery(params);
   },
 
   async listLabels(): Promise<LabelWithCounts[]> {
@@ -458,6 +488,69 @@ export const api = {
   }): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
     if (isTauriRuntime()) return commands.sendEmailUi(input);
     return (await getPreviewApi()).sendEmail(input);
+  },
+
+  async scheduleSendEmail(
+    input: {
+      account_id: string;
+      to: string[];
+      cc?: string[];
+      bcc?: string[];
+      subject: string;
+      text_body: string;
+      html_body?: string;
+      in_reply_to?: string | null;
+      references?: string[];
+      attachments?: {
+        filename: string;
+        content_type?: string;
+        base64?: string;
+        source_message_id?: string;
+        source_part_index?: number;
+        draft_attachment_id?: string;
+        content_id?: string;
+        is_inline?: boolean;
+      }[];
+      draft_id?: string | null;
+    },
+    delaySecs: number,
+  ): Promise<ScheduledSendOutput> {
+    if (isTauriRuntime()) return commands.scheduleSendEmailUi(input, delaySecs);
+    return (await getPreviewApi()).scheduleSendEmail(input, delaySecs);
+  },
+
+  async cancelScheduledSend(outboxId: string): Promise<boolean> {
+    if (isTauriRuntime()) return commands.cancelScheduledSendUi(outboxId);
+    return (await getPreviewApi()).cancelScheduledSend(outboxId);
+  },
+
+  async flushScheduledOutbox(outboxId?: string | null): Promise<number> {
+    if (isTauriRuntime()) return commands.flushScheduledOutboxUi(outboxId ?? null);
+    return (await getPreviewApi()).flushScheduledOutbox(outboxId ?? null);
+  },
+
+  async listOutboxMessages(accountId?: string | null): Promise<OutboxMessage[]> {
+    if (isTauriRuntime()) return commands.listOutboxMessages(accountId ?? null);
+    return (await getPreviewApi()).listOutboxMessages(accountId ?? null);
+  },
+
+  async retryOutboxMessage(
+    outboxId: string,
+  ): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
+    if (isTauriRuntime()) return commands.retryOutboxMessage(outboxId);
+    return (await getPreviewApi()).retryOutboxMessage(outboxId);
+  },
+
+  async discardOutboxMessage(outboxId: string): Promise<boolean> {
+    if (isTauriRuntime()) return commands.discardOutboxMessage(outboxId);
+    return (await getPreviewApi()).discardOutboxMessage(outboxId);
+  },
+
+  async subscribeOutboxSendResult(handler: (evt: OutboxSendEvent) => void): Promise<() => void> {
+    if (isTauriRuntime()) {
+      return listen<OutboxSendEvent>("outbox-send-result", (ev) => handler(ev.payload));
+    }
+    return (await getPreviewApi()).subscribeOutboxSendResult(handler);
   },
 
   async syncAccount(accountId: string): Promise<SyncSummary> {
@@ -783,5 +876,25 @@ export const api = {
   async unsubscribeOneClick(messageId: string): Promise<{ status: number; domain: string }> {
     if (isTauriRuntime()) return commands.unsubscribeOneClick(messageId);
     return (await getPreviewApi()).unsubscribeOneClick(messageId);
+  },
+
+  async listPendingImapOps(accountId?: string | null): Promise<PendingImapOp[]> {
+    if (isTauriRuntime()) return commands.listPendingImapOps(accountId ?? null);
+    return (await getPreviewApi()).listPendingImapOps(accountId ?? null);
+  },
+
+  async retryPendingImapOps(opIds?: number[] | null, accountId?: string | null): Promise<number> {
+    if (isTauriRuntime()) return commands.retryPendingImapOps(opIds ?? null, accountId ?? null);
+    return (await getPreviewApi()).retryPendingImapOps(opIds ?? null, accountId ?? null);
+  },
+
+  async discardPendingImapOps(opIds: number[]): Promise<number> {
+    if (isTauriRuntime()) return commands.discardPendingImapOps(opIds);
+    return (await getPreviewApi()).discardPendingImapOps(opIds);
+  },
+
+  async getDiagnosticsSummary(): Promise<string> {
+    if (isTauriRuntime()) return commands.getDiagnosticsSummary();
+    return (await getPreviewApi()).getDiagnosticsSummary();
   },
 };

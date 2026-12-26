@@ -747,6 +747,9 @@ pub(crate) async fn create_folder(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("{}: {aid}", if is_zh { "账户不存在" } else { "Account not found" }))?;
             let encoded_leaf = encode_mutf7_folder(&leaf);
+            let delim = store
+                .get_account_imap_delimiter(&acct.id)
+                .unwrap_or_else(|_| "/".to_string());
             let (disp, imap) = if let Some(pid) = parent_id.as_deref().filter(|s| !s.is_empty()) {
                 let parent = store
                     .get_folder(pid)
@@ -764,7 +767,7 @@ pub(crate) async fn create_folder(
                 }
                 (
                     format!("{}/{leaf}", parent.display_name),
-                    format!("{}/{}", parent.imap_name, encoded_leaf),
+                    format!("{}{delim}{encoded_leaf}", parent.imap_name),
                 )
             } else {
                 if leaf.eq_ignore_ascii_case("INBOX") {
@@ -853,12 +856,20 @@ pub(crate) async fn rename_folder(
                 .ok_or_else(|| format!("{}: {}", if is_zh { "账户不存在" } else { "Account not found" }, folder.account_id))?;
 
             let encoded_leaf = encode_mutf7_folder(&leaf);
+            let delim = store
+                .get_account_imap_delimiter(&acct.id)
+                .unwrap_or_else(|_| "/".to_string());
             let new_disp = match folder.display_name.rsplit_once('/') {
                 Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}/{leaf}"),
                 _ => leaf.clone(),
             };
-            let new_imap = match folder.imap_name.rsplit_once('/') {
-                Some((prefix, _)) if !prefix.is_empty() => format!("{prefix}/{encoded_leaf}"),
+            let split_imap = folder
+                .imap_name
+                .rsplit_once(delim.as_str())
+                .map(|(p, _)| (p, delim.as_str()))
+                .or_else(|| folder.imap_name.rsplit_once('/').map(|(p, _)| (p, "/")));
+            let new_imap = match split_imap {
+                Some((prefix, sep)) if !prefix.is_empty() => format!("{prefix}{sep}{encoded_leaf}"),
                 _ => {
                     if leaf.eq_ignore_ascii_case("INBOX") {
                         return Err(
@@ -973,7 +984,7 @@ type FolderWritebackPhaseA = (usize, Account, String, Vec<u32>, Vec<i64>);
 async fn finalize_folder_imap_writeback(
     state: &AppState,
     op_ids: &[i64],
-    outcome: Result<(), String>,
+    outcome: Result<(), (bool, String)>,
 ) {
     let pool = state.db_pool.clone();
     let ids = op_ids.to_vec();
@@ -985,7 +996,12 @@ async fn finalize_folder_imap_writeback(
                         let _ = store.delete_pending_imap_op(id);
                     }
                 }
-                Err(err_str) => {
+                Err((true, err_str)) => {
+                    for id in ids {
+                        let _ = store.record_pending_imap_op_transient_error(id, &err_str);
+                    }
+                }
+                Err((false, err_str)) => {
                     for id in ids {
                         let _ = store.mark_pending_imap_op_failed(id, &err_str);
                     }
@@ -1068,11 +1084,11 @@ pub(crate) async fn mark_folder_all_read(
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
         let outcome = if pw.is_empty() {
-            Err("Missing account credential for IMAP mark_folder_all_read".to_string())
+            Err((true, "Missing account credential for IMAP mark_folder_all_read".to_string()))
         } else {
             imap_set_flags(&acct, &pw, &folder_imap, &uids, Some(true), None)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| (e.is_transient_network(), e.to_string()))
         };
         finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
     }
@@ -1151,11 +1167,11 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
         let outcome = if pw.is_empty() {
-            Err("Missing account credential for IMAP empty_trash".to_string())
+            Err((true, "Missing account credential for IMAP empty_trash".to_string()))
         } else {
             imap_delete_permanently(&acct, &pw, &folder_imap, &uids)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| (e.is_transient_network(), e.to_string()))
         };
         finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
     }
@@ -1163,9 +1179,8 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
     Ok(deleted)
 }
 
-#[tauri::command]
-pub(crate) async fn move_messages_to_folder(
-    state: State<'_, AppState>,
+pub(crate) async fn move_messages_to_folder_inner(
+    state: &AppState,
     message_ids: Vec<String>,
     target_folder_id: String,
 ) -> Result<Vec<RestoreFolderItem>, String> {
@@ -1293,17 +1308,26 @@ pub(crate) async fn move_messages_to_folder(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err("Missing account credential for IMAP move_folder".to_string())
+                Err((true, "Missing account credential for IMAP move_folder".to_string()))
             } else {
                 imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
             };
-            finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
+            finalize_folder_imap_writeback(state, &op_ids, outcome).await;
         }
     }
 
     Ok(moved_items)
+}
+
+#[tauri::command]
+pub(crate) async fn move_messages_to_folder(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    target_folder_id: String,
+) -> Result<Vec<RestoreFolderItem>, String> {
+    move_messages_to_folder_inner(&state, message_ids, target_folder_id).await
 }
 
 #[tauri::command]

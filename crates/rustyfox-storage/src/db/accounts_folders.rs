@@ -174,6 +174,13 @@ impl StorageStore {
             let rows = stmt.query_map(params![account_id], |r| r.get(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
+        let outbox_paths: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT eml_rel_path FROM outbox_messages WHERE account_id = ?1")?;
+            let rows = stmt.query_map(params![account_id], |r| r.get(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
         self.begin_tx()?;
         let op = (|| -> Result<bool, StorageError> {
             self.conn.execute(
@@ -182,6 +189,8 @@ impl StorageStore {
             )?;
             self.conn
                 .execute("DELETE FROM filters WHERE account_id = ?1", params![account_id])?;
+            self.conn
+                .execute("DELETE FROM outbox_messages WHERE account_id = ?1", params![account_id])?;
             let n = self
                 .conn
                 .execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
@@ -194,6 +203,9 @@ impl StorageStore {
                     for did in draft_ids {
                         let _ = eml_store.delete_draft_staging_dir(&did);
                     }
+                    for rel in outbox_paths {
+                        let _ = eml_store.delete_outbox_eml(&rel);
+                    }
                     if delete_local_emls {
                         eml_store.delete_account_dir(account_id)?;
                     }
@@ -205,6 +217,37 @@ impl StorageStore {
                 Err(e)
             }
         }
+    }
+
+    pub fn get_account_imap_delimiter(&self, account_id: &str) -> Result<String, StorageError> {
+        let delim: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT imap_delimiter FROM accounts WHERE id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(delim
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".to_string()))
+    }
+
+    pub fn set_account_imap_delimiter(
+        &self,
+        account_id: &str,
+        delimiter: &str,
+    ) -> Result<(), StorageError> {
+        let trimmed = delimiter.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 2 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE accounts SET imap_delimiter = ?1 WHERE id = ?2",
+            params![trimmed, account_id],
+        )?;
+        Ok(())
     }
 
     pub fn rename_folder(
@@ -227,46 +270,104 @@ impl StorageStore {
         }
 
         let old_imap_name = folder.imap_name.clone();
-        let old_folder_seg = if !folder.display_name.trim().is_empty() {
-            folder.display_name.clone()
-        } else {
-            folder.imap_name.clone()
-        };
-        let new_folder_seg = if !new_display_name.trim().is_empty() {
-            new_display_name
-        } else {
-            new_imap_name
+        let old_display_name = folder.display_name.clone();
+        let acct_delim = {
+            let d = self
+                .get_account_imap_delimiter(&folder.account_id)
+                .unwrap_or_else(|_| "/".to_string());
+            if d.is_empty() { "/".to_string() } else { d }
         };
 
-        let msg_rows: Vec<(String, i64, String)> = {
-            let mut stmt = self.conn.prepare(
-                "SELECT id, date_ts, eml_rel_path FROM messages WHERE folder_id = ?1",
-            )?;
-            let rows = stmt.query_map(params![folder_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
+        // Collect the target folder plus custom descendant folders whose IMAP path is nested
+        // strictly under `old_imap_name` using the account's own IMAP hierarchy delimiter.
+        let all_account_folders = self.list_folders(&folder.account_id)?;
+        let mut rename_targets: Vec<(String, String, String, String, String)> = Vec::new();
+        // Tuple: (folder_id, old_imap, new_imap, old_display, new_display)
+        rename_targets.push((
+            folder.id.clone(),
+            old_imap_name.clone(),
+            new_imap_name.to_string(),
+            old_display_name.clone(),
+            new_display_name.to_string(),
+        ));
+
+        let imap_prefix = format!("{old_imap_name}{acct_delim}");
+        let display_delims: Vec<&str> = if acct_delim == "/" {
+            vec!["/"]
+        } else {
+            vec![acct_delim.as_str(), "/"]
         };
+        for child in all_account_folders {
+            if child.id == folder.id || child.role != FolderRole::Custom {
+                continue;
+            }
+            let Some(imap_rest) = child.imap_name.strip_prefix(&imap_prefix) else {
+                continue;
+            };
+            let child_new_imap = format!("{new_imap_name}{acct_delim}{imap_rest}");
+            let child_new_display = display_delims
+                .iter()
+                .find_map(|d| {
+                    let prefix = format!("{old_display_name}{d}");
+                    child
+                        .display_name
+                        .strip_prefix(&prefix)
+                        .map(|rest| format!("{new_display_name}{d}{rest}"))
+                })
+                .unwrap_or_else(|| format!("{new_display_name}/{imap_rest}"));
+            rename_targets.push((
+                child.id,
+                child.imap_name,
+                child_new_imap,
+                child.display_name,
+                child_new_display,
+            ));
+        }
 
         let mut moved_pairs: Vec<(String, String, String)> = Vec::new();
+        let mut old_segs_to_prune: Vec<String> = Vec::new();
         if let Some(eml_store) = self.eml_store() {
-            for (mid, date_ts, old_rel) in msg_rows {
-                if old_rel.is_empty() {
-                    continue;
-                }
-                if !eml_store
-                    .resolve_rel_path(&old_rel)
-                    .is_ok_and(|p| p.is_file())
-                {
-                    continue;
-                }
-                match eml_store.move_eml(&old_rel, &folder.account_id, new_folder_seg, date_ts, &mid) {
-                    Ok(new_rel) => moved_pairs.push((mid, old_rel, new_rel)),
-                    Err(e) => {
-                        for (_, orig_rel, cur_rel) in moved_pairs.iter().rev() {
-                            eml_store.rollback_move_eml(cur_rel, orig_rel);
+            for (fid, old_imap, new_imap, old_disp, new_disp) in &rename_targets {
+                let old_seg = if !old_disp.trim().is_empty() {
+                    old_disp.as_str()
+                } else {
+                    old_imap.as_str()
+                };
+                let new_seg = if !new_disp.trim().is_empty() {
+                    new_disp.as_str()
+                } else {
+                    new_imap.as_str()
+                };
+                old_segs_to_prune.push(old_seg.to_string());
+
+                let msg_rows: Vec<(String, i64, String)> = {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id, date_ts, eml_rel_path FROM messages WHERE folder_id = ?1",
+                    )?;
+                    let rows = stmt.query_map(params![fid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+
+                for (mid, date_ts, old_rel) in msg_rows {
+                    if old_rel.is_empty() {
+                        continue;
+                    }
+                    if !eml_store
+                        .resolve_rel_path(&old_rel)
+                        .is_ok_and(|p| p.is_file())
+                    {
+                        continue;
+                    }
+                    match eml_store.move_eml(&old_rel, &folder.account_id, new_seg, date_ts, &mid) {
+                        Ok(new_rel) => moved_pairs.push((mid, old_rel, new_rel)),
+                        Err(e) => {
+                            for (_, orig_rel, cur_rel) in moved_pairs.iter().rev() {
+                                eml_store.rollback_move_eml(cur_rel, orig_rel);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
                     }
                 }
             }
@@ -274,24 +375,26 @@ impl StorageStore {
 
         self.begin_tx()?;
         let db_res = (|| -> Result<(), StorageError> {
-            self.conn.execute(
-                "UPDATE folders SET imap_name = ?1, display_name = ?2 WHERE id = ?3",
-                params![new_imap_name, new_display_name, folder_id],
-            )?;
+            for (fid, old_imap, new_imap, _, new_disp) in &rename_targets {
+                self.conn.execute(
+                    "UPDATE folders SET imap_name = ?1, display_name = ?2 WHERE id = ?3",
+                    params![new_imap, new_disp, fid],
+                )?;
+                self.conn.execute(
+                    "UPDATE imap_pending_ops SET src_folder_imap = ?1 WHERE account_id = ?2 AND src_folder_imap = ?3",
+                    params![new_imap, folder.account_id, old_imap],
+                )?;
+                self.conn.execute(
+                    "UPDATE imap_pending_ops SET target_folder_imap = ?1 WHERE account_id = ?2 AND target_folder_imap = ?3",
+                    params![new_imap, folder.account_id, old_imap],
+                )?;
+            }
             for (mid, _, new_rel) in &moved_pairs {
                 self.conn.execute(
                     "UPDATE messages SET eml_rel_path = ?1 WHERE id = ?2",
                     params![new_rel, mid],
                 )?;
             }
-            self.conn.execute(
-                "UPDATE imap_pending_ops SET src_folder_imap = ?1 WHERE account_id = ?2 AND src_folder_imap = ?3",
-                params![new_imap_name, folder.account_id, old_imap_name],
-            )?;
-            self.conn.execute(
-                "UPDATE imap_pending_ops SET target_folder_imap = ?1 WHERE account_id = ?2 AND target_folder_imap = ?3",
-                params![new_imap_name, folder.account_id, old_imap_name],
-            )?;
             Ok(())
         })();
         if let Err(e) = db_res {
@@ -306,7 +409,9 @@ impl StorageStore {
         self.commit_tx()?;
 
         if let Some(eml_store) = self.eml_store() {
-            eml_store.prune_empty_folder_dirs(&folder.account_id, &old_folder_seg);
+            for old_seg in old_segs_to_prune.iter().rev() {
+                eml_store.prune_empty_folder_dirs(&folder.account_id, old_seg);
+            }
         }
         folder.imap_name = new_imap_name.to_string();
         folder.display_name = new_display_name.to_string();

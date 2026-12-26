@@ -1,11 +1,24 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import { Group, Panel, Separator } from "react-resizable-panels";
 import { Toaster, toast } from "sonner";
 import { api, isTauriRuntime } from "./api";
+import {
+  countLoadedIds,
+  extendRangeByDelta,
+  extendRangeSelection,
+  findRowIndex,
+  moveActiveByDelta,
+  moveActiveToEdge,
+  selectAllLoaded,
+  selectAllMatching,
+  selectSingleRow,
+  toggleRowSelection,
+} from "./hooks/listSelection";
 import { recordRecentPaletteItem } from "./components/CommandPalette";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { MailList } from "./components/MailList";
+import { MoveToModal } from "./components/MoveToModal";
 import { ReadingPane } from "./components/ReadingPane";
 
 const AccountsAndArchiveTab = lazy(() =>
@@ -56,6 +69,12 @@ import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
 import { useShortcuts } from "./hooks/useShortcuts";
 import {
+  animateDirectionalPanel,
+  runMessageTitleTransition,
+  runThemeReveal,
+  type PointOrigin,
+} from "./motion/spatialTransitions";
+import {
   I18nProvider,
   localizeFolderName,
   resolveLanguage,
@@ -70,6 +89,8 @@ import type {
   DragMessagesPayload,
   Folder,
   LabelWithCounts,
+  OutboxMessage,
+  PendingImapOp,
   RenderedMessage,
   SettingsSection,
   UpdateCheckResult,
@@ -231,6 +252,7 @@ export function App() {
   const railCollapsed = settings.railCollapsed;
   const setRailCollapsed = settings.setRailCollapsed;
   const [findInMessageTrigger, setFindInMessageTrigger] = useState(0);
+  const [searchFocusTrigger, setSearchFocusTrigger] = useState(0);
   const composeFlushMapRef = useRef<Map<string, () => Promise<void>>>(new Map());
   const registerComposeFlushSend = useCallback(
     (tabId: string, fn: (() => Promise<void>) | null) => {
@@ -245,6 +267,7 @@ export function App() {
   const flushAllPendingSends = useCallback(async () => {
     const fns = Array.from(composeFlushMapRef.current.values());
     await Promise.all(fns.map((fn) => fn()));
+    await api.flushScheduledOutbox().catch(() => 0);
   }, []);
 
   // Thunderbird-style Workspace Tabs
@@ -295,20 +318,121 @@ export function App() {
   const [emptyTrashTarget, setEmptyTrashTarget] = useState<
     import("./types").Folder | null
   >(null);
+  const [pendingImapOps, setPendingImapOps] = useState<PendingImapOp[]>([]);
+  const [failedOutbox, setFailedOutbox] = useState<OutboxMessage[]>([]);
+
+  const refreshUnsyncedOps = useCallback(async () => {
+    try {
+      const [ops, outbox] = await Promise.all([
+        api.listPendingImapOps().catch(() => [] as PendingImapOp[]),
+        api.listOutboxMessages().catch(() => [] as OutboxMessage[]),
+      ]);
+      setPendingImapOps(ops);
+      setFailedOutbox(outbox.filter((o) => o.status === "failed" || o.status === "unknown"));
+    } catch {
+      // ignore background poll errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshUnsyncedOps();
+    let cancelled = false;
+    let unsub: (() => void) | undefined;
+    void api
+      .subscribeOutboxSendResult(() => {
+        if (!cancelled) void refreshUnsyncedOps();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsub = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, [refreshUnsyncedOps]);
+
+  const handleRetryPendingOps = useCallback(
+    async (opIds?: number[]) => {
+      try {
+        const count = await api.retryPendingImapOps(opIds ?? null, null);
+        toast.success(translate(lang, "statusBar.unsyncedRetried", { count }));
+        await refreshUnsyncedOps();
+      } catch (err) {
+        toast.error(String(err));
+      }
+    },
+    [lang, refreshUnsyncedOps],
+  );
+
+  const handleDiscardPendingOps = useCallback(
+    async (opIds: number[]) => {
+      try {
+        await api.discardPendingImapOps(opIds);
+        toast.info(translate(lang, "statusBar.unsyncedDiscarded"));
+        await refreshUnsyncedOps();
+      } catch (err) {
+        toast.error(String(err));
+      }
+    },
+    [lang, refreshUnsyncedOps],
+  );
+
+  const handleRetryOutboxItem = useCallback(
+    async (outboxId: string) => {
+      try {
+        await api.retryOutboxMessage(outboxId);
+        toast.success(translate(lang, "compose.sent"));
+        await refreshUnsyncedOps();
+      } catch (err) {
+        toast.error(String(err));
+        await refreshUnsyncedOps();
+      }
+    },
+    [lang, refreshUnsyncedOps],
+  );
+
+  const handleDiscardOutboxItem = useCallback(
+    async (outboxId: string) => {
+      try {
+        await api.discardOutboxMessage(outboxId);
+        toast.info(translate(lang, "statusBar.unsyncedDiscarded"));
+        await refreshUnsyncedOps();
+      } catch (err) {
+        toast.error(String(err));
+      }
+    },
+    [lang, refreshUnsyncedOps],
+  );
   const [bulkLabelMenuOpen, setBulkLabelMenuOpen] = useState(false);
   const [singleLabelMenuTrigger, setSingleLabelMenuTrigger] = useState(0);
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
   const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(false);
-  const [permDeleteTarget, setPermDeleteTarget] = useState<{ ids: string[]; subject: string } | null>(null);
+  const [permDeleteTarget, setPermDeleteTarget] = useState<{
+    ids: string[];
+    subject: string;
+    allMatching?: boolean;
+  } | null>(null);
   const [unsubConfirmTarget, setUnsubConfirmTarget] = useState<{ messageId: string; domain: string } | null>(null);
   const [unsubConfirmBusy, setUnsubConfirmBusy] = useState(false);
   const [rawSourceTarget, setRawSourceTarget] = useState<{ id: string; subject: string } | null>(null);
+  const [moveToTarget, setMoveToTarget] = useState<{
+    ids: string[];
+    accountIds: string[];
+    currentFolderId: string | null;
+    allMatching: boolean;
+    count: number;
+  } | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState(() => getPreviewQueryParam("cmdk") === "1");
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [updateCheckTrigger, setUpdateCheckTrigger] = useState(0);
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+  const prevTabIdxRef = useRef<number>(0);
+  const skipNextTabSlideRef = useRef<boolean>(false);
   const composeTabSeqRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
@@ -371,18 +495,92 @@ export function App() {
       if (alreadyRead || settings.markReadDelayMs < 0) return;
 
       if (settings.markReadDelayMs === 0) {
-        void mailbox.handleToggleRead(msgId, true);
+        void mailbox.handleToggleRead(msgId, true, false);
         return;
       }
       markReadTimerRef.current = window.setTimeout(() => {
         markReadTimerRef.current = null;
         if (selectedIdRef.current === msgId) {
-          void mailbox.handleToggleRead(msgId, true);
+          void mailbox.handleToggleRead(msgId, true, false);
         }
       }, settings.markReadDelayMs);
     },
     [mailbox, settings.markReadDelayMs],
   );
+
+  const commitSelectionState = useCallback(
+    (next: ReturnType<typeof selectSingleRow>, triggerReadTimer: boolean) => {
+      const prevActive = mailbox.selectionState.activeId;
+      mailbox.applySelectionState(next);
+      if (triggerReadTimer && next.activeId && next.activeId !== prevActive) {
+        const msg = mailbox.messages.find((m) => m.id === next.activeId);
+        selectMessageByUser(next.activeId, msg?.is_read);
+      }
+      const nextIdx = findRowIndex(mailbox.listItems, next.activeId);
+      if (nextIdx >= 0) {
+        scrollToIndexRef.current?.(nextIdx);
+      }
+    },
+    [mailbox, selectMessageByUser],
+  );
+
+  const handleSelectRow = useCallback(
+    (index: number) => {
+      const next = selectSingleRow(mailbox.selectionState, mailbox.listItems, index);
+      commitSelectionState(next, true);
+    },
+    [mailbox.selectionState, mailbox.listItems, commitSelectionState],
+  );
+
+  const handleToggleRowSelection = useCallback(
+    (index: number) => {
+      const next = toggleRowSelection(mailbox.selectionState, mailbox.listItems, index);
+      mailbox.applySelectionState(next);
+    },
+    [mailbox],
+  );
+
+  const handleRangeSelectRow = useCallback(
+    (index: number) => {
+      const next = extendRangeSelection(mailbox.selectionState, mailbox.listItems, index);
+      mailbox.applySelectionState(next);
+      scrollToIndexRef.current?.(index);
+    },
+    [mailbox],
+  );
+
+  const handleMoveActiveByDelta = useCallback(
+    (delta: number, extendRange = false) => {
+      const next = extendRange
+        ? extendRangeByDelta(mailbox.selectionState, mailbox.listItems, delta)
+        : moveActiveByDelta(mailbox.selectionState, mailbox.listItems, delta);
+      commitSelectionState(next, !extendRange);
+    },
+    [mailbox.selectionState, mailbox.listItems, commitSelectionState],
+  );
+
+  const handleMoveActiveToEdge = useCallback(
+    (edge: "start" | "end", extendRange = false) => {
+      const idx = edge === "start" ? 0 : Math.max(0, mailbox.listItems.length - 1);
+      const next = extendRange
+        ? extendRangeSelection(mailbox.selectionState, mailbox.listItems, idx)
+        : moveActiveToEdge(mailbox.selectionState, mailbox.listItems, edge);
+      commitSelectionState(next, !extendRange);
+    },
+    [mailbox.selectionState, mailbox.listItems, commitSelectionState],
+  );
+
+  const handleSelectAllLoaded = useCallback(() => {
+    const next = selectAllLoaded(mailbox.selectionState, mailbox.listItems);
+    if (next.selectedIds.size === 0) return;
+    mailbox.applySelectionState(next);
+    toast.success(translate(lang, "list.selectedAll", { count: next.selectedIds.size }));
+  }, [mailbox, lang]);
+
+  const handleSelectAllMatching = useCallback(() => {
+    const next = selectAllMatching(mailbox.selectionState, mailbox.listItems);
+    mailbox.applySelectionState(next);
+  }, [mailbox]);
 
   // Dismiss context & popover menus on outside click, blur, resize, or external scroll
   useEffect(() => {
@@ -420,6 +618,7 @@ export function App() {
     if (mailbox.specialView?.startsWith("label:")) {
       return translate(lang, "app.labelPrefix", { name: mailbox.specialView.slice(6) });
     }
+    if (mailbox.specialView === "unified_inbox") return translate(lang, "sidebar.unifiedInbox");
     if (mailbox.specialView === "all") return translate(lang, "sidebar.allMail");
     if (mailbox.specialView === "unread") return translate(lang, "sidebar.unreadMail");
     if (mailbox.specialView === "starred") return translate(lang, "sidebar.starredMail");
@@ -640,6 +839,7 @@ export function App() {
             textBody: d.text_body,
             inReplyTo: d.in_reply_to,
             attachments: atts,
+            composeKind: "draft",
             title: d.subject || translate(lang, "common.unnamedDraft"),
           });
         });
@@ -660,15 +860,23 @@ export function App() {
       });
     }
     const id = `msg_tab_${messageId}`;
-    setTabs((prev) => {
-      if (prev.some((t) => t.id === id)) return prev;
-      return [
-        ...prev,
-        { id, kind: "message", title: subject || translate(lang, "common.noSubject"), closable: true, messageId },
-      ];
+    skipNextTabSlideRef.current = true;
+    runMessageTitleTransition({
+      messageId,
+      direction: "open",
+      motionMode: settings.resolvedMotion,
+      update: () => {
+        setTabs((prev) => {
+          if (prev.some((t) => t.id === id)) return prev;
+          return [
+            ...prev,
+            { id, kind: "message", title: subject || translate(lang, "common.noSubject"), closable: true, messageId },
+          ];
+        });
+        setActiveTabId(id);
+      },
     });
-    setActiveTabId(id);
-  }, [lang, mailbox.messages]);
+  }, [lang, mailbox.messages, settings.resolvedMotion]);
 
   const forceCloseTab = useCallback(
     (tabId: string) => {
@@ -676,14 +884,28 @@ export function App() {
       const idx = prev.findIndex((t) => t.id === tabId);
       if (idx <= 0) return;
       const target = prev[idx];
-      if (target?.kind === "message") {
-        mailbox.evictTabDetails([target.messageId]);
-      }
       const next = prev.filter((t) => t.id !== tabId);
-      setTabs(next);
-      setActiveTabId((cur) => (cur === tabId ? (next[Math.min(idx, next.length - 1)]?.id ?? "mail") : cur));
+      const nextActiveId = next[Math.min(idx, next.length - 1)]?.id ?? "mail";
+      const applyClose = () => {
+        if (target?.kind === "message") {
+          mailbox.evictTabDetails([target.messageId]);
+        }
+        setTabs(next);
+        setActiveTabId((cur) => (cur === tabId ? nextActiveId : cur));
+      };
+      if (target?.kind === "message" && nextActiveId === "mail") {
+        skipNextTabSlideRef.current = true;
+        runMessageTitleTransition({
+          messageId: target.messageId,
+          direction: "close",
+          motionMode: settings.resolvedMotion,
+          update: applyClose,
+        });
+      } else {
+        applyClose();
+      }
     },
-    [mailbox.evictTabDetails],
+    [mailbox.evictTabDetails, settings.resolvedMotion],
   );
 
   const requestCloseTab = useCallback(
@@ -882,6 +1104,7 @@ export function App() {
           inReplyTo: msg.header.in_reply_to,
           references: msg.header.references ?? [],
           attachments,
+          composeKind: "draft",
           title: msg.header.subject || translate(lang, "common.unnamedDraft"),
           dirty: true,
         });
@@ -1245,6 +1468,111 @@ export function App() {
     onRequestWindowCloseConfirm: () => setWindowCloseConfirmOpen(true),
   });
 
+  const openMoveToForSelection = useCallback(
+    (override?: { ids: string[]; msg?: import("./types").MessageHeader }) => {
+      if (override && override.ids.length > 0) {
+        const acctSet = new Set<string>();
+        const fldSet = new Set<string>();
+        if (override.msg) {
+          acctSet.add(override.msg.account_id);
+          fldSet.add(override.msg.folder_id);
+        }
+        for (const id of override.ids) {
+          const m = mailbox.messages.find((x) => x.id === id);
+          if (m) {
+            acctSet.add(m.account_id);
+            fldSet.add(m.folder_id);
+          }
+        }
+        setMoveToTarget({
+          ids: override.ids,
+          accountIds: Array.from(acctSet),
+          currentFolderId: fldSet.size === 1 ? Array.from(fldSet)[0] : null,
+          allMatching: false,
+          count: override.ids.length,
+        });
+        return;
+      }
+
+      if (activeTab?.kind === "message") {
+        const d = mailbox.tabDetails[activeTab.messageId];
+        if (!d) return;
+        setMoveToTarget({
+          ids: [d.header.id],
+          accountIds: [d.header.account_id],
+          currentFolderId: d.header.folder_id,
+          allMatching: false,
+          count: 1,
+        });
+        return;
+      }
+
+      if (mailbox.allMatchingSelected) {
+        const accountIds =
+          mailbox.searchScope === "all" && mailbox.isSearching
+            ? mailbox.accounts.map((a) => a.id)
+            : mailbox.specialView && !mailbox.isSearching
+              ? mailbox.accounts.map((a) => a.id)
+              : mailbox.activeAccountId
+                ? [mailbox.activeAccountId]
+                : mailbox.accounts.map((a) => a.id);
+        setMoveToTarget({
+          ids: [],
+          accountIds,
+          currentFolderId:
+            !mailbox.specialView && (!mailbox.isSearching || mailbox.searchScope === "folder")
+              ? mailbox.activeFolderId
+              : null,
+          allMatching: true,
+          count: mailbox.totalMessages,
+        });
+        return;
+      }
+
+      if (mailbox.checkedIds.size > 0) {
+        const ids = Array.from(mailbox.checkedIds);
+        const acctSet = new Set<string>();
+        const fldSet = new Set<string>();
+        for (const id of ids) {
+          const m = mailbox.messages.find((x) => x.id === id);
+          if (m) {
+            acctSet.add(m.account_id);
+            fldSet.add(m.folder_id);
+          }
+        }
+        if (acctSet.size === 0 && mailbox.activeAccountId) {
+          acctSet.add(mailbox.activeAccountId);
+        }
+        setMoveToTarget({
+          ids,
+          accountIds: Array.from(acctSet),
+          currentFolderId: fldSet.size === 1 ? Array.from(fldSet)[0] : null,
+          allMatching: false,
+          count: ids.length,
+        });
+        return;
+      }
+
+      const activeId = mailbox.selectedId ?? mailbox.detail?.header.id ?? null;
+      if (!activeId) return;
+      const idx = findRowIndex(mailbox.listItems, activeId);
+      const ids = idx >= 0 ? [...mailbox.listItems[idx].ids] : [activeId];
+      const msg =
+        mailbox.messages.find((m) => m.id === activeId) ??
+        mailbox.threads.find((th) => th.latest_message.id === activeId)?.latest_message ??
+        mailbox.detail?.header ??
+        null;
+      setMoveToTarget({
+        ids,
+        accountIds: msg ? [msg.account_id] : mailbox.activeAccountId ? [mailbox.activeAccountId] : [],
+        currentFolderId: msg?.folder_id ?? null,
+        allMatching: false,
+        count: ids.length,
+      });
+    },
+    [activeTab, mailbox],
+  );
+
   useShortcuts({
     activeTab,
     activeTabId,
@@ -1253,8 +1581,10 @@ export function App() {
     conversationMode: settings.conversationMode,
     messages: mailbox.messages,
     threads: mailbox.threads,
+    listItems: mailbox.listItems,
     selectedId: mailbox.selectedId,
     checkedIds: mailbox.checkedIds,
+    allMatchingSelected: mailbox.allMatchingSelected,
     labels: mailbox.labels,
     detail: mailbox.detail,
     tabDetails: mailbox.tabDetails,
@@ -1290,14 +1620,29 @@ export function App() {
     onSyncActive: mailbox.handleSyncActive,
     onFocusSearch: () => {
       setActiveTabId("mail");
+      setSearchFocusTrigger((n) => n + 1);
       window.setTimeout(() => searchInputRef.current?.focus(), 0);
     },
     onFindInMessage: () => setFindInMessageTrigger((n) => n + 1),
     onSelectMessage: (id) => selectMessageByUser(id),
+    onMoveActiveByDelta: handleMoveActiveByDelta,
+    onMoveActiveToEdge: handleMoveActiveToEdge,
+    onSelectAllLoaded: handleSelectAllLoaded,
+    onClearSelection: mailbox.clearSelection,
+    onUndo: mailbox.handleUndo,
+    onBulkQueryAction: mailbox.handleBulkQueryAction,
     onScrollToIndex: (idx) => scrollToIndexRef.current?.(idx),
     onReplyAction: handleReplyAction,
+    onOpenMoveTo: () => openMoveToForSelection(),
     onMoveRole: mailbox.handleMoveRole,
-    onRequestPermanentDelete: (ids, subject) => setPermDeleteTarget({ ids, subject }),
+    onRequestPermanentDelete: (ids, subject, allMatching) =>
+      setPermDeleteTarget({
+        ids,
+        subject: allMatching
+          ? translate(lang, "list.selectedAllMatching", { count: mailbox.totalMessages })
+          : subject,
+        allMatching,
+      }),
     onToggleStar: mailbox.handleToggleStar,
     onToggleRead: mailbox.handleToggleRead,
     onSetCheckedIds: mailbox.setCheckedIds,
@@ -1337,6 +1682,74 @@ export function App() {
   const currentCommandDetail =
     activeTab?.kind === "message" ? (mailbox.tabDetails[activeTab.messageId] ?? null) : mailbox.detail;
 
+  const handleSetThemePref = useCallback(
+    (nextPref: import("./types").ThemePreference, origin?: PointOrigin) => {
+      const sysDark =
+        typeof window !== "undefined" && typeof window.matchMedia === "function"
+          ? window.matchMedia("(prefers-color-scheme: dark)").matches
+          : false;
+      const nextResolved = nextPref === "system" ? (sysDark ? "dark" : "light") : nextPref;
+      if (nextResolved === settings.resolvedTheme) {
+        settings.setThemePref(nextPref);
+        return;
+      }
+      void runThemeReveal({
+        origin,
+        motionMode: settings.resolvedMotion,
+        applyTheme: () => settings.setThemePref(nextPref),
+      });
+    },
+    [settings],
+  );
+
+  const handleCycleTheme = useCallback(
+    (origin?: PointOrigin) => {
+      const nextPref =
+        settings.themePref === "system"
+          ? "light"
+          : settings.themePref === "light"
+            ? "dark"
+            : "system";
+      handleSetThemePref(nextPref, origin);
+    },
+    [settings.themePref, handleSetThemePref],
+  );
+
+  // C4: Directional tab switch animation without unmounting kept-alive Mail or Compose tabs
+  useLayoutEffect(() => {
+    const idx = tabs.findIndex((t) => t.id === activeTabId);
+    const prevIdx = prevTabIdxRef.current;
+    prevTabIdxRef.current = idx >= 0 ? idx : 0;
+    if (skipNextTabSlideRef.current) {
+      skipNextTabSlideRef.current = false;
+      return;
+    }
+    if (idx < 0 || idx === prevIdx) return;
+    const body = bodyRef.current;
+    if (!body) return;
+    const visibleChild = Array.from(body.children).find((node): node is HTMLElement => {
+      if (!(node instanceof HTMLElement)) return false;
+      return window.getComputedStyle(node).display !== "none";
+    });
+    if (visibleChild) {
+      animateDirectionalPanel(visibleChild, "x", idx > prevIdx ? 1 : -1, settings.resolvedMotion);
+    }
+  }, [activeTabId, tabs, settings.resolvedMotion]);
+
+  const canMoveCurrentSelection = Boolean(
+    activeTab?.kind === "message"
+      ? mailbox.tabDetails[activeTab.messageId]
+      : mailbox.allMatchingSelected || mailbox.checkedIds.size > 0 || mailbox.selectedId || mailbox.detail,
+  );
+
+  const activeAccountObj = useMemo(
+    () => mailbox.accounts.find((a) => a.id === mailbox.activeAccountId) ?? null,
+    [mailbox.accounts, mailbox.activeAccountId],
+  );
+  const scopeFolderLabel = mailbox.activeFolder
+    ? localizeFolderName(mailbox.activeFolder.role, mailbox.activeFolder.display_name, lang)
+    : undefined;
+
   return (
     <I18nProvider locale={lang}>
       <div className="rf-app">
@@ -1353,6 +1766,7 @@ export function App() {
         overflowMenuOpen={overflowMenuOpen}
         searchInput={mailbox.searchInput}
         searchInputRef={searchInputRef}
+        searchFocusTrigger={searchFocusTrigger}
         status={mailbox.status}
         syncing={mailbox.syncing}
         density={settings.density}
@@ -1386,7 +1800,7 @@ export function App() {
         onToggleDensity={settings.toggleDensity}
         onToggleLayout={settings.toggleLayout}
         onToggleAccent={settings.toggleAccent}
-        onCycleTheme={settings.cycleTheme}
+        onCycleTheme={handleCycleTheme}
         onMinimize={handleMinimize}
         onToggleMax={handleToggleMax}
         onMaximizeMouseEnter={handleMaximizeMouseEnter}
@@ -1395,7 +1809,7 @@ export function App() {
       />
 
       {/* Main Body — Keep each Compose tab mounted with its own key to preserve isolated editor & undo stack */}
-      <div className="rf-body">
+      <div ref={bodyRef} className="rf-body">
         <Suspense fallback={<div className="rf-empty-state" role="status" aria-live="polite" />}>
         {tabs
           .filter((t): t is Extract<WorkspaceTab, { kind: "compose" }> => t.kind === "compose")
@@ -1411,6 +1825,7 @@ export function App() {
             >
               <ComposeTab
                 tabId={ctab.id}
+                isActive={activeTab.id === ctab.id}
                 data={ctab.compose}
                 accounts={mailbox.accounts}
                 signatures={mailbox.signatures}
@@ -1566,6 +1981,7 @@ export function App() {
             strokeW={settings.strokeW}
             languagePref={settings.languagePref}
             themePref={settings.themePref}
+            motionPref={settings.motionPref}
             accent={settings.accent}
             density={settings.density}
             layout={settings.layout}
@@ -1589,7 +2005,8 @@ export function App() {
               )
             }
             onSetLanguagePref={settings.setLanguagePref}
-            onSetThemePref={settings.setThemePref}
+            onSetThemePref={handleSetThemePref}
+            onSetMotionPref={settings.setMotionPref}
             onSetAccent={settings.setAccent}
             onSetDensity={settings.setDensity}
             onSetLayout={settings.setLayout}
@@ -1630,6 +2047,7 @@ export function App() {
               railWidth={settings.railWidth}
               specialView={mailbox.specialView}
               activeFolderId={mailbox.activeFolderId}
+              suppressFolderHighlight={mailbox.isSearching && mailbox.searchScope !== "folder"}
               activeTabKind="mail"
               activeAccountsSection={undefined}
               settingsActive={false}
@@ -1745,17 +2163,35 @@ export function App() {
               >
                 <MailList
                   viewKey={mailbox.viewKey}
-                  hasActiveFilter={Boolean(mailbox.debouncedQuery.trim() || mailbox.specialView)}
+                  loadedViewKey={mailbox.loadedViewKey}
+                  motionMode={settings.resolvedMotion}
+                  listMotionIntent={mailbox.listMotionIntent}
+                  hasActiveFilter={Boolean(
+                    mailbox.debouncedQuery.trim() ||
+                      (mailbox.specialView && mailbox.specialView !== "unified_inbox"),
+                  )}
                   onClearFilters={() => {
                     mailbox.setSearchInput("");
                     mailbox.setSpecialView(null);
                   }}
                   activeFolderLabel={activeFolderLabel}
+                  isInboxView={Boolean(
+                    mailbox.specialView === "unified_inbox" ||
+                      mailbox.activeFolder?.role === "inbox",
+                  )}
                   isDraftsView={mailbox.isDraftsView}
                   density={settings.density}
                   conversationMode={settings.conversationMode}
                   mailSort={settings.mailSort}
                   searchInput={mailbox.searchInput}
+                  searchQuery={mailbox.debouncedQuery}
+                  searchScope={mailbox.searchScope}
+                  canScopeFolder={Boolean(mailbox.activeFolderId)}
+                  canScopeAccount={Boolean(mailbox.activeAccountId)}
+                  scopeFolderLabel={scopeFolderLabel}
+                  scopeAccountLabel={activeAccountObj?.display_name}
+                  onChangeSearchScope={mailbox.setSearchScope}
+                  onOpenMoveTo={() => openMoveToForSelection()}
                   messages={mailbox.messages}
                   threads={mailbox.threads}
                   totalMessages={mailbox.totalMessages}
@@ -1777,6 +2213,8 @@ export function App() {
                   labelsByMsg={mailbox.labelsByMsg}
                   selectedId={mailbox.selectedId}
                   checkedIds={mailbox.checkedIds}
+                  allMatchingSelected={mailbox.allMatchingSelected}
+                  listItems={mailbox.listItems}
                   bulkLabelMenuOpen={bulkLabelMenuOpen}
                   scrollToIndexRef={scrollToIndexRef}
                   onToggleConversationMode={settings.toggleConversationMode}
@@ -1793,9 +2231,17 @@ export function App() {
                   onToggleLabel={mailbox.handleToggleLabel}
                   onMoveRole={mailbox.handleMoveRole}
                   onBulkSetFlags={mailbox.handleBulkSetFlags}
-                  onClearChecked={() => mailbox.setCheckedIds(new Set())}
+                  onBulkQueryAction={mailbox.handleBulkQueryAction}
+                  onClearChecked={mailbox.clearSelection}
                   onSetCheckedIds={mailbox.setCheckedIds}
                   onToggleCheck={mailbox.toggleCheck}
+                  onSelectRow={handleSelectRow}
+                  onToggleRowSelection={handleToggleRowSelection}
+                  onRangeSelectRow={handleRangeSelectRow}
+                  onMoveActiveByDelta={handleMoveActiveByDelta}
+                  onMoveActiveToEdge={handleMoveActiveToEdge}
+                  onSelectAllLoaded={handleSelectAllLoaded}
+                  onSelectAllMatching={handleSelectAllMatching}
                   onSelectMessage={(m) => selectMessageByUser(m.id, m.is_read)}
                   onOpenMessageTab={openMessageTab}
                   onOpenMailContextMenu={(msg, x, y, threadIds) => {
@@ -1897,6 +2343,41 @@ export function App() {
                   onToggleLabel={(mid, lbl, attach) => mailbox.handleToggleLabel([mid], lbl, attach)}
                   onClickLabelFilter={jumpToLabelFilter}
                   onMoveRole={(id, role) => void mailbox.handleMoveRole([id], role)}
+                  multiSelectCount={mailbox.checkedIds.size}
+                  allMatchingSelected={mailbox.allMatchingSelected}
+                  totalMatchingCount={mailbox.totalMessages}
+                  loadedSelectCount={countLoadedIds(mailbox.listItems)}
+                  onSelectAllMatching={handleSelectAllMatching}
+                  onClearMultiSelection={mailbox.clearSelection}
+                  onBulkMarkRead={(isRead) => {
+                    if (mailbox.allMatchingSelected) {
+                      void mailbox.handleBulkQueryAction(isRead ? "mark_read" : "mark_unread");
+                    } else {
+                      void mailbox.handleBulkSetFlags(Array.from(mailbox.checkedIds), isRead, undefined);
+                    }
+                  }}
+                  onBulkStar={(isStarred) => {
+                    if (mailbox.allMatchingSelected) {
+                      void mailbox.handleBulkQueryAction(isStarred ? "star" : "unstar");
+                    } else {
+                      void mailbox.handleBulkSetFlags(Array.from(mailbox.checkedIds), undefined, isStarred);
+                    }
+                  }}
+                  onBulkMoveRole={(role) => {
+                    if (mailbox.allMatchingSelected) {
+                      void mailbox.handleBulkQueryAction(role);
+                    } else {
+                      void mailbox.handleMoveRole(Array.from(mailbox.checkedIds), role);
+                    }
+                  }}
+                  onBulkMoveToFolder={() => openMoveToForSelection()}
+                  onBulkApplyLabel={(labelName) => {
+                    if (mailbox.allMatchingSelected) {
+                      void mailbox.handleBulkQueryAction("add_label", labelName);
+                    } else {
+                      void mailbox.handleToggleLabel(Array.from(mailbox.checkedIds), labelName, true);
+                    }
+                  }}
                 />
               </Panel>
             </Group>
@@ -1921,8 +2402,18 @@ export function App() {
         isDraftsView={mailbox.isDraftsView}
         showFolderUnread={!mailbox.specialView && !mailbox.debouncedQuery.trim() && !mailbox.isDraftsView}
         totalMessages={mailbox.totalMessages}
-        checkedCount={mailbox.checkedIds.size}
+        checkedCount={mailbox.allMatchingSelected ? mailbox.totalMessages : mailbox.checkedIds.size}
         strokeW={settings.strokeW}
+        pendingImapOps={pendingImapOps}
+        failedOutbox={failedOutbox}
+        mcpStatus={mailbox.status}
+        mcpActive={activeTab.kind === "mcp"}
+        onOpenMcpTab={() => openSingletonTab("mcp")}
+        onRefreshUnsynced={refreshUnsyncedOps}
+        onRetryPendingOps={handleRetryPendingOps}
+        onDiscardPendingOps={handleDiscardPendingOps}
+        onRetryOutboxItem={handleRetryOutboxItem}
+        onDiscardOutboxItem={handleDiscardOutboxItem}
         onOpenAccounts={() => openSingletonTab("accounts_archive", "accounts")}
       />
 
@@ -1945,10 +2436,19 @@ export function App() {
         onCloseOtherTabs={closeOtherTabs}
         onCloseTabsToRight={closeTabsToRight}
         onOpenMessageTab={openMessageTab}
+        onReplyMessage={(mode, msg) => {
+          void api
+            .getMessageDetail(msg.id)
+            .then((d) => {
+              if (d) handleReplyAction(mode, d);
+            })
+            .catch((err) => toast.error(String(err)));
+        }}
         onViewRawSource={setRawSourceTarget}
         onToggleRead={mailbox.handleToggleRead}
         onToggleStar={mailbox.handleToggleStar}
         onToggleLabel={mailbox.handleToggleLabel}
+        onOpenMoveTo={(ids, msg) => openMoveToForSelection({ ids, msg })}
         onMoveRole={mailbox.handleMoveRole}
         onRejectSender={mailbox.handleRejectSender}
         onRequestUnsubscribe={setUnsubConfirmTarget}
@@ -2081,6 +2581,7 @@ export function App() {
         layout={settings.layout}
         shortcutScheme={settings.shortcutScheme}
         canViewRawSource={Boolean(currentCommandDetail)}
+        canMoveSelection={canMoveCurrentSelection}
         onCreateFolder={mailbox.handleCreateFolder}
         onRenameFolder={mailbox.handleRenameFolder}
         onDeleteFolder={mailbox.handleDeleteFolder}
@@ -2091,6 +2592,7 @@ export function App() {
           await Promise.all([mailbox.refreshMessages(), mailbox.refreshDraftCounts()]);
         }}
         onDeletePermanently={mailbox.handleDeletePermanently}
+        onDeleteAllMatchingPermanently={() => mailbox.handleBulkQueryAction("delete_permanent")}
         accounts={mailbox.accounts}
         labels={mailbox.labels}
         onCompose={(init) => openComposeTab(init)}
@@ -2103,8 +2605,9 @@ export function App() {
             });
           }
         }}
+        onOpenMoveTo={() => openMoveToForSelection()}
         onCycleLanguage={settings.cycleLanguage}
-        onCycleTheme={settings.cycleTheme}
+        onCycleTheme={() => handleCycleTheme()}
         onToggleDensity={settings.toggleDensity}
         onToggleAccent={settings.toggleAccent}
         onToggleLayout={settings.toggleLayout}
@@ -2152,6 +2655,31 @@ export function App() {
         onToggleLabelMessage={(msgId, labelName, attach) =>
           mailbox.handleToggleLabel([msgId], labelName, attach)
         }
+      />
+
+      <MoveToModal
+        open={Boolean(moveToTarget)}
+        targetCount={moveToTarget?.count ?? 0}
+        allMatching={Boolean(moveToTarget?.allMatching)}
+        accounts={mailbox.accounts}
+        folders={mailbox.allFolders}
+        targetAccountIds={moveToTarget?.accountIds ?? []}
+        currentFolderId={moveToTarget?.currentFolderId ?? null}
+        onClose={() => setMoveToTarget(null)}
+        onSelectFolder={async (folderId) => {
+          const tgt = moveToTarget;
+          if (!tgt) return;
+          if (tgt.allMatching) {
+            await mailbox.handleBulkQueryAction("move_to_folder", undefined, {
+              targetFolderId: folderId,
+            });
+          } else {
+            await mailbox.handleMoveToFolder(tgt.ids, folderId);
+          }
+          if (activeTab?.kind === "message" && tgt.ids.includes(activeTab.messageId)) {
+            forceCloseTab(activeTab.id);
+          }
+        }}
       />
 
       <ConfirmDialog

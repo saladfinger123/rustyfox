@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 mod commands;
 mod demo;
+mod logging;
 mod mailto;
 mod state;
 mod tray_idle;
@@ -82,6 +83,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::accounts_folders::move_messages_to_folder,
             commands::messages::restore_messages_to_folders,
             commands::messages::delete_messages_permanently,
+            commands::messages::bulk_action_by_query,
             commands::org_mcp::list_labels,
             commands::org_mcp::upsert_label,
             commands::org_mcp::delete_label,
@@ -98,6 +100,12 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::delete_draft,
             commands::compose_sync::list_draft_attachments,
             commands::compose_sync::send_email_ui,
+            commands::compose_sync::schedule_send_email_ui,
+            commands::compose_sync::cancel_scheduled_send_ui,
+            commands::compose_sync::flush_scheduled_outbox_ui,
+            commands::compose_sync::list_outbox_messages,
+            commands::compose_sync::retry_outbox_message,
+            commands::compose_sync::discard_outbox_message,
             commands::compose_sync::sync_account_ui,
             commands::compose_sync::sync_folder_ui,
             commands::compose_sync::sync_folder_older_ui,
@@ -105,6 +113,9 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::import_eml_ui,
             commands::compose_sync::export_mbox_ui,
             commands::compose_sync::rebuild_index_ui,
+            commands::compose_sync::list_pending_imap_ops,
+            commands::compose_sync::retry_pending_imap_ops,
+            commands::compose_sync::discard_pending_imap_ops,
             commands::attachments::pick_dialog_path,
             commands::attachments::extract_attachment_to_downloads,
             commands::attachments::extract_attachment_to_path,
@@ -133,6 +144,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::org_mcp::list_mcp_audit_log,
             commands::org_mcp::open_external_url,
             commands::org_mcp::open_data_dir,
+            logging::get_diagnostics_summary,
             commands::messages::build_reply_quote_ui,
             commands::updater::check_for_update,
             commands::updater::install_pending_update,
@@ -284,7 +296,7 @@ pub fn run() {
                 sync_locks: std::sync::Arc::clone(&sync_locks),
                 global_storage_lock: std::sync::Arc::clone(&global_storage_lock),
                 last_full_reconcile: Mutex::new(HashMap::new()),
-                sync_dirty: Mutex::new(HashSet::new()),
+                sync_dirty: Mutex::new(HashMap::new()),
                 account_statuses: Mutex::new(initial_statuses),
                 recent_otps: Mutex::new(std::collections::VecDeque::new()),
             });
@@ -367,6 +379,30 @@ pub fn run() {
                 }
                 let _ = builder.build(app);
             }
+
+            // Startup hygiene (A4 + A5): clean stale .eml.tmp.* files, purge >30d quarantine,
+            // prune >24h attachment cache, and write a sanitized startup log entry.
+            let startup_dir = data_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut tmp_cleaned = 0usize;
+                let mut q_purged = 0usize;
+                if let Ok(eml_store) = rustyfox_storage::EmlStore::new(&startup_dir) {
+                    tmp_cleaned = eml_store.cleanup_stale_tmp_files();
+                    q_purged = eml_store.purge_expired_quarantine(30);
+                }
+                let att_cleaned = commands::attachments::cleanup_attachment_cache(&startup_dir, 86_400);
+                logging::log_info(
+                    &startup_dir,
+                    "startup",
+                    &format!(
+                        "version={} tmp_cleaned={tmp_cleaned} quarantine_purged={q_purged} att_cache_pruned={att_cleaned}",
+                        env!("CARGO_PKG_VERSION")
+                    ),
+                );
+            });
+
+            // Recover any interrupted outbox deliveries (`sending -> unknown`) and flush due scheduled sends
+            commands::compose_sync::recover_and_flush_outbox_on_startup(app.handle().clone());
 
             if !demo_mode
                 && let Ok(store) = db_pool.get()

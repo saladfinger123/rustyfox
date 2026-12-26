@@ -2,7 +2,7 @@
   "schema": "rust-anything-cases/1",
   "cases": {
     "mcp-policy-allows-send": {
-      "digest": "cd9782aee0257fdbbdb95b01d8710e0e9cd17fe9b665a24f9f0a125e39e4dc7a",
+      "digest": "a5097218c6348c362fa0bcb0b8f2a380814aba64a5746eec3b47ac6c3c613c5b",
       "wild": []
     },
     "mcp-policy-blocks-send": {

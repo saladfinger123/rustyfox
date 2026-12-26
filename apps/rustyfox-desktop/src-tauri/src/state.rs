@@ -11,6 +11,7 @@ use rustyfox_core::{
     otp::DetectedAuthInfo,
 };
 use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
+use rustyfox_proto::sync::SyncMode;
 use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -121,7 +122,7 @@ pub(crate) struct AppState {
     pub(crate) sync_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(crate) global_storage_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
-    pub(crate) sync_dirty: Mutex<HashSet<String>>,
+    pub(crate) sync_dirty: Mutex<HashMap<String, SyncMode>>,
     pub(crate) account_statuses: Mutex<HashMap<String, AccountStatusEntry>>,
     pub(crate) recent_otps: Mutex<VecDeque<RecentOtpEntry>>,
 }
@@ -164,14 +165,30 @@ impl AppState {
             .clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_sync_dirty(&self, account_id: &str) {
+        self.mark_sync_dirty_mode(account_id, SyncMode::IncrementalInbox);
+    }
+
+    pub(crate) fn mark_sync_dirty_mode(&self, account_id: &str, mode: SyncMode) {
         let mut guard = self.sync_dirty.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(account_id.to_string());
+        guard
+            .entry(account_id.to_string())
+            .and_modify(|existing| {
+                if mode == SyncMode::Full {
+                    *existing = SyncMode::Full;
+                }
+            })
+            .or_insert(mode);
+    }
+
+    pub(crate) fn take_sync_dirty_mode(&self, account_id: &str) -> Option<SyncMode> {
+        let mut guard = self.sync_dirty.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(account_id)
     }
 
     pub(crate) fn take_sync_dirty(&self, account_id: &str) -> bool {
-        let mut guard = self.sync_dirty.lock().unwrap_or_else(|e| e.into_inner());
-        guard.remove(account_id)
+        self.take_sync_dirty_mode(account_id).is_some()
     }
 
     pub(crate) fn should_run_full_reconcile(&self, account_id: &str, interval: Duration) -> bool {
@@ -586,6 +603,12 @@ pub(crate) struct RestoreFolderItem {
     pub(crate) folder_id: String,
 }
 
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct BulkQueryActionResult {
+    pub(crate) affected: usize,
+    pub(crate) moved_items: Vec<RestoreFolderItem>,
+}
+
 #[derive(Debug, Deserialize, specta::Type)]
 pub(crate) struct AddImapAccountInput {
     pub(crate) email: String,
@@ -748,6 +771,24 @@ pub(crate) struct SendEmailOutput {
     pub(crate) eml_rel_path: String,
     pub(crate) mode: &'static str,
     pub(crate) warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct ScheduledSendOutput {
+    pub(crate) outbox_id: String,
+    pub(crate) not_before: i64,
+    pub(crate) mode: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct OutboxSendEvent {
+    pub(crate) outbox_id: String,
+    pub(crate) status: String,
+    pub(crate) message_id: Option<String>,
+    pub(crate) eml_rel_path: Option<String>,
+    pub(crate) mode: String,
+    pub(crate) warning: Option<String>,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

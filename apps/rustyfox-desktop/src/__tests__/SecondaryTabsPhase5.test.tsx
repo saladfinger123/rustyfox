@@ -99,7 +99,7 @@ describe("Phase 5 secondary tabs", () => {
     expect(domainsInput.value).toBe("company.com,");
     fireEvent.change(domainsInput, { target: { value: "company.com, partner.cn" } });
 
-    const permDeleteCheck = screen.getByLabelText(/allow_permanent_delete/) as HTMLInputElement;
+    const permDeleteCheck = screen.getByLabelText(/允许永久删除邮件/) as HTMLInputElement;
     fireEvent.click(permDeleteCheck);
 
     fireEvent.click(screen.getByRole("button", { name: "保存安全策略" }));
@@ -185,6 +185,8 @@ describe("Phase 5 secondary tabs", () => {
       />,
     );
 
+    // D7: Existing accounts list renders first; expand Add Account form on demand
+    fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     fireEvent.change(screen.getByPlaceholderText("name@qq.com / name@163.com / name@company.com"), {
       target: { value: "bob@example.com" },
     });
@@ -275,6 +277,7 @@ describe("Phase 5 secondary tabs", () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     fireEvent.change(screen.getByPlaceholderText("name@qq.com / name@163.com / name@company.com"), {
       target: { value: "bob@corp.org" },
     });
@@ -357,6 +360,9 @@ describe("Phase 5 secondary tabs", () => {
       />,
     );
 
+    // D7: Add form starts collapsed when accounts already exist
+    expect(screen.queryByPlaceholderText("name@qq.com / name@163.com / name@company.com")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     // Server inputs start collapsed
     expect(screen.queryByPlaceholderText("imap.qq.com")).toBeNull();
 
@@ -386,6 +392,7 @@ describe("Phase 5 secondary tabs", () => {
         onSignatureSaved={vi.fn()}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     fireEvent.change(screen.getByPlaceholderText("name@qq.com / name@163.com / name@company.com"), {
       target: { value: "carol@custom.io" },
     });
@@ -513,6 +520,7 @@ describe("Phase 5 secondary tabs", () => {
       />,
     );
 
+    fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     fireEvent.change(screen.getByPlaceholderText("name@qq.com / name@163.com / name@company.com"), {
       target: { value: "migrated@163.com" },
     });

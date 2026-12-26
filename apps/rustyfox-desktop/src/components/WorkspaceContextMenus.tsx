@@ -57,10 +57,12 @@ export interface WorkspaceContextMenusProps {
   onCloseOtherTabs: (tabId: string) => void;
   onCloseTabsToRight: (tabId: string) => void;
   onOpenMessageTab: (messageId: string, subject: string) => void;
+  onReplyMessage?: (mode: "reply" | "reply_all" | "forward", msg: MessageHeader) => void;
   onViewRawSource: (target: { id: string; subject: string }) => void;
   onToggleRead: (id: string, read: boolean) => Promise<void>;
   onToggleStar: (id: string, starred: boolean) => Promise<void>;
   onToggleLabel: (ids: string[], labelName: string, attach: boolean) => Promise<void>;
+  onOpenMoveTo?: (ids: string[], msg: MessageHeader) => void;
   onMoveRole: (ids: string[], role: "archive" | "trash" | "junk") => Promise<void>;
   onRejectSender: (msg: MessageHeader) => Promise<void>;
   onRequestUnsubscribe?: (target: { messageId: string; domain: string }) => void;
@@ -219,10 +221,12 @@ export function WorkspaceContextMenus({
   onCloseOtherTabs,
   onCloseTabsToRight,
   onOpenMessageTab,
+  onReplyMessage,
   onViewRawSource,
   onToggleRead,
   onToggleStar,
   onToggleLabel,
+  onOpenMoveTo,
   onMoveRole,
   onRejectSender,
   onRequestUnsubscribe,
@@ -378,6 +382,47 @@ export function WorkspaceContextMenus({
           onMouseDown={(e) => e.stopPropagation()}
           onKeyDown={mailMenuPos.handleMenuKeyDown}
         >
+          {onReplyMessage && (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  onReplyMessage("reply", mailContextMenu.msg);
+                  onDismissMailMenu();
+                }}
+              >
+                <span>{t("ctx.reply")}</span>
+                <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>R</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  onReplyMessage("reply_all", mailContextMenu.msg);
+                  onDismissMailMenu();
+                }}
+              >
+                <span>{t("ctx.replyAll")}</span>
+                <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>A</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  onReplyMessage("forward", mailContextMenu.msg);
+                  onDismissMailMenu();
+                }}
+              >
+                <span>{t("ctx.forward")}</span>
+                <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>F</span>
+              </button>
+              <div className="rf-popover-sep" />
+            </>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -457,6 +502,22 @@ export function WorkspaceContextMenus({
             </>
           )}
           <div className="rf-popover-sep" />
+          {onOpenMoveTo && (
+            <button
+              type="button"
+              role="menuitem"
+              className="rf-popover-item"
+              onClick={() => {
+                const msg = mailContextMenu.msg;
+                const ids = [...mailTargetIds];
+                onDismissMailMenu();
+                onOpenMoveTo(ids, msg);
+              }}
+            >
+              <span>{t("ctx.moveToFolder")}</span>
+              <span className="mono" style={{ fontSize: 10, color: "var(--ink-tertiary)" }}>V</span>
+            </button>
+          )}
           <button
             type="button"
             role="menuitem"

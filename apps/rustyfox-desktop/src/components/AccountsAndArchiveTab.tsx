@@ -129,6 +129,8 @@ export function AccountsAndArchiveTab({
   const [autoStage, setAutoStage] = useState<null | "discovering" | "verifying" | "saving">(null);
   const [detecting, setDetecting] = useState(false);
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [accountFormOpen, setAccountFormOpen] = useState(() => accounts.length === 0);
+  const showAccountForm = accountFormOpen || Boolean(editingAccount) || accounts.length === 0;
   const [testingConn, setTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<ImapConnectionTestResult | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
@@ -237,6 +239,7 @@ export function AccountsAndArchiveTab({
 
   const resetAccountForm = () => {
     setEditingAccount(null);
+    setAccountFormOpen(false);
     setEmail("");
     setDisplayName("");
     setPassword("");
@@ -263,6 +266,7 @@ export function AccountsAndArchiveTab({
   };
 
   const startEditAccount = (acct: Account) => {
+    setAccountFormOpen(true);
     setEditingAccount(acct);
     setEmail(acct.email);
     setDisplayName(acct.display_name);
@@ -801,7 +805,153 @@ export function AccountsAndArchiveTab({
 
       <div className="rf-page-scroll">
         {section === "accounts" ? (
-          <div className="rf-page-grid">
+          <div className="rf-page-stack">
+            <div className="rf-section-box">
+              <div className="rf-section-heading">
+                <span>{t("acct.configuredList", { count: accounts.length })}</span>
+                {!showAccountForm && (
+                  <button
+                    type="button"
+                    className="rf-btn-primary"
+                    onClick={() => {
+                      resetAccountForm();
+                      setAccountFormOpen(true);
+                    }}
+                  >
+                    <MailPlus size={13} />
+                    <span>{t("acct.addTitle")}</span>
+                  </button>
+                )}
+              </div>
+              {accounts.length === 0 && (
+                <div style={{ fontSize: 12, color: "var(--ink-tertiary)" }}>
+                  {t("acct.addSubtitle")}
+                </div>
+              )}
+              {accounts.map((a) => (
+                <div key={a.id} className="rf-rule-row">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {a.display_name}
+                      </strong>
+                      <span className="rf-badge-tag">
+                        {a.kind === "local_archive" ? t("reading.localArchiveTag") : "IMAP+SMTP"}
+                      </span>
+                      {a.kind === "imap" && syncPolicies?.[a.id] && (() => {
+                        const sp = syncPolicies[a.id];
+                        const winMap: Record<SyncTimeWindow, string> = {
+                          all: t("accounts.syncWindowAll"),
+                          days7: t("accounts.syncWindowDays7"),
+                          days30: t("accounts.syncWindowDays30"),
+                          days90: t("accounts.syncWindowDays90"),
+                          days180: t("accounts.syncWindowDays180"),
+                          days365: t("accounts.syncWindowDays365"),
+                          since_date: sp.since_date || t("accounts.syncWindowSinceDate"),
+                          new_only: t("accounts.syncWindowNewOnly"),
+                        };
+                        const scopeMap: Record<SyncDownloadScope, string> = {
+                          headers_only: t("accounts.syncScopeHeadersOnly"),
+                          body_only: t("accounts.syncScopeBodyOnly"),
+                          full: t("accounts.syncScopeFull"),
+                        };
+                        return (
+                          <span className="rf-badge-tag">
+                            {!sp.auto_sync_enabled
+                              ? t("accounts.syncBadgeDisabled")
+                              : t("accounts.syncBadgeSummary", {
+                                  window: winMap[sp.time_window],
+                                  scope: scopeMap[sp.download_scope],
+                                })}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="rf-btn-secondary"
+                        onClick={() => startEditAccount(a)}
+                        title={t("acct.editAccountTip")}
+                      >
+                        <Pencil size={12} />
+                        <span>{t("common.edit")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="rf-btn-danger"
+                        onClick={() => {
+                          setDeleteTarget(a);
+                          setDeleteLocalEmls(false);
+                        }}
+                        title={t("acct.deleteAccountTip")}
+                      >
+                        <Trash2 size={12} />
+                        <span>{t("common.delete")}</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                    {a.email}
+                  </div>
+                  {a.kind === "imap" && (
+                    <>
+                      <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                        IMAP {a.imap_host}:{a.imap_port} · SMTP {a.smtp_host}:{a.smtp_port}
+                      </div>
+                      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+                        <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                          {t("acct.sendSigLabel")}
+                        </label>
+                        <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          {t("acct.sigLegacyHint")}
+                        </div>
+                        <textarea
+                          className="rf-input"
+                          rows={2}
+                          style={{ height: "auto", padding: "6px 8px", resize: "vertical" }}
+                          value={sigDrafts[a.id] ?? signatures[a.id] ?? ""}
+                          onChange={(e) =>
+                            setSigDrafts((prev) => ({
+                              ...prev,
+                              [a.id]: e.target.value,
+                            }))
+                          }
+                          placeholder={t("acct.sendSigPlaceholder")}
+                        />
+                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="rf-btn-secondary"
+                            disabled={savingSigId === a.id}
+                            onClick={() => {
+                              const text = sigDrafts[a.id] ?? signatures[a.id] ?? "";
+                              setSavingSigId(a.id);
+                              void api
+                                .setAccountSignature(a.id, text)
+                                .then(() => {
+                                  toast.success(t("acct.sigSaved"));
+                                  onSignatureSaved();
+                                })
+                                .catch((err) => {
+                                  toast.error(t("acct.saveSigFailed", { err: String(err) }));
+                                })
+                                .finally(() => {
+                                  setSavingSigId(null);
+                                });
+                            }}
+                          >
+                            {savingSigId === a.id ? t("common.saving") : t("acct.saveSigBtn")}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            {showAccountForm && (
             <div className="rf-section-box">
               <div className="rf-section-heading">
                 <span>
@@ -809,9 +959,9 @@ export function AccountsAndArchiveTab({
                     ? t("acct.editTitle", { email: editingAccount.email })
                     : t("acct.addTitle")}
                 </span>
-                {editingAccount && (
+                {(editingAccount || accounts.length > 0) && (
                   <button type="button" className="rf-btn-secondary" onClick={resetAccountForm}>
-                    {t("contacts.cancelEdit")}
+                    {editingAccount ? t("contacts.cancelEdit") : t("common.cancel")}
                   </button>
                 )}
               </div>
@@ -1609,133 +1759,7 @@ export function AccountsAndArchiveTab({
                 )}
               </div>
             </div>
-
-            <div className="rf-section-box">
-              <div className="rf-section-heading">
-                <span>{t("acct.configuredList", { count: accounts.length })}</span>
-              </div>
-              {accounts.map((a) => (
-                <div key={a.id} className="rf-rule-row">
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                      <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {a.display_name}
-                      </strong>
-                      <span className="rf-badge-tag">
-                        {a.kind === "local_archive" ? t("reading.localArchiveTag") : "IMAP+SMTP"}
-                      </span>
-                      {a.kind === "imap" && syncPolicies?.[a.id] && (() => {
-                        const sp = syncPolicies[a.id];
-                        const winMap: Record<SyncTimeWindow, string> = {
-                          all: t("accounts.syncWindowAll"),
-                          days7: t("accounts.syncWindowDays7"),
-                          days30: t("accounts.syncWindowDays30"),
-                          days90: t("accounts.syncWindowDays90"),
-                          days180: t("accounts.syncWindowDays180"),
-                          days365: t("accounts.syncWindowDays365"),
-                          since_date: sp.since_date || t("accounts.syncWindowSinceDate"),
-                          new_only: t("accounts.syncWindowNewOnly"),
-                        };
-                        const scopeMap: Record<SyncDownloadScope, string> = {
-                          headers_only: t("accounts.syncScopeHeadersOnly"),
-                          body_only: t("accounts.syncScopeBodyOnly"),
-                          full: t("accounts.syncScopeFull"),
-                        };
-                        return (
-                          <span className="rf-badge-tag">
-                            {!sp.auto_sync_enabled
-                              ? t("accounts.syncBadgeDisabled")
-                              : t("accounts.syncBadgeSummary", {
-                                  window: winMap[sp.time_window],
-                                  scope: scopeMap[sp.download_scope],
-                                })}
-                          </span>
-                        );
-                      })()}
-                    </div>
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="rf-btn-secondary"
-                        onClick={() => startEditAccount(a)}
-                        title={t("acct.editAccountTip")}
-                      >
-                        <Pencil size={12} />
-                        <span>{t("common.edit")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="rf-btn-danger"
-                        onClick={() => {
-                          setDeleteTarget(a);
-                          setDeleteLocalEmls(false);
-                        }}
-                        title={t("acct.deleteAccountTip")}
-                      >
-                        <Trash2 size={12} />
-                        <span>{t("common.delete")}</span>
-                      </button>
-                    </div>
-                  </div>
-                  <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                    {a.email}
-                  </div>
-                  {a.kind === "imap" && (
-                    <>
-                      <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                        IMAP {a.imap_host}:{a.imap_port} · SMTP {a.smtp_host}:{a.smtp_port}
-                      </div>
-                      <div style={{ marginTop: 8, display: "flex", flexDirection: "column", gap: 6 }}>
-                        <label style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
-                          {t("acct.sendSigLabel")}
-                        </label>
-                        <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                          {t("acct.sigLegacyHint")}
-                        </div>
-                        <textarea
-                          className="rf-input"
-                          rows={2}
-                          style={{ height: "auto", padding: "6px 8px", resize: "vertical" }}
-                          value={sigDrafts[a.id] ?? signatures[a.id] ?? ""}
-                          onChange={(e) =>
-                            setSigDrafts((prev) => ({
-                              ...prev,
-                              [a.id]: e.target.value,
-                            }))
-                          }
-                          placeholder={t("acct.sendSigPlaceholder")}
-                        />
-                        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                          <button
-                            type="button"
-                            className="rf-btn-secondary"
-                            disabled={savingSigId === a.id}
-                            onClick={() => {
-                              const text = sigDrafts[a.id] ?? signatures[a.id] ?? "";
-                              setSavingSigId(a.id);
-                              void api
-                                .setAccountSignature(a.id, text)
-                                .then(() => {
-                                  toast.success(t("acct.sigSaved"));
-                                  onSignatureSaved();
-                                })
-                                .catch((err) => {
-                                  toast.error(t("acct.saveSigFailed", { err: String(err) }));
-                                })
-                                .finally(() => {
-                                  setSavingSigId(null);
-                                });
-                            }}
-                          >
-                            {savingSigId === a.id ? t("common.saving") : t("acct.saveSigBtn")}
-                          </button>
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              ))}
-            </div>
+            )}
           </div>
         ) : (
           <div className="rf-page-grid">

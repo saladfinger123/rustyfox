@@ -34,7 +34,7 @@ export const commands = {
 	getFolderStats: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderStats>("get_folder_stats", { folderId }, options),
 	openFolderDir: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_folder_dir", { folderId }, options),
 	searchMessages: (query: string, accountId: string | null, folderId: string | null, specialView: string | null, sortBy: string | null, groupByThread: boolean | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<MessageListPage_Serialize>("search_messages", { query, accountId, folderId, specialView, sortBy, groupByThread, limit, offset }, options),
-	listThreadHeaders: (threadId: string, options?: InvokeOptions) => __TAURI_INVOKE<MessageHeader_Serialize[]>("list_thread_headers", { threadId }, options),
+	listThreadHeaders: (threadId: string, accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MessageHeader_Serialize[]>("list_thread_headers", { threadId, accountId }, options),
 	listAttachmentsCenter: (query: string | null, kind: string | null, accountId: string | null, sortBy: string | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentCenterPage_Serialize>("list_attachments_center", { query, kind, accountId, sortBy, limit, offset }, options),
 	getMessageDetail: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize | null>("get_message_detail", { messageId }, options),
 	hydrateMessageContent: (messageId: string, downloadFull: boolean, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize>("hydrate_message_content", { messageId, downloadFull }, options),
@@ -48,6 +48,7 @@ export const commands = {
 	moveMessagesToFolder: (messageIds: string[], targetFolderId: string, options?: InvokeOptions) => __TAURI_INVOKE<RestoreFolderItem[]>("move_messages_to_folder", { messageIds, targetFolderId }, options),
 	restoreMessagesToFolders: (items: RestoreFolderItem[], options?: InvokeOptions) => __TAURI_INVOKE<number>("restore_messages_to_folders", { items }, options),
 	deleteMessagesPermanently: (messageIds: string[], options?: InvokeOptions) => __TAURI_INVOKE<number>("delete_messages_permanently", { messageIds }, options),
+	bulkActionByQuery: (query: string, accountId: string | null, folderId: string | null, specialView: string | null, action: string, labelName: string | null, targetFolderId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<BulkQueryActionResult>("bulk_action_by_query", { query, accountId, folderId, specialView, action, labelName, targetFolderId }, options),
 	listLabels: (options?: InvokeOptions) => __TAURI_INVOKE<LabelWithCounts[]>("list_labels", undefined, options),
 	upsertLabel: (id: string | null, name: string, color: string, options?: InvokeOptions) => __TAURI_INVOKE<Label>("upsert_label", { id, name, color }, options),
 	deleteLabel: (labelId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_label", { labelId }, options),
@@ -64,6 +65,12 @@ export const commands = {
 	deleteDraft: (draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_draft", { draftId }, options),
 	listDraftAttachments: (draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<DraftAttachmentView_Serialize[]>("list_draft_attachments", { draftId }, options),
 	sendEmailUi: (input: SendEmailInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("send_email_ui", { input }, options),
+	scheduleSendEmailUi: (input: SendEmailInput_Deserialize, delaySecs: number, options?: InvokeOptions) => __TAURI_INVOKE<ScheduledSendOutput>("schedule_send_email_ui", { input, delaySecs }, options),
+	cancelScheduledSendUi: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_scheduled_send_ui", { outboxId }, options),
+	flushScheduledOutboxUi: (outboxId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("flush_scheduled_outbox_ui", { outboxId }, options),
+	listOutboxMessages: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OutboxMessage_Serialize[]>("list_outbox_messages", { accountId }, options),
+	retryOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("retry_outbox_message", { outboxId }, options),
+	discardOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("discard_outbox_message", { outboxId }, options),
 	syncAccountUi: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_account_ui", { accountId }, options),
 	syncFolderUi: (accountId: string, folderId: string, includeSubfolders: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_ui", { accountId, folderId, includeSubfolders }, options),
 	syncFolderOlderUi: (accountId: string, folderId: string, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_older_ui", { accountId, folderId, limit }, options),
@@ -71,6 +78,9 @@ export const commands = {
 	importEmlUi: (sourceDir: string, archiveName: string, mergeAccountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("import_eml_ui", { sourceDir, archiveName, mergeAccountId }, options),
 	exportMboxUi: (folderId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("export_mbox_ui", { folderId, destPath }, options),
 	rebuildIndexUi: (options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("rebuild_index_ui", undefined, options),
+	listPendingImapOps: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PendingImapOp_Serialize[]>("list_pending_imap_ops", { accountId }, options),
+	retryPendingImapOps: (opIds: number[] | null, accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("retry_pending_imap_ops", { opIds, accountId }, options),
+	discardPendingImapOps: (opIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<number>("discard_pending_imap_ops", { opIds }, options),
 	pickDialogPath: (kind: string, title: string | null, defaultName: string | null, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_dialog_path", { kind, title, defaultName }, options),
 	extractAttachmentToDownloads: (messageId: string, partIndex: number, filename: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_attachment_to_downloads", { messageId, partIndex, filename }, options),
 	extractAttachmentToPath: (messageId: string, partIndex: number, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_attachment_to_path", { messageId, partIndex, destPath }, options),
@@ -99,6 +109,7 @@ export const commands = {
 	listMcpAuditLog: (limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AuditLogEntry_Serialize[]>("list_mcp_audit_log", { limit }, options),
 	openExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_external_url", { url }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
+	getDiagnosticsSummary: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_diagnostics_summary", undefined, options),
 	buildReplyQuoteUi: (chineseLocale: boolean, from: string, dateDisplay: string, to: string, subject: string, originalHtml: string | null, originalText: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("build_reply_quote_ui", { chineseLocale, from, dateDisplay, to, subject, originalHtml, originalText }, options),
 	checkForUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("check_for_update", undefined, options),
 	installPendingUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<null>("install_pending_update", undefined, options),
@@ -380,6 +391,11 @@ export type AuditLogEntry_Serialize = {
 	allowed: boolean,
 	outcome: string,
 	detail: string,
+};
+
+export type BulkQueryActionResult = {
+	affected: number,
+	moved_items: RestoreFolderItem[],
 };
 
 export type Contact = {
@@ -965,6 +981,86 @@ export type MessageListPage_Serialize = {
 
 export type MessageSyncState = "headers_only" | "body_only" | "full";
 
+export type OutboxMessage = OutboxMessage_Serialize | OutboxMessage_Deserialize;
+
+export type OutboxMessage_Deserialize = {
+	id: string,
+	account_id: string,
+	rfc_message_id: string,
+	subject: string,
+	to_addrs: string,
+	cc_addrs: string,
+	bcc_addrs: string,
+	eml_rel_path: string,
+	content_sha256: string,
+	status: OutboxStatus,
+	not_before: number,
+	draft_id?: string | null,
+	sent_message_id?: string | null,
+	sent_folder_imap?: string | null,
+	append_claimed_by?: string | null,
+	append_claimed_at?: number | null,
+	attempts: number,
+	last_error: string,
+	created_at: number,
+	updated_at: number,
+};
+
+export type OutboxMessage_Serialize = {
+	id: string,
+	account_id: string,
+	rfc_message_id: string,
+	subject: string,
+	to_addrs: string,
+	cc_addrs: string,
+	bcc_addrs: string,
+	eml_rel_path: string,
+	content_sha256: string,
+	status: OutboxStatus,
+	not_before: number,
+	draft_id: string | null,
+	sent_message_id: string | null,
+	sent_folder_imap: string | null,
+	append_claimed_by: string | null,
+	append_claimed_at: number | null,
+	attempts: number,
+	last_error: string,
+	created_at: number,
+	updated_at: number,
+};
+
+export type OutboxStatus = "scheduled" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
+
+export type PendingImapOp = PendingImapOp_Serialize | PendingImapOp_Deserialize;
+
+export type PendingImapOp_Deserialize = {
+	id: number,
+	account_id: string,
+	op_kind: string,
+	src_folder_imap: string,
+	target_folder_imap?: string | null,
+	uid: number,
+	payload_json: string,
+	attempts: number,
+	last_error: string,
+	created_at: number,
+	message_id?: string | null,
+};
+
+export type PendingImapOp_Serialize = {
+	id: number,
+	account_id: string,
+	op_kind: string,
+	src_folder_imap: string,
+	target_folder_imap: string | null,
+	uid: number,
+	payload_json: string,
+	attempts: number,
+	last_error: string,
+	created_at: number,
+	message_id: string | null,
+};
+
 export type ProviderPreset = {
 	label: string,
 	domains: string[],
@@ -1011,6 +1107,12 @@ export type RestoreFolderItem = {
 };
 
 export type RetentionPolicy = "keep_local" | "prune_to_headers" | "prune_local";
+
+export type ScheduledSendOutput = {
+	outbox_id: string,
+	not_before: number,
+	mode: string,
+};
 
 export type SendAttachmentInput = SendAttachmentInput_Serialize | SendAttachmentInput_Deserialize;
 

@@ -36,6 +36,8 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
   }, [initialSearch]);
 
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [formOpen, setFormOpen] = useState(false);
+  const showForm = formOpen || Boolean(editingId);
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [groupName, setGroupName] = useState("");
@@ -92,6 +94,7 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
 
   const resetForm = () => {
     setEditingId(null);
+    setFormOpen(false);
     setDisplayName("");
     setEmail("");
     setGroupName("");
@@ -190,6 +193,21 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button
             type="button"
+            className="rf-btn-primary"
+            onClick={() => {
+              setEditingId(null);
+              setDisplayName("");
+              setEmail("");
+              setGroupName("");
+              setNotes("");
+              setFormOpen(true);
+            }}
+          >
+            <Plus size={13} />
+            <span>{t("contacts.addHeading")}</span>
+          </button>
+          <button
+            type="button"
             className="rf-btn-secondary"
             disabled={importing}
             onClick={() => void handleImportVcf()}
@@ -211,78 +229,82 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
 
       <div className="rf-page-scroll">
         <p className="rf-page-subtitle">{t("contacts.subtitle")}</p>
-        <div className="rf-page-grid">
-          {/* Left: Add/Edit Form */}
-          <form
-            className="rf-section-box"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleSave();
-            }}
-          >
-            <div className="rf-section-heading">
-              <span>{editingId ? t("contacts.editHeading") : t("contacts.addHeading")}</span>
-              {editingId && (
-                <button type="button" className="rf-btn-secondary" onClick={resetForm}>
-                  {t("contacts.cancelEdit")}
-                </button>
-              )}
-            </div>
-            <div className="rf-field">
-              <label>{t("contacts.nameLabel")}</label>
-              <input
-                className="rf-input"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-                placeholder={t("contacts.namePlaceholder")}
-              />
-            </div>
-            <div className="rf-field">
-              <label>{t("contacts.emailLabel")}</label>
-              <input
-                className="rf-input mono"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="name@example.com"
-              />
-            </div>
-            <div className="rf-field">
-              <label>{t("contacts.groupLabel")}</label>
-              <input
-                className="rf-input"
-                value={groupName}
-                onChange={(e) => setGroupName(e.target.value)}
-                placeholder={t("contacts.groupPlaceholder")}
-              />
-            </div>
-            <div className="rf-field">
-              <label>{t("contacts.notesLabel")}</label>
-              <textarea
-                className="rf-input"
-                rows={3}
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder={t("contacts.notesPlaceholder")}
-                style={{ resize: "vertical", minHeight: 62 }}
-              />
-            </div>
-            <button
-              type="submit"
-              className="rf-btn-primary"
-              disabled={saving}
+        <div className="rf-page-stack">
+          {/* Collapsible on-demand Add/Edit Form */}
+          {showForm && (
+            <form
+              className="rf-section-box"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void handleSave();
+              }}
             >
-              <Plus size={13} />
-              <span>
-                {saving
-                  ? t("common.saving")
-                  : editingId
-                    ? t("contacts.saveChangesBtn")
-                    : t("contacts.addBtn")}
-              </span>
-            </button>
-          </form>
+              <div className="rf-section-heading">
+                <span>{editingId ? t("contacts.editHeading") : t("contacts.addHeading")}</span>
+                <button type="button" className="rf-btn-secondary" onClick={resetForm}>
+                  {editingId ? t("contacts.cancelEdit") : t("common.cancel")}
+                </button>
+              </div>
+              <div className="rf-field-grid">
+                <div className="rf-field">
+                  <label>{t("contacts.nameLabel")}</label>
+                  <input
+                    className="rf-input"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder={t("contacts.namePlaceholder")}
+                  />
+                </div>
+                <div className="rf-field">
+                  <label>{t("contacts.emailLabel")}</label>
+                  <input
+                    className="rf-input mono"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                    placeholder="name@example.com"
+                  />
+                </div>
+                <div className="rf-field">
+                  <label>{t("contacts.groupLabel")}</label>
+                  <input
+                    className="rf-input"
+                    value={groupName}
+                    onChange={(e) => setGroupName(e.target.value)}
+                    placeholder={t("contacts.groupPlaceholder")}
+                  />
+                </div>
+              </div>
+              <div className="rf-field">
+                <label>{t("contacts.notesLabel")}</label>
+                <textarea
+                  className="rf-input"
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder={t("contacts.notesPlaceholder")}
+                  style={{ resize: "vertical", minHeight: 52 }}
+                />
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="submit"
+                  className="rf-btn-primary"
+                  disabled={saving}
+                >
+                  <Plus size={13} />
+                  <span>
+                    {saving
+                      ? t("common.saving")
+                      : editingId
+                        ? t("contacts.saveChangesBtn")
+                        : t("contacts.addBtn")}
+                  </span>
+                </button>
+              </div>
+            </form>
+          )}
 
-          {/* Right: Group Filter + List */}
+          {/* Primary: Group Filter + List */}
           <div className="rf-section-box">
             <div className="rf-section-heading">
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -366,6 +388,7 @@ export function ContactsTab({ onComposeTo, initialSearch = "" }: ContactsTabProp
                           className="rf-icon-btn"
                           title={t("common.edit")}
                           onClick={() => {
+                            setFormOpen(true);
                             setEditingId(c.id);
                             setDisplayName(c.display_name);
                             setEmail(c.email);

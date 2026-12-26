@@ -508,14 +508,19 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
+        // Executables, installers, scripts, shortcuts & Windows handlers
         "exe"
             | "bat"
             | "cmd"
             | "com"
             | "msi"
             | "msp"
+            | "mst"
+            | "msix"
+            | "appx"
             | "ps1"
             | "psm1"
+            | "psd1"
             | "vbs"
             | "vbe"
             | "js"
@@ -527,15 +532,95 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
             | "hta"
             | "reg"
             | "lnk"
+            | "scf"
             | "cpl"
             | "msc"
             | "jar"
+            | "jnlp"
             | "dll"
+            | "ocx"
             | "sys"
+            | "drv"
             | "inf"
             | "url"
             | "appref-ms"
+            | "py"
+            | "pyw"
+            | "rb"
+            | "sh"
+            | "settingcontent-ms"
+            | "library-ms"
+            | "searchconnector-ms"
+            // Active web / vector / markup documents that execute scripts in browsers
+            | "html"
+            | "htm"
+            | "xhtml"
+            | "shtml"
+            | "mht"
+            | "mhtml"
+            | "svg"
+            | "svgz"
+            | "xml"
+            | "xsl"
+            | "xslt"
+            // Disk & container images (bypass MOTW when mounted on Windows)
+            | "iso"
+            | "img"
+            | "vhd"
+            | "vhdx"
+            | "vmdk"
+            | "cab"
+            | "wim"
+            // Compiled help & macro-enabled Office documents
+            | "chm"
+            | "hlp"
+            | "docm"
+            | "dotm"
+            | "xlsm"
+            | "xltm"
+            | "xlam"
+            | "pptm"
+            | "potm"
+            | "ppam"
+            | "ppsm"
+            | "sldm"
+            | "iqy"
+            | "slk"
+            | "one"
     )
+}
+
+/// Remove stale extracted attachment cache folders older than `max_age_secs`.
+pub(crate) fn cleanup_attachment_cache(data_dir: &Path, max_age_secs: u64) -> usize {
+    let cache_root = data_dir.join("AttachmentCache");
+    let Ok(entries) = std::fs::read_dir(&cache_root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = std::time::Duration::from_secs(max_age_secs);
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .unwrap_or(max_age);
+        if age >= max_age {
+            let ok = if path.is_dir() {
+                std::fs::remove_dir_all(&path).is_ok()
+            } else {
+                std::fs::remove_file(&path).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 #[tauri::command]
@@ -655,7 +740,8 @@ pub(crate) async fn open_attachment_with_system_app(
     let cache_dir = state
         .data_dir
         .join("AttachmentCache")
-        .join(safe_id_dir_segment(&message_id));
+        .join(safe_id_dir_segment(&message_id))
+        .join(format!("p{part_index}"));
     let dest_path = cache_dir.join(&safe_name);
     let written = tokio::task::spawn_blocking(move || write_bytes_with_motw(&dest_path, &bytes))
         .await

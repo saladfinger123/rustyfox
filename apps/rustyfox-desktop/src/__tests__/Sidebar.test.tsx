@@ -164,7 +164,7 @@ describe("Sidebar folder sorting & reorder", () => {
     );
 
     // Visual order in DOM starts with 收件箱, not 已删除.
-    const inboxBtn = screen.getByRole("button", { name: /收件箱/ });
+    const inboxBtn = screen.getByRole("button", { name: /^收件箱/ });
     const trashBtn = screen.getByRole("button", { name: /已删除/ });
     expect(inboxBtn.compareDocumentPosition(trashBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 

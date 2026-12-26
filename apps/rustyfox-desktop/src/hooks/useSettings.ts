@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, isTauriRuntime } from "../api";
 import { resolveLanguage } from "../i18n";
+import { resolveMotionMode } from "../motion/tokens";
 import type {
   AccentMode,
   ComposeAutoSaveSecs,
@@ -9,9 +10,11 @@ import type {
   LanguagePreference,
   MailSortBy,
   MarkReadDelayMs,
+  MotionPreference,
   PaneLayout,
   PinnedSidebarItem,
   ResolvedLanguage,
+  ResolvedMotion,
   ResolvedTheme,
   ShortcutScheme,
   ThemePreference,
@@ -53,7 +56,7 @@ function readFontSize(): number {
   return 14;
 }
 
-function readMarkReadDelayMs(): MarkReadDelayMs {
+export function readMarkReadDelayMs(): MarkReadDelayMs {
   try {
     const raw = localStorage.getItem("rf.markReadDelayMs");
     if (raw !== null) {
@@ -64,10 +67,16 @@ function readMarkReadDelayMs(): MarkReadDelayMs {
     const legacy = localStorage.getItem("rf.markReadOnSelect");
     if (legacy === "manual") return -1;
     if (legacy === "delay_1s") return 2000;
+    if (legacy === "immediate") return 0;
+    // Preserve legacy implicit 0ms default for existing users upgrading from builds
+    // before rf.markReadDelayMs was written, while giving brand-new users 2000ms.
+    if (localStorage.getItem("rf.themePref") !== null) {
+      return 0;
+    }
   } catch {
     // Ignore storage errors
   }
-  return 0;
+  return 2000;
 }
 
 function readUndoSendSecs(): UndoSendSecs {
@@ -179,7 +188,7 @@ function readSplitRatio(key: string, fallback: number): number {
   return fallback;
 }
 
-const PINNABLE_VIEWS = new Set(["all", "unread", "starred", "has_attachment", "today"]);
+const PINNABLE_VIEWS = new Set(["unified_inbox", "all", "unread", "starred", "has_attachment", "today"]);
 
 function readPinnedItems(): PinnedSidebarItem[] {
   try {
@@ -192,7 +201,10 @@ function readPinnedItems(): PinnedSidebarItem[] {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
       if (obj.kind === "view" && typeof obj.id === "string" && PINNABLE_VIEWS.has(obj.id)) {
-        out.push({ kind: "view", id: obj.id as "all" | "unread" | "starred" | "has_attachment" | "today" });
+        out.push({
+          kind: "view",
+          id: obj.id as "unified_inbox" | "all" | "unread" | "starred" | "has_attachment" | "today",
+        });
       } else if (
         obj.kind === "folder" &&
         typeof obj.accountId === "string" &&
@@ -240,6 +252,18 @@ export function useSettings() {
   );
   const resolvedTheme: ResolvedTheme = themePref === "system" ? (systemDark ? "dark" : "light") : themePref;
   const strokeW = resolvedTheme === "dark" ? 1.8 : 1.65;
+
+  const [motionPref, setMotionPref] = useState<MotionPreference>(() => {
+    const qp = getPreviewQueryParam("motion");
+    if (qp === "system" || qp === "full" || qp === "reduced" || qp === "off") return qp;
+    return readStored("rf.motionPref", ["system", "full", "reduced", "off"] as const, "system");
+  });
+  const [systemReducedMotion, setSystemReducedMotion] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
+  );
+  const resolvedMotion: ResolvedMotion = resolveMotionMode(motionPref, systemReducedMotion);
 
   const [accent, setAccent] = useState<AccentMode>(() => {
     const qp = getPreviewQueryParam("accent");
@@ -330,11 +354,14 @@ export function useSettings() {
     readBooleanStored("rf.autoCheckUpdates", true),
   );
 
-  // Listen to OS dark/light theme & language changes
+  // Listen to OS dark/light theme, reduced-motion, & language changes
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = (e: MediaQueryListEvent) => setSystemDark(e.matches);
     mq.addEventListener("change", listener);
+    const rmq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const motionListener = (e: MediaQueryListEvent) => setSystemReducedMotion(e.matches);
+    rmq.addEventListener("change", motionListener);
     const onLangChange = () => {
       if (typeof navigator !== "undefined") {
         setSystemLang(navigator.language || navigator.languages?.[0] || "zh-CN");
@@ -343,6 +370,7 @@ export function useSettings() {
     window.addEventListener("languagechange", onLangChange);
     return () => {
       mq.removeEventListener("change", listener);
+      rmq.removeEventListener("change", motionListener);
       window.removeEventListener("languagechange", onLangChange);
     };
   }, []);
@@ -351,11 +379,13 @@ export function useSettings() {
   useEffect(() => {
     document.documentElement.lang = resolvedLanguage;
     document.documentElement.setAttribute("data-theme", resolvedTheme);
+    document.documentElement.setAttribute("data-motion", resolvedMotion);
     document.documentElement.setAttribute("data-accent", accent);
     document.documentElement.setAttribute("data-density", density);
     try {
       if (!getPreviewQueryParam("lang")) localStorage.setItem("rf.language", languagePref);
       if (!getPreviewQueryParam("theme")) localStorage.setItem("rf.themePref", themePref);
+      if (!getPreviewQueryParam("motion")) localStorage.setItem("rf.motionPref", motionPref);
       if (!getPreviewQueryParam("accent")) localStorage.setItem("rf.accent", accent);
       if (!getPreviewQueryParam("density")) localStorage.setItem("rf.density", density);
       if (!getPreviewQueryParam("layout")) localStorage.setItem("rf.layout", layout);
@@ -398,6 +428,8 @@ export function useSettings() {
     languagePref,
     resolvedTheme,
     themePref,
+    resolvedMotion,
+    motionPref,
     accent,
     density,
     layout,
@@ -591,6 +623,7 @@ export function useSettings() {
   const resetPreferences = useCallback(() => {
     setLanguagePref("system");
     setThemePref("system");
+    setMotionPref("system");
     setAccent("blue");
     setDensity("comfortable");
     setLayout("right");
@@ -599,7 +632,7 @@ export function useSettings() {
     setCollapseQuotesDefault(true);
     setHeaderExpanded(false);
     setDarkSafePaper(false);
-    setMarkReadDelayMs(0);
+    setMarkReadDelayMs(2000);
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
     setUndoSendSecs(5);
@@ -670,6 +703,8 @@ export function useSettings() {
     resolvedLanguage,
     themePref,
     resolvedTheme,
+    motionPref,
+    resolvedMotion,
     strokeW,
     accent,
     density,
@@ -707,6 +742,7 @@ export function useSettings() {
     defaultSendAccountId,
     setLanguagePref,
     setThemePref,
+    setMotionPref,
     setAccent,
     setDensity,
     setLayout,

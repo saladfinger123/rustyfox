@@ -40,6 +40,26 @@ fn append_date_bounds(
     where_clause
 }
 
+fn append_folder_role_filter(
+    mut where_clause: String,
+    args: &mut Vec<Value>,
+    folder_role: Option<&str>,
+) -> String {
+    if let Some(role) = folder_role.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(Value::Text(role.to_lowercase()));
+        let clause = format!(
+            "EXISTS (SELECT 1 FROM folders f_role WHERE f_role.id = m.folder_id AND LOWER(f_role.role) = ?{})",
+            args.len()
+        );
+        if where_clause.is_empty() {
+            where_clause = format!(" WHERE {clause}");
+        } else {
+            where_clause.push_str(&format!(" AND {clause}"));
+        }
+    }
+    where_clause
+}
+
 pub const SUBJECT_THREAD_WINDOW_SECS: i64 = 30 * 86_400;
 pub const MAX_THREAD_MESSAGES: usize = 100;
 
@@ -94,11 +114,11 @@ impl StorageStore {
         Ok(())
     }
 
-    fn thread_has_capacity(&self, thread_id: &str) -> Result<bool, StorageError> {
+    fn thread_has_capacity(&self, account_id: &str, thread_id: &str) -> Result<bool, StorageError> {
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT COUNT(*) FROM messages WHERE thread_id = ?1")?;
-        let count: i64 = stmt.query_row(params![thread_id], |r| r.get(0))?;
+            .prepare_cached("SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND thread_id = ?2")?;
+        let count: i64 = stmt.query_row(params![account_id, thread_id], |r| r.get(0))?;
         Ok(count < MAX_THREAD_MESSAGES as i64)
     }
 
@@ -122,7 +142,7 @@ impl StorageStore {
             if let Some(tid) = stmt
                 .query_row(params![account_id, irt], |r| r.get::<_, String>(0))
                 .optional()?
-                && self.thread_has_capacity(&tid)?
+                && self.thread_has_capacity(account_id, &tid)?
             {
                 return Ok(tid);
             }
@@ -142,7 +162,7 @@ impl StorageStore {
                 if let Some(tid) = stmt
                     .query_row(params![account_id, trimmed], |r| r.get::<_, String>(0))
                     .optional()?
-                    && self.thread_has_capacity(&tid)?
+                    && self.thread_has_capacity(account_id, &tid)?
                 {
                     return Ok(tid);
                 }
@@ -158,7 +178,7 @@ impl StorageStore {
             if let Some(tid) = stmt
                 .query_row(params![account_id, mid], |r| r.get::<_, String>(0))
                 .optional()?
-                && self.thread_has_capacity(&tid)?
+                && self.thread_has_capacity(account_id, &tid)?
             {
                 return Ok(tid);
             }
@@ -179,7 +199,7 @@ impl StorageStore {
                     r.get::<_, String>(0)
                 })
                 .optional()?
-                && self.thread_has_capacity(&tid)?
+                && self.thread_has_capacity(account_id, &tid)?
             {
                 return Ok(tid);
             }
@@ -885,6 +905,32 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        self.search_messages_page_scoped(
+            raw_query,
+            account_id,
+            folder_id,
+            None,
+            sort_by,
+            min_date_ts,
+            max_date_ts,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_messages_page_scoped(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+        sort_by: MessageSortBy,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
         let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
@@ -893,6 +939,7 @@ impl StorageStore {
         let (joins, where_clause, mut args) =
             Self::build_search_filter(raw_query, account_id, folder_id);
         let where_clause = append_date_bounds(where_clause, &mut args, min_date_ts, max_date_ts);
+        let where_clause = append_folder_role_filter(where_clause, &mut args, folder_role);
 
         let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
         let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
@@ -923,6 +970,47 @@ impl StorageStore {
             .query_map(rusqlite::params_from_iter(args), row_to_message_header)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok((rows, total))
+    }
+
+    /// Return all matching message IDs for a search scope directly on the backend
+    /// (used by "Select all N matching messages" bulk actions without shipping all IDs over IPC).
+    pub fn list_matching_message_ids_filtered(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+    ) -> Result<Vec<String>, StorageError> {
+        self.list_matching_message_ids_scoped(
+            raw_query,
+            account_id,
+            folder_id,
+            None,
+            min_date_ts,
+            max_date_ts,
+        )
+    }
+
+    pub fn list_matching_message_ids_scoped(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+    ) -> Result<Vec<String>, StorageError> {
+        let (joins, where_clause, mut args) =
+            Self::build_search_filter(raw_query, account_id, folder_id);
+        let where_clause = append_date_bounds(where_clause, &mut args, min_date_ts, max_date_ts);
+        let where_clause = append_folder_role_filter(where_clause, &mut args, folder_role);
+        let sql = format!("SELECT m.id FROM messages m{joins}{where_clause} ORDER BY m.date_ts DESC, m.id DESC");
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// Conversation Mode: aggregate matching messages by `thread_id` with full pagination,
@@ -960,9 +1048,36 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<ThreadSummary>, usize), StorageError> {
+        self.search_threads_page_scoped(
+            raw_query,
+            account_id,
+            folder_id,
+            None,
+            sort_by,
+            min_date_ts,
+            max_date_ts,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_threads_page_scoped(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+        sort_by: MessageSortBy,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<ThreadSummary>, usize), StorageError> {
         let (joins, where_clause, mut args) =
             Self::build_search_filter(raw_query, account_id, folder_id);
         let where_clause = append_date_bounds(where_clause, &mut args, min_date_ts, max_date_ts);
+        let where_clause = append_folder_role_filter(where_clause, &mut args, folder_role);
 
         let count_sql = format!(
             "SELECT COUNT(*) FROM (SELECT 1 FROM messages m{joins}{where_clause} GROUP BY m.account_id, m.thread_id)"
@@ -1107,6 +1222,28 @@ impl StorageStore {
         )?;
         let rows = stmt
             .query_map(params![thread_id], row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Account-scoped thread header listing (prevents cross-account copies with the same `thread_id`
+    /// from mixing into another account's conversation view).
+    pub fn list_thread_headers_in_account(
+        &self,
+        account_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                    m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                    m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state
+             FROM messages m
+             WHERE m.account_id = ?1 AND m.thread_id = ?2
+             ORDER BY m.date_ts ASC, m.id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![account_id, thread_id], row_to_message_header)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -1710,6 +1847,26 @@ impl StorageStore {
         )?;
         let ids: Vec<String> = stmt
             .query_map(params![thread_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(detail) = self.get_message_detail(&id)? {
+                out.push(detail);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_thread_messages_in_account(
+        &self,
+        account_id: &str,
+        thread_id: &str,
+    ) -> Result<Vec<MessageDetail>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM messages WHERE account_id = ?1 AND thread_id = ?2 ORDER BY date_ts ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![account_id, thread_id], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {

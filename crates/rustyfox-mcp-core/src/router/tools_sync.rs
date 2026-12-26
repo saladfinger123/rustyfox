@@ -128,17 +128,28 @@ pub(super) fn dispatch_sync_tool(
                 super::audit(&store, ctx, name, None, args, false, "denied", "allow_read=false")?;
                 return Ok(super::tool_err("Policy denied: allow_read is disabled"));
             }
-            let tid = match serde_json::from_value::<GetThreadInput>(args.clone()) {
-                Ok(v) => v.thread_id,
-                Err(_) => args
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
+            let (tid, acct_opt) = match serde_json::from_value::<GetThreadInput>(args.clone()) {
+                Ok(v) => (v.thread_id, v.account_id),
+                Err(_) => (
+                    args.get("thread_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    args.get("account_id")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                ),
             };
-            let msgs: Vec<_> = store
-                .get_thread_messages(&tid)
-                .map_err(|e| (-32000, e.to_string()))?
+            let raw_msgs = if let Some(aid) = acct_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                store
+                    .get_thread_messages_in_account(aid, &tid)
+                    .map_err(|e| (-32000, e.to_string()))?
+            } else {
+                store
+                    .get_thread_messages(&tid)
+                    .map_err(|e| (-32000, e.to_string()))?
+            };
+            let msgs: Vec<_> = raw_msgs
                 .into_iter()
                 .filter(|m| policy.is_account_allowed(&m.header.account_id))
                 .map(|m| super::authz::frame_untrusted_message(&m, false))

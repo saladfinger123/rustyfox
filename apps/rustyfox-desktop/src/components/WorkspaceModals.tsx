@@ -71,8 +71,8 @@ export interface WorkspaceModalsProps {
   setDirtyCloseTabId: (id: string | null) => void;
   windowCloseConfirmOpen: boolean;
   setWindowCloseConfirmOpen: (open: boolean) => void;
-  permDeleteTarget: { ids: string[]; subject: string } | null;
-  setPermDeleteTarget: (target: { ids: string[]; subject: string } | null) => void;
+  permDeleteTarget: { ids: string[]; subject: string; allMatching?: boolean } | null;
+  setPermDeleteTarget: (target: { ids: string[]; subject: string; allMatching?: boolean } | null) => void;
   rawSourceTarget: { id: string; subject: string } | null;
   setRawSourceTarget: (target: { id: string; subject: string } | null) => void;
   folderInfoTarget?: Folder | null;
@@ -95,6 +95,7 @@ export interface WorkspaceModalsProps {
   layout: PaneLayout;
   shortcutScheme: ShortcutScheme;
   canViewRawSource: boolean;
+  canMoveSelection?: boolean;
   onCreateFolder: (accountId: string, name: string, parentId: string | null) => Promise<unknown>;
   onRenameFolder: (folderId: string, name: string) => Promise<unknown>;
   onDeleteFolder: (folderId: string) => Promise<void>;
@@ -103,11 +104,13 @@ export interface WorkspaceModalsProps {
   onFlushPendingSends?: () => Promise<void>;
   onRefreshMessages: () => Promise<void>;
   onDeletePermanently: (ids: string[]) => Promise<void>;
+  onDeleteAllMatchingPermanently?: () => Promise<void>;
   accounts?: Account[];
   labels?: LabelWithCounts[];
   onCompose: (init?: { to?: string; subject?: string }) => void;
   onSync: () => void;
   onViewCurrentRawSource: () => void;
+  onOpenMoveTo?: () => void;
   onCycleLanguage?: () => void;
   onCycleTheme: () => void;
   onToggleDensity: () => void;
@@ -166,6 +169,7 @@ export function WorkspaceModals({
   layout,
   shortcutScheme,
   canViewRawSource,
+  canMoveSelection = false,
   onCreateFolder,
   onRenameFolder,
   onDeleteFolder,
@@ -174,11 +178,13 @@ export function WorkspaceModals({
   onFlushPendingSends,
   onRefreshMessages,
   onDeletePermanently,
+  onDeleteAllMatchingPermanently,
   accounts = [],
   labels = [],
   onCompose,
   onSync,
   onViewCurrentRawSource,
+  onOpenMoveTo,
   onCycleLanguage,
   onCycleTheme,
   onToggleDensity,
@@ -680,8 +686,13 @@ export function WorkspaceModals({
         onConfirm={() => {
           if (!permDeleteTarget) return;
           const ids = permDeleteTarget.ids;
+          const isAllMatching = Boolean(permDeleteTarget.allMatching);
           setDeletingPerm(true);
-          void onDeletePermanently(ids)
+          const op =
+            isAllMatching && onDeleteAllMatchingPermanently
+              ? onDeleteAllMatchingPermanently()
+              : onDeletePermanently(ids);
+          void op
             .then(() => {
               setPermDeleteTarget(null);
             })
@@ -910,11 +921,13 @@ export function WorkspaceModals({
         layout={layout}
         shortcutScheme={shortcutScheme}
         canViewRawSource={canViewRawSource}
+        canMoveSelection={canMoveSelection}
         accounts={accounts}
         labels={labels}
         onCompose={onCompose}
         onSync={onSync}
         onViewRawSource={onViewCurrentRawSource}
+        onOpenMoveTo={onOpenMoveTo}
         onCycleLanguage={onCycleLanguage}
         onCycleTheme={onCycleTheme}
         onToggleDensity={onToggleDensity}

@@ -93,6 +93,10 @@ describe("ContactsTab", () => {
     render(<ContactsTab onComposeTo={vi.fn()} />);
     await waitFor(() => expect(screen.getByText("周明 · 财务部")).toBeTruthy());
 
+    // D7: Add contact form starts collapsed when list is displayed; expand on demand
+    expect(screen.queryByPlaceholderText("name@example.com")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "新增联系人" }));
+
     fireEvent.change(screen.getByPlaceholderText("name@example.com"), {
       target: { value: "finance@partner.cn" },
     });

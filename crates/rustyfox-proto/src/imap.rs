@@ -152,6 +152,14 @@ pub enum ImapError {
     Protocol(String),
 }
 
+impl ImapError {
+    /// Returns true for transient transport/network errors (TCP drop, timeout, DNS, TLS IO)
+    /// that should back off without burning permanent retry attempts.
+    pub fn is_transient_network(&self) -> bool {
+        matches!(self, ImapError::Io(_) | ImapError::Tls(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredFolder {
     pub imap_name: String,
@@ -639,6 +647,19 @@ where
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppendOutcome {
+    Appended,
+    AlreadyPresent,
+}
+
+fn sanitize_imap_search_atom(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
+        .collect()
+}
+
 pub async fn imap_append_message_on_session<T>(
     session: &mut Session<T>,
     folder_imap_name: &str,
@@ -654,9 +675,72 @@ where
         session
             .append(folder_imap_name, flags, None, raw_eml)
             .await
-            .map_err(|e| ImapError::Protocol(format!("APPEND '{folder_imap_name}' failed: {e}")))
+            .map_err(|e| map_imap_err(&format!("APPEND '{folder_imap_name}' failed"), e))
     })
     .await
+}
+
+/// Check `folder_imap_name` by `HEADER Message-ID` before calling `APPEND` so retries after crashes
+/// never create duplicate copies in the server's Sent folder.
+pub async fn imap_append_message_dedup_on_session<T>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    rfc_message_id: &str,
+    raw_eml: &[u8],
+    seen: bool,
+) -> Result<AppendOutcome, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let clean_id = sanitize_imap_search_atom(rfc_message_id);
+    if !clean_id.is_empty() {
+        let examined = with_imap_timeout("IMAP EXAMINE before APPEND dedup", async {
+            session
+                .examine(folder_imap_name)
+                .await
+                .map_err(|e| map_imap_err(&format!("EXAMINE '{folder_imap_name}' failed"), e))
+        })
+        .await;
+        if examined.is_ok() {
+            let query = format!("HEADER Message-ID \"{clean_id}\"");
+            if let Ok(uids) = with_imap_timeout("IMAP UID SEARCH Message-ID", async {
+                session
+                    .uid_search(&query)
+                    .await
+                    .map_err(|e| map_imap_err("UID SEARCH Message-ID failed", e))
+            })
+            .await
+                && !uids.is_empty()
+            {
+                return Ok(AppendOutcome::AlreadyPresent);
+            }
+        }
+    }
+    imap_append_message_on_session(session, folder_imap_name, raw_eml, seen).await?;
+    Ok(AppendOutcome::Appended)
+}
+
+pub async fn imap_append_message_dedup(
+    account: &Account,
+    password: &str,
+    folder_imap_name: &str,
+    rfc_message_id: &str,
+    raw_eml: &[u8],
+    seen: bool,
+) -> Result<AppendOutcome, ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, _) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = imap_append_message_dedup_on_session(
+        &mut session,
+        folder_imap_name,
+        rfc_message_id,
+        raw_eml,
+        seen,
+    )
+    .await;
+    logout_with_timeout(&mut session).await;
+    res
 }
 
 pub async fn imap_set_flags(
@@ -872,15 +956,16 @@ where
                         }
                         Err(e) => {
                             let err_msg = e.to_string();
+                            if e.is_transient_network() {
+                                let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
+                                return Err(e);
+                            }
                             let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
                             if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
                                 eprintln!(
                                     "[imap] dead-lettered pending append_sent op {} (folder={}) after reaching max attempts ({}): {}",
                                     op.id, target, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
                                 );
-                            }
-                            if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
-                                return Err(e);
                             }
                         }
                     }
@@ -924,10 +1009,12 @@ where
                         !changed
                     }
                     Err(e) => {
-                        if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
+                        let err_msg = e.to_string();
+                        if e.is_transient_network() {
+                            let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
                             return Err(e);
                         }
-                        let _ = store.mark_pending_imap_op_failed(op.id, &e.to_string());
+                        let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
                         continue;
                     }
                 };
@@ -983,6 +1070,10 @@ where
                 if op.op_kind == "set_flags" {
                     failed_flag_uids.insert((op.src_folder_imap.clone(), op.uid));
                 }
+                if e.is_transient_network() {
+                    let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
+                    return Err(e);
+                }
                 let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
                 if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
                     eprintln!(
@@ -990,14 +1081,25 @@ where
                         op.id, op.op_kind, op.src_folder_imap, op.uid, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
                     );
                 }
-                if matches!(e, ImapError::Io(_) | ImapError::Tls(_)) {
-                    return Err(e);
-                }
                 // Protocol errors (NO/BAD) affect only this op; continue flushing remaining ops.
             }
         }
     }
     Ok(flushed)
+}
+
+/// Connect to the account's IMAP server and flush queued pending operations.
+pub async fn flush_pending_imap_ops(
+    store: &StorageStore,
+    account: &Account,
+    password: &str,
+) -> Result<usize, ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, caps) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let res = flush_pending_imap_ops_on_session(store, &mut session, &caps, &account.id).await;
+    logout_with_timeout(&mut session).await;
+    res
 }
 
 /// Verify IMAP IDLE round-trip (enter IDLE, wait for server push or timeout, send DONE, recover session).
@@ -1429,5 +1531,255 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(cap_err, ImapError::Io(ref io) if io.kind() == std::io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn flush_pending_ops_survives_ten_network_failures_and_dead_letters_after_five_server_rejections() {
+        let store = StorageStore::open_in_memory().expect("in-memory db");
+        let acct = Account {
+            id: "acc_retry".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "retry@example.com".into(),
+            display_name: "Retry".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: 143,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "retry@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let mut inbox = store
+            .get_or_create_folder(&acct.id, "INBOX", FolderRole::Inbox)
+            .unwrap();
+        inbox.uid_validity = Some(42);
+        store.upsert_folder(&inbox).unwrap();
+
+        let op_id = store
+            .enqueue_imap_op(
+                &acct.id,
+                "set_flags",
+                "INBOX",
+                None,
+                7,
+                r#"{"is_read":true,"is_starred":null}"#,
+                "",
+            )
+            .unwrap();
+
+        // Spawn a mock IMAP server that drops the TCP connection during UID STORE for the first 10 connections,
+        // then succeeds on connection #11.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let conn_count_srv = Arc::clone(&conn_count);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = conn_count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr
+                        .write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n")
+                        .await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(read) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        let mut parts = trimmed.splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        match cmd.as_str() {
+                            "LOGIN" => {
+                                let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                            "CAPABILITY" => {
+                                let _ = wr
+                                    .write_all(format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                                    .await;
+                            }
+                            "SELECT" => {
+                                let _ = wr
+                                    .write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n{tag} OK SELECT\r\n").as_bytes())
+                                    .await;
+                            }
+                            "UID" => {
+                                if n < 10 {
+                                    // Simulate network disconnect during writeback
+                                    break;
+                                }
+                                let _ = wr.write_all(format!("{tag} OK UID STORE\r\n").as_bytes()).await;
+                            }
+                            "LOGOUT" => {
+                                let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                break;
+                            }
+                            _ => {
+                                let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for attempt in 0..10 {
+            let mut client = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = client.read_response().await.unwrap();
+            let (mut sess, caps) = login_and_prepare_session(client, "u", "p", false)
+                .await
+                .unwrap();
+            let res = flush_pending_imap_ops_on_session(&store, &mut sess, &caps, &acct.id).await;
+            assert!(
+                res.is_err(),
+                "attempt {attempt}: network drop should return Err"
+            );
+            let pending = store.list_pending_imap_ops(&acct.id).unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, op_id);
+            assert_eq!(
+                pending[0].attempts, 0,
+                "network error must not consume permanent retry attempts"
+            );
+            assert!(!pending[0].last_error.is_empty());
+        }
+
+        // 11th attempt: network recovered -> op flushes cleanly!
+        let mut client = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = client.read_response().await.unwrap();
+        let (mut sess, caps) = login_and_prepare_session(client, "u", "p", false)
+            .await
+            .unwrap();
+        let flushed = flush_pending_imap_ops_on_session(&store, &mut sess, &caps, &acct.id)
+            .await
+            .expect("flush succeeds once network recovers");
+        assert_eq!(flushed, 1);
+        assert!(store.list_pending_imap_ops(&acct.id).unwrap().is_empty());
+        srv.abort();
+
+        // Now verify explicit server NO rejections DO count toward MAX_PENDING_IMAP_OP_ATTEMPTS (5),
+        // dead-letter at 5, and succeed again once reset_pending_imap_op_attempts is called.
+        let rej_id = store
+            .enqueue_imap_op(
+                &acct.id,
+                "set_flags",
+                "INBOX",
+                None,
+                9,
+                r#"{"is_read":true,"is_starred":null}"#,
+                "",
+            )
+            .unwrap();
+        let reject_mode = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let reject_mode_srv = Arc::clone(&reject_mode);
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener2.accept().await else {
+                    break;
+                };
+                let rej_flag = Arc::clone(&reject_mode_srv);
+                tokio::spawn(async move {
+                    let (rd, mut wr) = socket.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr
+                        .write_all(b"* OK [CAPABILITY IMAP4rev1 UIDPLUS] Ready\r\n")
+                        .await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        let Ok(read) = reader.read_line(&mut line).await else {
+                            break;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        let mut parts = line.trim().splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        match cmd.as_str() {
+                            "LOGIN" => {
+                                let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                            }
+                            "CAPABILITY" => {
+                                let _ = wr
+                                    .write_all(format!("* CAPABILITY IMAP4rev1 UIDPLUS\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                                    .await;
+                            }
+                            "SELECT" => {
+                                let _ = wr
+                                    .write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 42] ok\r\n{tag} OK SELECT\r\n").as_bytes())
+                                    .await;
+                            }
+                            "UID" => {
+                                if rej_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                    let _ = wr
+                                        .write_all(format!("{tag} NO [CANNOT] readonly mailbox\r\n").as_bytes())
+                                        .await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} OK UID STORE\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => {
+                                let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                                break;
+                            }
+                            _ => {
+                                let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        for expected in 1..=MAX_PENDING_IMAP_OP_ATTEMPTS {
+            let mut c = Client::new(TcpStream::connect(addr2).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, caps) = login_and_prepare_session(c, "u", "p", false).await.unwrap();
+            let n = flush_pending_imap_ops_on_session(&store, &mut s, &caps, &acct.id)
+                .await
+                .expect("protocol error continues without aborting session");
+            assert_eq!(n, 0);
+            let op = store.get_pending_imap_op(rej_id).unwrap().expect("op kept");
+            assert_eq!(op.attempts, expected);
+        }
+
+        // Server now accepts, but dead-lettered op is skipped until reset.
+        reject_mode.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut c = Client::new(TcpStream::connect(addr2).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, caps) = login_and_prepare_session(c, "u", "p", false).await.unwrap();
+            let n = flush_pending_imap_ops_on_session(&store, &mut s, &caps, &acct.id)
+                .await
+                .unwrap();
+            assert_eq!(n, 0, "dead-lettered op must remain skipped until explicitly retried");
+        }
+        assert!(store.reset_pending_imap_op_attempts(rej_id).unwrap());
+        {
+            let mut c = Client::new(TcpStream::connect(addr2).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, caps) = login_and_prepare_session(c, "u", "p", false).await.unwrap();
+            let n = flush_pending_imap_ops_on_session(&store, &mut s, &caps, &acct.id)
+                .await
+                .unwrap();
+            assert_eq!(n, 1, "reset op flushes cleanly");
+        }
+        assert!(store.list_pending_imap_ops(&acct.id).unwrap().is_empty());
+        srv2.abort();
     }
 }

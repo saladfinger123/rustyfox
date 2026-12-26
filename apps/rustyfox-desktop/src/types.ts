@@ -8,6 +8,7 @@ import type {
   AttachmentMeta_Serialize,
   AttachmentPreviewPayload_Serialize,
   AuditLogEntry_Serialize,
+  BulkQueryActionResult,
   Contact,
   ContactSuggestion,
   DiscoveredMailConfig_Serialize,
@@ -36,9 +37,13 @@ import type {
   MessageHeader_Serialize,
   MessageListPage_Serialize,
   MessageSyncState,
+  OutboxMessage_Serialize,
+  OutboxStatus,
+  PendingImapOp_Serialize,
   ProviderPreset,
   RenderedMessage_Serialize,
   RetentionPolicy,
+  ScheduledSendOutput,
   ShellStatus,
   Signature_Serialize,
   SyncDownloadScope,
@@ -53,6 +58,7 @@ import type {
 export type {
   Account,
   AccountKind,
+  BulkQueryActionResult,
   Contact,
   ContactSuggestion,
   DiscoverySource,
@@ -70,8 +76,10 @@ export type {
   LabelWithCounts,
   MailtoPayload,
   MessageSyncState,
+  OutboxStatus,
   ProviderPreset,
   RetentionPolicy,
+  ScheduledSendOutput,
   ShellStatus,
   SyncDownloadScope,
   SyncTimeWindow,
@@ -99,7 +107,33 @@ export type McpPolicy = McpPolicy_Serialize;
 export type McpSettingsSnapshot = McpSettingsSnapshot_Serialize;
 export type MessageHeader = MessageHeader_Serialize;
 export type MessageListPage = MessageListPage_Serialize;
+export type OutboxMessage = OutboxMessage_Serialize;
+export type PendingImapOp = PendingImapOp_Serialize;
 export type RenderedMessage = RenderedMessage_Serialize;
+
+export interface OutboxSendEvent {
+  outbox_id: string;
+  status: OutboxStatus | string;
+  message_id: string | null;
+  eml_rel_path: string | null;
+  mode: string;
+  warning: string | null;
+  error: string | null;
+}
+
+export type BulkQueryAction =
+  | "mark_read"
+  | "mark_unread"
+  | "star"
+  | "unstar"
+  | "archive"
+  | "junk"
+  | "trash"
+  | "inbox"
+  | "move_to_folder"
+  | "add_label"
+  | "remove_label"
+  | "delete_permanent";
 export type Signature = Signature_Serialize;
 export type SyncSummary = SyncSummary_Serialize;
 export type ThreadItem = ThreadItem_Serialize;
@@ -109,8 +143,10 @@ export type UpdateCheckResult = UpdateCheckResult_Serialize;
 export type MailSortBy = "date_desc" | "date_asc" | "from_asc" | "subject_asc" | "size_desc";
 export type FolderSortMode = "default" | "name_asc" | "name_desc" | "unread_desc" | "manual";
 
+export type SearchScope = "folder" | "account" | "all";
+
 export type PinnedSidebarItem =
-  | { kind: "view"; id: "all" | "unread" | "starred" | "has_attachment" | "today" }
+  | { kind: "view"; id: "unified_inbox" | "all" | "unread" | "starred" | "has_attachment" | "today" }
   | { kind: "folder"; accountId: string; folderId: string }
   | { kind: "label"; labelId: string; labelName: string };
 export type AttachmentKindFilter = "all" | "pdf" | "doc" | "sheet" | "image" | "archive" | "other";
@@ -128,6 +164,8 @@ export interface ImportProgress {
 }
 
 export type ThemePreference = "system" | "light" | "dark";
+export type MotionPreference = "system" | "full" | "reduced" | "off";
+export type ResolvedMotion = "full" | "reduced" | "off";
 export type LanguagePreference = "system" | "zh-CN" | "en-US";
 export type ResolvedLanguage = "zh-CN" | "en-US";
 export type ResolvedTheme = "light" | "dark";
@@ -231,7 +269,7 @@ export interface ComposeData {
   attachments: ComposeAttachment[];
   draftId?: string | null;
   signatureId?: string | null;
-  composeKind?: "new" | "reply" | "forward";
+  composeKind?: "new" | "reply" | "forward" | "draft";
   dirty: boolean;
 }
 

@@ -20,18 +20,19 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
 - `--surface-0`: `#F5F5F5` (outer chrome, tabbar, left sidebar rail)
 - `--surface-1`: `#FCFCFC` (message list & secondary workspace panels)
 - `--surface-2`: `#FFFFFF` (reading paper, compose editor, controls, menus, command palette)
-- `--content-0`..`--content-4`: `#161616` / `#2E2E2E` / `#666666` / `#848484` / `#A8A8A8`
+- `--content-0`..`--content-4`: `#161616` / `#2E2E2E` / `#545454` / `#6E6E6E` / `#8C8C8C`
 - `--edge`: `#E4E4E4` | `--edge-muted`: `#EDEDED`
-- Interactive tints: hover `3%`, active `6%`, selected `8%` accent tint (`color-mix(in oklch, ...)`)
+- Interactive tints: hover `4%`, active `7%`, selected `9%` accent tint (`color-mix(in oklch, ...)`)
 
 ### Macro Dark (`data-theme="dark"`)
 - `--surface-0`: `#0E0E0E` (outer chrome, tabbar, left sidebar rail)
 - `--surface-1`: `#121212` (message list & secondary workspace panels)
 - `--surface-2`: `color-mix(in oklch, #0E0E0E 95%, white)` (~`#191919`, reading paper, controls, menus)
 - `--surface-3`: `color-mix(in oklch, #0E0E0E 93%, white)` (~`#1D1D1D`)
-- `--surface-4` (`--edge`): `color-mix(in oklch, #0E0E0E 91%, white)` (~`#222222`)
+- `--surface-4`: `color-mix(in oklch, #0E0E0E 91%, white)` (~`#222222`)
+- `--edge`: `#2C2C2C` | `--edge-muted`: `#1F1F1F`
 - `--content-0`..`--content-4`: `#FFFFFF` / `#CACACA` / `#ADADAD` / `#888888` / `#707070`
-- Interactive tints: hover `3%`, active `6%`, selected `8%` accent tint
+- Interactive tints: hover `4%`, active `8%`, selected `13%` accent tint
 
 ### Restrained Accent Options (User-Selectable, Persisted)
 - **Macro Blue (Default)**: Light `oklch(0.51 0.14 250deg)` (`#0B68B2`) / Dark `oklch(0.70 0.12 250deg)` (`#6C9BE8`)
@@ -74,9 +75,17 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
   - `--brand-ear` (`#C2410C` light / `#EA580C` dark)
 - **Rules（用户确认）**: Strictly flat solid polygons with zero gradients or shadows; use `assets/brand/rustyfox-icon.svg` and `apps/rustyfox-desktop/src-tauri/icons/icon.ico` for OS taskbar/window/tray icons and the theme-adaptive `BrandMark` (`18px`) in the `38px` frameless titlebar.
 
-## 6. Tactile Feedback & Motion Tokens（Agent 推断）
+## 6. Tactile Feedback & Motion System
 
-- **Motion Tokens (`apps/rustyfox-desktop/src/styles/tokens.css`)**:
-  - `--ease-out` / `--ease-in` / `--ease-press` / `--dur-enter` (`170ms`) / `--dur-exit` (`110ms`) / `--ease-fast`
-- **Interactive Tactile Detent**: Buttons, tabs, sidebar items, chips, popover items, and switches apply `80ms` press feedback without `transition: all`, without container `width`/`height` layout transitions on `.rf-rail`, and without `transform` on virtualized `.rf-mail-row` items.
-- **Interruptible Modals & Reduced Motion**: `apps/rustyfox-desktop/src/hooks/useAnimatedPresence.ts` drives `data-state` enter/exit transitions with `Escape` and focus return; `@media (prefers-reduced-motion: reduce)` strips transforms/scales and retains `90–120ms` opacity fades.
+- **Motion Tokens (`apps/rustyfox-desktop/src/styles/tokens.css` & `src/motion/tokens.ts`)**:
+  - Durations: `--motion-micro` (`100ms`), `--motion-fast` (`210ms`), `--motion-move` (`380ms`), `--motion-hero` (`640ms`), legacy `--dur-enter` (`170ms`) / `--dur-exit` (`110ms`).
+  - Easings: `--ease-out`, `--ease-in`, `--ease-press`, and CSS `linear(...)` `--ease-spring` (peak overshoot `≤ 5%`), with `--motion-stagger-step: 14ms` (capped at 6 rows).
+- **4-Level User Motion Preference (`data-motion`)**:
+  - Persisted `motionPref` (`system` | `full` | `reduced` | `off`, default `system`).
+  - `system` maps OS `prefers-reduced-motion: reduce` to `data-motion="reduced"` (short `90–120ms` opacity fades only) and standard OS motion to `data-motion="full"`. Explicit user selections always override OS preference. `data-motion="off"` disables animations and transitions completely.
+- **Virtualized List Positioning & Compositor Rules**:
+  - Virtualized `.rf-mail-row` items remain positioned exclusively via `@tanstack/react-virtual`'s `transform: translateY(...)` — never mutate or animate `transform` on virtual rows.
+  - Explicit intent-driven list motion (`src/motion/useListMotion.ts`) animates only the independent CSS `translate` and `opacity` properties via WAAPI, spawns opaque `inert` + `aria-hidden="true"` ghost clones underneath live rows (`z-index: 0`), and automatically skips motion on `event.repeat`, view/filter switches, load-more pagination, or deltas `> 30` rows.
+- **Static Hygiene Constraints (`scripts/check_ui_hygiene.py`)**:
+  - Disallows `transition: all` / `transition-all`, container `width`/`height` layout transitions on `.rf-rail`, and decorative `infinite` animations (functional loading spinners and indeterminate progress bars require an explicit `ui-hygiene-allow` annotation).
+- **Interruptible Modals**: `apps/rustyfox-desktop/src/hooks/useAnimatedPresence.ts` drives `data-state` enter/exit transitions with `Escape` and focus return.

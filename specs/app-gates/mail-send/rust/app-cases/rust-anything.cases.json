@@ -2,13 +2,13 @@
   "schema": "rust-anything-cases/1",
   "cases": {
     "send-cjk-multipart": {
-      "digest": "19b558015933fbecf4337eeb4d25ecc060110247edd4fe4ae7374c4f7bf251e3",
+      "digest": "f3c42fecc96fc687aa25b73a9ae955a75fe30733ceeed00c098330df36a80e2b",
       "wild": [
         "effects"
       ]
     },
     "send-plain-ascii": {
-      "digest": "a970e4662c45411c753d04332ba9c1e035b23c11a0f3cc2a0a4fbc3bb7dc488d",
+      "digest": "a697c9dc8592a970ad38366d33358a252494043fca9615c37c8f0e4d5b7a6961",
       "wild": []
     }
   }

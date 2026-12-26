@@ -8,6 +8,8 @@ import { extractBareEmail, parseEmailList } from "../utils/mail";
 export interface RecipientInputHandle {
   /** Synchronously commits any pending typed text and returns the merged comma-separated list. */
   flush: () => string;
+  /** Focuses the underlying recipient text input. */
+  focus: () => void;
 }
 
 interface RecipientInputProps {
@@ -16,6 +18,7 @@ interface RecipientInputProps {
   ariaLabel: string;
   disabled?: boolean;
   onChange: (nextValue: string) => void;
+  onFieldFocus?: () => void;
 }
 
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -34,7 +37,7 @@ function formatSuggestionEntry(item: ContactSuggestion): string {
 }
 
 export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputProps>(function RecipientInput(
-  { value, placeholder, ariaLabel, disabled = false, onChange },
+  { value, placeholder, ariaLabel, disabled = false, onChange, onFieldFocus },
   ref,
 ) {
   const { t } = useI18n();
@@ -44,6 +47,8 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
   const [suggestions, setSuggestions] = useState<ContactSuggestion[]>([]);
   const [highlightIdx, setHighlightIdx] = useState(0);
   const reqSeqRef = useRef(0);
+  const suggestionsQueryRef = useRef<string | null>(null);
+  const userNavigatedRef = useRef(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
@@ -57,11 +62,15 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
 
   const updateDraftText = (next: string) => {
     draftTextRef.current = next;
+    userNavigatedRef.current = false;
+    suggestionsQueryRef.current = null;
+    setSuggestions([]);
     setDraftText(next);
   };
 
   useEffect(() => {
     if (!focused || disabled) {
+      suggestionsQueryRef.current = null;
       setSuggestions([]);
       return;
     }
@@ -75,11 +84,15 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
           const filtered = items
             .filter((item) => !existingEmails.has(item.email.toLowerCase()))
             .slice(0, 8);
+          suggestionsQueryRef.current = q;
           setSuggestions(filtered);
           setHighlightIdx(0);
         })
         .catch(() => {
-          if (reqSeqRef.current === seq) setSuggestions([]);
+          if (reqSeqRef.current === seq) {
+            suggestionsQueryRef.current = null;
+            setSuggestions([]);
+          }
         });
     }, 120);
     return () => window.clearTimeout(timer);
@@ -123,6 +136,9 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
           return joined;
         }
         return pillsRef.current.join(", ");
+      },
+      focus: () => {
+        inputRef.current?.focus();
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -188,7 +204,10 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
         disabled={disabled}
         value={draftText}
         placeholder={pills.length === 0 ? placeholder : ""}
-        onFocus={() => setFocused(true)}
+        onFocus={() => {
+          setFocused(true);
+          onFieldFocus?.();
+        }}
         onBlur={(e) => {
           if (!wrapperRef.current?.contains(e.relatedTarget as Node | null)) {
             if (draftTextRef.current.trim()) {
@@ -234,11 +253,13 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;
           if (e.key === "ArrowDown" && suggestions.length > 0) {
             e.preventDefault();
+            userNavigatedRef.current = true;
             setHighlightIdx((i) => (i + 1) % suggestions.length);
             return;
           }
           if (e.key === "ArrowUp" && suggestions.length > 0) {
             e.preventDefault();
+            userNavigatedRef.current = true;
             setHighlightIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
             return;
           }
@@ -246,16 +267,22 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
             e.preventDefault();
             e.stopPropagation();
             e.nativeEvent.stopImmediatePropagation?.();
+            userNavigatedRef.current = false;
+            suggestionsQueryRef.current = null;
             setSuggestions([]);
             return;
           }
           if (e.key === "Enter" && !e.ctrlKey && !e.metaKey) {
-            if (suggestions.length > 0) {
+            const trimmed = draftTextRef.current.trim();
+            const hasFreshSuggestions =
+              suggestions.length > 0 && suggestionsQueryRef.current === trimmed;
+            const typedCompleteValid = trimmed.length > 0 && isValidRecipientEntry(trimmed);
+            if (hasFreshSuggestions && (userNavigatedRef.current || !typedCompleteValid)) {
               e.preventDefault();
               pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
               return;
             }
-            if (draftTextRef.current.trim().length > 0) {
+            if (trimmed.length > 0) {
               e.preventDefault();
               commitRawEntries(draftTextRef.current);
               updateDraftText("");
@@ -263,16 +290,22 @@ export const RecipientInput = forwardRef<RecipientInputHandle, RecipientInputPro
             }
           }
           if (e.key === "Tab" && !e.ctrlKey && !e.metaKey) {
-            if (suggestions.length > 0 && (draftTextRef.current.trim().length > 0 || highlightIdx > 0)) {
+            const trimmed = draftTextRef.current.trim();
+            const hasFreshSuggestions =
+              suggestions.length > 0 && suggestionsQueryRef.current === trimmed;
+            const typedCompleteValid = trimmed.length > 0 && isValidRecipientEntry(trimmed);
+            if (
+              hasFreshSuggestions &&
+              (userNavigatedRef.current || (!typedCompleteValid && (trimmed.length > 0 || highlightIdx > 0)))
+            ) {
               e.preventDefault();
               pickSuggestion(suggestions[highlightIdx] ?? suggestions[0]);
               return;
             }
-            if (draftTextRef.current.trim().length > 0) {
+            if (trimmed.length > 0) {
               // Commit pending entry while letting Tab move focus naturally
               commitRawEntries(draftTextRef.current);
               updateDraftText("");
-              setSuggestions([]);
               return;
             }
           }

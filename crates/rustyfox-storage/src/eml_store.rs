@@ -2,13 +2,77 @@ use std::{
     fs::OpenOptions,
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rustyfox_core::{eml::extract_attachment_bytes, mime::sanitize_windows_filename};
 use sha2::{Digest, Sha256};
 
 use crate::StorageError;
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.eml");
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = dest.with_file_name(tmp_name);
+
+    let write_res = (|| -> Result<(), StorageError> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, dest) {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+            if let Err(retry_err) = std::fs::rename(&tmp_path, dest) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(retry_err.into());
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(rename_err.into());
+        }
+    }
+    Ok(())
+}
+
+fn remove_stale_tmp_under(dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            removed += remove_stale_tmp_under(&path);
+        } else if path.is_file()
+            && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            && name.contains(".eml.tmp.")
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
 
 /// Standard RFC 5322 `.eml` directory-tree store (Single Source of Truth).
 ///
@@ -55,7 +119,8 @@ impl EmlStore {
         self.resolve_mail_path(&rel_parts.join("/"))
     }
 
-    /// Persist a raw RFC 5322 `.eml` payload into the SSOT directory tree.
+    /// Persist a raw RFC 5322 `.eml` payload atomically into the SSOT directory tree
+    /// (same-directory temp file + `sync_all` + atomic rename).
     /// Returns `(eml_rel_path_posix, content_sha256_hex)`.
     pub fn write_eml(
         &self,
@@ -68,11 +133,146 @@ impl EmlStore {
         let sha256 = hex_sha256(raw_eml);
         let rel_path = build_eml_rel_path(account_id, folder_path, date_ts, msg_id);
         let full_path = self.resolve_mail_path(&rel_path)?;
-        if let Some(parent) = full_path.parent() {
+        write_file_atomic(&full_path, raw_eml)?;
+        Ok((rel_path, sha256))
+    }
+
+    pub fn quarantine_root(&self) -> PathBuf {
+        self.data_root.join("Quarantine")
+    }
+
+    /// Move a server-deleted `.eml` from `Mail/` into `<data_root>/Quarantine/<YYYY-MM-DD>/...`
+    /// where it is excluded from SQLite search and `rebuild-index`, yet recoverable for 30 days.
+    pub fn quarantine_eml(&self, eml_rel_path: &str) -> Result<Option<String>, StorageError> {
+        self.quarantine_eml_on_date(eml_rel_path, Utc::now().date_naive())
+    }
+
+    pub fn quarantine_eml_on_date(
+        &self,
+        eml_rel_path: &str,
+        bucket_date: NaiveDate,
+    ) -> Result<Option<String>, StorageError> {
+        let src_full = self.resolve_mail_path(eml_rel_path)?;
+        if !src_full.is_file() {
+            return Ok(None);
+        }
+        let sub_rel = eml_rel_path
+            .strip_prefix("Mail/")
+            .unwrap_or(eml_rel_path)
+            .trim_start_matches('/');
+        let date_str = bucket_date.format("%Y-%m-%d").to_string();
+        let mut q_rel = format!("Quarantine/{date_str}/{sub_rel}");
+        let q_root = self.quarantine_root();
+        let mut dst_full = self.resolve_rel_path(&q_rel)?;
+        let mut suffix = 1usize;
+        while dst_full.exists() {
+            let stem = sub_rel.strip_suffix(".eml").unwrap_or(sub_rel);
+            q_rel = format!("Quarantine/{date_str}/{stem}_{suffix}.eml");
+            dst_full = self.resolve_rel_path(&q_rel)?;
+            suffix += 1;
+        }
+        if !dst_full.starts_with(&q_root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe quarantine path: {q_rel}"),
+            )));
+        }
+        if let Some(parent) = dst_full.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&full_path, raw_eml)?;
-        Ok((rel_path, sha256))
+        match std::fs::rename(&src_full, &dst_full) {
+            Ok(()) => {}
+            Err(_) => {
+                let bytes = std::fs::read(&src_full)?;
+                write_file_atomic(&dst_full, &bytes)?;
+                std::fs::remove_file(&src_full)?;
+            }
+        }
+        Ok(Some(q_rel))
+    }
+
+    /// Restore a quarantined `.eml` back into `<data_root>/Mail/...` (collision-safe).
+    /// Returns the restored `Mail/...` relative path.
+    pub fn restore_quarantined_eml(&self, quarantine_rel_path: &str) -> Result<String, StorageError> {
+        let src_full = self.resolve_rel_path(quarantine_rel_path)?;
+        let q_root = self.quarantine_root();
+        if !src_full.starts_with(&q_root) || !src_full.is_file() {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("quarantined .eml not found: {quarantine_rel_path}"),
+            )));
+        }
+        let rest = quarantine_rel_path
+            .strip_prefix("Quarantine/")
+            .ok_or_else(|| {
+                StorageError::Io(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("invalid quarantine path: {quarantine_rel_path}"),
+                ))
+            })?;
+        // Strip leading `<YYYY-MM-DD>/` bucket directory.
+        let (_, sub_rel) = rest.split_once('/').ok_or_else(|| {
+            StorageError::Io(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("quarantine path missing date bucket: {quarantine_rel_path}"),
+            ))
+        })?;
+        let mut mail_rel = format!("Mail/{sub_rel}");
+        let mut dst_full = self.resolve_mail_path(&mail_rel)?;
+        let mut suffix = 1usize;
+        while dst_full.exists() {
+            let stem = sub_rel.strip_suffix(".eml").unwrap_or(sub_rel);
+            mail_rel = format!("Mail/{stem}_restored_{suffix}.eml");
+            dst_full = self.resolve_mail_path(&mail_rel)?;
+            suffix += 1;
+        }
+        if let Some(parent) = dst_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::rename(&src_full, &dst_full) {
+            Ok(()) => {}
+            Err(_) => {
+                let bytes = std::fs::read(&src_full)?;
+                write_file_atomic(&dst_full, &bytes)?;
+                std::fs::remove_file(&src_full)?;
+            }
+        }
+        Ok(mail_rel)
+    }
+
+    /// Purge quarantine date buckets strictly older than `retention_days` (default 30).
+    pub fn purge_expired_quarantine(&self, retention_days: i64) -> usize {
+        self.purge_expired_quarantine_as_of(Utc::now().date_naive(), retention_days)
+    }
+
+    pub fn purge_expired_quarantine_as_of(&self, today: NaiveDate, retention_days: i64) -> usize {
+        let q_root = self.quarantine_root();
+        let Ok(entries) = std::fs::read_dir(&q_root) else {
+            return 0;
+        };
+        let cutoff = today - chrono::Duration::days(retention_days.max(1));
+        let mut purged = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(bucket_date) = NaiveDate::parse_from_str(name, "%Y-%m-%d")
+                && bucket_date < cutoff
+                && std::fs::remove_dir_all(&path).is_ok()
+            {
+                purged += 1;
+            }
+        }
+        purged
+    }
+
+    /// Remove any stale `*.eml.tmp.*` files left behind by interrupted writes under `Mail/` and `Outbox/`.
+    pub fn cleanup_stale_tmp_files(&self) -> usize {
+        remove_stale_tmp_under(&self.mail_root()) + remove_stale_tmp_under(&self.outbox_root())
     }
 
     pub fn read_eml(&self, eml_rel_path: &str) -> Result<Vec<u8>, StorageError> {
@@ -282,6 +482,61 @@ impl EmlStore {
         self.data_root.join("DraftStaging")
     }
 
+    pub fn outbox_root(&self) -> PathBuf {
+        self.data_root.join("Outbox")
+    }
+
+    /// Atomically write an outbox `.eml` outside `Mail/` so `rebuild-index` never imports unsent mail.
+    /// Returns `(rel_path_posix, content_sha256_hex)`.
+    pub fn write_outbox_eml(
+        &self,
+        account_id: &str,
+        outbox_id: &str,
+        raw_eml: &[u8],
+    ) -> Result<(String, String), StorageError> {
+        let acct_seg = safe_id_dir_segment(account_id);
+        let id_seg = safe_id_dir_segment(outbox_id);
+        let rel = format!("Outbox/{acct_seg}/{id_seg}.eml");
+        let full = self.resolve_rel_path(&rel)?;
+        let root = self.outbox_root();
+        if !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe outbox path: {rel}"),
+            )));
+        }
+        write_file_atomic(&full, raw_eml)?;
+        Ok((rel, hex_sha256(raw_eml)))
+    }
+
+    pub fn read_outbox_eml(&self, rel_path: &str) -> Result<Vec<u8>, StorageError> {
+        let full = self.resolve_rel_path(rel_path)?;
+        let root = self.outbox_root();
+        if !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe outbox path: {rel_path}"),
+            )));
+        }
+        Ok(std::fs::read(full)?)
+    }
+
+    pub fn delete_outbox_eml(&self, rel_path: &str) -> Result<bool, StorageError> {
+        let full = self.resolve_rel_path(rel_path)?;
+        let root = self.outbox_root();
+        if !full.starts_with(&root) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe outbox path: {rel_path}"),
+            )));
+        }
+        match std::fs::remove_file(&full) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn write_draft_attachment(
         &self,
         draft_id: &str,
@@ -489,6 +744,64 @@ mod tests {
         assert_ne!(safe_id_dir_segment("team/alice"), safe_id_dir_segment("alice"));
         assert_ne!(safe_id_dir_segment("CON"), safe_id_dir_segment("_CON"));
         assert_eq!(safe_id_dir_segment("acc_1234abcd"), "acc_1234abcd");
+    }
+
+    #[test]
+    fn atomic_write_stale_tmp_cleanup_and_30d_quarantine_restore_work() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_a4_eml_{}", uuid::Uuid::new_v4()));
+        let store = EmlStore::new(&dir).unwrap();
+        let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Q\r\n\r\nHello\r\n";
+
+        // 1. Atomic write succeeds and leaves zero `.eml.tmp.*` artifacts behind.
+        let (rel, _sha) = store.write_eml("acc1", "INBOX", 1_797_740_000, "m1", raw).unwrap();
+        assert_eq!(store.read_eml(&rel).unwrap(), raw);
+        let parent = store.resolve_mail_path(&rel).unwrap().parent().unwrap().to_path_buf();
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".eml.tmp."))
+            .collect();
+        assert!(leftover_tmp.is_empty());
+
+        // 2. Interrupted partial `.eml.tmp.*` is skipped by rebuild-index and removed on startup cleanup.
+        let stale_tmp = parent.join("1797740000_partial.eml.tmp.99999.1");
+        std::fs::write(&stale_tmp, b"partial truncated").unwrap();
+        let db = crate::StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let stats = crate::rebuild_index(&db, &store, 100).unwrap();
+        assert_eq!(stats.imported, 1, "rebuild_index must skip partial .eml.tmp.* files");
+        assert_eq!(store.cleanup_stale_tmp_files(), 1);
+        assert!(!stale_tmp.exists());
+
+        // 3. Quarantine moves `.eml` outside Mail/, invisible to rebuild_index, and restores cleanly.
+        let d_old = NaiveDate::from_ymd_opt(2026, 11, 1).unwrap();
+        let d_recent = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let d_today = NaiveDate::from_ymd_opt(2026, 12, 26).unwrap();
+        let q_rel = store.quarantine_eml_on_date(&rel, d_recent).unwrap().expect("quarantined");
+        assert!(q_rel.starts_with("Quarantine/2026-12-20/"));
+        assert!(!store.resolve_mail_path(&rel).unwrap().exists());
+        assert!(store.resolve_rel_path(&q_rel).unwrap().is_file());
+
+        // Rebuild index on fresh DB must NOT import quarantined files.
+        let db2 = crate::StorageStore::open_file(&dir.join("fresh.db")).unwrap();
+        let stats2 = crate::rebuild_index(&db2, &store, 100).unwrap();
+        assert_eq!(stats2.imported, 0, "quarantined .eml must not be indexed");
+
+        // Restore brings the exact bytes back under Mail/ so rebuild-index recovers the message!
+        let restored_rel = store.restore_quarantined_eml(&q_rel).unwrap();
+        assert_eq!(store.read_eml(&restored_rel).unwrap(), raw);
+        let stats3 = crate::rebuild_index(&db2, &store, 100).unwrap();
+        assert_eq!(stats3.imported, 1);
+
+        // 4. 30-day retention purge removes buckets strictly older than 30 days and keeps recent ones.
+        let (rel2, _) = store.write_eml("acc1", "INBOX", 1_797_740_001, "m2", raw).unwrap();
+        let (rel3, _) = store.write_eml("acc1", "INBOX", 1_797_740_002, "m3", raw).unwrap();
+        let q_old = store.quarantine_eml_on_date(&rel2, d_old).unwrap().unwrap();
+        let q_new = store.quarantine_eml_on_date(&rel3, d_recent).unwrap().unwrap();
+        assert_eq!(store.purge_expired_quarantine_as_of(d_today, 30), 1);
+        assert!(!store.resolve_rel_path(&q_old).unwrap().exists());
+        assert!(store.resolve_rel_path(&q_new).unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     proptest::proptest! {

@@ -442,13 +442,14 @@ impl StorageStore {
     }
 
     pub fn list_pending_imap_ops(&self, account_id: &str) -> Result<Vec<PendingImapOp>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at, message_id
-             FROM imap_pending_ops
-             WHERE account_id = ?1
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map(params![account_id], |r| {
+        self.list_all_pending_imap_ops(Some(account_id))
+    }
+
+    pub fn list_all_pending_imap_ops(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<Vec<PendingImapOp>, StorageError> {
+        let map_row = |r: &rusqlite::Row<'_>| {
             Ok(PendingImapOp {
                 id: r.get(0)?,
                 account_id: r.get(1)?,
@@ -462,8 +463,51 @@ impl StorageStore {
                 created_at: r.get(9)?,
                 message_id: r.get(10)?,
             })
-        })?;
+        };
+        if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at, message_id
+                 FROM imap_pending_ops
+                 WHERE account_id = ?1
+                 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(params![aid], map_row)?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at, message_id
+             FROM imap_pending_ops
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], map_row)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_pending_imap_op(&self, id: i64) -> Result<Option<PendingImapOp>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, account_id, op_kind, src_folder_imap, target_folder_imap, uid, payload_json, attempts, last_error, created_at, message_id
+                 FROM imap_pending_ops
+                 WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(PendingImapOp {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        op_kind: r.get(2)?,
+                        src_folder_imap: r.get(3)?,
+                        target_folder_imap: r.get(4)?,
+                        uid: r.get(5)?,
+                        payload_json: r.get(6)?,
+                        attempts: r.get::<_, i64>(7)?.max(0) as u32,
+                        last_error: r.get(8)?,
+                        created_at: r.get(9)?,
+                        message_id: r.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn delete_pending_imap_op(&self, id: i64) -> Result<(), StorageError> {
@@ -472,12 +516,45 @@ impl StorageStore {
         Ok(())
     }
 
+    pub fn delete_pending_imap_ops(&self, ids: &[i64]) -> Result<usize, StorageError> {
+        let mut deleted = 0usize;
+        for &id in ids {
+            deleted += self
+                .conn
+                .execute("DELETE FROM imap_pending_ops WHERE id = ?1", params![id])?;
+        }
+        Ok(deleted)
+    }
+
+    /// Record a transient network/transport error without consuming permanent retry attempts.
+    pub fn record_pending_imap_op_transient_error(
+        &self,
+        id: i64,
+        err: &str,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE imap_pending_ops SET last_error = ?1 WHERE id = ?2",
+            params![err, id],
+        )?;
+        Ok(())
+    }
+
+    /// Record an explicit server rejection / permanent failure, incrementing the attempt counter.
     pub fn mark_pending_imap_op_failed(&self, id: i64, err: &str) -> Result<(), StorageError> {
         self.conn.execute(
             "UPDATE imap_pending_ops SET attempts = attempts + 1, last_error = ?1 WHERE id = ?2",
             params![err, id],
         )?;
         Ok(())
+    }
+
+    /// Reset attempts and last_error so a dead-lettered or failed op can be retried.
+    pub fn reset_pending_imap_op_attempts(&self, id: i64) -> Result<bool, StorageError> {
+        let n = self.conn.execute(
+            "UPDATE imap_pending_ops SET attempts = 0, last_error = '' WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn list_trusted_remote_senders(&self) -> Result<Vec<String>, StorageError> {

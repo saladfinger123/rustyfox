@@ -1,10 +1,14 @@
-import { AlertTriangle, Loader2, Wifi, WifiOff } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, CloudOff, Loader2, RotateCw, Trash2, Wifi, WifiOff, X } from "lucide-react";
 import { localizeFolderName, useI18n } from "../i18n";
 import type {
   Account,
   AccountConnectionStatus,
   Folder,
   ImportProgress,
+  OutboxMessage,
+  PendingImapOp,
+  ShellStatus,
   SyncProgressEvent,
   UpdateProgressEvent,
 } from "../types";
@@ -36,6 +40,16 @@ export interface StatusBarProps {
   totalMessages: number;
   checkedCount: number;
   strokeW: number;
+  pendingImapOps?: PendingImapOp[];
+  failedOutbox?: OutboxMessage[];
+  mcpStatus?: ShellStatus | null;
+  mcpActive?: boolean;
+  onOpenMcpTab?: () => void;
+  onRefreshUnsynced?: () => Promise<void>;
+  onRetryPendingOps?: (opIds?: number[]) => Promise<void>;
+  onDiscardPendingOps?: (opIds: number[]) => Promise<void>;
+  onRetryOutboxItem?: (outboxId: string) => Promise<void>;
+  onDiscardOutboxItem?: (outboxId: string) => Promise<void>;
   onOpenAccounts: () => void;
 }
 
@@ -69,9 +83,59 @@ export function StatusBar({
   totalMessages,
   checkedCount,
   strokeW,
+  pendingImapOps = [],
+  failedOutbox = [],
+  mcpStatus = null,
+  mcpActive = false,
+  onOpenMcpTab,
+  onRefreshUnsynced,
+  onRetryPendingOps,
+  onDiscardPendingOps,
+  onRetryOutboxItem,
+  onDiscardOutboxItem,
   onOpenAccounts,
 }: StatusBarProps) {
   const { t, lang } = useI18n();
+  const [unsyncedOpen, setUnsyncedOpen] = useState(false);
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const unsyncedWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const unsyncedTotal = pendingImapOps.length + failedOutbox.length;
+  const hasUnsyncedWarning =
+    failedOutbox.length > 0 || pendingImapOps.some((op) => op.attempts >= 5);
+
+  useEffect(() => {
+    if (!unsyncedOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (unsyncedWrapRef.current && !unsyncedWrapRef.current.contains(e.target as Node)) {
+        setUnsyncedOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setUnsyncedOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [unsyncedOpen]);
+
+  const opKindLabel = (kind: string): string => {
+    switch (kind) {
+      case "set_flags":
+        return t("statusBar.unsyncedOpFlags");
+      case "move":
+        return t("statusBar.unsyncedOpMove");
+      case "expunge":
+        return t("statusBar.unsyncedOpExpunge");
+      case "append":
+        return t("statusBar.unsyncedOpAppend");
+      default:
+        return kind;
+    }
+  };
 
   const imapAccounts = accounts.filter((a) => a.kind === "imap");
   const accountById = new Map(accounts.map((a) => [a.id, a]));
@@ -317,6 +381,178 @@ export function StatusBar({
           </div>
         )}
 
+        {unsyncedTotal > 0 && (
+          <div className="rf-statusbar-unsynced-wrap" ref={unsyncedWrapRef}>
+            <button
+              type="button"
+              className={`rf-statusbar-unsynced-btn${hasUnsyncedWarning ? " warn" : ""}`}
+              aria-expanded={unsyncedOpen}
+              aria-haspopup="dialog"
+              onClick={() => {
+                const next = !unsyncedOpen;
+                setUnsyncedOpen(next);
+                if (next && onRefreshUnsynced) {
+                  void onRefreshUnsynced();
+                }
+              }}
+            >
+              <CloudOff size={11} strokeWidth={strokeW} />
+              <span className="tabular">{t("statusBar.unsyncedCount", { count: unsyncedTotal })}</span>
+            </button>
+
+            {unsyncedOpen && (
+              <div className="rf-unsynced-popover" role="dialog" aria-label={t("statusBar.unsyncedTitle")}>
+                <div className="rf-unsynced-head">
+                  <span className="rf-unsynced-title">{t("statusBar.unsyncedTitle")}</span>
+                  <div className="rf-unsynced-actions">
+                    {pendingImapOps.length > 0 && onRetryPendingOps && (
+                      <button
+                        type="button"
+                        className="rf-btn-secondary"
+                        style={{ height: 22, fontSize: 11, padding: "0 8px" }}
+                        disabled={busyActionId !== null}
+                        onClick={() => {
+                          setBusyActionId("all");
+                          void onRetryPendingOps().finally(() => setBusyActionId(null));
+                        }}
+                      >
+                        <RotateCw size={11} />
+                        <span>{t("statusBar.unsyncedRetryAll")}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="rf-icon-btn"
+                      style={{ width: 22, height: 22 }}
+                      aria-label={t("common.close")}
+                      onClick={() => setUnsyncedOpen(false)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="rf-unsynced-list">
+                  {failedOutbox.map((item) => {
+                    const isUnknown = item.status === "unknown";
+                    const acct = accountById.get(item.account_id);
+                    const detail = [
+                      acct?.email || item.account_id,
+                      isUnknown ? t("statusBar.unsyncedUnknown") : t("statusBar.unsyncedOutboxFailed"),
+                      item.last_error,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <div key={`out_${item.id}`} className="rf-unsynced-row">
+                        <div className="rf-unsynced-meta">
+                          <span className="rf-unsynced-label" title={item.subject}>
+                            {item.subject || t("common.noSubject")}
+                          </span>
+                          <span className="rf-unsynced-detail" title={detail}>
+                            {detail}
+                          </span>
+                        </div>
+                        <div className="rf-unsynced-actions">
+                          {!isUnknown && onRetryOutboxItem && (
+                            <button
+                              type="button"
+                              className="rf-btn-secondary"
+                              style={{ height: 22, fontSize: 11, padding: "0 7px" }}
+                              disabled={busyActionId !== null}
+                              onClick={() => {
+                                setBusyActionId(`out_retry_${item.id}`);
+                                void onRetryOutboxItem(item.id).finally(() => setBusyActionId(null));
+                              }}
+                            >
+                              {t("statusBar.unsyncedRetryOne")}
+                            </button>
+                          )}
+                          {onDiscardOutboxItem && (
+                            <button
+                              type="button"
+                              className="rf-icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              title={t("statusBar.unsyncedDiscardOne")}
+                              aria-label={t("statusBar.unsyncedDiscardOne")}
+                              disabled={busyActionId !== null}
+                              onClick={() => {
+                                setBusyActionId(`out_discard_${item.id}`);
+                                void onDiscardOutboxItem(item.id).finally(() => setBusyActionId(null));
+                              }}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {pendingImapOps.map((op) => {
+                    const acct = accountById.get(op.account_id);
+                    const folderLabel = op.target_folder_imap
+                      ? `${op.src_folder_imap} → ${op.target_folder_imap}`
+                      : op.src_folder_imap;
+                    const detail = [
+                      acct?.email || op.account_id,
+                      folderLabel,
+                      op.attempts >= 5
+                        ? t("statusBar.unsyncedDeadLetter")
+                        : t("statusBar.unsyncedAttempts", { count: op.attempts }),
+                      op.last_error,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <div key={`op_${op.id}`} className="rf-unsynced-row">
+                        <div className="rf-unsynced-meta">
+                          <span className="rf-unsynced-label">{opKindLabel(op.op_kind)}</span>
+                          <span className="rf-unsynced-detail" title={detail}>
+                            {detail}
+                          </span>
+                        </div>
+                        <div className="rf-unsynced-actions">
+                          {onRetryPendingOps && (
+                            <button
+                              type="button"
+                              className="rf-btn-secondary"
+                              style={{ height: 22, fontSize: 11, padding: "0 7px" }}
+                              disabled={busyActionId !== null}
+                              onClick={() => {
+                                setBusyActionId(`op_retry_${op.id}`);
+                                void onRetryPendingOps([op.id]).finally(() => setBusyActionId(null));
+                              }}
+                            >
+                              {t("statusBar.unsyncedRetryOne")}
+                            </button>
+                          )}
+                          {onDiscardPendingOps && (
+                            <button
+                              type="button"
+                              className="rf-icon-btn"
+                              style={{ width: 22, height: 22 }}
+                              title={t("statusBar.unsyncedDiscardOne")}
+                              aria-label={t("statusBar.unsyncedDiscardOne")}
+                              disabled={busyActionId !== null}
+                              onClick={() => {
+                                setBusyActionId(`op_discard_${op.id}`);
+                                void onDiscardPendingOps([op.id]).finally(() => setBusyActionId(null));
+                              }}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {isMailTab && (
           <div className="rf-statusbar-counts tabular">
             {checkedCount > 0 && (
@@ -342,6 +578,40 @@ export function StatusBar({
             </span>
           </div>
         )}
+
+        {onOpenMcpTab && (() => {
+          const mcpMode = mcpStatus?.mcp_mode ?? "RO";
+          const mcpRunning = mcpStatus ? mcpStatus.mcp_running : true;
+          const isRw = mcpMode === "RW";
+          const isAbnormal = !mcpRunning && mcpMode !== "OFF";
+          const isOff = mcpMode === "OFF";
+          const toneClass = isAbnormal
+            ? " err"
+            : isRw
+              ? " warn"
+              : isOff
+                ? " off"
+                : "";
+          const endpoint = mcpStatus?.mcp_endpoint ?? "127.0.0.1:47291";
+          const label = isAbnormal ? "MCP · ERR" : `MCP · ${mcpMode}`;
+          return (
+            <button
+              type="button"
+              className={`rf-statusbar-mcp${toneClass}${mcpActive ? " active" : ""}`}
+              onClick={onOpenMcpTab}
+              title={`${t("titlebar.mcpTooltip")} (${endpoint})`}
+              aria-label={`${label} (${endpoint})`}
+            >
+              {(isRw || isAbnormal || isOff) && (
+                <span
+                  className={`rf-mcp-dot${isAbnormal ? " err" : isRw ? " rw" : " off"}`}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="mono">{label}</span>
+            </button>
+          );
+        })()}
       </div>
     </footer>
   );

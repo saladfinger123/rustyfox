@@ -23,8 +23,8 @@ use rustyfox_storage::{EmlStore, SecretStore, WindowsCredentialStore};
 use tauri::State;
 
 use crate::state::{
-    AppState, MessageListPage, RenderedMessage, RestoreFolderItem, ThreadItem, UnsubscribeInfo,
-    UnsubscribeResult,
+    AppState, BulkQueryActionResult, MessageListPage, RenderedMessage, RestoreFolderItem,
+    ThreadItem, UnsubscribeInfo, UnsubscribeResult,
 };
 
 fn local_today_bounds_ts() -> Option<(i64, i64)> {
@@ -51,6 +51,84 @@ fn local_today_bounds_ts() -> Option<(i64, i64)> {
     Some((start_ts, end_ts))
 }
 
+struct ResolvedSearchScope {
+    effective_query: String,
+    effective_account: Option<String>,
+    effective_folder: Option<String>,
+    effective_folder_role: Option<String>,
+    min_date_ts: Option<i64>,
+    max_date_ts: Option<i64>,
+}
+
+fn resolve_search_scope(
+    query: &str,
+    account_id: Option<&str>,
+    folder_id: Option<&str>,
+    special_view: Option<&str>,
+) -> ResolvedSearchScope {
+    let trimmed = query.trim();
+    let is_global_view = matches!(
+        special_view,
+        Some("unified_inbox" | "all" | "unread" | "starred" | "has_attachment" | "today")
+    ) || special_view.is_some_and(|v| v.starts_with("label:"));
+
+    let effective_account = if is_global_view {
+        None
+    } else {
+        account_id.filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let effective_folder = if is_global_view {
+        None
+    } else {
+        folder_id.filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let effective_folder_role = if special_view == Some("unified_inbox") {
+        Some("inbox".to_string())
+    } else {
+        None
+    };
+
+    let (min_date_ts, max_date_ts) = if trimmed.is_empty() && special_view == Some("today") {
+        match local_today_bounds_ts() {
+            Some((lo, hi)) => (Some(lo), Some(hi)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let effective_query: String = if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if let Some(view) = special_view {
+        if let Some(label_name) = view.strip_prefix("label:") {
+            if label_name.contains(' ') {
+                format!("label:\"{label_name}\"")
+            } else {
+                format!("label:{label_name}")
+            }
+        } else {
+            match view {
+                "starred" => "is:starred".to_string(),
+                "unread" => "is:unread".to_string(),
+                "has_attachment" => "has:attachment".to_string(),
+                "today" => String::new(),
+                _ => String::new(),
+            }
+        }
+    } else {
+        String::new()
+    };
+
+    ResolvedSearchScope {
+        effective_query,
+        effective_account,
+        effective_folder,
+        effective_folder_role,
+        min_date_ts,
+        max_date_ts,
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_messages(
@@ -69,66 +147,25 @@ pub(crate) async fn search_messages(
         let store = pool.get().map_err(|e| e.to_string())?;
         let page_size = limit.unwrap_or(100).clamp(1, 500);
         let page_offset = offset.unwrap_or(0);
-        let trimmed = query.trim();
         let sort = MessageSortBy::from_opt(sort_by.as_deref());
         let grouped = group_by_thread.unwrap_or(false);
-
-        let is_global_view = matches!(
+        let scope = resolve_search_scope(
+            &query,
+            account_id.as_deref(),
+            folder_id.as_deref(),
             special_view.as_deref(),
-            Some("all" | "unread" | "starred" | "has_attachment" | "today")
-        ) || special_view.as_deref().is_some_and(|v| v.starts_with("label:"));
-
-        let effective_account = if is_global_view {
-            None
-        } else {
-            account_id.as_deref().filter(|s| !s.is_empty())
-        };
-        let effective_folder = if is_global_view {
-            None
-        } else {
-            folder_id.as_deref().filter(|s| !s.is_empty())
-        };
-
-        let (min_date_ts, max_date_ts) = if trimmed.is_empty() && special_view.as_deref() == Some("today") {
-            match local_today_bounds_ts() {
-                Some((lo, hi)) => (Some(lo), Some(hi)),
-                None => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-
-        let effective_query: String = if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else if let Some(ref view) = special_view {
-            if let Some(label_name) = view.strip_prefix("label:") {
-                if label_name.contains(' ') {
-                    format!("label:\"{label_name}\"")
-                } else {
-                    format!("label:{label_name}")
-                }
-            } else {
-                match view.as_str() {
-                    "starred" => "is:starred".to_string(),
-                    "unread" => "is:unread".to_string(),
-                    "has_attachment" => "has:attachment".to_string(),
-                    "today" => String::new(),
-                    _ => String::new(),
-                }
-            }
-        } else {
-            String::new()
-        };
+        );
 
         if grouped {
             let (threads, total) = store
-                .search_threads_page_filtered(
-                    &effective_query,
-                    effective_account,
-                    effective_folder,
+                .search_threads_page_scoped(
+                    &scope.effective_query,
+                    scope.effective_account.as_deref(),
+                    scope.effective_folder.as_deref(),
+                    scope.effective_folder_role.as_deref(),
                     sort,
-                    min_date_ts,
-                    max_date_ts,
+                    scope.min_date_ts,
+                    scope.max_date_ts,
                     page_size,
                     page_offset,
                 )
@@ -145,13 +182,14 @@ pub(crate) async fn search_messages(
         }
 
         let (items, total) = store
-            .search_messages_page_filtered(
-                &effective_query,
-                effective_account,
-                effective_folder,
+            .search_messages_page_scoped(
+                &scope.effective_query,
+                scope.effective_account.as_deref(),
+                scope.effective_folder.as_deref(),
+                scope.effective_folder_role.as_deref(),
                 sort,
-                min_date_ts,
-                max_date_ts,
+                scope.min_date_ts,
+                scope.max_date_ts,
                 page_size,
                 page_offset,
             )
@@ -174,13 +212,20 @@ pub(crate) async fn search_messages(
 pub(crate) async fn list_thread_headers(
     state: State<'_, AppState>,
     thread_id: String,
+    account_id: Option<String>,
 ) -> Result<Vec<MessageHeader>, String> {
     let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
-        store
-            .list_thread_headers(&thread_id)
-            .map_err(|e| e.to_string())
+        if let Some(aid) = account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            store
+                .list_thread_headers_in_account(aid, &thread_id)
+                .map_err(|e| e.to_string())
+        } else {
+            store
+                .list_thread_headers(&thread_id)
+                .map_err(|e| e.to_string())
+        }
     })
     .await
     .map_err(|e| e.to_string())?
@@ -415,7 +460,7 @@ fn build_rendered_message_sync(
     let (sanitized_html, visible_attachments) =
         render_html_and_visible_attachments(eml_store, &detail, raw_main.as_deref());
     let headers = store
-        .list_thread_headers(&detail.header.thread_id)
+        .list_thread_headers_in_account(&detail.header.account_id, &detail.header.thread_id)
         .map_err(|e| e.to_string())?;
     let thread = if headers.is_empty() {
         vec![ThreadItem {
@@ -870,7 +915,7 @@ pub(crate) async fn get_message_raw_source(
 async fn finalize_imap_writeback(
     state: &AppState,
     op_ids: &[i64],
-    outcome: Result<(), String>,
+    outcome: Result<(), (bool, String)>,
 ) {
     let pool = state.db_pool.clone();
     let ids = op_ids.to_vec();
@@ -882,7 +927,12 @@ async fn finalize_imap_writeback(
                         let _ = store.delete_pending_imap_op(id);
                     }
                 }
-                Err(err_str) => {
+                Err((true, err_str)) => {
+                    for id in ids {
+                        let _ = store.record_pending_imap_op_transient_error(id, &err_str);
+                    }
+                }
+                Err((false, err_str)) => {
                     for id in ids {
                         let _ = store.mark_pending_imap_op_failed(id, &err_str);
                     }
@@ -893,9 +943,8 @@ async fn finalize_imap_writeback(
     .await;
 }
 
-#[tauri::command]
-pub(crate) async fn set_message_flags(
-    state: State<'_, AppState>,
+async fn set_message_flags_inner(
+    state: &AppState,
     message_ids: Vec<String>,
     is_read: Option<bool>,
     is_starred: Option<bool>,
@@ -991,13 +1040,13 @@ pub(crate) async fn set_message_flags(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err("Missing account credential for IMAP writeback".to_string())
+                Err((true, "Missing account credential for IMAP writeback".to_string()))
             } else {
                 imap_set_flags(&acct, &pw, &folder_imap, &uids, is_read, is_starred)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
             };
-            finalize_imap_writeback(&state, &op_ids, outcome).await;
+            finalize_imap_writeback(state, &op_ids, outcome).await;
         }
     }
 
@@ -1005,8 +1054,17 @@ pub(crate) async fn set_message_flags(
 }
 
 #[tauri::command]
-pub(crate) async fn move_messages_to_role(
+pub(crate) async fn set_message_flags(
     state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    is_read: Option<bool>,
+    is_starred: Option<bool>,
+) -> Result<usize, String> {
+    set_message_flags_inner(&state, message_ids, is_read, is_starred).await
+}
+
+async fn move_messages_to_role_inner(
+    state: &AppState,
     message_ids: Vec<String>,
     target_role: String,
 ) -> Result<Vec<RestoreFolderItem>, String> {
@@ -1140,17 +1198,26 @@ pub(crate) async fn move_messages_to_role(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err("Missing account credential for IMAP move".to_string())
+                Err((true, "Missing account credential for IMAP move".to_string()))
             } else {
                 imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
             };
-            finalize_imap_writeback(&state, &op_ids, outcome).await;
+            finalize_imap_writeback(state, &op_ids, outcome).await;
         }
     }
 
     Ok(moved_items)
+}
+
+#[tauri::command]
+pub(crate) async fn move_messages_to_role(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+    target_role: String,
+) -> Result<Vec<RestoreFolderItem>, String> {
+    move_messages_to_role_inner(&state, message_ids, target_role).await
 }
 
 #[tauri::command]
@@ -1268,11 +1335,11 @@ pub(crate) async fn restore_messages_to_folders(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err("Missing account credential for IMAP restore".to_string())
+                Err((true, "Missing account credential for IMAP restore".to_string()))
             } else {
                 imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
             };
             finalize_imap_writeback(&state, &op_ids, outcome).await;
         }
@@ -1281,9 +1348,8 @@ pub(crate) async fn restore_messages_to_folders(
     Ok(restored)
 }
 
-#[tauri::command]
-pub(crate) async fn delete_messages_permanently(
-    state: State<'_, AppState>,
+async fn delete_messages_permanently_inner(
+    state: &AppState,
     message_ids: Vec<String>,
 ) -> Result<usize, String> {
     let pool = state.db_pool.clone();
@@ -1390,17 +1456,157 @@ pub(crate) async fn delete_messages_permanently(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err("Missing account credential for IMAP delete".to_string())
+                Err((true, "Missing account credential for IMAP delete".to_string()))
             } else {
                 imap_delete_permanently(&acct, &pw, &folder_imap, &uids)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
             };
-            finalize_imap_writeback(&state, &op_ids, outcome).await;
+            finalize_imap_writeback(state, &op_ids, outcome).await;
         }
     }
 
     Ok(deleted)
+}
+
+#[tauri::command]
+pub(crate) async fn delete_messages_permanently(
+    state: State<'_, AppState>,
+    message_ids: Vec<String>,
+) -> Result<usize, String> {
+    delete_messages_permanently_inner(&state, message_ids).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn bulk_action_by_query(
+    state: State<'_, AppState>,
+    query: String,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    special_view: Option<String>,
+    action: String,
+    label_name: Option<String>,
+    target_folder_id: Option<String>,
+) -> Result<BulkQueryActionResult, String> {
+    let pool = state.db_pool.clone();
+    let scope = resolve_search_scope(
+        &query,
+        account_id.as_deref(),
+        folder_id.as_deref(),
+        special_view.as_deref(),
+    );
+    let ids = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_matching_message_ids_scoped(
+                &scope.effective_query,
+                scope.effective_account.as_deref(),
+                scope.effective_folder.as_deref(),
+                scope.effective_folder_role.as_deref(),
+                scope.min_date_ts,
+                scope.max_date_ts,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if ids.is_empty() {
+        return Ok(BulkQueryActionResult {
+            affected: 0,
+            moved_items: Vec::new(),
+        });
+    }
+
+    match action.as_str() {
+        "mark_read" => {
+            let affected = set_message_flags_inner(&state, ids, Some(true), None).await?;
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items: Vec::new(),
+            })
+        }
+        "mark_unread" => {
+            let affected = set_message_flags_inner(&state, ids, Some(false), None).await?;
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items: Vec::new(),
+            })
+        }
+        "star" => {
+            let affected = set_message_flags_inner(&state, ids, None, Some(true)).await?;
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items: Vec::new(),
+            })
+        }
+        "unstar" => {
+            let affected = set_message_flags_inner(&state, ids, None, Some(false)).await?;
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items: Vec::new(),
+            })
+        }
+        "archive" | "junk" | "trash" | "inbox" => {
+            let mut moved_items = move_messages_to_role_inner(&state, ids, action).await?;
+            let affected = moved_items.len();
+            if moved_items.len() > 2000 {
+                moved_items.clear();
+            }
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items,
+            })
+        }
+        "move_to_folder" => {
+            let fid = target_folder_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| state.tr("目标文件夹不能为空", "Target folder is required").to_string())?;
+            let mut moved_items =
+                super::accounts_folders::move_messages_to_folder_inner(&state, ids, fid).await?;
+            let affected = moved_items.len();
+            if moved_items.len() > 2000 {
+                moved_items.clear();
+            }
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items,
+            })
+        }
+        "add_label" | "remove_label" => {
+            let lbl = label_name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| state.tr("标签名不能为空", "Label name is required").to_string())?;
+            let attach = action == "add_label";
+            let pool = state.db_pool.clone();
+            let affected = tokio::task::spawn_blocking(move || {
+                let store = pool.get().map_err(|e| e.to_string())?;
+                store
+                    .set_messages_label(&ids, &lbl, attach)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items: Vec::new(),
+            })
+        }
+        "delete_permanent" => {
+            let affected = delete_messages_permanently_inner(&state, ids).await?;
+            Ok(BulkQueryActionResult {
+                affected,
+                moved_items: Vec::new(),
+            })
+        }
+        other => Err(format!(
+            "{}: {other}",
+            state.tr("不支持的批量操作", "Unsupported bulk query action")
+        )),
+    }
 }
 
 #[tauri::command]

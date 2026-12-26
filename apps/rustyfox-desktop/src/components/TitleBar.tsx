@@ -19,14 +19,16 @@ import {
   Server,
   Settings,
   Shield,
+  SlidersHorizontal,
   Square,
   Sun,
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useRef, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { BrandMark } from "./BrandMark";
 import { useI18n } from "../i18n";
+import type { PointOrigin } from "../motion/spatialTransitions";
 import type {
   AccentMode,
   DensityMode,
@@ -42,6 +44,7 @@ interface TitleBarProps {
   overflowMenuOpen: boolean;
   searchInput: string;
   searchInputRef: RefObject<HTMLInputElement | null>;
+  searchFocusTrigger?: number;
   status: ShellStatus | null;
   syncing: boolean;
   density: DensityMode;
@@ -58,12 +61,12 @@ interface TitleBarProps {
   onCloseOverflowMenu: () => void;
   onSearchInputChange: (val: string) => void;
   onOpenCmdk: () => void;
-  onOpenMcpTab: () => void;
+  onOpenMcpTab?: () => void;
   onSyncActive: () => void;
   onToggleDensity: () => void;
   onToggleLayout: () => void;
   onToggleAccent: () => void;
-  onCycleTheme: () => void;
+  onCycleTheme: (origin?: PointOrigin) => void;
   onMinimize: () => void;
   onToggleMax: () => void;
   onMaximizeMouseEnter: () => void;
@@ -100,7 +103,7 @@ export function TitleBar({
   overflowMenuOpen,
   searchInput,
   searchInputRef,
-  status,
+  searchFocusTrigger = 0,
   syncing,
   density,
   layout,
@@ -116,7 +119,6 @@ export function TitleBar({
   onCloseOverflowMenu,
   onSearchInputChange,
   onOpenCmdk,
-  onOpenMcpTab,
   onSyncActive,
   onToggleDensity,
   onToggleLayout,
@@ -131,17 +133,111 @@ export function TitleBar({
   const { t } = useI18n();
   const tabsContainerRef = useRef<HTMLDivElement | null>(null);
   const tabItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const [narrowSearchOpen, setNarrowSearchOpen] = useState(false);
+
+  const pinnedMailTab = tabs.find((tab) => tab.id === "mail") ?? null;
+  const scrollableTabs = pinnedMailTab ? tabs.filter((tab) => tab.id !== "mail") : tabs;
 
   useEffect(() => {
     const activeEl = tabItemRefs.current[activeTabId];
     activeEl?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [activeTabId, tabs.length]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const activeEl = tabItemRefs.current[activeTabId];
+      activeEl?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [activeTabId]);
+
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const close = () => setViewMenuOpen(false);
+    window.addEventListener("click", close);
+    return () => window.removeEventListener("click", close);
+  }, [viewMenuOpen]);
+
+  useEffect(() => {
+    if (searchFocusTrigger <= 0) return;
+    setNarrowSearchOpen(true);
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+    }, 0);
+  }, [searchFocusTrigger, searchInputRef]);
+
   const themeLabel =
     themePref === "system"
       ? t("theme.system")
       : themePref === "light"
         ? t("theme.light")
         : t("theme.dark");
+
+  const renderTabItem = (tab: WorkspaceTab, pinned = false) => (
+    <div
+      key={tab.id}
+      ref={(el) => {
+        tabItemRefs.current[tab.id] = el;
+      }}
+      className={`rf-tab${pinned ? " rf-tab-pinned" : ""}${activeTabId === tab.id ? " active" : ""}`}
+      data-tab-id={tab.id}
+      onMouseDown={(e) => {
+        if (e.button === 1 && tab.closable) {
+          e.preventDefault();
+        }
+      }}
+      onAuxClick={(e) => {
+        if (e.button === 1 && tab.closable) {
+          e.preventDefault();
+          onRequestCloseTab(tab.id);
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        onOpenTabContextMenu(tab.id, e.clientX, e.clientY);
+      }}
+    >
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTabId === tab.id}
+        className="rf-tab-main"
+        onClick={() => onSelectTab(tab.id)}
+        title={tab.title}
+      >
+        {tabIcon(tab, strokeW)}
+        <span
+          className="rf-tab-title"
+          data-vt-tab-msg-id={tab.kind === "message" ? tab.messageId : undefined}
+        >
+          {tab.title}
+        </span>
+        {tab.kind === "compose" && tab.compose.dirty && (
+          <span
+            className="rf-tab-dirty"
+            aria-label={t("titlebar.dirtyLabel")}
+            title={t("titlebar.dirtyLabel")}
+          />
+        )}
+      </button>
+      {tab.closable && (
+        <button
+          type="button"
+          className="rf-tab-close"
+          onClick={() => onRequestCloseTab(tab.id)}
+          aria-label={t("titlebar.closeTabAria", { title: tab.title })}
+          title={t("titlebar.closeTabTooltip")}
+        >
+          <X size={11} />
+        </button>
+      )}
+    </div>
+  );
+
+  const isNarrowSearchVisible = narrowSearchOpen || Boolean(searchInput);
+
   return (
     <header className="rf-titlebar">
       <span className="rf-brand-mark" title="RustyFox" aria-label="RustyFox">
@@ -159,12 +255,11 @@ export function TitleBar({
       </button>
 
       {tabs.length > 1 && (
-        <div className="rf-tabstrip-wrap">
+        <div className="rf-tabstrip-wrap" role="tablist" aria-label={t("titlebar.tablistAria")}>
+          {pinnedMailTab && renderTabItem(pinnedMailTab, true)}
           <div
             ref={tabsContainerRef}
             className="rf-tabs"
-            role="tablist"
-            aria-label={t("titlebar.tablistAria")}
             onWheel={(e) => {
               const el = tabsContainerRef.current;
               if (!el) return;
@@ -173,69 +268,17 @@ export function TitleBar({
               }
             }}
           >
-            {tabs.map((tab) => (
-              <div
-                key={tab.id}
-                ref={(el) => {
-                  tabItemRefs.current[tab.id] = el;
-                }}
-                className={`rf-tab${activeTabId === tab.id ? " active" : ""}`}
-                onMouseDown={(e) => {
-                  if (e.button === 1 && tab.closable) {
-                    e.preventDefault();
-                  }
-                }}
-                onAuxClick={(e) => {
-                  if (e.button === 1 && tab.closable) {
-                    e.preventDefault();
-                    onRequestCloseTab(tab.id);
-                  }
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  onOpenTabContextMenu(tab.id, e.clientX, e.clientY);
-                }}
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTabId === tab.id}
-                  className="rf-tab-main"
-                  onClick={() => onSelectTab(tab.id)}
-                  title={tab.title}
-                >
-                  {tabIcon(tab, strokeW)}
-                  <span className="rf-tab-title">{tab.title}</span>
-                  {tab.kind === "compose" && tab.compose.dirty && (
-                    <span
-                      className="rf-tab-dirty"
-                      aria-label={t("titlebar.dirtyLabel")}
-                      title={t("titlebar.dirtyLabel")}
-                    />
-                  )}
-                </button>
-                {tab.closable && (
-                  <button
-                    type="button"
-                    className="rf-tab-close"
-                    onClick={() => onRequestCloseTab(tab.id)}
-                    aria-label={t("titlebar.closeTabAria", { title: tab.title })}
-                    title={t("titlebar.closeTabTooltip")}
-                  >
-                    <X size={11} />
-                  </button>
-                )}
-              </div>
-            ))}
+            {scrollableTabs.map((tab) => renderTabItem(tab, false))}
           </div>
 
           {tabs.length > 2 && (
-            <div style={{ position: "relative" }}>
+            <div style={{ position: "relative", flexShrink: 0 }}>
               <button
                 type="button"
                 className="rf-icon-btn"
                 onClick={(e) => {
                   e.stopPropagation();
+                  setViewMenuOpen(false);
                   onToggleOverflowMenu();
                 }}
                 aria-label={t("titlebar.allTabsAria")}
@@ -248,7 +291,7 @@ export function TitleBar({
                 <div
                   className="rf-popover-menu"
                   role="menu"
-                  style={{ position: "absolute", top: 32, left: 0 }}
+                  style={{ position: "absolute", top: 32, right: 0 }}
                   onClick={(e) => e.stopPropagation()}
                 >
                   {tabs.map((tItem, idx) => {
@@ -288,9 +331,25 @@ export function TitleBar({
       )}
 
       {/* Dedicated empty drag spacer — double click maximizes/restores naturally via Tauri */}
-      <div className="rf-drag-spacer" data-tauri-drag-region />
+      <div
+        className={`rf-drag-spacer${tabs.length > 1 ? " has-tabs" : ""}`}
+        data-tauri-drag-region
+      />
 
-      <div className="rf-search-bar">
+      <button
+        type="button"
+        className="rf-icon-btn rf-search-toggle"
+        onClick={() => {
+          setNarrowSearchOpen(true);
+          window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        }}
+        aria-label={t("titlebar.searchAria")}
+        title={t("titlebar.searchPlaceholder")}
+      >
+        <Search size={14} strokeWidth={strokeW} />
+      </button>
+
+      <div className={`rf-search-bar${isNarrowSearchVisible ? " narrow-open" : ""}`}>
         <Search size={13} strokeWidth={strokeW} />
         <input
           ref={searchInputRef}
@@ -300,6 +359,11 @@ export function TitleBar({
           onFocus={() => {
             if (activeTabId !== "mail") onSelectTab("mail");
           }}
+          onBlur={() => {
+            if (!searchInput.trim()) {
+              setNarrowSearchOpen(false);
+            }
+          }}
           onChange={(e) => onSearchInputChange(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
@@ -308,6 +372,7 @@ export function TitleBar({
               if (searchInput) {
                 onSearchInputChange("");
               } else {
+                setNarrowSearchOpen(false);
                 searchInputRef.current?.blur();
               }
             }
@@ -333,22 +398,6 @@ export function TitleBar({
       <div className="rf-titlebar-right">
         <button
           type="button"
-          className={`rf-mcp-pill${activeTabId === "tab_mcp" ? " active" : ""}`}
-          onClick={onOpenMcpTab}
-          title={t("titlebar.mcpTooltip")}
-        >
-          <span
-            className={`rf-mcp-dot${
-              status?.mcp_mode === "OFF" ? " off" : status?.mcp_mode === "RW" ? " rw" : ""
-            }`}
-          />
-          <span>
-            MCP {status ? status.mcp_endpoint.replace("127.0.0.1", "") : ":47291"} · {status?.mcp_mode ?? "RO"}
-          </span>
-        </button>
-
-        <button
-          type="button"
           className="rf-icon-btn"
           onClick={onSyncActive}
           aria-label={t("titlebar.syncAria")}
@@ -356,37 +405,100 @@ export function TitleBar({
         >
           <RefreshCw size={14} strokeWidth={strokeW} className={syncing ? "spin" : undefined} />
         </button>
+
+        <div style={{ position: "relative" }}>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            aria-label={t("titlebar.viewMenuAria")}
+            aria-expanded={viewMenuOpen}
+            title={t("titlebar.viewMenuTooltip")}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCloseOverflowMenu();
+              setViewMenuOpen((v) => !v);
+            }}
+          >
+            <SlidersHorizontal size={14} strokeWidth={strokeW} />
+          </button>
+          {viewMenuOpen && (
+            <div
+              className="rf-popover-menu"
+              role="menu"
+              aria-label={t("titlebar.viewMenuAria")}
+              style={{ position: "absolute", top: 32, right: 0, minWidth: 192 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  onToggleDensity();
+                  setViewMenuOpen(false);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {density === "compact" ? (
+                    <Rows3 size={13} strokeWidth={strokeW} />
+                  ) : (
+                    <Rows2 size={13} strokeWidth={strokeW} />
+                  )}
+                  <span>{t("titlebar.densityMenu")}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                  {density === "compact" ? t("titlebar.densityCompact") : t("titlebar.densityComfortable")}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  onToggleLayout();
+                  setViewMenuOpen(false);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  {layout === "right" ? (
+                    <Columns2 size={13} strokeWidth={strokeW} />
+                  ) : (
+                    <PanelBottom size={13} strokeWidth={strokeW} />
+                  )}
+                  <span>{t("titlebar.layoutMenu")}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                  {layout === "right" ? t("titlebar.layoutRight") : t("titlebar.layoutBottom")}
+                </span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                className="rf-popover-item"
+                onClick={() => {
+                  onToggleAccent();
+                  setViewMenuOpen(false);
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Palette size={13} strokeWidth={strokeW} />
+                  <span>{t("titlebar.accentMenu")}</span>
+                </span>
+                <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                  {accent === "blue" ? t("titlebar.accentBlue") : t("titlebar.accentCopper")}
+                </span>
+              </button>
+            </div>
+          )}
+        </div>
+
         <button
           type="button"
           className="rf-icon-btn"
-          onClick={onToggleDensity}
-          aria-label={density === "compact" ? t("titlebar.toComfortable") : t("titlebar.toCompact")}
-          title={density === "compact" ? t("titlebar.toComfortable") : t("titlebar.toCompact")}
-        >
-          {density === "compact" ? <Rows3 size={14} strokeWidth={strokeW} /> : <Rows2 size={14} strokeWidth={strokeW} />}
-        </button>
-        <button
-          type="button"
-          className="rf-icon-btn"
-          onClick={onToggleLayout}
-          aria-label={t("titlebar.layoutAria")}
-          title={t("titlebar.layoutTooltip")}
-        >
-          {layout === "right" ? <Columns2 size={14} strokeWidth={strokeW} /> : <PanelBottom size={14} strokeWidth={strokeW} />}
-        </button>
-        <button
-          type="button"
-          className="rf-icon-btn"
-          onClick={onToggleAccent}
-          aria-label={t("titlebar.accentAria")}
-          title={accent === "blue" ? t("titlebar.accentBlueTip") : t("titlebar.accentCopperTip")}
-        >
-          <Palette size={14} strokeWidth={strokeW} />
-        </button>
-        <button
-          type="button"
-          className="rf-icon-btn"
-          onClick={onCycleTheme}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            onCycleTheme({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          }}
           aria-label={t("titlebar.themeAria")}
           title={t("titlebar.themeTooltip", { theme: themeLabel })}
         >

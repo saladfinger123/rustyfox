@@ -185,6 +185,24 @@ pub(crate) async fn run_filters_on_folder(
     filter_ids: Option<Vec<String>>,
     dry_run: bool,
 ) -> Result<FilterRunReport, String> {
+    let pool_lookup = state.db_pool.clone();
+    let fid_lookup = folder_id.clone();
+    let account_id: Option<String> = tokio::task::spawn_blocking(move || {
+        pool_lookup
+            .get()
+            .ok()
+            .and_then(|s| s.get_folder(&fid_lookup).ok().flatten())
+            .map(|f| f.account_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    let _global_guard = state.global_storage_lock.read().await;
+    let _sync_guard = match account_id {
+        Some(ref aid) => Some(state.account_sync_lock(aid).lock_owned().await),
+        None => None,
+    };
+
     let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;

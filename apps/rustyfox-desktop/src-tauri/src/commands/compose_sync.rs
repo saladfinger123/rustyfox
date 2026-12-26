@@ -3,14 +3,19 @@ use std::collections::HashMap;
 use base64::Engine;
 use chrono::Utc;
 use rustyfox_core::{
-    eml::{ParseEmlParams, extract_attachment_bytes, parse_eml_bytes},
+    eml::extract_attachment_bytes,
     mime::sanitize_windows_filename,
     model::{Account, AccountKind, Draft, DraftAttachmentMeta, FolderRole},
 };
 use rustyfox_proto::{
     idle::is_auth_error_msg,
-    imap::imap_append_message,
-    smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message, send_email},
+    imap::{flush_pending_imap_ops, imap_append_message_dedup},
+    outbox::{
+        OutboxError, enqueue_outgoing_to_outbox, finalize_outbox_append,
+        finalize_outbox_smtp_outcome, prepare_outbox_append, prepare_outbox_send,
+        submit_prepared_outbox_smtp,
+    },
+    smtp::{OutgoingAttachment, OutgoingEmail},
     sync::{
         SyncMode, SyncProgressEvent, SyncSummary, sync_account_imap_with_mode,
         sync_account_imap_with_progress, sync_folder_older_messages,
@@ -18,13 +23,17 @@ use rustyfox_proto::{
     },
 };
 use rustyfox_storage::{
-    EmlStore, ImportOptions, ImportStats, SecretStore, WindowsCredentialStore, export_mbox_folder,
-    import_eml_dir_with_progress, import_mbox_path_with_progress, rebuild_index,
+    EmlStore, ImportOptions, ImportStats, OutboxMessage, OutboxStatus, PendingImapOp, SecretStore,
+    WindowsCredentialStore, export_mbox_folder, import_eml_dir_with_progress,
+    import_mbox_path_with_progress, rebuild_index,
 };
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 use uuid::Uuid;
 
-use crate::state::{AppState, DraftAttachmentView, DraftInput, SendEmailInput, SendEmailOutput};
+use crate::state::{
+    AppState, DraftAttachmentView, DraftInput, OutboxSendEvent, ScheduledSendOutput,
+    SendEmailInput, SendEmailOutput,
+};
 
 #[tauri::command]
 pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
@@ -246,11 +255,11 @@ pub(crate) async fn delete_draft(state: State<'_, AppState>, draft_id: String) -
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub(crate) async fn send_email_ui(
-    state: State<'_, AppState>,
+async fn prepare_and_enqueue_desktop_outbox(
+    state: &AppState,
     input: SendEmailInput,
-) -> Result<SendEmailOutput, String> {
+    delay_secs: i64,
+) -> Result<(Account, OutboxMessage), String> {
     if input.to.is_empty() {
         return Err(state.tr("请填写至少一个收件人", "Please enter at least one recipient").into());
     }
@@ -272,7 +281,7 @@ pub(crate) async fn send_email_ui(
                 let key = (src_mid.to_string(), part_idx);
                 if let std::collections::hash_map::Entry::Vacant(e) = prefetched_src_atts.entry(key) {
                     let (_, _, bytes) =
-                        crate::commands::attachments::resolve_attachment_bytes(&state, src_mid, part_idx)
+                        crate::commands::attachments::resolve_attachment_bytes(state, src_mid, part_idx)
                             .await?;
                     e.insert(bytes);
                 }
@@ -280,7 +289,7 @@ pub(crate) async fn send_email_ui(
         }
     }
 
-    let (account, attachments) = tokio::task::spawn_blocking(move || -> Result<(Account, Vec<OutgoingAttachment>), String> {
+    tokio::task::spawn_blocking(move || -> Result<(Account, OutboxMessage), String> {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         let account = store
@@ -384,195 +393,585 @@ pub(crate) async fn send_email_ui(
             });
         }
 
-        Ok((account, resolved_atts))
+        let from_header =
+            rustyfox_proto::smtp::format_from_header(&account.display_name, &account.email);
+        let outgoing = OutgoingEmail {
+            from: from_header,
+            to: input.to,
+            cc: input.cc.unwrap_or_default(),
+            bcc: input.bcc.unwrap_or_default(),
+            subject: input.subject,
+            text_body: input.text_body,
+            html_body: input.html_body,
+            in_reply_to: input.in_reply_to,
+            references: input.references.unwrap_or_default(),
+            attachments: resolved_atts,
+            message_id: None,
+        };
+        let outbox = enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &account,
+            outgoing,
+            input.draft_id,
+            delay_secs,
+            is_zh,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((account, outbox))
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string())?
+}
 
-    let now_ts = Utc::now().timestamp();
-    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-    let domain = account
-        .email
-        .split('@')
-        .nth(1)
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or("rustyfox.local");
-    let rfc_id = format!("<{msg_id}@{domain}>");
-    let from_header = rustyfox_proto::smtp::format_from_header(&account.display_name, &account.email);
-    let outgoing = OutgoingEmail {
-        from: from_header,
-        to: input.to.clone(),
-        cc: input.cc.clone().unwrap_or_default(),
-        bcc: input.bcc.clone().unwrap_or_default(),
-        subject: input.subject.clone(),
-        text_body: input.text_body.clone(),
-        html_body: input.html_body.clone(),
-        in_reply_to: input.in_reply_to.clone(),
-        references: input.references.clone().unwrap_or_default(),
-        attachments,
-        message_id: Some(rfc_id),
-    };
+enum DesktopOutboxError {
+    NotScheduled,
+    Unknown(String),
+    Failed(String),
+}
 
-    let (raw_eml, mode, password_opt): (Vec<u8>, &'static str, Option<String>) =
-        if demo_mode || account.kind == AccountKind::LocalArchive {
-            let bytes = build_mime_message(&outgoing)
-                .map_err(|e| e.to_string())?
-                .formatted();
-            (bytes, "demo-local", None)
-        } else {
-            let password = WindowsCredentialStore
-                .get(&format!("account:{}", account.id))
-                .map_err(|e| {
-                    format!(
-                        "{}: {e}",
-                        state.tr(
-                            "未找到账户授权码（Windows 凭据管理器）",
-                            "Account password not found in Windows Credential Manager",
-                        )
-                    )
-                })?;
-            let bytes = send_email(&account, &password, &outgoing)
-                .await
-                .map_err(|e| e.to_string())?;
-            (bytes, "smtp-live", Some(password))
+impl DesktopOutboxError {
+    fn into_ipc_string(self, is_zh: bool) -> String {
+        match self {
+            Self::NotScheduled => {
+                if is_zh {
+                    "发件箱记录不在待发送状态".to_string()
+                } else {
+                    "Outbox item is not in scheduled state".to_string()
+                }
+            }
+            Self::Unknown(detail) => {
+                if is_zh {
+                    format!("[OUTBOX_UNKNOWN] 投递结果不明（提交后连接中断，不会自动重发，请先核对已发送）：{detail}")
+                } else {
+                    format!("[OUTBOX_UNKNOWN] Delivery outcome unknown (connection dropped after submission; will not auto-resend): {detail}")
+                }
+            }
+            Self::Failed(msg) => msg,
+        }
+    }
+}
+
+async fn deliver_outbox_id_desktop(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    outbox_id: &str,
+) -> Result<SendEmailOutput, DesktopOutboxError> {
+    let is_zh = state.is_zh();
+    let demo_mode = state.demo_mode;
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let oid = outbox_id.to_string();
+
+    // Phase 1: verify store + account exist BEFORE claiming `scheduled -> sending` so a
+    // missing account or storage init error transitions `scheduled -> failed` cleanly
+    // instead of leaving an orphaned `scheduled` or `sending` row.
+    let (account, prepared) = tokio::task::spawn_blocking(move || -> Result<(Account, _), OutboxError> {
+        let store = pool.get().map_err(|e| {
+            let msg = if is_zh {
+                format!("本地数据库暂时忙碌，邮件仍在发件箱队列中等待发送（请勿重复发送）：{e}")
+            } else {
+                format!("Local database temporarily busy; message remains queued in Outbox (do not resend): {e}")
+            };
+            OutboxError::Prepare(msg)
+        })?;
+        let eml_store = match EmlStore::new(&data_dir) {
+            Ok(es) => es,
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = store.mark_outbox_failed(&oid, &msg);
+                return Err(OutboxError::Prepare(msg));
+            }
         };
-
-    let data_dir_c = state.data_dir.clone();
-    let acct_id_c = account.id.clone();
-    let draft_id = input.draft_id.clone();
-    let msg_id_c = msg_id.clone();
-    let raw_for_append = raw_eml.clone();
-    let to_for_contacts = input.to.clone();
-    let cc_for_contacts = input.cc.clone().unwrap_or_default();
-    let bcc_for_contacts = input.bcc.clone().unwrap_or_default();
-
-    let should_append_sent = !demo_mode
-        && account.kind == AccountKind::Imap
-        && account.auto_append_sent
-        && std::env::var("SMTP_HOST").is_err()
-        && password_opt.is_some();
-
-    let pool_c = state.db_pool.clone();
-    let (rel_path, sent_imap_name, append_op_id) =
-        tokio::task::spawn_blocking(move || -> Result<(String, String, Option<i64>), String> {
-        let store = pool_c.get().map_err(|e| e.to_string())?;
-        let eml_store = EmlStore::new(&data_dir_c).map_err(|e| e.to_string())?;
-
-        let mut sent_folder = match store
-            .find_folder_by_role(&acct_id_c, FolderRole::Sent)
-            .map_err(|e| e.to_string())?
+        let row = store
+            .get_outbox_message(&oid)
+            .map_err(|e| OutboxError::Prepare(e.to_string()))?
+            .ok_or_else(|| OutboxError::NotFound(oid.clone()))?;
+        if row.status != OutboxStatus::Scheduled {
+            return Err(OutboxError::NotScheduled(oid.clone()));
+        }
+        let acct = match store
+            .get_account(&row.account_id)
+            .map_err(|e| OutboxError::Prepare(e.to_string()))?
         {
-            Some(f) => f,
-            None => store
-                .get_or_create_folder(&acct_id_c, "Sent", FolderRole::Sent)
-                .map_err(|e| e.to_string())?,
+            Some(a) => a,
+            None => {
+                let msg = format!("account not found: {}", row.account_id);
+                let _ = store.mark_outbox_failed(&oid, &msg);
+                return Err(OutboxError::Prepare(msg));
+            }
         };
-        if sent_folder.display_name == "Sent" && is_zh {
-            sent_folder.display_name = "已发送".to_string();
-            let _ = store.upsert_folder(&sent_folder);
-        }
-
-        let sent_folder_seg = if !sent_folder.display_name.trim().is_empty() {
-            sent_folder.display_name.as_str()
-        } else {
-            sent_folder.imap_name.as_str()
-        };
-        let (rel_path, sha256) = eml_store
-            .write_eml(&acct_id_c, sent_folder_seg, now_ts, &msg_id_c, &raw_eml)
-            .map_err(|e| e.to_string())?;
-
-        let mut detail = parse_eml_bytes(
-            &raw_eml,
-            ParseEmlParams {
-                id: msg_id_c.clone(),
-                account_id: &acct_id_c,
-                folder_id: &sent_folder.id,
-                imap_uid: None,
-                eml_rel_path: rel_path.clone(),
-                content_sha256: sha256,
-                is_read: true,
-                is_starred: false,
-            },
-        );
-        if detail.header.date_ts == 0 {
-            detail.header.date_ts = now_ts;
-        }
-        store.insert_message(&detail).map_err(|e| e.to_string())?;
-        let append_op_id = if should_append_sent {
-            let payload = serde_json::json!({ "eml_rel_path": rel_path }).to_string();
-            store
-                .enqueue_imap_op_for_message(
-                    &acct_id_c,
-                    "append_sent",
-                    &sent_folder.imap_name,
-                    Some(&sent_folder.imap_name),
-                    0,
-                    &payload,
-                    "",
-                    Some(&msg_id_c),
-                )
-                .ok()
-        } else {
-            None
-        };
-        let mut all_rcpts = Vec::new();
-        all_rcpts.extend(to_for_contacts);
-        all_rcpts.extend(cc_for_contacts);
-        all_rcpts.extend(bcc_for_contacts);
-        let _ = store.record_contact_usage(&all_rcpts);
-        if let Some(ref did) = draft_id {
-            let _ = store.delete_draft(did);
-        }
-        Ok((rel_path, sent_folder.imap_name, append_op_id))
+        let prep = prepare_outbox_send(&store, &eml_store, &oid)?;
+        Ok((acct, prep))
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| DesktopOutboxError::Failed(e.to_string()))?
+    .map_err(|e| match e {
+        OutboxError::NotScheduled(_) => DesktopOutboxError::NotScheduled,
+        OutboxError::Unknown(d) => DesktopOutboxError::Unknown(d),
+        other => DesktopOutboxError::Failed(other.to_string()),
+    })?;
 
-    if should_append_sent && let Some(pw) = password_opt {
-        let global_lock = state.global_storage_lock.clone();
-        let sync_lock = state.account_sync_lock(&account.id);
-        let bg_pool = state.db_pool.clone();
-        let bg_account = account.clone();
-        let bg_sent_imap = sent_imap_name.clone();
-        tokio::spawn(async move {
-            let _global_guard = global_lock.read().await;
-            let _sync_guard = sync_lock.lock_owned().await;
-            let res = imap_append_message(
-                &bg_account,
-                &pw,
-                &bg_sent_imap,
-                &raw_for_append,
-                true,
-            )
-            .await;
-            if let Some(op_id) = append_op_id {
+    let password = if demo_mode || account.kind == AccountKind::LocalArchive {
+        String::new()
+    } else {
+        match WindowsCredentialStore.get(&format!("account:{}", account.id)) {
+            Ok(pw) if !pw.trim().is_empty() => pw,
+            Ok(_) | Err(_) => {
+                let err_msg = state
+                    .tr(
+                        "未找到账户授权码（Windows 凭据管理器）",
+                        "Account password not found in Windows Credential Manager",
+                    )
+                    .to_string();
+                let pool_f = state.db_pool.clone();
+                let oid_f = prepared.outbox.id.clone();
+                let msg_f = err_msg.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(store) = bg_pool.get() {
-                        match res {
-                            Ok(()) => {
-                                let _ = store.delete_pending_imap_op(op_id);
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[imap] background APPEND to '{}' failed (queued for retry): {e}",
-                                    bg_sent_imap
-                                );
-                                let _ = store.mark_pending_imap_op_failed(op_id, &e.to_string());
-                            }
-                        }
+                    if let Ok(store) = pool_f.get() {
+                        let _ = store.mark_outbox_failed(&oid_f, &msg_f);
                     }
                 })
                 .await;
+                return Err(DesktopOutboxError::Failed(err_msg));
+            }
+        }
+    };
+
+    // Phase 2: pure async SMTP submission (zero SQLite held across `.await`).
+    let (mode, outcome) = submit_prepared_outbox_smtp(&account, &password, &prepared, demo_mode).await;
+    let smtp_accepted = matches!(outcome, rustyfox_proto::smtp::SmtpDeliveryOutcome::Accepted);
+    let fallback_rfc_mid = prepared.outbox.rfc_message_id.clone();
+
+    // Phase 3: persist SMTP outcome + local Sent copy.
+    // Once SMTP accepted, NEVER return Err regardless of local pool/disk errors.
+    let pool_c = state.db_pool.clone();
+    let data_dir_c = state.data_dir.clone();
+    let acct_c = account.clone();
+    let has_pw = !password.trim().is_empty();
+    let phase3_res = tokio::task::spawn_blocking(move || -> Result<_, OutboxError> {
+        let mut last_pool_err = None;
+        let mut store_opt = None;
+        for attempt in 0..3 {
+            match pool_c.get() {
+                Ok(s) => {
+                    store_opt = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_pool_err = Some(e.to_string());
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+        }
+        let store = store_opt.ok_or_else(|| {
+            OutboxError::Prepare(last_pool_err.unwrap_or_else(|| "db pool unavailable".to_string()))
+        })?;
+        let eml_store = EmlStore::new(&data_dir_c).map_err(|e| OutboxError::Prepare(e.to_string()))?;
+        finalize_outbox_smtp_outcome(
+            &store,
+            &eml_store,
+            &acct_c,
+            &prepared,
+            mode,
+            outcome,
+            has_pw,
+            demo_mode,
+            is_zh,
+        )
+    })
+    .await;
+
+    let report = match phase3_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) if !smtp_accepted => {
+            return Err(match e {
+                OutboxError::Unknown(detail) => DesktopOutboxError::Unknown(detail),
+                OutboxError::NotScheduled(_) => DesktopOutboxError::NotScheduled,
+                other => DesktopOutboxError::Failed(other.to_string()),
+            });
+        }
+        Ok(Err(local_err)) => {
+            eprintln!("[outbox] SMTP accepted {outbox_id}, local finalize deferred: {local_err}");
+            let warn = if is_zh {
+                format!("邮件已发送，但本地保存已发送副本失败（请勿重复发送）：{local_err}")
+            } else {
+                format!("Email sent, but saving local Sent copy failed (do not resend): {local_err}")
+            };
+            return Ok(SendEmailOutput {
+                message_id: fallback_rfc_mid,
+                eml_rel_path: String::new(),
+                mode,
+                warning: Some(warn),
+            });
+        }
+        Err(join_err) if !smtp_accepted => {
+            return Err(DesktopOutboxError::Failed(join_err.to_string()));
+        }
+        Err(join_err) => {
+            eprintln!("[outbox] SMTP accepted {outbox_id}, local finalize task failed: {join_err}");
+            let warn = if is_zh {
+                format!("邮件已发送，但本地保存任务异常（请勿重复发送）：{join_err}")
+            } else {
+                format!("Email sent, but local persistence task failed (do not resend): {join_err}")
+            };
+            return Ok(SendEmailOutput {
+                message_id: fallback_rfc_mid,
+                eml_rel_path: String::new(),
+                mode,
+                warning: Some(warn),
+            });
+        }
+    };
+
+    // Phase 4: background claim + Message-ID deduplicated IMAP APPEND under account_sync_lock.
+    if report.needs_background_append {
+        let global_lock = state.global_storage_lock.clone();
+        let sync_lock = state.account_sync_lock(&account.id);
+        let bg_pool = state.db_pool.clone();
+        let bg_dir = state.data_dir.clone();
+        let bg_account = account.clone();
+        let bg_pw = password;
+        let bg_oid = report.outbox_id.clone();
+        let app_bg = app.clone();
+        tokio::spawn(async move {
+            let _global_guard = global_lock.read().await;
+            let _sync_guard = sync_lock.lock_owned().await;
+            let pool1 = bg_pool.clone();
+            let dir1 = bg_dir.clone();
+            let acct1 = bg_account.clone();
+            let oid1 = bg_oid.clone();
+            let prep_append = tokio::task::spawn_blocking(move || {
+                let store = pool1.get().ok()?;
+                let eml_store = EmlStore::new(&dir1).ok()?;
+                prepare_outbox_append(&store, &eml_store, &acct1, &oid1, is_zh).ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(pa) = prep_append {
+                let append_res = imap_append_message_dedup(
+                    &bg_account,
+                    &bg_pw,
+                    &pa.target_folder,
+                    &pa.rfc_message_id,
+                    &pa.raw_eml,
+                    true,
+                )
+                .await;
+                let ok = append_res.is_ok();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let (Ok(store), Ok(eml_store)) = (bg_pool.get(), EmlStore::new(&bg_dir)) {
+                        let _ = finalize_outbox_append(&store, &eml_store, &pa, append_res);
+                    }
+                })
+                .await;
+                if ok {
+                    let _ = app_bg.emit("mailbox-updated", ());
+                }
             }
         });
     }
 
+    let _ = app.emit("mailbox-updated", ());
     Ok(SendEmailOutput {
-        message_id: msg_id,
-        eml_rel_path: rel_path,
-        mode,
-        warning: None,
+        message_id: report.sent_message_id.unwrap_or(report.outbox_id),
+        eml_rel_path: report.sent_eml_rel_path.unwrap_or_default(),
+        mode: report.mode,
+        warning: report.warning,
     })
+}
+
+/// Startup recovery: transition any orphaned `sending` outbox rows to `unknown` (never auto-resend),
+/// and dispatch any due `scheduled` outbox rows whose `not_before` has elapsed.
+pub(crate) fn recover_and_flush_outbox_on_startup(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let st = app.state::<AppState>();
+        let pool = st.db_pool.clone();
+        let due_ids: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
+            let Ok(store) = pool.get() else {
+                return Vec::new();
+            };
+            if let Ok(n) = store.recover_interrupted_sending_outbox()
+                && n > 0
+            {
+                eprintln!("[outbox] recovered {n} interrupted sending row(s) to unknown");
+            }
+            store
+                .list_outbox_messages(None, Some(&[OutboxStatus::Scheduled]))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|o| (o.id, o.not_before))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+
+        let now = Utc::now().timestamp();
+        for (oid, not_before) in due_ids {
+            let app_t = app.clone();
+            let wait_secs = (not_before - now).max(0) as u64;
+            tauri::async_runtime::spawn(async move {
+                if wait_secs > 0 {
+                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                }
+                let st_t = app_t.state::<AppState>();
+                let _ = deliver_outbox_id_desktop(&app_t, &st_t, &oid).await;
+            });
+        }
+    });
+}
+
+#[tauri::command]
+pub(crate) async fn send_email_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: SendEmailInput,
+) -> Result<SendEmailOutput, String> {
+    let (_acct, outbox) = prepare_and_enqueue_desktop_outbox(&state, input, 0).await?;
+    let is_zh = state.is_zh();
+    deliver_outbox_id_desktop(&app, &state, &outbox.id)
+        .await
+        .map_err(|e| e.into_ipc_string(is_zh))
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_send_email_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: SendEmailInput,
+    delay_secs: u32,
+) -> Result<ScheduledSendOutput, String> {
+    let delay = i64::from(delay_secs.min(3600));
+    let (acct, outbox) = prepare_and_enqueue_desktop_outbox(&state, input, delay).await?;
+    let mode = if state.demo_mode || acct.kind == AccountKind::LocalArchive {
+        "demo-local"
+    } else {
+        "smtp-live"
+    };
+    let outbox_id = outbox.id.clone();
+    let not_before = outbox.not_before;
+
+    let app_bg = app.clone();
+    let oid_bg = outbox_id.clone();
+    tauri::async_runtime::spawn(async move {
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(delay as u64)).await;
+        }
+        let st = app_bg.state::<AppState>();
+        // Deliver directly: `deliver_outbox_id_desktop` atomically checks/claims `scheduled -> sending`
+        // and returns `NotScheduled` if already cancelled or flushed, while surfacing real DB errors
+        // so the compose tab never hangs silently.
+        match deliver_outbox_id_desktop(&app_bg, &st, &oid_bg).await {
+            Ok(out) => {
+                let _ = app_bg.emit(
+                    "outbox-send-result",
+                    OutboxSendEvent {
+                        outbox_id: oid_bg,
+                        status: "sent".to_string(),
+                        message_id: Some(out.message_id),
+                        eml_rel_path: Some(out.eml_rel_path),
+                        mode: out.mode.to_string(),
+                        warning: out.warning,
+                        error: None,
+                    },
+                );
+            }
+            Err(DesktopOutboxError::NotScheduled) => {
+                // Already claimed by Send Now / app-exit flush or cancelled by user.
+            }
+            Err(err) => {
+                let is_zh = st.is_zh();
+                let db_status = match &err {
+                    DesktopOutboxError::Unknown(_) => "unknown".to_string(),
+                    _ => "failed".to_string(),
+                };
+                let _ = app_bg.emit(
+                    "outbox-send-result",
+                    OutboxSendEvent {
+                        outbox_id: oid_bg,
+                        status: db_status,
+                        message_id: None,
+                        eml_rel_path: None,
+                        mode: mode.to_string(),
+                        warning: None,
+                        error: Some(err.into_ipc_string(is_zh)),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(ScheduledSendOutput {
+        outbox_id,
+        not_before,
+        mode,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_scheduled_send_ui(
+    state: State<'_, AppState>,
+    outbox_id: String,
+) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let row = store.get_outbox_message(&outbox_id).map_err(|e| e.to_string())?;
+        let cancelled = store
+            .cancel_scheduled_outbox(&outbox_id)
+            .map_err(|e| e.to_string())?;
+        if cancelled
+            && let Some(r) = row
+            && let Ok(eml_store) = EmlStore::new(&data_dir)
+        {
+            let _ = eml_store.delete_outbox_eml(&r.eml_rel_path);
+        }
+        Ok(cancelled)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn flush_scheduled_outbox_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    outbox_id: Option<String>,
+) -> Result<usize, String> {
+    let scheduled_ids: Vec<String> = if let Some(target_id) = outbox_id {
+        vec![target_id]
+    } else {
+        let pool = state.db_pool.clone();
+        tokio::task::spawn_blocking(move || {
+            let store = pool.get().map_err(|e| e.to_string())?;
+            let rows = store
+                .list_outbox_messages(None, Some(&[OutboxStatus::Scheduled]))
+                .map_err(|e| e.to_string())?;
+            Ok::<Vec<String>, String>(rows.into_iter().map(|r| r.id).collect())
+        })
+        .await
+        .map_err(|e| e.to_string())??
+    };
+
+    let mut flushed = 0usize;
+    let is_zh = state.is_zh();
+    for oid in scheduled_ids {
+        match deliver_outbox_id_desktop(&app, &state, &oid).await {
+            Ok(out) => {
+                flushed += 1;
+                let _ = app.emit(
+                    "outbox-send-result",
+                    OutboxSendEvent {
+                        outbox_id: oid,
+                        status: "sent".to_string(),
+                        message_id: Some(out.message_id),
+                        eml_rel_path: Some(out.eml_rel_path),
+                        mode: out.mode.to_string(),
+                        warning: out.warning,
+                        error: None,
+                    },
+                );
+            }
+            Err(DesktopOutboxError::NotScheduled) => {
+                // Already claimed by timer or cancelled by user — never emit a bogus error event.
+            }
+            Err(err) => {
+                let db_status = match &err {
+                    DesktopOutboxError::Unknown(_) => "unknown".to_string(),
+                    _ => "failed".to_string(),
+                };
+                let _ = app.emit(
+                    "outbox-send-result",
+                    OutboxSendEvent {
+                        outbox_id: oid,
+                        status: db_status,
+                        message_id: None,
+                        eml_rel_path: None,
+                        mode: if state.demo_mode {
+                            "demo-local".to_string()
+                        } else {
+                            "smtp-live".to_string()
+                        },
+                        warning: None,
+                        error: Some(err.into_ipc_string(is_zh)),
+                    },
+                );
+            }
+        }
+    }
+    Ok(flushed)
+}
+
+#[tauri::command]
+pub(crate) async fn list_outbox_messages(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<Vec<OutboxMessage>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_outbox_messages(account_id.as_deref(), None)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn retry_outbox_message(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    outbox_id: String,
+) -> Result<SendEmailOutput, String> {
+    let pool = state.db_pool.clone();
+    let oid = outbox_id.clone();
+    let requeued = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .requeue_outbox_for_manual_retry(&oid)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if !requeued {
+        return Err(state
+            .tr("该发件箱记录当前不可重试", "Outbox item is not in a retryable state")
+            .into());
+    }
+    let is_zh = state.is_zh();
+    deliver_outbox_id_desktop(&app, &state, &outbox_id)
+        .await
+        .map_err(|e| e.into_ipc_string(is_zh))
+}
+
+#[tauri::command]
+pub(crate) async fn discard_outbox_message(
+    state: State<'_, AppState>,
+    outbox_id: String,
+) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let row = store.get_outbox_message(&outbox_id).map_err(|e| e.to_string())?;
+        let deleted = store
+            .delete_outbox_message(&outbox_id)
+            .map_err(|e| e.to_string())?;
+        if deleted
+            && let Some(r) = row
+            && let Ok(eml_store) = EmlStore::new(&data_dir)
+        {
+            let _ = eml_store.delete_outbox_eml(&r.eml_rel_path);
+        }
+        Ok(deleted)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1045,6 +1444,133 @@ pub(crate) async fn rebuild_index_ui(state: State<'_, AppState>) -> Result<Impor
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
         rebuild_index(&store, &eml_store, 500).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn list_pending_imap_ops(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<Vec<PendingImapOp>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_all_pending_imap_ops(account_id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn retry_pending_imap_ops(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    op_ids: Option<Vec<i64>>,
+    account_id: Option<String>,
+) -> Result<usize, String> {
+    let pool = state.db_pool.clone();
+    let demo_mode = state.demo_mode;
+    let affected_accounts: Vec<Account> = tokio::task::spawn_blocking(move || -> Result<Vec<Account>, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let ops: Vec<PendingImapOp> = if let Some(ids) = op_ids {
+            let mut found = Vec::new();
+            for id in ids {
+                if let Some(op) = store.get_pending_imap_op(id).map_err(|e| e.to_string())? {
+                    let _ = store.reset_pending_imap_op_attempts(op.id);
+                    found.push(op);
+                }
+            }
+            found
+        } else {
+            let all = store
+                .list_all_pending_imap_ops(account_id.as_deref())
+                .map_err(|e| e.to_string())?;
+            for op in &all {
+                let _ = store.reset_pending_imap_op_attempts(op.id);
+            }
+            all
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut accounts = Vec::new();
+        for op in ops {
+            if seen.insert(op.account_id.clone())
+                && let Some(acct) = store
+                    .get_account(&op.account_id)
+                    .map_err(|e| e.to_string())?
+                && acct.kind == AccountKind::Imap
+            {
+                accounts.push(acct);
+            }
+        }
+        Ok(accounts)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if demo_mode || affected_accounts.is_empty() {
+        return Ok(0);
+    }
+
+    let mut total_flushed = 0usize;
+    let mut last_err: Option<String> = None;
+    for acct in affected_accounts {
+        let _global_guard = state.global_storage_lock.read().await;
+        let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+        let pw = match WindowsCredentialStore.get(&format!("account:{}", acct.id)) {
+            Ok(p) if !p.trim().is_empty() => p,
+            _ => {
+                last_err = Some(
+                    state
+                        .tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
+                        .to_string(),
+                );
+                continue;
+            }
+        };
+        let pool_bg = state.db_pool.clone();
+        let acct_bg = acct.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let store = pool_bg.get().map_err(|e| e.to_string())?;
+            let rt = tokio::runtime::Handle::current();
+            rt.block_on(flush_pending_imap_ops(&store, &acct_bg, &pw))
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|inner| inner);
+        match res {
+            Ok(flushed) => total_flushed += flushed,
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    if total_flushed > 0 {
+        let _ = app.emit("mailbox-updated", ());
+    } else if let Some(err) = last_err {
+        return Err(err);
+    }
+    Ok(total_flushed)
+}
+
+#[tauri::command]
+pub(crate) async fn discard_pending_imap_ops(
+    state: State<'_, AppState>,
+    op_ids: Vec<i64>,
+) -> Result<usize, String> {
+    if op_ids.is_empty() {
+        return Ok(0);
+    }
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .delete_pending_imap_ops(&op_ids)
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

@@ -4,6 +4,7 @@ import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import DOMPurify from "dompurify";
 import {
+  AlertCircle,
   Bold,
   ChevronDown,
   ChevronRight,
@@ -31,11 +32,18 @@ import {
 import { toast } from "sonner";
 import { api } from "../api";
 import { useI18n } from "../i18n";
+import { UndoCountdownRing } from "../motion/microInteractions";
+import {
+  FoldedEnvelopeIcon,
+  animateEnvelopeUnfold,
+  launchSendEnvelopeFlight,
+} from "../motion/signatureMotion";
 import type {
   Account,
   ComposeAttachment,
   ComposeAutoSaveSecs,
   ComposeData,
+  OutboxSendEvent,
   Signature,
   UndoSendSecs,
 } from "../types";
@@ -52,6 +60,7 @@ import { detectMissingAttachmentHint, formatSize, parseEmailList } from "../util
 
 interface ComposeTabProps {
   tabId: string;
+  isActive?: boolean;
   data: ComposeData;
   accounts: Account[];
   signatures: Signature[];
@@ -64,6 +73,18 @@ interface ComposeTabProps {
 }
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const OUTBOX_UNKNOWN_PREFIX = "[OUTBOX_UNKNOWN]";
+
+function parseOutboxError(raw: string): { isUnknown: boolean; message: string } {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith(OUTBOX_UNKNOWN_PREFIX)) {
+    return {
+      isUnknown: true,
+      message: trimmed.slice(OUTBOX_UNKNOWN_PREFIX.length).trim() || trimmed,
+    };
+  }
+  return { isUnknown: false, message: trimmed };
+}
 
 const InlineImage = TiptapNode.create({
   name: "inlineImage",
@@ -220,6 +241,7 @@ function convertRawDataImagesAndPrune(
 
 export function ComposeTab({
   tabId,
+  isActive = true,
   data,
   accounts,
   signatures,
@@ -242,6 +264,8 @@ export function ComposeTab({
     return () => mo.disconnect();
   }, []);
   const [sending, setSending] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+  const [sendErrorUnknown, setSendErrorUnknown] = useState(false);
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [confirmMissingAttachOpen, setConfirmMissingAttachOpen] = useState(false);
@@ -253,13 +277,26 @@ export function ComposeTab({
   const [linkUrlInput, setLinkUrlInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inlineImageInputRef = useRef<HTMLInputElement | null>(null);
+  const composePaneRef = useRef<HTMLDivElement | null>(null);
+  const sendDockRef = useRef<HTMLDivElement | null>(null);
   const toInputRef = useRef<RecipientInputHandle | null>(null);
   const ccInputRef = useRef<RecipientInputHandle | null>(null);
   const bccInputRef = useRef<RecipientInputHandle | null>(null);
+  const subjectInputRef = useRef<HTMLInputElement | null>(null);
+  const lastFocusTargetRef = useRef<"to" | "cc" | "bcc" | "subject" | "editor" | null>(null);
+  const lastEditorSelectionRef = useRef<{ from: number; to: number } | null>(null);
+  const lastSubjectSelectionRef = useRef<{ start: number | null; end: number | null }>({
+    start: null,
+    end: null,
+  });
+  const hasInitialFocusedRef = useRef(false);
+  const wasActiveRef = useRef(false);
   const editSeqRef = useRef(0);
-  const undoTimerRef = useRef<number | null>(null);
   const undoIntervalRef = useRef<number | null>(null);
   const undoToastIdRef = useRef<string | number | null>(null);
+  const scheduledOutboxIdRef = useRef<string | null>(null);
+  const failedOutboxIdRef = useRef<string | null>(null);
+  const staleFailedOutboxIdRef = useRef<string | null>(null);
   const saveInFlightRef = useRef<Promise<string | null> | null>(null);
   const sentFlagRef = useRef(false);
   const onChangeRef = useRef(onChange);
@@ -277,6 +314,7 @@ export function ComposeTab({
   const emitDirtyChange = useCallback(
     (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => {
       editSeqRef.current += 1;
+      failedOutboxIdRef.current = null;
       onChangeRef.current(updater, nextTitle);
     },
     [],
@@ -294,6 +332,19 @@ export function ComposeTab({
       SignatureBlock,
     ],
     content: initialContent,
+    onFocus: ({ editor: ed }) => {
+      lastFocusTargetRef.current = "editor";
+      lastEditorSelectionRef.current = {
+        from: ed.state.selection.from,
+        to: ed.state.selection.to,
+      };
+    },
+    onSelectionUpdate: ({ editor: ed }) => {
+      lastEditorSelectionRef.current = {
+        from: ed.state.selection.from,
+        to: ed.state.selection.to,
+      };
+    },
     onUpdate: ({ editor: ed }) => {
       const htmlBody = ed.getHTML();
       const textBody = ed.getText();
@@ -325,7 +376,7 @@ export function ComposeTab({
   });
 
   useEffect(() => {
-    editor?.setEditable(!isLocked);
+    editor?.setEditable(!isLocked, false);
   }, [editor, isLocked]);
 
   useEffect(() => {
@@ -335,10 +386,6 @@ export function ComposeTab({
   }, [isLocked]);
 
   const clearUndoTimers = useCallback(() => {
-    if (undoTimerRef.current !== null) {
-      window.clearTimeout(undoTimerRef.current);
-      undoTimerRef.current = null;
-    }
     if (undoIntervalRef.current !== null) {
       window.clearInterval(undoIntervalRef.current);
       undoIntervalRef.current = null;
@@ -634,6 +681,86 @@ export function ComposeTab({
     persistDraftSerialized,
   ]);
 
+  const shouldFocusBodyInitially =
+    data.composeKind === "reply" ||
+    data.composeKind === "draft" ||
+    Boolean(data.draftId);
+
+  useEffect(() => {
+    if (!isActive) {
+      wasActiveRef.current = false;
+      return;
+    }
+    const becomingActive = !wasActiveRef.current;
+    if (!hasInitialFocusedRef.current) {
+      if (shouldFocusBodyInitially && !editor) return;
+      let cancelled = false;
+      const applyInitialFocus = () => {
+        if (cancelled) return;
+        if (shouldFocusBodyInitially) {
+          if (!editor || editor.isDestroyed) return;
+          editor.commands.focus("start");
+          lastFocusTargetRef.current = "editor";
+        } else {
+          toInputRef.current?.focus();
+          lastFocusTargetRef.current = "to";
+        }
+        hasInitialFocusedRef.current = true;
+        wasActiveRef.current = true;
+      };
+      const frame = window.requestAnimationFrame(applyInitialFocus);
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(frame);
+      };
+    }
+    if (!becomingActive) return;
+    let cancelled = false;
+    const frame = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      wasActiveRef.current = true;
+      const target = lastFocusTargetRef.current;
+      if (target === "to") {
+        toInputRef.current?.focus();
+      } else if (target === "cc") {
+        ccInputRef.current?.focus();
+      } else if (target === "bcc") {
+        bccInputRef.current?.focus();
+      } else if (target === "subject") {
+        const el = subjectInputRef.current;
+        if (el) {
+          el.focus();
+          const { start, end } = lastSubjectSelectionRef.current;
+          if (start !== null && end !== null) {
+            try {
+              el.setSelectionRange(start, end);
+            } catch {
+              // ignore non-selectable input edge cases
+            }
+          }
+        }
+      } else if (target === "editor" && editor && !editor.isDestroyed) {
+        const saved = lastEditorSelectionRef.current;
+        if (saved) {
+          const maxPos = editor.state.doc.content.size;
+          const from = Math.max(0, Math.min(saved.from, maxPos));
+          const to = Math.max(0, Math.min(saved.to, maxPos));
+          editor.chain().focus().setTextSelection({ from, to }).run();
+        } else {
+          editor.commands.focus("start");
+        }
+      } else if (shouldFocusBodyInitially) {
+        editor?.commands.focus("start");
+      } else {
+        toInputRef.current?.focus();
+      }
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame);
+    };
+  }, [isActive, editor, shouldFocusBodyInitially]);
+
   const handleSaveDraft = () => {
     void persistDraftSerialized(true);
   };
@@ -657,28 +784,15 @@ export function ComposeTab({
     [t],
   );
 
-  const executeSendNow = useCallback(async () => {
-    clearUndoTimers();
-    if (saveInFlightRef.current) {
-      await saveInFlightRef.current.catch(() => null);
-    }
-    const snap = flushPendingRecipients();
-    if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
-      toast.error(t("compose.noValidImap"));
-      return;
-    }
-    const validated = validateRecipientsForSend(snap);
-    if (!validated) return;
-
-    setSending(true);
-    try {
+  const buildSendPayload = useCallback(
+    (snap: ComposeData, validated: { toList: string[]; ccList: string[]; bccList: string[] }) => {
       const combinedRaw = snap.quotedHtml ? `${snap.htmlBody}${snap.quotedHtml}` : snap.htmlBody;
       const { html: normalizedHtml, attachments: cleanAttachments } = convertRawDataImagesAndPrune(
         combinedRaw,
         snap.attachments,
       );
       const htmlForSend = prepareHtmlForCidSend(normalizedHtml, cleanAttachments);
-      const res = await api.sendEmail({
+      return {
         account_id: snap.accountId,
         to: validated.toList,
         cc: validated.ccList,
@@ -699,8 +813,124 @@ export function ComposeTab({
           is_inline: att.is_inline,
         })),
         draft_id: dataRef.current.draftId ?? snap.draftId ?? null,
-      });
+      };
+    },
+    [t],
+  );
+
+  const handleOutboxSendEvent = useCallback(
+    (evt: OutboxSendEvent) => {
+      if (!scheduledOutboxIdRef.current || evt.outbox_id !== scheduledOutboxIdRef.current) {
+        return;
+      }
+      scheduledOutboxIdRef.current = null;
+      clearUndoTimers();
+      setSending(false);
+      if (evt.status === "sent" || evt.status === "sent_copy_saved") {
+        sentFlagRef.current = true;
+        failedOutboxIdRef.current = null;
+        staleFailedOutboxIdRef.current = null;
+        setSendError(null);
+        setSendErrorUnknown(false);
+        launchSendEnvelopeFlight({
+          sourceEl: sendDockRef.current ?? composePaneRef.current,
+          accountId: dataRef.current.accountId,
+        });
+        toast.success(
+          evt.mode === "demo" || evt.mode === "demo-local" ? t("compose.demoSent") : t("compose.sent"),
+        );
+        if (evt.warning) {
+          toast.warning(evt.warning);
+        }
+        onSent(tabId);
+      } else {
+        const isUnknown = evt.status === "unknown";
+        failedOutboxIdRef.current = isUnknown ? null : evt.outbox_id;
+        staleFailedOutboxIdRef.current = isUnknown ? null : evt.outbox_id;
+        setSendErrorUnknown(isUnknown);
+        const parsedErr = parseOutboxError(evt.error || evt.status);
+        const errText = parsedErr.message;
+        setSendError(errText);
+        if (!isUnknown) {
+          animateEnvelopeUnfold(composePaneRef.current);
+        }
+        toast.error(
+          isUnknown
+            ? t("compose.sendUnknownBanner", { err: errText })
+            : t("compose.sendFailed", { err: errText }),
+        );
+      }
+    },
+    [clearUndoTimers, onSent, tabId, t],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+    void api
+      .subscribeOutboxSendResult((evt) => {
+        if (!cancelled) handleOutboxSendEvent(evt);
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unlisten) unlisten();
+    };
+  }, [handleOutboxSendEvent]);
+
+  const cancelScheduledSend = useCallback(async () => {
+    const oid = scheduledOutboxIdRef.current;
+    if (!oid) {
+      clearUndoTimers();
+      return;
+    }
+    try {
+      const cancelled = await api.cancelScheduledSend(oid);
+      if (cancelled) {
+        scheduledOutboxIdRef.current = null;
+        clearUndoTimers();
+        toast.info(t("compose.sendCancelled"));
+      } else {
+        toast.info(t("compose.cancelTooLate"));
+      }
+    } catch (err) {
+      toast.error(String(err));
+    }
+  }, [clearUndoTimers, t]);
+
+  const executeSendNow = useCallback(async () => {
+    clearUndoTimers();
+    if (saveInFlightRef.current) {
+      await saveInFlightRef.current.catch(() => null);
+    }
+    const snap = flushPendingRecipients();
+    if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
+      toast.error(t("compose.noValidImap"));
+      return;
+    }
+    const validated = validateRecipientsForSend(snap);
+    if (!validated) return;
+
+    setSending(true);
+    setSendError(null);
+    setSendErrorUnknown(false);
+    const staleFailedId = staleFailedOutboxIdRef.current ?? failedOutboxIdRef.current;
+    if (staleFailedId) {
+      failedOutboxIdRef.current = null;
+      staleFailedOutboxIdRef.current = null;
+      void api.discardOutboxMessage(staleFailedId).catch(() => {});
+    }
+    try {
+      const res = await api.sendEmail(buildSendPayload(snap, validated));
       sentFlagRef.current = true;
+      launchSendEnvelopeFlight({
+        sourceEl: sendDockRef.current ?? composePaneRef.current,
+        accountId: snap.accountId,
+      });
       toast.success(
         res.mode === "demo" || res.mode === "demo-local" ? t("compose.demoSent") : t("compose.sent"),
       );
@@ -709,11 +939,89 @@ export function ComposeTab({
       }
       onSent(tabId);
     } catch (err) {
-      toast.error(t("compose.sendFailed", { err: String(err) }));
+      const { isUnknown, message: errText } = parseOutboxError(String(err));
+      setSendErrorUnknown(isUnknown);
+      setSendError(errText);
+      if (!isUnknown) {
+        animateEnvelopeUnfold(composePaneRef.current);
+      }
+      toast.error(
+        isUnknown
+          ? t("compose.sendUnknownBanner", { err: errText })
+          : t("compose.sendFailed", { err: errText }),
+      );
     } finally {
       setSending(false);
     }
-  }, [clearUndoTimers, flushPendingRecipients, validateRecipientsForSend, onSent, sendableAccounts, tabId, t]);
+  }, [buildSendPayload, clearUndoTimers, flushPendingRecipients, validateRecipientsForSend, onSent, sendableAccounts, tabId, t]);
+
+  const flushScheduledSendNow = useCallback(async () => {
+    if (scheduledOutboxIdRef.current) {
+      const oid = scheduledOutboxIdRef.current;
+      setSending(true);
+      try {
+        await api.flushScheduledOutbox(oid);
+      } catch (err) {
+        setSending(false);
+        const { isUnknown, message: errText } = parseOutboxError(String(err));
+        setSendErrorUnknown(isUnknown);
+        setSendError(errText);
+        toast.error(
+          isUnknown
+            ? t("compose.sendUnknownBanner", { err: errText })
+            : t("compose.sendFailed", { err: errText }),
+        );
+      }
+      return;
+    }
+    await executeSendNow();
+  }, [executeSendNow, t]);
+
+  const retryFailedSend = useCallback(async () => {
+    const failedId = failedOutboxIdRef.current;
+    if (!failedId) {
+      await executeSendNow();
+      return;
+    }
+    setSending(true);
+    setSendError(null);
+    setSendErrorUnknown(false);
+    try {
+      const res = await api.retryOutboxMessage(failedId);
+      failedOutboxIdRef.current = null;
+      staleFailedOutboxIdRef.current = null;
+      sentFlagRef.current = true;
+      launchSendEnvelopeFlight({
+        sourceEl: sendDockRef.current ?? composePaneRef.current,
+        accountId: dataRef.current.accountId,
+      });
+      toast.success(
+        res.mode === "demo" || res.mode === "demo-local" ? t("compose.demoSent") : t("compose.sent"),
+      );
+      if (res.warning) {
+        toast.warning(res.warning);
+      }
+      onSent(tabId);
+    } catch (err) {
+      const { isUnknown, message: errText } = parseOutboxError(String(err));
+      if (isUnknown) {
+        failedOutboxIdRef.current = null;
+        staleFailedOutboxIdRef.current = null;
+      }
+      setSendErrorUnknown(isUnknown);
+      setSendError(errText);
+      if (!isUnknown) {
+        animateEnvelopeUnfold(composePaneRef.current);
+      }
+      toast.error(
+        isUnknown
+          ? t("compose.sendUnknownBanner", { err: errText })
+          : t("compose.sendFailed", { err: errText }),
+      );
+    } finally {
+      setSending(false);
+    }
+  }, [executeSendNow, onSent, tabId, t]);
 
   const handleSend = useCallback((skipMissingAttachCheck = false) => {
     if (sending || undoCountdown !== null) return;
@@ -722,7 +1030,8 @@ export function ComposeTab({
       toast.error(t("compose.noValidImap"));
       return;
     }
-    if (!validateRecipientsForSend(snap)) return;
+    const validated = validateRecipientsForSend(snap);
+    if (!validated) return;
     const hasRegularAttach = snap.attachments.some((a) => !a.is_inline);
     if (
       !skipMissingAttachCheck &&
@@ -737,43 +1046,69 @@ export function ComposeTab({
       void executeSendNow();
       return;
     }
-    setUndoCountdown(undoSendSecs);
-    let remaining = undoSendSecs;
-    undoIntervalRef.current = window.setInterval(() => {
-      remaining -= 1;
-      if (remaining > 0) {
-        setUndoCountdown(remaining);
-      }
-    }, 1000);
-    undoTimerRef.current = window.setTimeout(() => {
-      void executeSendNow();
-    }, undoSendSecs * 1000);
-    undoToastIdRef.current = toast(
-      t("compose.undoScheduled", { secs: undoSendSecs, subject: snap.subject || t("common.noSubject") }),
-      {
-        duration: undoSendSecs * 1000 + 400,
-        action: {
-          label: t("compose.undoSend"),
-          onClick: () => {
-            clearUndoTimers();
-            toast.info(t("compose.sendCancelled"));
+    setSending(true);
+    setSendError(null);
+    setSendErrorUnknown(false);
+    const staleFailedId = staleFailedOutboxIdRef.current ?? failedOutboxIdRef.current;
+    if (staleFailedId) {
+      failedOutboxIdRef.current = null;
+      staleFailedOutboxIdRef.current = null;
+      void api.discardOutboxMessage(staleFailedId).catch(() => {});
+    }
+    void (async () => {
+      try {
+        if (saveInFlightRef.current) {
+          await saveInFlightRef.current.catch(() => null);
+        }
+        const scheduled = await api.scheduleSendEmail(
+          buildSendPayload(dataRef.current, validated),
+          undoSendSecs,
+        );
+        scheduledOutboxIdRef.current = scheduled.outbox_id;
+        setSending(false);
+        setUndoCountdown(undoSendSecs);
+        let remaining = undoSendSecs;
+        undoIntervalRef.current = window.setInterval(() => {
+          remaining -= 1;
+          if (remaining > 0) {
+            setUndoCountdown(remaining);
+          } else if (undoIntervalRef.current !== null) {
+            window.clearInterval(undoIntervalRef.current);
+            undoIntervalRef.current = null;
+          }
+        }, 1000);
+        undoToastIdRef.current = toast(
+          t("compose.undoScheduled", { secs: undoSendSecs, subject: snap.subject || t("common.noSubject") }),
+          {
+            duration: undoSendSecs * 1000 + 600,
+            action: {
+              label: t("compose.undoSend"),
+              onClick: () => {
+                void cancelScheduledSend();
+              },
+            },
           },
-        },
-      },
-    );
-  }, [sending, undoCountdown, flushPendingRecipients, canSendAccount, validateRecipientsForSend, attachmentHintDismissed, undoSendSecs, executeSendNow, clearUndoTimers, t]);
+        );
+      } catch (err) {
+        setSending(false);
+        const errText = String(err);
+        setSendError(errText);
+        toast.error(t("compose.sendFailed", { err: errText }));
+      }
+    })();
+  }, [sending, undoCountdown, flushPendingRecipients, canSendAccount, validateRecipientsForSend, attachmentHintDismissed, undoSendSecs, executeSendNow, buildSendPayload, cancelScheduledSend, t]);
 
   useEffect(() => {
     if (!registerFlushSend) return;
     if (undoCountdown !== null) {
-      registerFlushSend(tabId, executeSendNow);
+      registerFlushSend(tabId, flushScheduledSendNow);
     } else {
       registerFlushSend(tabId, null);
     }
     return () => {
       registerFlushSend(tabId, null);
     };
-  }, [registerFlushSend, tabId, undoCountdown, executeSendNow]);
+  }, [registerFlushSend, tabId, undoCountdown, flushScheduledSendNow]);
 
   const removeInlineImageByCid = (cidToRemove: string) => {
     if (!editor || isLocked) return;
@@ -834,6 +1169,7 @@ export function ComposeTab({
 
   return (
     <div
+      ref={composePaneRef}
       className="rf-compose-pane"
       style={dragOver ? { outline: "1px dashed var(--accent)", outlineOffset: -2 } : undefined}
       onDragOver={(e) => {
@@ -898,17 +1234,15 @@ export function ComposeTab({
               <button
                 type="button"
                 className="rf-btn-danger"
-                onClick={() => {
-                  clearUndoTimers();
-                  toast.info(t("compose.sendCancelled"));
-                }}
+                onClick={() => void cancelScheduledSend()}
               >
                 {t("compose.undoCountdown", { secs: undoCountdown })}
               </button>
               <button
                 type="button"
                 className="rf-btn-primary"
-                onClick={() => void executeSendNow()}
+                disabled={sending}
+                onClick={() => void flushScheduledSendNow()}
               >
                 {t("reading.sendNow")}
               </button>
@@ -978,6 +1312,29 @@ export function ComposeTab({
         </span>
       </div>
 
+      {(undoCountdown !== null || (sendError && sendErrorUnknown)) && (
+        <div
+          ref={sendDockRef}
+          className={`rf-send-dock${sendErrorUnknown && undoCountdown === null ? " is-unknown" : ""}`}
+          data-send-dock-state={undoCountdown !== null ? "scheduled" : "unknown"}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="rf-send-dock-left">
+            <FoldedEnvelopeIcon size={20} className="rf-send-dock-icon" />
+            {undoCountdown !== null && <UndoCountdownRing durationMs={Math.max(1000, undoSendSecs * 1000)} />}
+            <span className="rf-send-dock-text">
+              {undoCountdown !== null
+                ? t("compose.sendDockTitle")
+                : t("compose.sendDockUnknown")}
+            </span>
+          </span>
+          {data.subject.trim() && (
+            <span className="rf-send-dock-subj">{data.subject.trim()}</span>
+          )}
+        </div>
+      )}
+
       <div className="rf-compose-fields">
         <div className="rf-compose-row">
           <label className="rf-compose-label" htmlFor={`compose-from-${tabId}`}>
@@ -1012,6 +1369,9 @@ export function ComposeTab({
             disabled={isLocked}
             value={data.to}
             placeholder={t("compose.toPlaceholder")}
+            onFieldFocus={() => {
+              lastFocusTargetRef.current = "to";
+            }}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, to: next, dirty: true }))}
           />
         </div>
@@ -1023,6 +1383,9 @@ export function ComposeTab({
             disabled={isLocked}
             value={data.cc}
             placeholder={t("compose.ccPlaceholder")}
+            onFieldFocus={() => {
+              lastFocusTargetRef.current = "cc";
+            }}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, cc: next, dirty: true }))}
           />
         </div>
@@ -1034,6 +1397,9 @@ export function ComposeTab({
             disabled={isLocked}
             value={data.bcc}
             placeholder={t("compose.bccPlaceholder")}
+            onFieldFocus={() => {
+              lastFocusTargetRef.current = "bcc";
+            }}
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, bcc: next, dirty: true }))}
           />
         </div>
@@ -1042,20 +1408,77 @@ export function ComposeTab({
             {t("compose.subjectLabel")}
           </label>
           <input
+            ref={subjectInputRef}
             id={`compose-subj-${tabId}`}
             className="rf-compose-input"
             disabled={isLocked}
             value={data.subject}
-            onChange={(e) =>
+            onFocus={(e) => {
+              lastFocusTargetRef.current = "subject";
+              lastSubjectSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              };
+            }}
+            onSelect={(e) => {
+              lastSubjectSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              };
+            }}
+            onChange={(e) => {
+              lastSubjectSelectionRef.current = {
+                start: e.currentTarget.selectionStart,
+                end: e.currentTarget.selectionEnd,
+              };
               emitDirtyChange(
                 (prev) => ({ ...prev, subject: e.target.value, dirty: true }),
                 e.target.value || t("tab.newCompose"),
-              )
-            }
+              );
+            }}
             placeholder={t("compose.subjectPlaceholder")}
           />
         </div>
       </div>
+
+      {sendError && (
+        <div className="rf-compose-error-bar" role="alert">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+            <AlertCircle size={13} strokeWidth={1.7} style={{ flexShrink: 0, color: "var(--status-danger)" }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+              {sendErrorUnknown
+                ? t("compose.sendUnknownBanner", { err: sendError })
+                : t("compose.sendErrorBanner", { err: sendError })}
+            </span>
+          </span>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {!sendErrorUnknown && (
+              <button
+                type="button"
+                className="rf-btn-danger"
+                style={{ height: 24, fontSize: 11.5 }}
+                disabled={sending}
+                onClick={() => void retryFailedSend()}
+              >
+                {t("compose.retrySendBtn")}
+              </button>
+            )}
+            <button
+              type="button"
+              className="rf-icon-btn"
+              style={{ width: 22, height: 22 }}
+              aria-label={t("compose.dismissErrorAria")}
+              title={t("compose.dismissErrorAria")}
+              onClick={() => {
+                setSendError(null);
+                setSendErrorUnknown(false);
+              }}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {missingAttachmentHint && !attachmentHintDismissed && (
         <div className="rf-compose-hint-bar" role="status" aria-live="polite">

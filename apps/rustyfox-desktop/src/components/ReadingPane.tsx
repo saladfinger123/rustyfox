@@ -14,6 +14,7 @@ import {
   FileCode,
   FileDown,
   FolderDown,
+  FolderInput,
   Forward,
   KeyRound,
   Loader2,
@@ -40,6 +41,8 @@ import { toast } from "sonner";
 import { api } from "../api";
 import { useAnchoredPopover } from "../hooks/useAnchoredPopover";
 import { translate, useI18n } from "../i18n";
+import { triggerStarBurst } from "../motion/microInteractions";
+import { notifyReadingIframeThemeReady } from "../motion/spatialTransitions";
 import type {
   Account,
   AccountSyncPolicy,
@@ -115,6 +118,17 @@ interface ReadingPaneProps {
   onToggleLabel: (messageId: string, labelName: string, attach: boolean) => Promise<void>;
   onClickLabelFilter: (labelName: string) => void;
   onMoveRole: (id: string, role: "archive" | "trash") => void;
+  multiSelectCount?: number;
+  allMatchingSelected?: boolean;
+  totalMatchingCount?: number;
+  loadedSelectCount?: number;
+  onSelectAllMatching?: () => void;
+  onClearMultiSelection?: () => void;
+  onBulkMarkRead?: (isRead: boolean) => void;
+  onBulkStar?: (isStarred: boolean) => void;
+  onBulkMoveRole?: (role: "archive" | "junk" | "trash") => void;
+  onBulkMoveToFolder?: () => void;
+  onBulkApplyLabel?: (labelName: string) => void;
 }
 
 function formatDateTime(ts: number): string {
@@ -123,19 +137,8 @@ function formatDateTime(ts: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-export function extractHighlightTerms(rawQuery: string): string[] {
-  const cleaned = rawQuery
-    .replace(/\b(?:from|to|cc|subject|folder|label|after|before|has|is):(?:"[^"]*"|\S+)/gi, " ")
-    .replace(/(?:^|\s)-\S+/g, " ")
-    .replace(/["']/g, " ")
-    .trim();
-  if (!cleaned) return [];
-  const terms = cleaned
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 1);
-  return Array.from(new Set(terms)).slice(0, 8);
-}
+import { extractHighlightTerms } from "../utils/mail";
+export { extractHighlightTerms };
 
 export function applyTextNodeHighlights(html: string, terms: string[]): string {
   if (terms.length === 0) return html;
@@ -552,9 +555,12 @@ interface AttachmentStripProps {
 function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview }: AttachmentStripProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const [singleRowLimit, setSingleRowLimit] = useState<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   useEffect(() => {
     setExpanded(false);
+    setSingleRowLimit(null);
   }, [messageId]);
   useEffect(() => {
     return () => {
@@ -567,14 +573,42 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
     () => filterVisibleAttachments(attachments, htmlBody),
     [attachments, htmlBody],
   );
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || visibleAttachments.length <= 1) {
+      setSingleRowLimit(null);
+      return;
+    }
+    const recompute = () => {
+      const w = el.clientWidth;
+      if (w <= 0) {
+        setSingleRowLimit(null);
+        return;
+      }
+      // Reserve space for "+N more" + "Save all" controls so collapsed strip stays strictly on 1 row
+      const reservePx = visibleAttachments.length > 1 ? 185 : 0;
+      const budget = Math.max(180, w - reservePx);
+      const estimatedChipPx = 228;
+      const fit = Math.max(1, Math.floor(budget / estimatedChipPx));
+      setSingleRowLimit(fit < visibleAttachments.length ? fit : null);
+    };
+    recompute();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(recompute);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [visibleAttachments.length]);
+
   if (visibleAttachments.length === 0) return null;
-  const COLLAPSE_THRESHOLD = 4;
+  const fallbackThreshold = 4;
+  const effectiveThreshold = singleRowLimit ?? fallbackThreshold;
   const hiddenCount =
-    !expanded && visibleAttachments.length > COLLAPSE_THRESHOLD
-      ? visibleAttachments.length - COLLAPSE_THRESHOLD
+    !expanded && visibleAttachments.length > effectiveThreshold
+      ? visibleAttachments.length - effectiveThreshold
       : 0;
   const displayedAttachments =
-    hiddenCount > 0 ? visibleAttachments.slice(0, COLLAPSE_THRESHOLD) : visibleAttachments;
+    hiddenCount > 0 ? visibleAttachments.slice(0, effectiveThreshold) : visibleAttachments;
 
   const handleOpenSystemApp = (att: AttachmentMeta) => {
     void api
@@ -605,7 +639,10 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
   };
 
   return (
-    <div className="rf-attachments">
+    <div
+      ref={containerRef}
+      className={`rf-attachments${!expanded && hiddenCount > 0 ? " rf-attachments-collapsed" : ""}`}
+    >
       {displayedAttachments.map((att) => (
         <div key={att.id} className="rf-attach-chip-group">
           <button
@@ -691,7 +728,7 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
           <span>{t("reading.showMoreAttach", { count: hiddenCount })}</span>
         </button>
       )}
-      {expanded && visibleAttachments.length > COLLAPSE_THRESHOLD && (
+      {expanded && visibleAttachments.length > effectiveThreshold && (
         <button
           type="button"
           className="rf-btn-secondary"
@@ -986,6 +1023,17 @@ export function ReadingPane({
   onToggleLabel,
   onClickLabelFilter,
   onMoveRole,
+  multiSelectCount = 0,
+  allMatchingSelected = false,
+  totalMatchingCount = 0,
+  loadedSelectCount = 0,
+  onSelectAllMatching,
+  onClearMultiSelection,
+  onBulkMarkRead,
+  onBulkStar,
+  onBulkMoveRole,
+  onBulkMoveToFolder,
+  onBulkApplyLabel,
 }: ReadingPaneProps) {
   const { t, lang } = useI18n();
   const [localDarkSafePaper, setLocalDarkSafePaper] = useState(false);
@@ -1004,6 +1052,7 @@ export function ReadingPane({
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
   const [loadedItems, setLoadedItems] = useState<Record<string, ThreadItem>>({});
   const [loadingItemIds, setLoadingItemIds] = useState<Record<string, boolean>>({});
+  const [multiLabelMenuOpen, setMultiLabelMenuOpen] = useState(false);
   const [labelMenuOpen, setLabelMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [quickLabelInput, setQuickLabelInput] = useState("");
@@ -1564,6 +1613,7 @@ export function ReadingPane({
   }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, loadingRemote, resolvedImages, highlightTerms, t, lang]);
 
   const bindIframeEvents = useCallback((iframe: HTMLIFrameElement | null, autoResize: boolean) => {
+    notifyReadingIframeThemeReady();
     try {
       if (!iframe) return;
       iframeCleanupRef.current.get(iframe)?.();
@@ -1874,6 +1924,166 @@ export function ReadingPane({
     );
   }
 
+  if (!isStandaloneTab && (multiSelectCount > 0 || allMatchingSelected)) {
+    const shownCount = allMatchingSelected ? totalMatchingCount : multiSelectCount;
+    const canExpandAll =
+      !allMatchingSelected &&
+      Boolean(onSelectAllMatching) &&
+      totalMatchingCount > loadedSelectCount &&
+      multiSelectCount >= loadedSelectCount &&
+      loadedSelectCount > 0;
+    return (
+      <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
+        <div className="rf-multi-select-pane">
+          <strong className="tabular" style={{ fontSize: 16, color: "var(--ink-primary)" }}>
+            {allMatchingSelected
+              ? t("reading.multiSelectAllTitle", { count: shownCount })
+              : t("reading.multiSelectTitle", { count: shownCount })}
+          </strong>
+          {canExpandAll && onSelectAllMatching && (
+            <button
+              type="button"
+              className="rf-bulk-link-btn"
+              onClick={onSelectAllMatching}
+            >
+              {t("list.selectAllMatchingHint", {
+                loaded: loadedSelectCount,
+                total: totalMatchingCount,
+              })}
+            </button>
+          )}
+          <div className="rf-multi-select-actions">
+            {onBulkMoveToFolder && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={onBulkMoveToFolder}
+              >
+                <FolderInput size={13} />
+                <span>{t("ctx.moveToFolder")}</span>
+              </button>
+            )}
+            {onBulkMoveRole && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => onBulkMoveRole("archive")}
+              >
+                <Archive size={13} />
+                <span>{t("ctx.archive")}</span>
+              </button>
+            )}
+            {onBulkMarkRead && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => onBulkMarkRead(true)}
+              >
+                <MailOpen size={13} />
+                <span>{t("list.bulkReadBtn")}</span>
+              </button>
+            )}
+            {onBulkMarkRead && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => onBulkMarkRead(false)}
+              >
+                <Mail size={13} />
+                <span>{t("list.bulkUnreadBtn")}</span>
+              </button>
+            )}
+            {onBulkStar && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => onBulkStar(true)}
+              >
+                <Star size={13} />
+                <span>{t("list.bulkStarBtn")}</span>
+              </button>
+            )}
+            {onBulkApplyLabel && allLabels.length > 0 && (
+              <div style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className="rf-btn-secondary"
+                  aria-expanded={multiLabelMenuOpen}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setMultiLabelMenuOpen((v) => !v);
+                  }}
+                >
+                  <Tag size={13} />
+                  <span>{t("list.bulkLabelBtn")}</span>
+                </button>
+                {multiLabelMenuOpen && (
+                  <div
+                    className="rf-popover-menu"
+                    role="menu"
+                    style={{ position: "absolute", top: 32, left: 0 }}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {allLabels.map((l) => (
+                      <button
+                        key={l.id}
+                        type="button"
+                        role="menuitem"
+                        className="rf-popover-item"
+                        onClick={() => {
+                          onBulkApplyLabel(l.name);
+                          setMultiLabelMenuOpen(false);
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <span className="rf-label-dot" style={{ background: l.color }} />
+                          <span>{l.name}</span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {onBulkMoveRole && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => onBulkMoveRole("junk")}
+              >
+                <ShieldAlert size={13} />
+                <span>{t("list.bulkJunkBtn")}</span>
+              </button>
+            )}
+            {onBulkMoveRole && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => onBulkMoveRole("trash")}
+              >
+                <Trash2 size={13} />
+                <span>{t("common.delete")}</span>
+              </button>
+            )}
+            {onClearMultiSelection && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={onClearMultiSelection}
+              >
+                <X size={13} />
+                <span>{t("reading.clearSelectionBtn")}</span>
+              </button>
+            )}
+          </div>
+          <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+            {t("reading.multiSelectEscHint")}
+          </div>
+        </div>
+      </section>
+    );
+  }
+
   if (error && !detail) {
     return (
       <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
@@ -1986,7 +2196,10 @@ export function ReadingPane({
           <button
             type="button"
             className="rf-icon-btn"
-            onClick={() => onToggleStar(detail.header.id, !detail.header.is_starred)}
+            onClick={(e) => {
+              if (!detail.header.is_starred) triggerStarBurst(e.currentTarget);
+              onToggleStar(detail.header.id, !detail.header.is_starred);
+            }}
             aria-label={t("reading.toggleStarTip")}
             title={t("reading.toggleStarTip")}
           >
@@ -2761,7 +2974,7 @@ export function ReadingPane({
       )}
 
       {isStackedConv ? (
-        <div className="rf-conv-stack">
+        <div className="rf-conv-stack" data-dark-safe-paper={darkSafePaper ? "1" : "0"}>
           {effectiveThread.map((item) => (
             <StackedThreadCard
               key={item.header.id}
@@ -2828,6 +3041,7 @@ export function ReadingPane({
           <iframe
             ref={iframeRef}
             className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
+            data-dark-safe-paper={darkSafePaper ? "1" : "0"}
             title={t("reading.paneAria")}
             sandbox="allow-same-origin"
             srcDoc={srcDoc}

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{Local, NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, params};
 use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader, MessageSyncState, TlsMode};
 use thiserror::Error;
@@ -13,6 +13,7 @@ mod drafts_imap;
 mod filters_labels;
 mod mcp_audit;
 mod messages_search;
+mod outbox;
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,7 @@ pub use drafts_imap::PendingImapOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
 pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};
 pub use messages_search::PendingEmlMove;
+pub use outbox::{NewOutboxMessage, OutboxMessage, OutboxStatus};
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_filters_and_labels.sql");
@@ -33,6 +35,9 @@ const MIGRATION_0007: &str = include_str!("../../migrations/0007_account_sync_po
 const MIGRATION_0008: &str = include_str!("../../migrations/0008_folders_sync_init.sql");
 const MIGRATION_0009: &str = include_str!("../../migrations/0009_pending_op_origin.sql");
 const MIGRATION_0010: &str = include_str!("../../migrations/0010_attachments_is_inline.sql");
+const MIGRATION_0011: &str = include_str!("../../migrations/0011_outbox.sql");
+const MIGRATION_0012: &str = include_str!("../../migrations/0012_account_delimiter.sql");
+const LATEST_SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -84,7 +89,7 @@ impl StorageStore {
             conn.execute_batch("PRAGMA mmap_size = 268435456;")?;
         }
         let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
-        if version < 10 {
+        if version < LATEST_SCHEMA_VERSION {
             conn.execute_batch("BEGIN IMMEDIATE;")?;
             let migrate = (|| -> Result<(), rusqlite::Error> {
                 let cur: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
@@ -200,6 +205,14 @@ impl StorageStore {
                 if cur < 10 {
                     conn.execute_batch(MIGRATION_0010)?;
                     conn.execute_batch("PRAGMA user_version = 10;")?;
+                }
+                if cur < 11 {
+                    conn.execute_batch(MIGRATION_0011)?;
+                    conn.execute_batch("PRAGMA user_version = 11;")?;
+                }
+                if cur < 12 {
+                    conn.execute_batch(MIGRATION_0012)?;
+                    conn.execute_batch("PRAGMA user_version = 12;")?;
                 }
                 Ok(())
             })();
@@ -326,14 +339,32 @@ pub(super) fn like_contains(term: &str) -> String {
     format!("%{escaped}%")
 }
 
-pub(super) fn iso_date_start_ts(iso: &str) -> Option<i64> {
+pub(super) fn iso_date_start_ts_in_tz<Tz: TimeZone>(iso: &str, tz: &Tz) -> Option<i64> {
     let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
-    Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?).timestamp())
+    let naive = d.and_hms_opt(0, 0, 0)?;
+    tz.from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&naive).latest())
+        .map(|dt| dt.timestamp())
+        .or_else(|| Some(Utc.from_utc_datetime(&naive).timestamp()))
+}
+
+pub(super) fn iso_date_end_ts_in_tz<Tz: TimeZone>(iso: &str, tz: &Tz) -> Option<i64> {
+    let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
+    let naive = d.and_hms_opt(23, 59, 59)?;
+    tz.from_local_datetime(&naive)
+        .latest()
+        .or_else(|| tz.from_local_datetime(&naive).earliest())
+        .map(|dt| dt.timestamp())
+        .or_else(|| Some(Utc.from_utc_datetime(&naive).timestamp()))
+}
+
+pub(super) fn iso_date_start_ts(iso: &str) -> Option<i64> {
+    iso_date_start_ts_in_tz(iso, &Local)
 }
 
 pub(super) fn iso_date_end_ts(iso: &str) -> Option<i64> {
-    let d = NaiveDate::parse_from_str(iso, "%Y-%m-%d").ok()?;
-    Some(Utc.from_utc_datetime(&d.and_hms_opt(23, 59, 59)?).timestamp())
+    iso_date_end_ts_in_tz(iso, &Local)
 }
 
 pub(super) fn kind_to_str(k: AccountKind) -> &'static str {

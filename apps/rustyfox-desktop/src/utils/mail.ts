@@ -4,6 +4,42 @@ import type { ResolvedLanguage, ShortcutScheme } from "../types";
 
 export const PAGE_SIZE = 100;
 
+export function extractHighlightTerms(rawQuery: string): string[] {
+  const cleaned = rawQuery
+    .replace(/\b(?:from|to|cc|subject|folder|label|after|before|has|is):(?:"[^"]*"|\S+)/gi, " ")
+    .replace(/(?:^|\s)-\S+/g, " ")
+    .replace(/["']/g, " ")
+    .trim();
+  if (!cleaned) return [];
+  const terms = cleaned
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 1);
+  return Array.from(new Set(terms)).slice(0, 8);
+}
+
+export interface HighlightSegment {
+  text: string;
+  match: boolean;
+}
+
+export function splitHighlightSegments(text: string, terms: string[]): HighlightSegment[] {
+  if (!text || terms.length === 0) return [{ text, match: false }];
+  const sorted = [...terms]
+    .filter((t) => t.length > 0)
+    .sort((a, b) => b.length - a.length);
+  if (sorted.length === 0) return [{ text, match: false }];
+  const escaped = sorted.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(regex);
+  const out: HighlightSegment[] = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!parts[i]) continue;
+    out.push({ text: parts[i], match: i % 2 === 1 });
+  }
+  return out.length > 0 ? out : [{ text, match: false }];
+}
+
 export const SCHEME_LABELS: Record<ShortcutScheme, string> = {
   default: translate("zh-CN", "scheme.default"),
   outlook: "Outlook",

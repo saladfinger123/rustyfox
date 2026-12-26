@@ -311,6 +311,16 @@ use crate::{
         assert!(generated.contains("takePendingMailto"));
         assert!(generated.contains("pickDialogPath"));
         assert!(generated.contains("setAppLanguage"));
+        assert!(generated.contains("listPendingImapOps"));
+        assert!(generated.contains("retryPendingImapOps"));
+        assert!(generated.contains("discardPendingImapOps"));
+        assert!(generated.contains("bulkActionByQuery"));
+        assert!(generated.contains("scheduleSendEmailUi"));
+        assert!(generated.contains("cancelScheduledSendUi"));
+        assert!(generated.contains("flushScheduledOutboxUi"));
+        assert!(generated.contains("listOutboxMessages"));
+        assert!(generated.contains("retryOutboxMessage"));
+        assert!(generated.contains("discardOutboxMessage"));
         assert!(!generated.contains("mockCommands"));
     }
 
@@ -392,7 +402,7 @@ use crate::{
             sync_locks: std::sync::Arc::new(Mutex::new(HashMap::new())),
             global_storage_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             last_full_reconcile: Mutex::new(HashMap::new()),
-            sync_dirty: Mutex::new(HashSet::new()),
+            sync_dirty: Mutex::new(HashMap::new()),
             account_statuses: Mutex::new(HashMap::new()),
             recent_otps: Mutex::new(std::collections::VecDeque::new()),
         };
@@ -423,8 +433,19 @@ use crate::{
 
         assert!(!state.take_sync_dirty("acc1"));
         state.mark_sync_dirty("acc1");
-        assert!(state.take_sync_dirty("acc1"));
+        assert_eq!(
+            state.take_sync_dirty_mode("acc1"),
+            Some(rustyfox_proto::sync::SyncMode::IncrementalInbox)
+        );
         assert!(!state.take_sync_dirty("acc1"));
+        // Upgrading a pending incremental dirty flag to Full preserves Full.
+        state.mark_sync_dirty_mode("acc1", rustyfox_proto::sync::SyncMode::IncrementalInbox);
+        state.mark_sync_dirty_mode("acc1", rustyfox_proto::sync::SyncMode::Full);
+        state.mark_sync_dirty_mode("acc1", rustyfox_proto::sync::SyncMode::IncrementalInbox);
+        assert_eq!(
+            state.take_sync_dirty_mode("acc1"),
+            Some(rustyfox_proto::sync::SyncMode::Full)
+        );
 
         assert!(state.should_run_full_reconcile("acc1", Duration::from_secs(1800)));
         state.record_full_reconcile("acc1");
@@ -478,6 +499,15 @@ use crate::{
             "payload.vbs",
             "macro.js",
             "installer.msi",
+            "phish.html",
+            "login.HTM",
+            "vector.svg",
+            "disk.iso",
+            "help.chm",
+            "report.docm",
+            "sheet.xlsm",
+            "deck.pptm",
+            "archive.mhtml",
         ] {
             assert!(
                 is_blocked_executable_attachment(dangerous),
@@ -492,8 +522,11 @@ use crate::{
         }
 
         let cache_dir = std::env::temp_dir().join(format!("rustyfox_att_cache_{}", Uuid::new_v4().simple()));
-        let cached = write_bytes_with_motw(&cache_dir.join("msg_1").join("Q3报表.xlsx"), b"PK\x03\x04demo").unwrap();
+        let cached = write_bytes_with_motw(&cache_dir.join("AttachmentCache").join("msg_1").join("p0").join("Q3报表.xlsx"), b"PK\x03\x04demo").unwrap();
+        let cached2 = write_bytes_with_motw(&cache_dir.join("AttachmentCache").join("msg_1").join("p1").join("Q3报表.xlsx"), b"PK\x03\x04second").unwrap();
         assert!(cached.is_file());
+        assert!(cached2.is_file());
+        assert_ne!(cached, cached2);
         #[cfg(target_os = "windows")]
         {
             let mut ads = cached.as_os_str().to_os_string();
@@ -501,6 +534,7 @@ use crate::{
             let motw = std::fs::read_to_string(PathBuf::from(ads)).unwrap();
             assert!(motw.contains("ZoneId=3"));
         }
+        assert_eq!(crate::commands::attachments::cleanup_attachment_cache(&cache_dir, 0), 1);
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 
@@ -662,4 +696,56 @@ use crate::{
         assert!(ho_html.is_none());
         let ho_names: Vec<&str> = ho_visible.iter().map(|a| a.filename.as_str()).collect();
         assert_eq!(ho_names, vec!["contract.pdf"]);
+    }
+
+    #[tokio::test]
+    async fn periodic_reconcile_timer_fires_without_idle_and_respects_jitter_and_shutdown() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        let interval = Duration::from_secs(30 * 60);
+        let j1 = crate::tray_idle::compute_reconcile_jitter("acc_a", interval, 42);
+        let j2 = crate::tray_idle::compute_reconcile_jitter("acc_b", interval, 42);
+        assert!(j1 <= Duration::from_secs(180));
+        assert!(j2 <= Duration::from_secs(180));
+        assert_ne!(j1, j2, "distinct accounts should receive staggered jitter offsets");
+
+        let init1 = crate::tray_idle::compute_initial_reconcile_delay("acc_a", interval, 42);
+        let init2 = crate::tray_idle::compute_initial_reconcile_delay("acc_b", interval, 42);
+        assert!(init1 >= Duration::from_secs(15) && init1 <= Duration::from_secs(60));
+        assert!(init2 >= Duration::from_secs(15) && init2 <= Duration::from_secs(60));
+        assert_eq!(
+            crate::tray_idle::compute_initial_reconcile_delay("acc_a", Duration::from_secs(5), 42),
+            Duration::from_secs(5)
+        );
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticks_cb = Arc::clone(&ticks);
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(crate::tray_idle::run_periodic_reconcile_loop(
+            Duration::from_millis(10),
+            || Some(Duration::from_millis(15)),
+            |_| Duration::from_millis(5),
+            rx,
+            move |_| {
+                ticks_cb.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while ticks.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("periodic reconcile loop fires repeatedly without any IDLE push");
+
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("shutdown interrupts reconcile timer promptly")
+            .expect("task clean");
     }

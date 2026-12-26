@@ -268,7 +268,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                   <span>{t("mcp.permHeading")}</span>
                 </div>
 
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="server.http_enabled (127.0.0.1)">
                   <span>{t("mcp.permHttpEnabled")}</span>
                   <input
                     type="checkbox"
@@ -278,7 +278,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     }
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_read">
                   <span>{t("mcp.permAllowRead")}</span>
                   <input
                     type="checkbox"
@@ -286,7 +286,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_read", e.target.checked)}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_draft">
                   <span>{t("mcp.permAllowDraft")}</span>
                   <input
                     type="checkbox"
@@ -294,7 +294,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_draft", e.target.checked)}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_attachment_write">
                   <span>{t("mcp.permAllowAttachWrite")}</span>
                   <input
                     type="checkbox"
@@ -302,7 +302,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_attachment_write", e.target.checked)}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_mark_read_flag">
                   <span>{t("mcp.permAllowMarkReadFlag")}</span>
                   <input
                     type="checkbox"
@@ -310,7 +310,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_mark_read_flag", e.target.checked)}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_move_archive_label">
                   <span>{t("mcp.permAllowMoveArchiveLabel")}</span>
                   <input
                     type="checkbox"
@@ -326,7 +326,10 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     paddingTop: 10,
                   }}
                 >
-                  <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flex: 1, cursor: "pointer" }}>
+                  <label
+                    title="permissions.allow_delete"
+                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flex: 1, cursor: "pointer" }}
+                  >
                     <span style={{ color: policy.permissions.allow_delete ? "var(--status-warn)" : "var(--ink-primary)" }}>
                       {t("mcp.permAllowDelete")}
                     </span>
@@ -337,7 +340,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     />
                   </label>
                 </div>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_permanent_delete">
                   <span style={{ color: policy.permissions.allow_permanent_delete ? "var(--status-danger)" : "var(--ink-primary)" }}>
                     {t("mcp.permAllowPermDelete")}
                   </span>
@@ -347,7 +350,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_permanent_delete", e.target.checked)}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="permissions.allow_send">
                   <span style={{ color: policy.permissions.allow_send ? "var(--status-warn)" : "var(--ink-primary)" }}>
                     {t("mcp.permAllowSend")}
                   </span>
@@ -357,7 +360,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_send", e.target.checked)}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="limits.max_sends_per_hour (SQLite rolling 1h window)">
                   <span>{t("mcp.limitMaxSendsHour")}</span>
                   <input
                     type="number"
@@ -376,7 +379,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     }}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="limits.max_recipients_per_send">
                   <span>{t("mcp.limitMaxRecipients")}</span>
                   <input
                     type="number"
@@ -400,7 +403,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     }}
                   />
                 </label>
-                <label className="rf-toggle-row">
+                <label className="rf-toggle-row" title="limits.max_attachment_read_mb">
                   <span>{t("mcp.limitMaxAttachReadMb")}</span>
                   <input
                     type="number"

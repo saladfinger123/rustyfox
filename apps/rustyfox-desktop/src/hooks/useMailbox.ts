@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { api, isTauriRuntime } from "../api";
 import { localizeFolderName, translate, type I18nKey } from "../i18n";
+import { UndoCountdownRing } from "../motion/microInteractions";
 import type {
   Account,
   AccountConnectionStatus,
   AccountSyncPolicy,
+  BulkQueryAction,
   Draft,
   Folder,
   ImportProgress,
@@ -16,6 +18,7 @@ import type {
   MessageHeader,
   RenderedMessage,
   ResolvedLanguage,
+  SearchScope,
   ShellStatus,
   Signature,
   SyncProgressEvent,
@@ -24,6 +27,9 @@ import type {
   UpdateProgressEvent,
 } from "../types";
 import type { LastSyncDoneState } from "../components/StatusBar";
+import type { ListExitKind, ListMotionIntent } from "../motion/useListMotion";
+import type { ListItemEntry, ListSelectionState } from "./listSelection";
+import { UNDO_TOAST_DURATION_MS, UndoStack, type UndoEntry } from "./undoStack";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
 
 export function mergeHeadMessages(prev: MessageHeader[], incoming: MessageHeader[]): MessageHeader[] {
@@ -79,6 +85,7 @@ export function useMailbox({
 
   const [searchInput, setSearchInputState] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchScopePref, setSearchScopePref] = useState<SearchScope | null>(null);
 
   const [messages, setMessages] = useState<MessageHeader[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
@@ -98,7 +105,27 @@ export function useMailbox({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
-  const [checkedIds, setCheckedIds] = useState<Set<string>>(new Set());
+  const [checkedIds, setCheckedIdsState] = useState<Set<string>>(new Set());
+  const [anchorId, setAnchorId] = useState<string | null>(null);
+  const [allMatchingSelected, setAllMatchingSelected] = useState(false);
+
+  const setCheckedIds = useCallback(
+    (next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+      setCheckedIdsState((prev) => {
+        const resolved = typeof next === "function" ? next(prev) : next;
+        if (resolved.size === 0) {
+          setAllMatchingSelected(false);
+        }
+        return resolved;
+      });
+    },
+    [],
+  );
+
+  const clearSelection = useCallback(() => {
+    setCheckedIdsState(new Set());
+    setAllMatchingSelected(false);
+  }, []);
   const [detail, setDetail] = useState<RenderedMessage | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
@@ -120,6 +147,22 @@ export function useMailbox({
   const pinnedUnreadMsgRef = useRef<{ msg: MessageHeader; index: number } | null>(null);
   const pinnedUnreadThrRef = useRef<{ thr: ThreadSummary; index: number } | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [listMotionIntent, setListMotionIntent] = useState<ListMotionIntent | null>(null);
+  const motionIntentSeqRef = useRef(0);
+  const pendingMotionIntentRef = useRef<ListMotionIntent | null>(null);
+
+  const makeMotionIntent = useCallback(
+    (
+      payload:
+        | { kind: ListExitKind; ids: string[]; repeat?: boolean }
+        | { kind: "undo_restore"; ids: string[]; sourceKind: ListExitKind }
+        | { kind: "new_arrival"; ids: string[] },
+    ): ListMotionIntent => {
+      const seq = ++motionIntentSeqRef.current;
+      return { ...payload, seq } as ListMotionIntent;
+    },
+    [],
+  );
 
   const shellReqSeqRef = useRef(0);
   const messagesReqSeqRef = useRef(0);
@@ -128,6 +171,9 @@ export function useMailbox({
   const tabDetailSeqRef = useRef<Record<string, number>>({});
   const loadingMoreRef = useRef(false);
   const syncingRef = useRef(false);
+  const undoStackRef = useRef(new UndoStack());
+  const undoSeqRef = useRef(0);
+  const undoRunningRef = useRef(false);
   const pendingSelectIdRef = useRef<string | null>(null);
   const searchInputRefVal = useRef("");
   searchInputRefVal.current = searchInput;
@@ -140,6 +186,7 @@ export function useMailbox({
   useEffect(() => {
     if (searchInput === "") {
       setDebouncedQuery("");
+      setSearchScopePref(null);
       return;
     }
     const timer = window.setTimeout(() => {
@@ -320,15 +367,86 @@ export function useMailbox({
     () => allFolders.find((f) => f.id === activeFolderId) ?? null,
     [allFolders, activeFolderId],
   );
-  const isDraftsView = !specialView && !debouncedQuery.trim() && activeFolder?.role === "drafts";
-  const viewKey = `${activeAccountId ?? ""}|${activeFolderId ?? ""}|${specialView ?? ""}|${debouncedQuery}|${conversationMode ? "1" : "0"}|${mailSort}|${isDraftsView ? "1" : "0"}`;
+  const isSearching = debouncedQuery.trim().length > 0;
+  const searchScope: SearchScope = useMemo(() => {
+    if (searchScopePref === "folder") {
+      if (activeFolderId) return "folder";
+      return activeAccountId ? "account" : "all";
+    }
+    if (searchScopePref === "account") {
+      return activeAccountId ? "account" : "all";
+    }
+    if (searchScopePref === "all") return "all";
+    // Auto default: current folder when browsing a folder, otherwise all mail
+    if (!specialView && activeFolderId) return "folder";
+    return "all";
+  }, [searchScopePref, activeFolderId, activeAccountId, specialView]);
+
+  const effectiveQueryAccountId = useMemo(() => {
+    if (!isSearching) return activeAccountId;
+    return searchScope === "all" ? null : activeAccountId;
+  }, [isSearching, searchScope, activeAccountId]);
+
+  const effectiveQueryFolderId = useMemo(() => {
+    if (!isSearching) return activeFolderId;
+    return searchScope === "folder" ? activeFolderId : null;
+  }, [isSearching, searchScope, activeFolderId]);
+
+  const effectiveQuerySpecialView = useMemo(() => {
+    if (!isSearching) return specialView;
+    return searchScope === "all" ? "all" : null;
+  }, [isSearching, searchScope, specialView]);
+
+  const isDraftsView = !specialView && !isSearching && activeFolder?.role === "drafts";
+  const viewKey = `${effectiveQueryAccountId ?? ""}|${effectiveQueryFolderId ?? ""}|${effectiveQuerySpecialView ?? ""}|${debouncedQuery}|${isSearching ? searchScope : ""}|${conversationMode ? "1" : "0"}|${mailSort}|${isDraftsView ? "1" : "0"}`;
   const [loadedViewKey, setLoadedViewKey] = useState(viewKey);
   const loadedViewKeyRef = useRef(loadedViewKey);
   loadedViewKeyRef.current = loadedViewKey;
 
   useEffect(() => {
-    setCheckedIds(new Set());
-  }, [activeAccountId, activeFolderId, specialView, isDraftsView]);
+    setCheckedIdsState(new Set());
+    setAnchorId(null);
+    setAllMatchingSelected(false);
+  }, [
+    effectiveQueryAccountId,
+    effectiveQueryFolderId,
+    effectiveQuerySpecialView,
+    debouncedQuery,
+    conversationMode,
+    mailSort,
+    isDraftsView,
+  ]);
+
+  const listItems: ListItemEntry[] = useMemo(() => {
+    if (isDraftsView) {
+      return messages.map((m) => ({ key: m.id, ids: [m.id] }));
+    }
+    if (conversationMode) {
+      return threads.map((thr) => ({
+        key: thr.latest_message.id,
+        ids: thr.message_ids.length > 0 ? thr.message_ids : [thr.latest_message.id],
+      }));
+    }
+    return messages.map((m) => ({ key: m.id, ids: [m.id] }));
+  }, [isDraftsView, conversationMode, threads, messages]);
+
+  const selectionState: ListSelectionState = useMemo(
+    () => ({
+      activeId: selectedId,
+      selectedIds: checkedIds,
+      anchorId,
+      allMatchingSelected,
+    }),
+    [selectedId, checkedIds, anchorId, allMatchingSelected],
+  );
+
+  const applySelectionState = useCallback((next: ListSelectionState) => {
+    setSelectedId(next.activeId);
+    selectedIdRef.current = next.activeId;
+    setCheckedIdsState(next.selectedIds);
+    setAnchorId(next.anchorId);
+    setAllMatchingSelected(next.allMatchingSelected);
+  }, []);
 
   // Keep only the currently selected read row alive inside the Unread view;
   // once selection moves away or view changes, prune stale read rows immediately.
@@ -419,9 +537,9 @@ export function useMailbox({
         const limit = PAGE_SIZE;
         const page = await api.searchMessages({
           query: debouncedQuery,
-          accountId: activeAccountId,
-          folderId: activeFolderId,
-          specialView,
+          accountId: effectiveQueryAccountId,
+          folderId: effectiveQueryFolderId,
+          specialView: effectiveQuerySpecialView,
           sortBy: mailSort,
           groupByThread: conversationMode,
           limit,
@@ -464,14 +582,35 @@ export function useMailbox({
             incomingThreads = nextThrs;
           }
         }
+        const prevKnownIds = new Set(
+          conversationMode
+            ? threadsRef.current.map((th) => th.thread_id)
+            : messagesRef.current.map((m) => m.id),
+        );
+        const isSameViewBackground =
+          background &&
+          loadedViewKeyRef.current === viewKey &&
+          mailSort === "date_desc" &&
+          prevKnownIds.size > 0;
+        const newlyArrivedIds = isSameViewBackground
+          ? conversationMode
+            ? incomingThreads
+                .filter((th) => !prevKnownIds.has(th.thread_id))
+                .map((th) => th.latest_message.id)
+            : rows.filter((m) => !prevKnownIds.has(m.id)).map((m) => m.id)
+          : [];
+
+        const pendingIntent = pendingMotionIntentRef.current;
+        pendingMotionIntentRef.current = null;
+        if (pendingIntent) {
+          setListMotionIntent(pendingIntent);
+        } else if (newlyArrivedIds.length > 0) {
+          setListMotionIntent(makeMotionIntent({ kind: "new_arrival", ids: newlyArrivedIds }));
+        }
+
         const useHeadMerge = background && mailSort === "date_desc" && loadedCount > PAGE_SIZE;
 
         if (useHeadMerge) {
-          const prevKnownIds = new Set(
-            conversationMode
-              ? threadsRef.current.map((th) => th.thread_id)
-              : messagesRef.current.map((m) => m.id),
-          );
           const addedCount = conversationMode
             ? incomingThreads.filter((th) => !prevKnownIds.has(th.thread_id)).length
             : rows.filter((m) => !prevKnownIds.has(m.id)).length;
@@ -537,7 +676,21 @@ export function useMailbox({
         }
       }
     },
-    [isDraftsView, debouncedQuery, activeAccountId, activeFolderId, specialView, mailSort, conversationMode, viewKey, t],
+    [
+      isDraftsView,
+      debouncedQuery,
+      activeAccountId,
+      activeFolderId,
+      effectiveQueryAccountId,
+      effectiveQueryFolderId,
+      effectiveQuerySpecialView,
+      specialView,
+      mailSort,
+      conversationMode,
+      viewKey,
+      makeMotionIntent,
+      t,
+    ],
   );
 
   const loadMoreMessages = useCallback(async () => {
@@ -549,9 +702,9 @@ export function useMailbox({
       const currentOffset = conversationMode ? threads.length : messages.length;
       const page = await api.searchMessages({
         query: debouncedQuery,
-        accountId: activeAccountId,
-        folderId: activeFolderId,
-        specialView,
+        accountId: effectiveQueryAccountId,
+        folderId: effectiveQueryFolderId,
+        specialView: effectiveQuerySpecialView,
         sortBy: mailSort,
         groupByThread: conversationMode,
         limit: PAGE_SIZE,
@@ -595,9 +748,9 @@ export function useMailbox({
     isDraftsView,
     hasMoreMessages,
     debouncedQuery,
-    activeAccountId,
-    activeFolderId,
-    specialView,
+    effectiveQueryAccountId,
+    effectiveQueryFolderId,
+    effectiveQuerySpecialView,
     mailSort,
     conversationMode,
     messages.length,
@@ -840,8 +993,62 @@ export function useMailbox({
     [tabDetails, t],
   );
 
+  const executeUndoEntry = useCallback(
+    async (entry: UndoEntry) => {
+      if (undoRunningRef.current) return;
+      undoRunningRef.current = true;
+      if (entry.toastId !== undefined) {
+        toast.dismiss(entry.toastId);
+      }
+      try {
+        await entry.undo();
+        toast.success(t("mailbox.undone", { label: entry.label }));
+      } catch (err) {
+        toast.error(t("mailbox.undoFailed", { err: String(err) }));
+      } finally {
+        undoRunningRef.current = false;
+      }
+    },
+    [t],
+  );
+
+  const registerUndoAction = useCallback(
+    (label: string, undo: () => Promise<void>) => {
+      const id = `undo_${++undoSeqRef.current}`;
+      const entry: UndoEntry = { id, label, undo };
+      undoStackRef.current.push(entry);
+      entry.toastId = toast(label, {
+        duration: UNDO_TOAST_DURATION_MS,
+        icon: createElement(UndoCountdownRing, { durationMs: UNDO_TOAST_DURATION_MS }),
+        action: {
+          label: t("mailbox.undo"),
+          onClick: () => {
+            const taken = undoStackRef.current.takeById(id);
+            if (taken) {
+              void executeUndoEntry(taken);
+            }
+          },
+        },
+      });
+    },
+    [executeUndoEntry, t],
+  );
+
+  const handleUndo = useCallback(async () => {
+    const entry = undoStackRef.current.popLatest();
+    if (!entry) return;
+    await executeUndoEntry(entry);
+  }, [executeUndoEntry]);
+
   const handleToggleStar = useCallback(
-    async (id: string, starred: boolean) => {
+    async (id: string, starred: boolean, recordUndo = true) => {
+      const prevMsg =
+        messagesRef.current.find((m) => m.id === id) ??
+        (detail?.header.id === id
+          ? detail.header
+          : detail?.thread.find((it) => it.header.id === id)?.header ?? tabDetails[id]?.header) ??
+        null;
+      const prevStarred = prevMsg ? prevMsg.is_starred : !starred;
       setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, is_starred: starred } : m)));
       setThreads((prev) =>
         prev.map((thr) =>
@@ -867,23 +1074,31 @@ export function useMailbox({
       );
       try {
         await api.setMessageFlags([id], undefined, starred);
+        if (recordUndo && prevStarred !== starred) {
+          const label = starred ? t("mailbox.starredSingle") : t("mailbox.unstarredSingle");
+          registerUndoAction(label, async () => {
+            await api.setMessageFlags([id], undefined, prevStarred);
+            await Promise.all([refreshMessagesRef.current(), refreshDetailIfVisible([id])]);
+          });
+        }
       } catch (err) {
         toast.error(t("mailbox.updateStarFailed", { err: String(err) }));
         await refreshMessages();
         await refreshDetailIfVisible([id]);
       }
     },
-    [refreshMessages, refreshDetailIfVisible, t],
+    [detail, tabDetails, registerUndoAction, refreshMessages, refreshDetailIfVisible, t],
   );
 
   const handleToggleRead = useCallback(
-    async (id: string, read: boolean) => {
+    async (id: string, read: boolean, recordUndo = true) => {
       const targetMsg =
         messages.find((m) => m.id === id) ??
         (detail?.header.id === id
           ? detail.header
           : detail?.thread.find((it) => it.header.id === id)?.header ?? tabDetails[id]?.header) ??
         null;
+      const prevRead = targetMsg ? targetMsg.is_read : !read;
       const delta = targetMsg && targetMsg.is_read !== read ? (read ? -1 : 1) : 0;
 
       if (specialView === "unread" && selectedIdRef.current === id) {
@@ -973,6 +1188,17 @@ export function useMailbox({
 
       try {
         await api.setMessageFlags([id], read, undefined);
+        if (recordUndo && prevRead !== read) {
+          const label = read ? t("mailbox.markedReadSingle") : t("mailbox.markedUnreadSingle");
+          registerUndoAction(label, async () => {
+            await api.setMessageFlags([id], prevRead, undefined);
+            await Promise.all([
+              refreshMessagesRef.current(),
+              refreshShellAndAccountsRef.current(),
+              refreshDetailIfVisible([id]),
+            ]);
+          });
+        }
       } catch (err) {
         toast.error(t("mailbox.updateReadFailed", { err: String(err) }));
         if (targetMsg) {
@@ -982,7 +1208,7 @@ export function useMailbox({
         await refreshDetailIfVisible([id]);
       }
     },
-    [messages, threads, specialView, detail, tabDetails, labelsByMsg, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
+    [messages, threads, specialView, detail, tabDetails, labelsByMsg, registerUndoAction, refreshAccountFolders, refreshMessages, refreshDetailIfVisible, t],
   );
 
   const handleToggleLabel = useCallback(
@@ -1035,67 +1261,153 @@ export function useMailbox({
     [conversationMode, isDraftsView],
   );
 
+  const applyOptimisticRemoval = useCallback(
+    (removedIds: string[], nextNeighbor: string | null, intent: ListMotionIntent) => {
+      const removedSet = new Set(removedIds);
+      const removedMsgCount = messagesRef.current.filter((m) => removedSet.has(m.id)).length;
+      const removedThrCount = threadsRef.current.filter((th) =>
+        th.message_ids.every((id) => removedSet.has(id)),
+      ).length;
+      setListMotionIntent(intent);
+      setCheckedIds(new Set());
+      setMessages((prev) => prev.filter((m) => !removedSet.has(m.id)));
+      setThreads((prev) => prev.filter((th) => !th.message_ids.every((id) => removedSet.has(id))));
+      const decrement = conversationMode ? removedThrCount : removedMsgCount;
+      if (decrement > 0) {
+        setTotalMessages((prev) => Math.max(0, prev - decrement));
+      }
+      if (selectedIdRef.current && removedSet.has(selectedIdRef.current)) {
+        setSelectedId(nextNeighbor);
+        selectedIdRef.current = nextNeighbor;
+      } else if (nextNeighbor) {
+        pendingSelectIdRef.current = nextNeighbor;
+      }
+    },
+    [conversationMode, setCheckedIds],
+  );
+
   const handleMoveRole = useCallback(
-    async (ids: string[], role: "archive" | "trash" | "junk") => {
+    async (ids: string[], role: "archive" | "trash" | "junk", opts?: { repeat?: boolean }) => {
       if (ids.length === 0) return;
       const nextNeighbor = computeNextNeighborId(ids);
+      const exitKind: ListExitKind = role === "archive" ? "archive" : "delete";
       try {
         const movedItems = await api.moveMessagesToRole(ids, role);
-        setCheckedIds(new Set());
-        if (nextNeighbor) pendingSelectIdRef.current = nextNeighbor;
-        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        const intentIds = movedItems.length > 0 ? movedItems.map((it) => it.message_id) : ids;
+        const intent = makeMotionIntent({ kind: exitKind, ids: intentIds, repeat: opts?.repeat });
+        const canOptimisticallyRemove =
+          !isDraftsView &&
+          ((activeFolderId !== null && !isSearching && activeFolder?.role !== role) ||
+            (specialView === "unified_inbox" && !isSearching) ||
+            (specialView !== null && (role === "trash" || role === "junk")));
+        if (canOptimisticallyRemove) {
+          applyOptimisticRemoval(intentIds, nextNeighbor, intent);
+          await Promise.all([refreshMessages({ background: true }), refreshFoldersAndLabelsOnly()]);
+        } else {
+          setCheckedIds(new Set());
+          if (nextNeighbor) pendingSelectIdRef.current = nextNeighbor;
+          pendingMotionIntentRef.current = intent;
+          await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        }
         const label =
           role === "archive"
             ? t("ctx.archive")
             : role === "junk"
               ? t("folder.junk")
               : t("folder.trash");
-        toast(t("mailbox.movedToRole", { role: label, count: movedItems.length || ids.length }), {
-          action: {
-            label: t("mailbox.undo"),
-            onClick: () => {
-              const restoreOp =
-                movedItems.length > 0
-                  ? api.restoreMessagesToFolders(movedItems)
-                  : api.moveMessagesToRole(ids, "inbox");
-              void restoreOp
-                .then(() => Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]))
-                .catch((err) => toast.error(t("mailbox.undoMoveFailed", { err: String(err) })));
-            },
-          },
+        const toastMsg = t("mailbox.movedToRole", { role: label, count: movedItems.length || ids.length });
+        registerUndoAction(toastMsg, async () => {
+          pendingMotionIntentRef.current = makeMotionIntent({
+            kind: "undo_restore",
+            ids: intentIds,
+            sourceKind: exitKind,
+          });
+          if (movedItems.length > 0) {
+            await api.restoreMessagesToFolders(movedItems);
+          } else {
+            await api.moveMessagesToRole(ids, "inbox");
+          }
+          await Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]);
         });
       } catch (err) {
         toast.error(t("mailbox.moveFailed", { err: String(err) }));
       }
     },
-    [computeNextNeighborId, refreshMessages, refreshShellAndAccounts, t],
+    [
+      computeNextNeighborId,
+      makeMotionIntent,
+      isDraftsView,
+      isSearching,
+      activeFolderId,
+      activeFolder?.role,
+      specialView,
+      applyOptimisticRemoval,
+      refreshMessages,
+      refreshFoldersAndLabelsOnly,
+      refreshShellAndAccounts,
+      setCheckedIds,
+      registerUndoAction,
+      t,
+    ],
   );
 
   const handleBulkSetFlags = useCallback(
     async (ids: string[], isRead?: boolean, isStarred?: boolean) => {
       if (ids.length === 0) return;
+      const byId = new Map(messagesRef.current.map((m) => [m.id, m]));
+      const prevReadTrue: string[] = [];
+      const prevReadFalse: string[] = [];
+      const prevStarTrue: string[] = [];
+      const prevStarFalse: string[] = [];
+      for (const id of ids) {
+        const m = byId.get(id);
+        if (isRead !== undefined) {
+          const wasRead = m ? m.is_read : !isRead;
+          if (wasRead) prevReadTrue.push(id);
+          else prevReadFalse.push(id);
+        }
+        if (isStarred !== undefined) {
+          const wasStar = m ? m.is_starred : !isStarred;
+          if (wasStar) prevStarTrue.push(id);
+          else prevStarFalse.push(id);
+        }
+      }
       try {
         await api.setMessageFlags(ids, isRead, isStarred);
         setCheckedIds(new Set());
         await Promise.all([refreshMessages(), refreshShellAndAccounts(), refreshDetailIfVisible(ids)]);
         if (isRead !== undefined) {
-          toast.success(
-            isRead
-              ? t("mailbox.bulkRead", { count: ids.length })
-              : t("mailbox.bulkUnread", { count: ids.length }),
-          );
+          const label = isRead
+            ? t("mailbox.bulkRead", { count: ids.length })
+            : t("mailbox.bulkUnread", { count: ids.length });
+          registerUndoAction(label, async () => {
+            if (prevReadTrue.length > 0) await api.setMessageFlags(prevReadTrue, true, undefined);
+            if (prevReadFalse.length > 0) await api.setMessageFlags(prevReadFalse, false, undefined);
+            await Promise.all([
+              refreshMessagesRef.current(),
+              refreshShellAndAccountsRef.current(),
+              refreshDetailIfVisible(ids),
+            ]);
+          });
         } else if (isStarred !== undefined) {
-          toast.success(
-            isStarred
-              ? t("mailbox.bulkStar", { count: ids.length })
-              : t("mailbox.bulkUnstar", { count: ids.length }),
-          );
+          const label = isStarred
+            ? t("mailbox.bulkStar", { count: ids.length })
+            : t("mailbox.bulkUnstar", { count: ids.length });
+          registerUndoAction(label, async () => {
+            if (prevStarTrue.length > 0) await api.setMessageFlags(prevStarTrue, undefined, true);
+            if (prevStarFalse.length > 0) await api.setMessageFlags(prevStarFalse, undefined, false);
+            await Promise.all([
+              refreshMessagesRef.current(),
+              refreshShellAndAccountsRef.current(),
+              refreshDetailIfVisible(ids),
+            ]);
+          });
         }
       } catch (err) {
         toast.error(t("mailbox.bulkUpdateFailed", { err: String(err) }));
       }
     },
-    [refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible, t],
+    [registerUndoAction, refreshMessages, refreshShellAndAccounts, refreshDetailIfVisible, t],
   );
 
   const handleRejectSender = useCallback(
@@ -1123,7 +1435,7 @@ export function useMailbox({
   );
 
   const handleMoveToFolder = useCallback(
-    async (ids: string[], targetFolderId: string) => {
+    async (ids: string[], targetFolderId: string, opts?: { repeat?: boolean }) => {
       if (ids.length === 0) return;
       const nextNeighbor = computeNextNeighborId(ids);
       const targetFolder = allFolders.find((f) => f.id === targetFolderId);
@@ -1136,25 +1448,51 @@ export function useMailbox({
           toast.info(t("mailbox.moveSkipped"));
           return;
         }
-        setCheckedIds(new Set());
-        if (nextNeighbor) pendingSelectIdRef.current = nextNeighbor;
-        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
-        toast(t("mailbox.movedToFolder", { name: targetName, count: movedItems.length }), {
-          action: {
-            label: t("mailbox.undo"),
-            onClick: () => {
-              void api
-                .restoreMessagesToFolders(movedItems)
-                .then(() => Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]))
-                .catch((err) => toast.error(t("mailbox.undoMoveFailed", { err: String(err) })));
-            },
-          },
+        const intentIds = movedItems.map((it) => it.message_id);
+        const intent = makeMotionIntent({ kind: "move", ids: intentIds, repeat: opts?.repeat });
+        const canOptimisticallyRemove =
+          !isDraftsView &&
+          ((activeFolderId !== null && !isSearching && activeFolderId !== targetFolderId) ||
+            (specialView === "unified_inbox" && !isSearching && targetFolder?.role !== "inbox"));
+        if (canOptimisticallyRemove) {
+          applyOptimisticRemoval(intentIds, nextNeighbor, intent);
+          await Promise.all([refreshMessages({ background: true }), refreshFoldersAndLabelsOnly()]);
+        } else {
+          setCheckedIds(new Set());
+          if (nextNeighbor) pendingSelectIdRef.current = nextNeighbor;
+          pendingMotionIntentRef.current = intent;
+          await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        }
+        const toastMsg = t("mailbox.movedToFolder", { name: targetName, count: movedItems.length });
+        registerUndoAction(toastMsg, async () => {
+          pendingMotionIntentRef.current = makeMotionIntent({
+            kind: "undo_restore",
+            ids: intentIds,
+            sourceKind: "move",
+          });
+          await api.restoreMessagesToFolders(movedItems);
+          await Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]);
         });
       } catch (err) {
         toast.error(t("mailbox.moveFailed", { err: String(err) }));
       }
     },
-    [computeNextNeighborId, allFolders, refreshMessages, refreshShellAndAccounts, t],
+    [
+      computeNextNeighborId,
+      allFolders,
+      makeMotionIntent,
+      isDraftsView,
+      isSearching,
+      activeFolderId,
+      specialView,
+      applyOptimisticRemoval,
+      refreshMessages,
+      refreshFoldersAndLabelsOnly,
+      refreshShellAndAccounts,
+      setCheckedIds,
+      registerUndoAction,
+      t,
+    ],
   );
 
   const handleCreateFolder = useCallback(
@@ -1221,25 +1559,28 @@ export function useMailbox({
   );
 
   const handleDeletePermanently = useCallback(
-    async (ids: string[]) => {
+    async (ids: string[], opts?: { repeat?: boolean }) => {
       if (ids.length === 0) return;
       const nextNeighbor = computeNextNeighborId(ids);
       try {
         await api.deleteMessagesPermanently(ids);
-        setCheckedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of ids) next.delete(id);
-          return next;
-        });
         onMessagesRemovedRef.current?.(ids);
-        if (nextNeighbor) pendingSelectIdRef.current = nextNeighbor;
+        const intent = makeMotionIntent({ kind: "delete", ids, repeat: opts?.repeat });
+        applyOptimisticRemoval(ids, nextNeighbor, intent);
         toast.success(t("mailbox.permDeleted", { count: ids.length }));
-        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        await Promise.all([refreshMessages({ background: true }), refreshFoldersAndLabelsOnly()]);
       } catch (err) {
         toast.error(t("mailbox.permDeleteFailed", { err: String(err) }));
       }
     },
-    [computeNextNeighborId, refreshMessages, refreshShellAndAccounts, t],
+    [
+      computeNextNeighborId,
+      makeMotionIntent,
+      applyOptimisticRemoval,
+      refreshMessages,
+      refreshFoldersAndLabelsOnly,
+      t,
+    ],
   );
 
   const handleTrustSender = useCallback(async (addr: string) => {
@@ -1427,13 +1768,133 @@ export function useMailbox({
     }
   }, [refreshMessages, refreshShellAndAccounts, t]);
 
+  const handleBulkQueryAction = useCallback(
+    async (
+      action: BulkQueryAction,
+      labelName?: string,
+      opts?: { repeat?: boolean; targetFolderId?: string },
+    ) => {
+      try {
+        const res = await api.bulkActionByQuery({
+          query: debouncedQuery,
+          accountId: effectiveQueryAccountId,
+          folderId: effectiveQueryFolderId,
+          specialView: effectiveQuerySpecialView,
+          action,
+          labelName: labelName ?? null,
+          targetFolderId: opts?.targetFolderId ?? null,
+        });
+        clearSelection();
+        if (
+          (action === "archive" ||
+            action === "junk" ||
+            action === "trash" ||
+            action === "move_to_folder" ||
+            action === "delete_permanent") &&
+          (res.moved_items.length > 0 || res.affected > 0)
+        ) {
+          pendingMotionIntentRef.current = makeMotionIntent({
+            kind:
+              action === "archive"
+                ? "archive"
+                : action === "move_to_folder"
+                  ? "move"
+                  : "delete",
+            ids: res.moved_items.map((it) => it.message_id),
+            repeat: opts?.repeat,
+          });
+        }
+        await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
+        if (action === "archive" || action === "junk" || action === "trash") {
+          const roleLabel =
+            action === "archive"
+              ? t("ctx.archive")
+              : action === "junk"
+                ? t("folder.junk")
+                : t("folder.trash");
+          const movedItems = res.moved_items;
+          const toastMsg = t("mailbox.movedToRole", { role: roleLabel, count: res.affected });
+          if (movedItems.length > 0) {
+            registerUndoAction(toastMsg, async () => {
+              pendingMotionIntentRef.current = makeMotionIntent({
+                kind: "undo_restore",
+                ids: movedItems.map((it) => it.message_id),
+                sourceKind: action === "archive" ? "archive" : "delete",
+              });
+              await api.restoreMessagesToFolders(movedItems);
+              await Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]);
+            });
+          } else {
+            toast(toastMsg);
+          }
+        } else if (action === "move_to_folder") {
+          const targetFolder = allFolders.find((f) => f.id === opts?.targetFolderId);
+          const targetName = targetFolder
+            ? localizeFolderName(targetFolder.role, targetFolder.display_name, langRef.current)
+            : t("mailbox.targetFolder");
+          const movedItems = res.moved_items;
+          const toastMsg = t("mailbox.movedToFolder", { name: targetName, count: res.affected });
+          if (movedItems.length > 0) {
+            registerUndoAction(toastMsg, async () => {
+              pendingMotionIntentRef.current = makeMotionIntent({
+                kind: "undo_restore",
+                ids: movedItems.map((it) => it.message_id),
+                sourceKind: "move",
+              });
+              await api.restoreMessagesToFolders(movedItems);
+              await Promise.all([refreshMessagesRef.current(), refreshShellAndAccountsRef.current()]);
+            });
+          } else {
+            toast(toastMsg);
+          }
+        } else if (action === "mark_read" || action === "mark_unread") {
+          toast.success(
+            action === "mark_read"
+              ? t("mailbox.bulkRead", { count: res.affected })
+              : t("mailbox.bulkUnread", { count: res.affected }),
+          );
+        } else if (action === "star" || action === "unstar") {
+          toast.success(
+            action === "star"
+              ? t("mailbox.bulkStar", { count: res.affected })
+              : t("mailbox.bulkUnstar", { count: res.affected }),
+          );
+        } else if ((action === "add_label" || action === "remove_label") && labelName) {
+          toast.success(
+            action === "add_label"
+              ? t("mailbox.labelAdded", { name: labelName })
+              : t("mailbox.labelRemoved", { name: labelName }),
+          );
+        } else if (action === "delete_permanent") {
+          toast.success(t("mailbox.permDeleted", { count: res.affected }));
+        }
+      } catch (err) {
+        toast.error(t("mailbox.bulkUpdateFailed", { err: String(err) }));
+      }
+    },
+    [
+      debouncedQuery,
+      effectiveQueryAccountId,
+      effectiveQueryFolderId,
+      effectiveQuerySpecialView,
+      allFolders,
+      clearSelection,
+      makeMotionIntent,
+      registerUndoAction,
+      refreshMessages,
+      refreshShellAndAccounts,
+      t,
+    ],
+  );
+
   const toggleCheck = useCallback((id: string) => {
-    setCheckedIds((prev) => {
+    setCheckedIdsState((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+    setAllMatchingSelected(false);
   }, []);
 
   const refreshSignatures = useCallback(async () => {
@@ -1541,10 +2002,15 @@ export function useMailbox({
     setSpecialView,
     searchInput,
     debouncedQuery,
+    isSearching,
+    searchScope,
+    setSearchScope: setSearchScopePref,
     setSearchInput,
     toggleOperatorChip,
     isDraftsView,
     viewKey,
+    loadedViewKey,
+    listMotionIntent,
     messages,
     threads,
     totalMessages,
@@ -1564,7 +2030,17 @@ export function useMailbox({
     pendingSelectIdRef,
     checkedIds,
     setCheckedIds,
+    anchorId,
+    setAnchorId,
+    allMatchingSelected,
+    setAllMatchingSelected,
+    listItems,
+    selectionState,
+    applySelectionState,
+    clearSelection,
     toggleCheck,
+    handleUndo,
+    handleBulkQueryAction,
     detail,
     loadingDetail,
     detailError,

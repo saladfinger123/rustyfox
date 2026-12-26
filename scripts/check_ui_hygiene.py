@@ -15,6 +15,8 @@ BANNED_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("Oversized SaaS card radius", re.compile(r"\brounded-(?:2xl|3xl)\b")),
     ("Default purple/indigo AI palette", re.compile(r"\b(?:bg|text|border|ring|from|to)-(?:indigo|violet|purple)-\d{2,3}\b")),
     ("Forbidden brand text in UI", re.compile(r"\bFoxmail\b", re.IGNORECASE)),
+    ("Broad transition: all", re.compile(r"\btransition\s*:\s*all\b|\btransition-all\b", re.IGNORECASE)),
+    ("Decorative infinite animation", re.compile(r"\banimation(?:-iteration-count)?\s*:[^;]*\binfinite\b", re.IGNORECASE)),
 ]
 
 EXTENSIONS = {".ts", ".tsx", ".css"}

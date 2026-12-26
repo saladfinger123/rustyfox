@@ -29,8 +29,11 @@ import type {
   McpSettingsSnapshot,
   MessageHeader,
   MessageListPage,
+  OutboxMessage,
+  OutboxSendEvent,
   ProviderPreset,
   RenderedMessage,
+  ScheduledSendOutput,
   ShellStatus,
   Signature,
   SyncSummary,
@@ -211,6 +214,50 @@ let previewDrafts: Draft[] = [
 ];
 
 const previewDraftAttachments: Record<string, DraftAttachmentView[]> = {};
+const previewOutbox: OutboxMessage[] = [];
+const previewOutboxTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const previewOutboxListeners = new Set<(evt: OutboxSendEvent) => void>();
+
+function emitPreviewOutboxResult(evt: OutboxSendEvent) {
+  for (const fn of previewOutboxListeners) {
+    try {
+      fn(evt);
+    } catch {
+      // ignore listener errors in preview mock
+    }
+  }
+}
+
+function deliverPreviewOutbox(outboxId: string): boolean {
+  const timer = previewOutboxTimers.get(outboxId);
+  if (timer) {
+    clearTimeout(timer);
+    previewOutboxTimers.delete(outboxId);
+  }
+  const row = previewOutbox.find((x) => x.id === outboxId);
+  if (!row || row.status !== "scheduled") return false;
+  row.status = "sending";
+  row.updated_at = Math.floor(Date.now() / 1000);
+  if (row.draft_id) {
+    previewDrafts = previewDrafts.filter((d) => d.id !== row.draft_id);
+    delete previewDraftAttachments[row.draft_id];
+  }
+  const msgId = `msg_${Date.now()}`;
+  const relPath = `Mail/${row.account_id}/Sent/2026-12/${msgId}.eml`;
+  row.status = "sent_copy_saved";
+  row.sent_message_id = msgId;
+  row.updated_at = Math.floor(Date.now() / 1000);
+  emitPreviewOutboxResult({
+    outbox_id: outboxId,
+    status: "sent",
+    message_id: msgId,
+    eml_rel_path: relPath,
+    mode: "demo-local",
+    warning: null,
+    error: null,
+  });
+  return true;
+}
 
 let previewNamedSignatures: Signature[] = [
   {
@@ -959,7 +1006,12 @@ export const previewApi = {
     const sortBy = params.sortBy ?? "date_desc";
     const groupByThread = Boolean(params.groupByThread);
     let rows = Object.values(previewDetails).map((d) => d.header);
-    if (params.specialView?.startsWith("label:")) {
+    if (params.specialView === "unified_inbox") {
+      const inboxFolderIds = new Set(
+        previewFolders.filter((f) => f.role === "inbox").map((f) => f.id),
+      );
+      rows = rows.filter((m) => inboxFolderIds.has(m.folder_id));
+    } else if (params.specialView?.startsWith("label:")) {
       const targetName = params.specialView.slice(6).toLowerCase();
       rows = rows.filter((m) => previewLabelsFor(m.id).some((l) => l.name.toLowerCase() === targetName));
     } else if (params.specialView === "starred") {
@@ -1055,10 +1107,10 @@ export const previewApi = {
     };
   },
 
-  async listThreadHeaders(threadId: string): Promise<MessageHeader[]> {
+  async listThreadHeaders(threadId: string, accountId?: string | null): Promise<MessageHeader[]> {
     return Object.values(previewDetails)
       .map((d) => d.header)
-      .filter((h) => h.thread_id === threadId)
+      .filter((h) => h.thread_id === threadId && (!accountId || h.account_id === accountId))
       .sort((a, b) => a.date_ts - b.date_ts);
   },
 
@@ -1227,6 +1279,87 @@ export const previewApi = {
       delete previewDetails[id];
     }
     return messageIds.length;
+  },
+
+  async bulkActionByQuery(params: {
+    query: string;
+    accountId?: string | null;
+    folderId?: string | null;
+    specialView?: string | null;
+    action: string;
+    labelName?: string | null;
+    targetFolderId?: string | null;
+  }): Promise<{ affected: number; moved_items: { message_id: string; folder_id: string }[] }> {
+    const page = await previewApi.searchMessages({
+      query: params.query,
+      accountId: params.accountId,
+      folderId: params.folderId,
+      specialView: params.specialView,
+      limit: 5000,
+      offset: 0,
+    });
+    const ids = page.items.map((m) => m.id);
+    if (ids.length === 0) return { affected: 0, moved_items: [] };
+    switch (params.action) {
+      case "mark_read":
+        return { affected: await previewApi.setMessageFlags(ids, true, undefined), moved_items: [] };
+      case "mark_unread":
+        return { affected: await previewApi.setMessageFlags(ids, false, undefined), moved_items: [] };
+      case "star":
+        return { affected: await previewApi.setMessageFlags(ids, undefined, true), moved_items: [] };
+      case "unstar":
+        return { affected: await previewApi.setMessageFlags(ids, undefined, false), moved_items: [] };
+      case "archive":
+      case "junk":
+      case "trash":
+      case "inbox": {
+        const moved_items = await previewApi.moveMessagesToRole(ids, params.action);
+        return { affected: moved_items.length, moved_items };
+      }
+      case "move_to_folder": {
+        if (!params.targetFolderId) return { affected: 0, moved_items: [] };
+        const targetFolder = previewFolders.find((f) => f.id === params.targetFolderId);
+        const sameAccountIds = targetFolder
+          ? page.items.filter((m) => m.account_id === targetFolder.account_id).map((m) => m.id)
+          : ids;
+        const moved_items = await previewApi.moveMessagesToFolder(sameAccountIds, params.targetFolderId);
+        return { affected: moved_items.length, moved_items };
+      }
+      case "add_label":
+      case "remove_label":
+        return {
+          affected: await previewApi.setMessagesLabel(ids, params.labelName ?? "", params.action === "add_label"),
+          moved_items: [],
+        };
+      case "delete_permanent":
+        return { affected: await previewApi.deleteMessagesPermanently(ids), moved_items: [] };
+      default:
+        return { affected: 0, moved_items: [] };
+    }
+  },
+
+  async listPendingImapOps(_accountId?: string | null) {
+    return [];
+  },
+
+  async retryPendingImapOps(_opIds?: number[] | null, _accountId?: string | null): Promise<number> {
+    return 0;
+  },
+
+  async discardPendingImapOps(_opIds: number[]): Promise<number> {
+    return 0;
+  },
+
+  async getDiagnosticsSummary(): Promise<string> {
+    return [
+      "RustyFox Diagnostics (preview)",
+      "version: 0.2.0",
+      "os_arch: windows/aarch64",
+      "demo_mode: true",
+      `outbox: total=${previewOutbox.length}`,
+      "--- recent_logs (sanitized) ---",
+      "(preview mode)",
+    ].join("\n");
   },
 
   async listLabels(): Promise<LabelWithCounts[]> {
@@ -1501,6 +1634,131 @@ export const previewApi = {
       eml_rel_path: `Mail/${input.account_id}/Sent/2026-12/demo.eml`,
       mode: "demo-local",
       warning: null,
+    };
+  },
+
+  async scheduleSendEmail(
+    input: {
+      account_id: string;
+      to: string[];
+      cc?: string[];
+      bcc?: string[];
+      subject: string;
+      text_body: string;
+      html_body?: string;
+      in_reply_to?: string | null;
+      references?: string[];
+      attachments?: {
+        filename: string;
+        content_type?: string;
+        base64?: string;
+        source_message_id?: string;
+        source_part_index?: number;
+        draft_attachment_id?: string;
+        content_id?: string;
+        is_inline?: boolean;
+      }[];
+      draft_id?: string | null;
+    },
+    delaySecs: number,
+  ): Promise<ScheduledSendOutput> {
+    const now = Math.floor(Date.now() / 1000);
+    const clamped = Math.max(0, Math.min(3600, Math.floor(delaySecs)));
+    const id = `out_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const row: OutboxMessage = {
+      id,
+      account_id: input.account_id,
+      rfc_message_id: `<${id}@rustyfox.local>`,
+      subject: input.subject,
+      to_addrs: JSON.stringify(input.to),
+      cc_addrs: JSON.stringify(input.cc ?? []),
+      bcc_addrs: JSON.stringify(input.bcc ?? []),
+      eml_rel_path: `Outbox/${input.account_id}/${id}.eml`,
+      content_sha256: "demo",
+      status: "scheduled",
+      not_before: now + clamped,
+      draft_id: input.draft_id ?? null,
+      sent_message_id: null,
+      sent_folder_imap: "Sent",
+      append_claimed_by: null,
+      append_claimed_at: null,
+      attempts: 0,
+      last_error: "",
+      created_at: now,
+      updated_at: now,
+    };
+    previewOutbox.unshift(row);
+    const timer = setTimeout(() => {
+      deliverPreviewOutbox(id);
+    }, clamped * 1000);
+    previewOutboxTimers.set(id, timer);
+    return { outbox_id: id, not_before: row.not_before, mode: "demo-local" };
+  },
+
+  async cancelScheduledSend(outboxId: string): Promise<boolean> {
+    const row = previewOutbox.find((x) => x.id === outboxId);
+    if (!row || row.status !== "scheduled") return false;
+    const timer = previewOutboxTimers.get(outboxId);
+    if (timer) {
+      clearTimeout(timer);
+      previewOutboxTimers.delete(outboxId);
+    }
+    row.status = "cancelled";
+    row.updated_at = Math.floor(Date.now() / 1000);
+    return true;
+  },
+
+  async flushScheduledOutbox(outboxId?: string | null): Promise<number> {
+    let flushed = 0;
+    const targets = outboxId
+      ? previewOutbox.filter((row) => row.id === outboxId)
+      : [...previewOutbox];
+    for (const row of targets) {
+      if (row.status === "scheduled" && deliverPreviewOutbox(row.id)) {
+        flushed += 1;
+      }
+    }
+    return flushed;
+  },
+
+  async listOutboxMessages(accountId?: string | null): Promise<OutboxMessage[]> {
+    return previewOutbox.filter((r) => !accountId || r.account_id === accountId);
+  },
+
+  async retryOutboxMessage(
+    outboxId: string,
+  ): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
+    const row = previewOutbox.find((x) => x.id === outboxId);
+    if (!row || (row.status !== "failed" && row.status !== "unknown")) {
+      throw new Error("Outbox item is not in a retryable state");
+    }
+    row.status = "sent_copy_saved";
+    const msgId = `msg_${Date.now()}`;
+    row.sent_message_id = msgId;
+    return {
+      message_id: msgId,
+      eml_rel_path: `Mail/${row.account_id}/Sent/2026-12/${msgId}.eml`,
+      mode: "demo-local",
+      warning: null,
+    };
+  },
+
+  async discardOutboxMessage(outboxId: string): Promise<boolean> {
+    const idx = previewOutbox.findIndex((x) => x.id === outboxId);
+    if (idx < 0) return false;
+    const timer = previewOutboxTimers.get(outboxId);
+    if (timer) {
+      clearTimeout(timer);
+      previewOutboxTimers.delete(outboxId);
+    }
+    previewOutbox.splice(idx, 1);
+    return true;
+  },
+
+  subscribeOutboxSendResult(handler: (evt: OutboxSendEvent) => void): () => void {
+    previewOutboxListeners.add(handler);
+    return () => {
+      previewOutboxListeners.delete(handler);
     };
   },
 

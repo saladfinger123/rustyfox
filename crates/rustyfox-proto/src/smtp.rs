@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
+    address::Envelope,
     message::{Attachment, Mailbox, MultiPart, SinglePart, header::ContentType},
     transport::smtp::{
         authentication::Credentials,
@@ -256,6 +257,179 @@ async fn send_email_to_plaintext_sink(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmtpDeliveryOutcome {
+    /// Server returned 250 OK.
+    Accepted,
+    /// Definite pre-submission or server rejection (4xx/5xx, auth, invalid address, refused connect).
+    Rejected(String),
+    /// Connection dropped or timed out mid-submission; message may already have been delivered.
+    Indeterminate(String),
+}
+
+fn error_chain_has_io(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        if src.is::<std::io::Error>() {
+            return true;
+        }
+        cur = src.source();
+    }
+    false
+}
+
+fn classify_lettre_smtp_error(err: &lettre::transport::smtp::Error) -> SmtpDeliveryOutcome {
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    // Definite SMTP 4xx/5xx server rejection or local client/envelope error.
+    if err.status().is_some() || err.is_client() {
+        return SmtpDeliveryOutcome::Rejected(msg);
+    }
+    if lower.contains("connection refused")
+        || lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        return SmtpDeliveryOutcome::Rejected(msg);
+    }
+    // Truncated/incomplete response (e.g. TCP drop after DATA `.`), timeout, or mid-stream I/O error:
+    // the remote MTA may already have queued the message, so treat as Indeterminate (never auto-resend).
+    if err.is_timeout()
+        || error_chain_has_io(err)
+        || lower.contains("incomplete")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("timed out")
+    {
+        return SmtpDeliveryOutcome::Indeterminate(msg);
+    }
+    if err.is_response() {
+        return SmtpDeliveryOutcome::Rejected(msg);
+    }
+    SmtpDeliveryOutcome::Rejected(msg)
+}
+
+fn build_envelope(from: &str, recipients: &[String]) -> Result<Envelope, SmtpError> {
+    let from_mb = parse_mailbox(from)?;
+    let mut rcpts: Vec<Address> = Vec::with_capacity(recipients.len());
+    for raw in recipients {
+        let mb = parse_mailbox(raw)?;
+        rcpts.push(mb.email);
+    }
+    Envelope::new(Some(from_mb.email), rcpts).map_err(|e| SmtpError::Mime(e.to_string()))
+}
+
+pub(crate) async fn send_raw_eml_to_plaintext_sink_classified(
+    sink_host: &str,
+    sink_port: u16,
+    from: &str,
+    recipients: &[String],
+    raw_eml: &[u8],
+) -> SmtpDeliveryOutcome {
+    let envelope = match build_envelope(from, recipients) {
+        Ok(env) => env,
+        Err(e) => return SmtpDeliveryOutcome::Rejected(e.to_string()),
+    };
+    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(sink_host)
+        .port(sink_port)
+        .timeout(Some(SMTP_SEND_TIMEOUT))
+        .build();
+    match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send_raw(&envelope, raw_eml)).await {
+        Err(_) => SmtpDeliveryOutcome::Indeterminate(format!(
+            "SMTP delivery timed out after {}s",
+            SMTP_SEND_TIMEOUT.as_secs()
+        )),
+        Ok(Ok(_)) => SmtpDeliveryOutcome::Accepted,
+        Ok(Err(e)) => classify_lettre_smtp_error(&e),
+    }
+}
+
+/// Only allow `SMTP_HOST` / `SMTP_PORT` plaintext override for local loopback addresses
+/// (preserving `rust-anything --effects smtp` gates while preventing accidental plaintext diversion).
+pub(crate) fn is_loopback_smtp_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn has_loopback_smtp_override() -> bool {
+    resolve_loopback_smtp_override().is_some()
+}
+
+fn resolve_loopback_smtp_override() -> Option<(String, u16)> {
+    let sink_host = std::env::var("SMTP_HOST").ok()?;
+    let sink_port = std::env::var("SMTP_PORT").ok()?.parse::<u16>().ok()?;
+    if !is_loopback_smtp_host(&sink_host) {
+        eprintln!(
+            "[smtp] refusing non-loopback SMTP_HOST override '{sink_host}'; falling back to account TLS SMTP"
+        );
+        return None;
+    }
+    Some((sink_host, sink_port))
+}
+
+/// Transmit pre-built raw RFC 5322 bytes from the persistent outbox over SMTP, returning a
+/// classified outcome that separates definite rejections from indeterminate mid-flight drops.
+pub async fn send_raw_eml_classified(
+    account: &Account,
+    password: &str,
+    from: &str,
+    recipients: &[String],
+    raw_eml: &[u8],
+) -> SmtpDeliveryOutcome {
+    if let Some((sink_host, sink_port)) = resolve_loopback_smtp_override() {
+        return send_raw_eml_to_plaintext_sink_classified(
+            &sink_host,
+            sink_port,
+            from,
+            recipients,
+            raw_eml,
+        )
+        .await;
+    }
+
+    let envelope = match build_envelope(from, recipients) {
+        Ok(env) => env,
+        Err(e) => return SmtpDeliveryOutcome::Rejected(e.to_string()),
+    };
+
+    let tls_params = match build_smtp_tls_params(&account.smtp_host) {
+        Ok(p) => p,
+        Err(e) => return SmtpDeliveryOutcome::Rejected(e.to_string()),
+    };
+    let tls = match account.smtp_tls {
+        TlsMode::ImplicitTls => Tls::Wrapper(tls_params),
+        TlsMode::StartTls => Tls::Required(tls_params),
+    };
+    let creds = Credentials::new(account.username.clone(), password.to_string());
+    let transport = AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&account.smtp_host)
+        .port(account.smtp_port)
+        .tls(tls)
+        .credentials(creds)
+        .timeout(Some(SMTP_SEND_TIMEOUT))
+        .build();
+    match tokio::time::timeout(SMTP_SEND_TIMEOUT, transport.send_raw(&envelope, raw_eml)).await {
+        Err(_) => SmtpDeliveryOutcome::Indeterminate(format!(
+            "SMTP delivery timed out after {}s",
+            SMTP_SEND_TIMEOUT.as_secs()
+        )),
+        Ok(Ok(_)) => SmtpDeliveryOutcome::Accepted,
+        Ok(Err(e)) => classify_lettre_smtp_error(&e),
+    }
+}
+
 /// Send an email via `lettre` over pure-Rust `rustls` and return the exact RFC 5322 bytes sent.
 /// Honors `SMTP_HOST` / `SMTP_PORT` env override when pointing at `rust-anything --effects smtp` local sink.
 pub async fn send_email(
@@ -263,9 +437,7 @@ pub async fn send_email(
     password: &str,
     mail: &OutgoingEmail,
 ) -> Result<Vec<u8>, SmtpError> {
-    if let (Ok(sink_host), Ok(sink_port_str)) = (std::env::var("SMTP_HOST"), std::env::var("SMTP_PORT"))
-        && let Ok(sink_port) = sink_port_str.parse::<u16>()
-    {
+    if let Some((sink_host, sink_port)) = resolve_loopback_smtp_override() {
         return send_email_to_plaintext_sink(&sink_host, sink_port, mail).await;
     }
 
@@ -611,5 +783,20 @@ mod tests {
     fn builds_smtp_tls_params_from_windows_native_roots() {
         let params = build_smtp_tls_params("smtp.example.com").expect("native cert TLS params");
         assert_eq!(params.domain(), "smtp.example.com");
+    }
+
+    #[test]
+    fn smtp_host_override_accepts_only_loopback() {
+        assert!(is_loopback_smtp_host("127.0.0.1"));
+        assert!(is_loopback_smtp_host("127.0.0.42"));
+        assert!(is_loopback_smtp_host("::1"));
+        assert!(is_loopback_smtp_host("[::1]"));
+        assert!(is_loopback_smtp_host("localhost"));
+        assert!(is_loopback_smtp_host("LOCALHOST"));
+        assert!(!is_loopback_smtp_host("evil.example.com"));
+        assert!(!is_loopback_smtp_host("192.168.1.10"));
+        assert!(!is_loopback_smtp_host("10.0.0.1"));
+        assert!(!is_loopback_smtp_host("8.8.8.8"));
+        assert!(!is_loopback_smtp_host(""));
     }
 }

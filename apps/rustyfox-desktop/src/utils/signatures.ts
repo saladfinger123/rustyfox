@@ -9,7 +9,7 @@ export const SIG_SEPARATOR_TEXT = "\r\n\r\n--------------\r\n";
 export function resolveDefaultSignature(
   signatures: Signature[],
   accountId: string | null | undefined,
-  kind: "new" | "reply" | "forward" = "new",
+  kind: "new" | "reply" | "forward" | "draft" = "new",
 ): Signature | null {
   const isReply = kind === "reply" || kind === "forward";
   const pred = (s: Signature) => (isReply ? s.is_default_reply : s.is_default_new);

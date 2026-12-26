@@ -2,6 +2,7 @@ smtp from <alice@qq.com> to <bob@163.com>
 From: Alice <alice@qq.com>
 Subject: =?utf-8?b?TUNQ5Y+R5L+h6aqM6K+B?=
 To: bob@163.com
+Message-ID: <[..]@qq.com>
 Content-Type: text/plain; charset=utf-8
 Content-Transfer-Encoding: base64
 MIME-Version: 1.0

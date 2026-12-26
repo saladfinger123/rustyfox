@@ -438,10 +438,245 @@ pub(crate) fn quit_app(app: tauri::AppHandle) {
 }
 
 pub(crate) const MAX_DIRTY_RERUNS: usize = 3;
+const DISABLED_RECONCILE_POLL_SECS: u64 = 60;
 
 #[tauri::command]
 pub(crate) fn list_account_statuses(state: State<'_, AppState>) -> Vec<AccountConnectionStatus> {
     state.list_account_status_snapshots()
+}
+
+fn fnv1a_u64(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64 ^ seed;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Per-account jitter bounded to `min(interval / 5, 180s)` so multiple accounts
+/// do not trigger periodic full reconciliations at the exact same instant.
+pub(crate) fn compute_reconcile_jitter(account_id: &str, interval: Duration, seed: u64) -> Duration {
+    let max_jitter_secs = (interval.as_secs() / 5).min(180);
+    if max_jitter_secs == 0 {
+        return Duration::ZERO;
+    }
+    let offset = fnv1a_u64(account_id.as_bytes(), seed) % (max_jitter_secs + 1);
+    Duration::from_secs(offset)
+}
+
+/// Staggered delay before the first periodic full reconcile after startup (15s..60s,
+/// capped by `interval`), leaving immediate startup bandwidth for incremental INBOX catch-up.
+pub(crate) fn compute_initial_reconcile_delay(
+    account_id: &str,
+    interval: Duration,
+    seed: u64,
+) -> Duration {
+    if interval.is_zero() {
+        return Duration::ZERO;
+    }
+    let extra = fnv1a_u64(account_id.as_bytes(), seed.wrapping_add(1)) % 46;
+    Duration::from_secs(15 + extra).min(interval)
+}
+
+async fn sleep_reconcile_interruptible(
+    dur: Duration,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => false,
+        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
+    }
+}
+
+/// Independent periodic full-reconciliation timer loop decoupled from IMAP IDLE pushes.
+pub(crate) async fn run_periodic_reconcile_loop<I, J, F>(
+    initial_delay: Duration,
+    mut interval_fn: I,
+    mut jitter_fn: J,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    mut on_tick: F,
+) where
+    I: FnMut() -> Option<Duration>,
+    J: FnMut(Duration) -> Duration,
+    F: FnMut(Duration),
+{
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    if !initial_delay.is_zero()
+        && sleep_reconcile_interruptible(initial_delay, &mut shutdown_rx).await
+    {
+        return;
+    }
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let next_sleep = match interval_fn() {
+            Some(interval) if !interval.is_zero() => {
+                on_tick(interval);
+                interval.saturating_add(jitter_fn(interval))
+            }
+            _ => Duration::from_secs(DISABLED_RECONCILE_POLL_SECS),
+        };
+        if sleep_reconcile_interruptible(next_sleep, &mut shutdown_rx).await {
+            return;
+        }
+    }
+}
+
+pub(crate) fn trigger_background_account_sync(
+    app2: tauri::AppHandle,
+    dir2: PathBuf,
+    aid: String,
+    initial_mode: SyncMode,
+) {
+    tauri::async_runtime::spawn(async move {
+        let global_lock = app2.state::<AppState>().global_storage_lock.clone();
+        let Ok(_global_guard) = global_lock.try_read_owned() else {
+            app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
+            return;
+        };
+        let lock = app2.state::<AppState>().account_sync_lock(&aid);
+        let Ok(_sync_guard) = lock.try_lock_owned() else {
+            app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
+            return;
+        };
+        let mut mode = initial_mode;
+        for _ in 0..=MAX_DIRTY_RERUNS {
+            let st = app2.state::<AppState>();
+            let pool_pol = st.db_pool.clone();
+            let aid_pol = aid.clone();
+            let policy = tokio::task::spawn_blocking(move || {
+                pool_pol
+                    .get()
+                    .ok()
+                    .and_then(|s| s.get_account_sync_policy(&aid_pol).ok())
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid));
+            if !policy.auto_sync_enabled {
+                break;
+            }
+            st.begin_account_sync(&app2, &aid);
+            let max_per_folder = policy.max_messages_per_folder as usize;
+            let dir_bg = dir2.clone();
+            let aid_bg = aid.clone();
+            let pool_bg = st.db_pool.clone();
+            let app_prog = app2.clone();
+            let sync_res: Result<Option<rustyfox_proto::sync::SyncSummary>, String> =
+                tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
+                    let store = pool_bg.get().map_err(|e| e.to_string())?;
+                    let eml_store = EmlStore::new(&dir_bg).map_err(|e| e.to_string())?;
+                    let Some(acct) = store.get_account(&aid_bg).map_err(|e| e.to_string())? else {
+                        return Ok(None);
+                    };
+                    let pw = WindowsCredentialStore
+                        .get(&format!("account:{}", acct.id))
+                        .map_err(|e| e.to_string())?;
+                    let on_progress = |ev: SyncProgressEvent| {
+                        let _ = app_prog.emit("sync-progress", ev);
+                    };
+                    let rt = tokio::runtime::Handle::current();
+                    let sum = rt
+                        .block_on(sync_account_imap_with_progress(
+                            &store,
+                            &eml_store,
+                            &acct,
+                            &pw,
+                            max_per_folder,
+                            mode,
+                            Some(&on_progress),
+                        ))
+                        .map_err(|e| e.to_string())?;
+                    Ok(Some(sum))
+                })
+                .await
+                .map_err(|e| format!("background sync task failed: {e}"))
+                .and_then(|inner| inner);
+            match sync_res {
+                Ok(Some(summary)) => {
+                    st.finish_account_sync(
+                        &app2,
+                        &aid,
+                        Some(chrono::Utc::now().timestamp()),
+                        None,
+                    );
+                    let _ = app2.emit(
+                        "sync-progress",
+                        SyncProgressEvent {
+                            account_id: aid.clone(),
+                            stage: "done".to_string(),
+                            folder_index: summary.folders_synced,
+                            folder_total: summary.folders_synced,
+                            fetched: summary.messages_fetched,
+                            total: summary.messages_fetched,
+                            ..SyncProgressEvent::default()
+                        },
+                    );
+                    if mode == SyncMode::Full {
+                        st.record_full_reconcile(&aid);
+                    }
+                    if mode == SyncMode::Full
+                        || summary.messages_fetched > 0
+                        || !summary.newly_fetched_inbox_ids.is_empty()
+                    {
+                        let _ = app2.emit("mailbox-updated", ());
+                        let unread = compute_total_unread(&st.db_pool);
+                        update_tray_tooltip(&app2, unread);
+                        if !summary.newly_fetched_inbox_ids.is_empty() {
+                            notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
+                        }
+                        if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
+                            st.mcp_event_bus.publish(MailboxChangeEvent {
+                                account_id: summary.account_id.clone(),
+                                newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
+                                messages_fetched: summary.messages_fetched,
+                            });
+                        }
+                    }
+                }
+                Ok(None) => {
+                    st.remove_account_status(&aid);
+                }
+                Err(err) => {
+                    eprintln!("[idle-sync] account {aid} sync failed: {err}");
+                    let next_state = if is_auth_error_msg(&err) {
+                        "auth_error"
+                    } else {
+                        "error"
+                    };
+                    st.finish_account_sync(
+                        &app2,
+                        &aid,
+                        None,
+                        Some((next_state, err.clone())),
+                    );
+                    let _ = app2.emit(
+                        "sync-progress",
+                        SyncProgressEvent {
+                            account_id: aid.clone(),
+                            stage: "error".to_string(),
+                            detail: Some(err.clone()),
+                            ..SyncProgressEvent::default()
+                        },
+                    );
+                    let _ = app2.emit(
+                        "sync-error",
+                        serde_json::json!({ "account_id": aid, "error": err }),
+                    );
+                }
+            }
+            let Some(next_mode) = st.take_sync_dirty_mode(&aid) else {
+                break;
+            };
+            mode = next_mode;
+        }
+    });
 }
 
 pub(crate) fn spawn_idle_for_account(
@@ -467,6 +702,61 @@ pub(crate) fn spawn_idle_for_account(
         let _ = prev.send(true);
     }
 
+    let rx_reconcile = rx.clone();
+    let app_for_reconcile = app_handle.clone();
+    let dir_for_reconcile = data_dir.clone();
+    let aid_for_reconcile = account.id.clone();
+    let jitter_seed = uuid::Uuid::new_v4().as_u128() as u64;
+
+    tauri::async_runtime::spawn(async move {
+        let initial_interval = {
+            let st = app_for_reconcile.state::<AppState>();
+            st.db_pool
+                .get()
+                .ok()
+                .and_then(|s| s.get_account_sync_policy(&aid_for_reconcile).ok())
+                .filter(|p| p.auto_sync_enabled && p.sync_interval_mins > 0)
+                .map(|p| Duration::from_secs(u64::from(p.sync_interval_mins) * 60))
+                .unwrap_or_else(|| Duration::from_secs(30 * 60))
+        };
+        let initial_delay =
+            compute_initial_reconcile_delay(&aid_for_reconcile, initial_interval, jitter_seed);
+        let mut tick_count = 0u64;
+        run_periodic_reconcile_loop(
+            initial_delay,
+            || {
+                let st = app_for_reconcile.state::<AppState>();
+                st.db_pool
+                    .get()
+                    .ok()
+                    .and_then(|s| s.get_account_sync_policy(&aid_for_reconcile).ok())
+                    .filter(|p| p.auto_sync_enabled && p.sync_interval_mins > 0)
+                    .map(|p| Duration::from_secs(u64::from(p.sync_interval_mins) * 60))
+            },
+            |interval| {
+                tick_count = tick_count.wrapping_add(1);
+                compute_reconcile_jitter(
+                    &aid_for_reconcile,
+                    interval,
+                    jitter_seed.wrapping_add(tick_count),
+                )
+            },
+            rx_reconcile,
+            |interval| {
+                let st = app_for_reconcile.state::<AppState>();
+                if st.should_run_full_reconcile(&aid_for_reconcile, interval) {
+                    trigger_background_account_sync(
+                        app_for_reconcile.clone(),
+                        dir_for_reconcile.clone(),
+                        aid_for_reconcile.clone(),
+                        SyncMode::Full,
+                    );
+                }
+            },
+        )
+        .await;
+    });
+
     let app_for_cb = app_handle.clone();
     let app_for_status = app_handle.clone();
     let dir_for_cb = data_dir.clone();
@@ -476,159 +766,12 @@ pub(crate) fn spawn_idle_for_account(
             password,
             rx,
             move |aid| {
-                let app2 = app_for_cb.clone();
-                let dir2 = dir_for_cb.clone();
-                tauri::async_runtime::spawn(async move {
-                    let global_lock = app2.state::<AppState>().global_storage_lock.clone();
-                    let Ok(_global_guard) = global_lock.try_read_owned() else {
-                        app2.state::<AppState>().mark_sync_dirty(&aid);
-                        return;
-                    };
-                    let lock = app2.state::<AppState>().account_sync_lock(&aid);
-                    let Ok(_sync_guard) = lock.try_lock_owned() else {
-                        app2.state::<AppState>().mark_sync_dirty(&aid);
-                        return;
-                    };
-                    for _ in 0..=MAX_DIRTY_RERUNS {
-                        let st = app2.state::<AppState>();
-                        let pool_pol = st.db_pool.clone();
-                        let aid_pol = aid.clone();
-                        let policy = tokio::task::spawn_blocking(move || {
-                            pool_pol
-                                .get()
-                                .ok()
-                                .and_then(|s| s.get_account_sync_policy(&aid_pol).ok())
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid));
-                        if !policy.auto_sync_enabled {
-                            break;
-                        }
-                        st.begin_account_sync(&app2, &aid);
-                        let mode = if policy.sync_interval_mins > 0
-                            && st.should_run_full_reconcile(
-                                &aid,
-                                Duration::from_secs(u64::from(policy.sync_interval_mins) * 60),
-                            ) {
-                            SyncMode::Full
-                        } else {
-                            SyncMode::IncrementalInbox
-                        };
-                        let max_per_folder = policy.max_messages_per_folder as usize;
-                        let dir_bg = dir2.clone();
-                        let aid_bg = aid.clone();
-                        let pool_bg = st.db_pool.clone();
-                        let app_prog = app2.clone();
-                        let sync_res: Result<Option<rustyfox_proto::sync::SyncSummary>, String> =
-                            tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
-                                let store = pool_bg.get().map_err(|e| e.to_string())?;
-                                let eml_store = EmlStore::new(&dir_bg).map_err(|e| e.to_string())?;
-                                let Some(acct) = store.get_account(&aid_bg).map_err(|e| e.to_string())? else {
-                                    return Ok(None);
-                                };
-                                let pw = WindowsCredentialStore
-                                    .get(&format!("account:{}", acct.id))
-                                    .map_err(|e| e.to_string())?;
-                                let on_progress = |ev: SyncProgressEvent| {
-                                    let _ = app_prog.emit("sync-progress", ev);
-                                };
-                                let rt = tokio::runtime::Handle::current();
-                                let sum = rt
-                                    .block_on(sync_account_imap_with_progress(
-                                        &store,
-                                        &eml_store,
-                                        &acct,
-                                        &pw,
-                                        max_per_folder,
-                                        mode,
-                                        Some(&on_progress),
-                                    ))
-                                    .map_err(|e| e.to_string())?;
-                                Ok(Some(sum))
-                            })
-                            .await
-                            .map_err(|e| format!("background sync task failed: {e}"))
-                            .and_then(|inner| inner);
-                        match sync_res {
-                            Ok(Some(summary)) => {
-                                st.finish_account_sync(
-                                    &app2,
-                                    &aid,
-                                    Some(chrono::Utc::now().timestamp()),
-                                    None,
-                                );
-                                let _ = app2.emit(
-                                    "sync-progress",
-                                    SyncProgressEvent {
-                                        account_id: aid.clone(),
-                                        stage: "done".to_string(),
-                                        folder_index: summary.folders_synced,
-                                        folder_total: summary.folders_synced,
-                                        fetched: summary.messages_fetched,
-                                        total: summary.messages_fetched,
-                                        ..SyncProgressEvent::default()
-                                    },
-                                );
-                                if mode == SyncMode::Full {
-                                    st.record_full_reconcile(&aid);
-                                }
-                                if mode == SyncMode::Full
-                                    || summary.messages_fetched > 0
-                                    || !summary.newly_fetched_inbox_ids.is_empty()
-                                {
-                                    let _ = app2.emit("mailbox-updated", ());
-                                    let unread = compute_total_unread(&st.db_pool);
-                                    update_tray_tooltip(&app2, unread);
-                                    if !summary.newly_fetched_inbox_ids.is_empty() {
-                                        notify_new_inbox_messages(&app2, &dir2, &summary.newly_fetched_inbox_ids);
-                                    }
-                                    if summary.messages_fetched > 0 || !summary.newly_fetched_inbox_ids.is_empty() {
-                                        st.mcp_event_bus.publish(MailboxChangeEvent {
-                                            account_id: summary.account_id.clone(),
-                                            newly_fetched_inbox_ids: summary.newly_fetched_inbox_ids.clone(),
-                                            messages_fetched: summary.messages_fetched,
-                                        });
-                                    }
-                                }
-                            }
-                            Ok(None) => {
-                                st.remove_account_status(&aid);
-                            }
-                            Err(err) => {
-                                eprintln!("[idle-sync] account {aid} sync failed: {err}");
-                                let next_state = if is_auth_error_msg(&err) {
-                                    "auth_error"
-                                } else {
-                                    "error"
-                                };
-                                st.finish_account_sync(
-                                    &app2,
-                                    &aid,
-                                    None,
-                                    Some((next_state, err.clone())),
-                                );
-                                let _ = app2.emit(
-                                    "sync-progress",
-                                    SyncProgressEvent {
-                                        account_id: aid.clone(),
-                                        stage: "error".to_string(),
-                                        detail: Some(err.clone()),
-                                        ..SyncProgressEvent::default()
-                                    },
-                                );
-                                let _ = app2.emit(
-                                    "sync-error",
-                                    serde_json::json!({ "account_id": aid, "error": err }),
-                                );
-                            }
-                        }
-                        if !st.take_sync_dirty(&aid) {
-                            break;
-                        }
-                    }
-                });
+                trigger_background_account_sync(
+                    app_for_cb.clone(),
+                    dir_for_cb.clone(),
+                    aid,
+                    SyncMode::IncrementalInbox,
+                );
             },
             move |aid, idle_state| {
                 let st = app_for_status.state::<AppState>();

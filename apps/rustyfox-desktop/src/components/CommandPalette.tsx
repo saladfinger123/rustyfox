@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { api } from "../api";
 import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
 import { useI18n, type TranslateFn } from "../i18n";
+import { useVerticalRowGlide } from "../motion/microInteractions";
 import type {
   AccentMode,
   Account,
@@ -183,11 +184,13 @@ export interface CommandPaletteProps {
   layout: PaneLayout;
   shortcutScheme: ShortcutScheme;
   canViewRawSource?: boolean;
+  canMoveSelection?: boolean;
   accounts?: Account[];
   labels?: LabelWithCounts[];
   onCompose: (init?: { to?: string; subject?: string }) => void;
   onSync: () => void;
   onViewRawSource?: () => void;
+  onOpenMoveTo?: () => void;
   onCycleLanguage?: () => void;
   onCycleTheme: () => void;
   onToggleDensity: () => void;
@@ -221,11 +224,13 @@ export function CommandPalette({
   layout,
   shortcutScheme,
   canViewRawSource = false,
+  canMoveSelection = false,
   accounts = [],
   labels = [],
   onCompose,
   onSync,
   onViewRawSource,
+  onOpenMoveTo,
   onCycleLanguage,
   onCycleTheme,
   onToggleDensity,
@@ -252,6 +257,8 @@ export function CommandPalette({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const resultsRef = useRef<HTMLDivElement | null>(null);
+  const cmdkGlideRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const searchSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
@@ -552,6 +559,15 @@ export function CommandPalette({
         run: () => runAndClose(onSync),
       },
     ];
+    if (canMoveSelection && onOpenMoveTo) {
+      items.push({
+        id: "cmd_move_to",
+        label: t("cmdk.moveToFolder"),
+        shortcut: "V",
+        group: t("cmdk.groupMailTabs"),
+        run: () => runAndClose(onOpenMoveTo),
+      });
+    }
     if (canViewRawSource && onViewRawSource) {
       items.push({
         id: "cmd_raw",
@@ -708,6 +724,8 @@ export function CommandPalette({
   }, [
     t,
     shortcutScheme,
+    canMoveSelection,
+    onOpenMoveTo,
     canViewRawSource,
     onViewRawSource,
     onCompose,
@@ -1123,6 +1141,14 @@ export function CommandPalette({
     rowRefs.current[activeRow.key]?.scrollIntoView?.({ block: "nearest" });
   }, [activeRow]);
 
+  useVerticalRowGlide(
+    resultsRef,
+    cmdkGlideRef,
+    ".rf-cmdk-row.selected",
+    activeRow?.key ?? null,
+    open && mounted,
+  );
+
   if (!mounted && !previewAttachTarget) return null;
 
   const canOpenActions = Boolean(
@@ -1332,7 +1358,8 @@ export function CommandPalette({
 
             {/* Main split body: results + optional live mail preview card */}
             <div className="rf-cmdk-body">
-              <div className="rf-cmdk-results" role="listbox">
+              <div ref={resultsRef} className="rf-cmdk-results" role="listbox">
+                <div ref={cmdkGlideRef} className="rf-cmdk-glide" aria-hidden="true" />
                 {renderedGroups.length === 0 ? (
                   <div className="rf-cmdk-empty">
                     {searching ? t("common.loading") : t("cmdk.noResultsForTab")}

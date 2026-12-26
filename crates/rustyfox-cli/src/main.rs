@@ -2,16 +2,15 @@
 
 use std::path::PathBuf;
 
-use chrono::Utc;
 use clap::{Parser, Subcommand};
 use rustyfox_core::{
-    eml::{ParseEmlParams, parse_eml_bytes},
     html::sanitize_email_html,
-    model::{Account, AccountKind, FolderRole, TlsMode},
+    model::{Account, AccountKind, TlsMode},
     presets::lookup_preset_by_email,
 };
 use rustyfox_proto::{
-    smtp::{OutgoingEmail, send_email},
+    outbox::{deliver_outbox_entry, enqueue_outgoing_to_outbox},
+    smtp::OutgoingEmail,
     sync::sync_account_imap,
 };
 use rustyfox_storage::{
@@ -388,44 +387,33 @@ async fn run_command(cli: Cli) -> Result<(Value, bool), CliErr> {
                 html_body: html,
                 ..OutgoingEmail::default()
             };
-            let raw_mime = send_email(&acct, &secret, &outgoing).await?;
-
-            // Persist sent copy to local SSOT .eml tree + Sent folder
-            let sent_folder = match store.find_folder_by_role(&acct.id, FolderRole::Sent)? {
-                Some(f) => f,
-                None => store.get_or_create_folder(&acct.id, "Sent", FolderRole::Sent)?,
-            };
-            let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-            let now_ts = Utc::now().timestamp();
-            let sent_folder_seg = if !sent_folder.display_name.trim().is_empty() {
-                sent_folder.display_name.as_str()
-            } else {
-                sent_folder.imap_name.as_str()
-            };
-            let (eml_rel_path, content_sha256) =
-                eml_store.write_eml(&acct.id, sent_folder_seg, now_ts, &msg_id, &raw_mime)?;
-            let mut detail = parse_eml_bytes(
-                &raw_mime,
-                ParseEmlParams {
-                    id: msg_id.clone(),
-                    account_id: &acct.id,
-                    folder_id: &sent_folder.id,
-                    imap_uid: None,
-                    eml_rel_path,
-                    content_sha256,
-                    is_read: true,
-                    is_starred: false,
-                },
-            );
-            if detail.header.date_ts == 0 {
-                detail.header.date_ts = now_ts;
-            }
-            store.insert_message(&detail)?;
+            let outbox = enqueue_outgoing_to_outbox(
+                &store,
+                &eml_store,
+                &acct,
+                outgoing,
+                None,
+                0,
+                false,
+            )
+            .map_err(|e| CliErr::new("outbox_prepare_error", e.to_string()))?;
+            let report = deliver_outbox_entry(
+                &store,
+                &eml_store,
+                &acct,
+                &secret,
+                &outbox.id,
+                false,
+                false,
+                true,
+            )
+            .await
+            .map_err(|e| CliErr::new("send_error", e.to_string()))?;
             Ok((
                 json!({
                     "status": "sent",
-                    "message_id": detail.header.id,
-                    "eml_rel_path": detail.header.eml_rel_path
+                    "message_id": report.sent_message_id.unwrap_or(report.outbox_id),
+                    "eml_rel_path": report.sent_eml_rel_path.unwrap_or_default()
                 }),
                 false,
             ))

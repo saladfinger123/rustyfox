@@ -1156,7 +1156,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 10);
+        assert_eq!(ver, 12);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1860,7 +1860,7 @@ use crate::EmlStore;
         }
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 10);
+        assert_eq!(ver, 12);
         assert!(store.is_folder_sync_initialized("f_uv").unwrap());
         assert!(store.is_folder_sync_initialized("f_msg").unwrap());
         assert!(!store.is_folder_sync_initialized("f_empty").unwrap());
@@ -2290,4 +2290,318 @@ use crate::EmlStore;
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(db_path.with_extension("db-wal"));
         let _ = std::fs::remove_file(db_path.with_extension("db-shm"));
+    }
+
+    #[test]
+    fn a5_thread_isolation_parent_folder_rename_cascade_and_local_date_bounds() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_a5_db_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        // 1. Account-scoped thread isolation: two accounts receive the same thread_id.
+        let mut a1 = Account::new_local_archive("acc_a", "Account A");
+        a1.kind = AccountKind::Imap;
+        let mut a2 = Account::new_local_archive("acc_b", "Account B");
+        a2.kind = AccountKind::Imap;
+        store.upsert_account(&a1).unwrap();
+        store.upsert_account(&a2).unwrap();
+        let f_a = store.get_or_create_folder("acc_a", "INBOX", FolderRole::Inbox).unwrap();
+        let f_b = store.get_or_create_folder("acc_b", "INBOX", FolderRole::Inbox).unwrap();
+
+        let shared_tid = "thr_shared_123";
+        for (mid, aid, fid) in [("m_a1", "acc_a", &f_a.id), ("m_b1", "acc_b", &f_b.id)] {
+            let mut d = MessageDetail {
+                header: MessageHeader {
+                    id: mid.into(),
+                    account_id: aid.into(),
+                    folder_id: fid.clone(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<same@example.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: shared_tid.into(),
+                    subject: "Shared Thread".into(),
+                    from_name: None,
+                    from_addr: "sender@example.com".into(),
+                    to_addrs: "team@example.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_797_740_000,
+                    snippet: "hi".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 100,
+                    eml_rel_path: String::new(),
+                    content_sha256: "abc".into(),
+                    sync_state: MessageSyncState::Full,
+                },
+                text_body: "hi".into(),
+                html_body: None,
+                attachments: vec![],
+            };
+            d.header.eml_rel_path = eml_store
+                .write_eml(aid, "INBOX", d.header.date_ts, mid, b"From: s@x.com\r\nSubject: S\r\n\r\nhi")
+                .unwrap()
+                .0;
+            store.insert_message(&d).unwrap();
+        }
+        let thr_a = store.list_thread_headers_in_account("acc_a", shared_tid).unwrap();
+        assert_eq!(thr_a.len(), 1);
+        assert_eq!(thr_a[0].account_id, "acc_a");
+        let thr_b = store.get_thread_messages_in_account("acc_b", shared_tid).unwrap();
+        assert_eq!(thr_b.len(), 1);
+        assert_eq!(thr_b[0].header.account_id, "acc_b");
+
+        // 2. Parent folder rename cascades to children (testing '.' server delimiter too!).
+        store.set_account_imap_delimiter("acc_a", ".").unwrap();
+        assert_eq!(store.get_account_imap_delimiter("acc_a").unwrap(), ".");
+        let parent = store
+            .get_or_create_folder_with_display("acc_a", "Work", "Work", FolderRole::Custom)
+            .unwrap();
+        let child = store
+            .get_or_create_folder_with_display("acc_a", "Work.2026", "Work/2026", FolderRole::Custom)
+            .unwrap();
+        let (child_rel, _) = eml_store
+            .write_eml("acc_a", "Work/2026", 1_797_740_000, "m_child", b"Subject: C\r\n\r\nbody")
+            .unwrap();
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_child".into(),
+                    account_id: "acc_a".into(),
+                    folder_id: child.id.clone(),
+                    imap_uid: Some(9),
+                    rfc_message_id: Some("<c@x.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_c".into(),
+                    subject: "Child msg".into(),
+                    from_name: None,
+                    from_addr: "a@x.com".into(),
+                    to_addrs: "b@x.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_797_740_000,
+                    snippet: "body".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 50,
+                    eml_rel_path: child_rel,
+                    content_sha256: "xyz".into(),
+                    sync_state: MessageSyncState::Full,
+                },
+                text_body: "body".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+        store
+            .enqueue_imap_op("acc_a", "set_flags", "Work.2026", None, 9, r#"{"is_read":true}"#, "net err")
+            .unwrap();
+
+        store.rename_folder(&parent.id, "Projects", "Projects").unwrap();
+        let updated_child = store.get_folder(&child.id).unwrap().unwrap();
+        assert_eq!(updated_child.imap_name, "Projects.2026");
+        assert_eq!(updated_child.display_name, "Projects/2026");
+        let updated_msg = store.get_message_detail("m_child").unwrap().unwrap();
+        assert!(updated_msg.header.eml_rel_path.contains("Projects/2026"));
+        assert!(eml_store.resolve_mail_path(&updated_msg.header.eml_rel_path).unwrap().is_file());
+        let ops = store.list_pending_imap_ops("acc_a").unwrap();
+        assert_eq!(ops[0].src_folder_imap, "Projects.2026");
+
+        // 2b. On a '/' account, renaming `Project` must cascade to `Project/Sub` WITHOUT touching sibling `Project.2025`.
+        store.set_account_imap_delimiter("acc_a", "/").unwrap();
+        let slash_parent = store
+            .get_or_create_folder_with_display("acc_a", "Project", "Project", FolderRole::Custom)
+            .unwrap();
+        let slash_child = store
+            .get_or_create_folder_with_display("acc_a", "Project/Sub", "Project/Sub", FolderRole::Custom)
+            .unwrap();
+        let unrelated_dot = store
+            .get_or_create_folder_with_display("acc_a", "Project.2025", "Project.2025", FolderRole::Custom)
+            .unwrap();
+        store.rename_folder(&slash_parent.id, "ClientWork", "ClientWork").unwrap();
+        assert_eq!(store.get_folder(&slash_child.id).unwrap().unwrap().imap_name, "ClientWork/Sub");
+        assert_eq!(
+            store.get_folder(&unrelated_dot.id).unwrap().unwrap().imap_name,
+            "Project.2025",
+            "unrelated dot-named sibling folder must not be renamed on a '/' delimiter account"
+        );
+
+        // 3. Local-timezone date bounds (UTC+8 shifts day boundaries by exactly -8h vs UTC).
+        let plus8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let start_plus8 = super::iso_date_start_ts_in_tz("2026-12-26", &plus8).unwrap();
+        let end_plus8 = super::iso_date_end_ts_in_tz("2026-12-26", &plus8).unwrap();
+        let start_utc = super::iso_date_start_ts_in_tz("2026-12-26", &Utc).unwrap();
+        let end_utc = super::iso_date_end_ts_in_tz("2026-12-26", &Utc).unwrap();
+        assert_eq!(start_plus8, start_utc - 8 * 3600);
+        assert_eq!(end_plus8, end_utc - 8 * 3600);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_inbox_folder_role_aggregates_only_inbox_across_accounts() {
+        let store = StorageStore::open_in_memory().expect("open in-memory db");
+        let mk_acct = |id: &str, email: &str| Account {
+            id: id.into(),
+            kind: AccountKind::Imap,
+            email: email.into(),
+            display_name: email.into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: email.into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&mk_acct("u_acc_1", "one@example.com")).unwrap();
+        store.upsert_account(&mk_acct("u_acc_2", "two@example.com")).unwrap();
+
+        let f1_inbox = store.get_or_create_folder("u_acc_1", "INBOX", FolderRole::Inbox).unwrap();
+        let f1_sent = store.get_or_create_folder("u_acc_1", "Sent", FolderRole::Sent).unwrap();
+        let f1_custom_named_inbox = store
+            .get_or_create_folder_with_display("u_acc_1", "Archive/INBOX", "INBOX", FolderRole::Custom)
+            .unwrap();
+        let f2_inbox = store.get_or_create_folder("u_acc_2", "INBOX", FolderRole::Inbox).unwrap();
+        let f2_trash = store.get_or_create_folder("u_acc_2", "Trash", FolderRole::Trash).unwrap();
+
+        let mk = |id: &str, aid: &str, fid: &str, subj: &str, ts: i64| MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: aid.into(),
+                folder_id: fid.into(),
+                imap_uid: None,
+                rfc_message_id: Some(format!("<{id}@example.com>")),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: format!("thr_{id}"),
+                subject: subj.into(),
+                from_name: None,
+                from_addr: "sender@example.com".into(),
+                to_addrs: "me@example.com".into(),
+                cc_addrs: String::new(),
+                date_ts: ts,
+                snippet: subj.into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 120,
+                eml_rel_path: format!("Mail/{aid}/{id}.eml"),
+                content_sha256: id.into(),
+                sync_state: MessageSyncState::Full,
+            },
+            text_body: subj.into(),
+            html_body: None,
+            attachments: vec![],
+        };
+
+        store.insert_message(&mk("m1", "u_acc_1", &f1_inbox.id, "Invoice A", 1000)).unwrap();
+        store.insert_message(&mk("m2", "u_acc_1", &f1_sent.id, "Invoice Sent", 1001)).unwrap();
+        store
+            .insert_message(&mk("m3", "u_acc_1", &f1_custom_named_inbox.id, "Invoice Custom", 1002))
+            .unwrap();
+        store.insert_message(&mk("m4", "u_acc_2", &f2_inbox.id, "Invoice B", 1003)).unwrap();
+        store.insert_message(&mk("m5", "u_acc_2", &f2_trash.id, "Invoice Trash", 1004)).unwrap();
+
+        let (rows, total) = store
+            .search_messages_page_scoped("", None, None, Some("inbox"), MessageSortBy::DateDesc, None, None, 50, 0)
+            .unwrap();
+        assert_eq!(total, 2);
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["m4", "m1"]);
+
+        let (threads, thr_total) = store
+            .search_threads_page_scoped("Invoice", None, None, Some("inbox"), MessageSortBy::DateDesc, None, None, 50, 0)
+            .unwrap();
+        assert_eq!(thr_total, 2);
+        assert_eq!(threads.len(), 2);
+
+        let all_ids = store
+            .list_matching_message_ids_scoped("", None, None, Some("inbox"), None, None)
+            .unwrap();
+        assert_eq!(all_ids, vec!["m4".to_string(), "m1".to_string()]);
+    }
+
+    #[test]
+    fn outbox_mark_failed_transitions_scheduled_rows_and_delete_account_cleans_outbox() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_outbox_m2_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+
+        let acct = Account {
+            id: "acc_m2".into(),
+            kind: AccountKind::Imap,
+            email: "m2@example.com".into(),
+            display_name: "M2".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "m2@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let (rel1, sha1) = eml_store.write_outbox_eml("acc_m2", "ob_sched", b"Subject: A\r\n\r\nhi").unwrap();
+        let (rel2, sha2) = eml_store.write_outbox_eml("acc_m2", "ob_del", b"Subject: B\r\n\r\nhi").unwrap();
+        let now = Utc::now().timestamp();
+
+        store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "ob_sched".into(),
+                account_id: "acc_m2".into(),
+                rfc_message_id: "<ob1@example.com>".into(),
+                subject: "A".into(),
+                to_addrs: "[\"to@example.com\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: rel1.clone(),
+                content_sha256: sha1,
+                not_before: now + 60,
+                draft_id: None,
+                sent_folder_imap: None,
+            })
+            .unwrap();
+        store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "ob_del".into(),
+                account_id: "acc_m2".into(),
+                rfc_message_id: "<ob2@example.com>".into(),
+                subject: "B".into(),
+                to_addrs: "[\"to@example.com\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: rel2.clone(),
+                content_sha256: sha2,
+                not_before: now + 60,
+                draft_id: None,
+                sent_folder_imap: None,
+            })
+            .unwrap();
+
+        // Pre-claim error (e.g. missing account or EmlStore failure) transitions scheduled -> failed.
+        assert!(store.mark_outbox_failed("ob_sched", "account not found").unwrap());
+        let row = store.get_outbox_message("ob_sched").unwrap().unwrap();
+        assert_eq!(row.status, OutboxStatus::Failed);
+        assert_eq!(row.last_error, "account not found");
+
+        // Deleting an account cleans up its outbox rows and staged .eml files.
+        assert!(store.delete_account("acc_m2", true).unwrap());
+        assert!(store.list_outbox_messages(Some("acc_m2"), None).unwrap().is_empty());
+        assert!(eml_store.read_outbox_eml(&rel1).is_err());
+        assert!(eml_store.read_outbox_eml(&rel2).is_err());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }

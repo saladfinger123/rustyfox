@@ -10,7 +10,6 @@ name = "rustyfox-cli"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 clap.workspace = true
 rustyfox-core = { path = "../rustyfox-core" }
 rustyfox-proto = { path = "../rustyfox-proto" }

@@ -640,11 +640,27 @@ where
 {
     // Flush any offline local writebacks before fetching remote state so local edits win cleanly.
     if let Err(err) = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await {
-        if matches!(err, ImapError::Io(_) | ImapError::Tls(_)) {
+        if err.is_transient_network() {
             return Err(err);
         }
         eprintln!(
             "[imap] flush_pending_imap_ops warning for account {}: {}",
+            account.id, err
+        );
+    }
+    if let Err(err) = crate::outbox::flush_pending_outbox_sent_copies_on_session(
+        store,
+        eml_store,
+        session,
+        account,
+    )
+    .await
+    {
+        if err.is_transient_network() {
+            return Err(err);
+        }
+        eprintln!(
+            "[outbox] flush_pending_outbox_sent_copies warning for account {}: {}",
             account.id, err
         );
     }
@@ -717,7 +733,14 @@ where
                 };
 
                 let mut resolved = Vec::with_capacity(raw_folders.len());
+                let mut detected_delimiter: Option<String> = None;
                 for mbox in raw_folders {
+                    if detected_delimiter.is_none()
+                        && let Some(d) = mbox.delimiter()
+                        && !d.trim().is_empty()
+                    {
+                        detected_delimiter = Some(d.to_string());
+                    }
                     let imap_name = mbox.name().to_string();
                     let display_name = decode_mutf7_folder(&imap_name);
                     let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
@@ -734,6 +757,9 @@ where
                         .get_or_create_folder_with_display(&account.id, &imap_name, &display_name, role)
                         .map_err(|e| ImapError::Protocol(e.to_string()))?;
                     resolved.push(folder);
+                }
+                if let Some(ref delim) = detected_delimiter {
+                    let _ = store.set_account_imap_delimiter(&account.id, delim);
                 }
                 resolved
             }
@@ -890,7 +916,7 @@ where
             )
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
         for rel in pruned_emls {
-            let _ = eml_store.delete_eml(&rel);
+            let _ = eml_store.quarantine_eml(&rel);
         }
     }
 
@@ -1158,7 +1184,7 @@ where
                             .commit_tx()
                             .map_err(|e| ImapError::Protocol(e.to_string()))?;
                         for rel in emls_to_unlink {
-                            let _ = eml_store.delete_eml(&rel);
+                            let _ = eml_store.quarantine_eml(&rel);
                         }
                     }
                     Err(e) => {
@@ -1191,7 +1217,7 @@ where
                     .commit_tx()
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
                 for rel in emls_to_unlink {
-                    let _ = eml_store.delete_eml(&rel);
+                    let _ = eml_store.quarantine_eml(&rel);
                 }
             }
             Err(e) => {
@@ -1264,7 +1290,7 @@ where
         }) {
             Ok(()) => {
                 for rel in ghost_emls {
-                    let _ = eml_store.delete_eml(&rel);
+                    let _ = eml_store.quarantine_eml(&rel);
                 }
             }
             Err(e) => {

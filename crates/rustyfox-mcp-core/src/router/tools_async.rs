@@ -1,16 +1,16 @@
 use chrono::Utc;
-use rustyfox_core::{
-    eml::{ParseEmlParams, parse_eml_bytes},
-    model::{AccountKind, FolderRole},
-};
 use rustyfox_proto::{
-    imap::imap_append_message,
-    smtp::{OutgoingEmail, build_mime_message, send_email},
+    imap::imap_append_message_dedup,
+    outbox::{
+        OutboxError, PreparedOutboxSend, enqueue_outgoing_to_outbox, finalize_outbox_append,
+        finalize_outbox_smtp_outcome, prepare_outbox_append, prepare_outbox_send,
+        submit_prepared_outbox_smtp,
+    },
+    smtp::{OutgoingEmail, build_mime_message},
     sync::sync_account_imap,
 };
 use rustyfox_storage::{McpAuditRecord, SendSlotReservation, eml_store::hex_sha256};
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 use crate::events::MailboxChangeEvent;
 
@@ -129,7 +129,7 @@ pub(super) async fn handle_sync_now(
 
 struct PreparedSend {
     acct: rustyfox_core::model::Account,
-    outgoing: OutgoingEmail,
+    prepared: PreparedOutboxSend,
     audit_id: i64,
     secret: String,
 }
@@ -146,7 +146,7 @@ pub(super) async fn handle_send_family(
     let args_a = args.clone();
     let prep = tokio::task::spawn_blocking(move || -> Result<Result<PreparedSend, Value>, (i32, String)> {
         let policy = ctx_a.load_policy();
-        let (store, _) = ctx_a.open_stores().map_err(|e| (-32000, e))?;
+        let (store, eml_store) = ctx_a.open_stores().map_err(|e| (-32000, e))?;
         if !policy.permissions.allow_send {
             super::audit(&store, &ctx_a, &tool_a, None, &args_a, false, "denied", "allow_send=false")?;
             return Ok(Err(super::tool_err(
@@ -369,10 +369,29 @@ pub(super) async fn handle_send_family(
             }
         };
 
+        let outbox = match enqueue_outgoing_to_outbox(&store, &eml_store, &acct, outgoing, None, 0, false) {
+            Ok(row) => row,
+            Err(e) => {
+                let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &e.to_string());
+                return Ok(Err(super::tool_err(format!("Outbox prepare failed: {e}"))));
+            }
+        };
+        let prepared = match prepare_outbox_send(&store, &eml_store, &outbox.id) {
+            Ok(p) => p,
+            Err(e) => {
+                let err_msg = e.to_string();
+                if !matches!(e, OutboxError::NotScheduled(_)) {
+                    let _ = store.mark_outbox_failed(&outbox.id, &err_msg);
+                }
+                let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &err_msg);
+                return Ok(Err(super::tool_err(format!("Outbox claim failed: {err_msg}"))));
+            }
+        };
+
         let secret = ctx_a.secret_for_account(&acct.id);
         Ok(Ok(PreparedSend {
             acct,
-            outgoing,
+            prepared,
             audit_id,
             secret,
         }))
@@ -382,7 +401,7 @@ pub(super) async fn handle_send_family(
 
     let PreparedSend {
         acct,
-        outgoing,
+        prepared,
         audit_id,
         secret,
     } = match prep {
@@ -391,93 +410,292 @@ pub(super) async fn handle_send_family(
     };
 
     // Phase B (network await with zero SQLite connection held)
-    let send_res = send_email(&acct, &secret, &outgoing).await;
+    let (mode, smtp_outcome) =
+        submit_prepared_outbox_smtp(&acct, &secret, &prepared, false).await;
+    let smtp_accepted = matches!(smtp_outcome, rustyfox_proto::smtp::SmtpDeliveryOutcome::Accepted);
+    let fallback_outbox_id = prepared.outbox.id.clone();
+    let fallback_rfc_mid = prepared.outbox.rfc_message_id.clone();
 
-    // Phase C (re-open store inside spawn_blocking to persist SSOT .eml + Sent index + audit outcome)
-    type PhaseCSuccess = (Value, String, Vec<u8>);
+    // Phase C (re-open store inside spawn_blocking to persist outbox state + SSOT Sent copy + audit).
+    // Once SMTP accepted, NEVER return an error or JSON-RPC failure (would cause agent duplicate resend).
     let ctx_c = ctx.clone();
     let acct_for_append = acct.clone();
-    let phase_c = tokio::task::spawn_blocking(move || -> Result<Result<PhaseCSuccess, Value>, (i32, String)> {
-        let (store, eml_store) = ctx_c.open_stores().map_err(|e| (-32000, e))?;
-        let raw_mime = match send_res {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                let err_text = e.to_string();
-                store
-                    .update_mcp_audit_outcome(audit_id, false, "smtp_error", &err_text)
-                    .map_err(|db_err| (-32000, format!("Audit outcome update failed: {db_err}")))?;
-                return Ok(Err(super::tool_err(format!("SMTP send failed: {err_text}"))));
-            }
-        };
+    let has_secret = !secret.trim().is_empty();
+    let phase_c_join = tokio::task::spawn_blocking(
+        move || -> Result<PhaseCOutcome, (i32, String)> {
+            finalize_mcp_send_phase_c(
+                || ctx_c.open_stores(),
+                &acct,
+                &prepared,
+                audit_id,
+                mode,
+                smtp_outcome,
+                has_secret,
+                include_structured,
+            )
+        },
+    )
+    .await;
 
-        let sent_folder = match store
-            .find_folder_by_role(&acct.id, FolderRole::Sent)
-            .map_err(|e| (-32000, e.to_string()))?
-        {
-            Some(f) => f,
-            None => store
-                .get_or_create_folder(&acct.id, "Sent", FolderRole::Sent)
-                .map_err(|e| (-32000, e.to_string()))?,
-        };
-        let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-        let now_ts = Utc::now().timestamp();
-        let sent_folder_seg = if !sent_folder.display_name.trim().is_empty() {
-            sent_folder.display_name.as_str()
-        } else {
-            sent_folder.imap_name.as_str()
-        };
-        let (eml_rel_path, content_sha256) = eml_store
-            .write_eml(&acct.id, sent_folder_seg, now_ts, &msg_id, &raw_mime)
-            .map_err(|e| (-32000, e.to_string()))?;
-        let mut detail = parse_eml_bytes(
-            &raw_mime,
-            ParseEmlParams {
-                id: msg_id.clone(),
-                account_id: &acct.id,
-                folder_id: &sent_folder.id,
-                imap_uid: None,
-                eml_rel_path,
-                content_sha256,
-                is_read: true,
-                is_starred: false,
-            },
-        );
-        if detail.header.date_ts == 0 {
-            detail.header.date_ts = now_ts;
+    let phase_c = match phase_c_join {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(err)) if !smtp_accepted => return Err(err),
+        Ok(Err((_, err_msg))) => {
+            eprintln!("[mcp-outbox] SMTP accepted {fallback_outbox_id}, post-accept error suppressed: {err_msg}");
+            let payload = serde_json::to_value(SendEmailResultOutput {
+                status: "sent".to_string(),
+                message_id: fallback_rfc_mid,
+                eml_rel_path: String::new(),
+            })
+            .map_err(|e| (-32000, format!("JSON serialization error: {e}")))?;
+            Ok((super::tool_ok(payload, include_structured), fallback_outbox_id, false))
         }
-        store
-            .insert_message(&detail)
-            .map_err(|e| (-32000, e.to_string()))?;
+        Err(join_err) if !smtp_accepted => return Err((-32000, join_err.to_string())),
+        Err(join_err) => {
+            eprintln!("[mcp-outbox] SMTP accepted {fallback_outbox_id}, finalize task error suppressed: {join_err}");
+            let payload = serde_json::to_value(SendEmailResultOutput {
+                status: "sent".to_string(),
+                message_id: fallback_rfc_mid,
+                eml_rel_path: String::new(),
+            })
+            .map_err(|e| (-32000, format!("JSON serialization error: {e}")))?;
+            Ok((super::tool_ok(payload, include_structured), fallback_outbox_id, false))
+        }
+    };
 
-        store
-            .update_mcp_audit_outcome(audit_id, true, "sent", &detail.header.id)
-            .map_err(|e| (-32000, format!("Audit outcome update failed: {e}")))?;
-        let payload = serde_json::to_value(SendEmailResultOutput {
-            status: "sent".to_string(),
-            message_id: detail.header.id,
-            eml_rel_path: detail.header.eml_rel_path,
-        })
-        .map_err(|e| (-32000, format!("JSON serialization error: {e}")))?;
-        Ok(Ok((
-            super::tool_ok(payload, include_structured),
-            sent_folder.imap_name,
-            raw_mime,
-        )))
-    })
-    .await
-    .map_err(|e| (-32000, e.to_string()))??;
-
-    let (ok_val, sent_imap_name, raw_mime) = match phase_c {
+    let (ok_val, outbox_id, needs_append) = match phase_c {
         Ok(v) => v,
         Err(err_val) => return Ok(err_val),
     };
 
-    if acct_for_append.kind == AccountKind::Imap
-        && acct_for_append.auto_append_sent
-        && std::env::var("SMTP_HOST").is_err()
-    {
-        let _ = imap_append_message(&acct_for_append, &secret, &sent_imap_name, &raw_mime, true).await;
+    // Phase D: claim append lease -> Message-ID dedup IMAP APPEND -> mark sent_copy_saved
+    // (on transient error, lease is released so next sync finishes uploading Sent copy).
+    if needs_append {
+        let ctx_d1 = ctx.clone();
+        let acct_d1 = acct_for_append.clone();
+        let oid_d1 = outbox_id.clone();
+        let prep_append = tokio::task::spawn_blocking(move || {
+            let (store, eml_store) = ctx_d1.open_stores().ok()?;
+            prepare_outbox_append(&store, &eml_store, &acct_d1, &oid_d1, false).ok().flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(pa) = prep_append {
+            let append_res = imap_append_message_dedup(
+                &acct_for_append,
+                &secret,
+                &pa.target_folder,
+                &pa.rfc_message_id,
+                &pa.raw_eml,
+                true,
+            )
+            .await;
+            let ctx_d2 = ctx.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok((store, eml_store)) = ctx_d2.open_stores() {
+                    let _ = finalize_outbox_append(&store, &eml_store, &pa, append_res);
+                }
+            })
+            .await;
+        }
     }
 
     Ok(ok_val)
+}
+
+type PhaseCOutcome = Result<(Value, String, bool), Value>;
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_mcp_send_phase_c<F>(
+    mut open_stores_fn: F,
+    acct: &rustyfox_core::model::Account,
+    prepared: &rustyfox_proto::outbox::PreparedOutboxSend,
+    audit_id: i64,
+    mode: &'static str,
+    smtp_outcome: rustyfox_proto::smtp::SmtpDeliveryOutcome,
+    has_secret: bool,
+    include_structured: bool,
+) -> Result<PhaseCOutcome, (i32, String)>
+where
+    F: FnMut() -> Result<(rustyfox_storage::PooledStorage, rustyfox_storage::EmlStore), String>,
+{
+    let smtp_accepted = matches!(smtp_outcome, rustyfox_proto::smtp::SmtpDeliveryOutcome::Accepted);
+    let mut last_open_err = None;
+    let mut stores_opt = None;
+    for attempt in 0..3 {
+        match open_stores_fn() {
+            Ok(pair) => {
+                stores_opt = Some(pair);
+                break;
+            }
+            Err(e) => {
+                last_open_err = Some(e);
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    let (store, eml_store) = match stores_opt {
+        Some(pair) => pair,
+        None => {
+            let err_msg = last_open_err.unwrap_or_else(|| "open_stores failed".to_string());
+            if smtp_accepted {
+                eprintln!(
+                    "[mcp-outbox] SMTP accepted {}, local open_stores failed after retries: {err_msg}",
+                    prepared.outbox.id
+                );
+                let payload = serde_json::to_value(SendEmailResultOutput {
+                    status: "sent".to_string(),
+                    message_id: prepared.outbox.rfc_message_id.clone(),
+                    eml_rel_path: String::new(),
+                })
+                .map_err(|e| (-32000, format!("JSON serialization error: {e}")))?;
+                return Ok(Ok((
+                    super::tool_ok(payload, include_structured),
+                    prepared.outbox.id.clone(),
+                    false,
+                )));
+            }
+            return Err((-32000, err_msg));
+        }
+    };
+    match finalize_outbox_smtp_outcome(
+        &store,
+        &eml_store,
+        acct,
+        prepared,
+        mode,
+        smtp_outcome,
+        has_secret,
+        false,
+        false,
+    ) {
+        Ok(report) => {
+            let mid = report
+                .sent_message_id
+                .clone()
+                .unwrap_or_else(|| report.outbox_id.clone());
+            let rel = report.sent_eml_rel_path.clone().unwrap_or_default();
+            if let Err(e) = store.update_mcp_audit_outcome(audit_id, true, "sent", &mid) {
+                eprintln!(
+                    "[mcp-outbox] SMTP accepted {}, audit update deferred: {e}",
+                    report.outbox_id
+                );
+            }
+            let payload = serde_json::to_value(SendEmailResultOutput {
+                status: "sent".to_string(),
+                message_id: mid,
+                eml_rel_path: rel,
+            })
+            .map_err(|e| (-32000, format!("JSON serialization error: {e}")))?;
+            Ok(Ok((
+                super::tool_ok(payload, include_structured),
+                report.outbox_id,
+                report.needs_background_append,
+            )))
+        }
+        Err(OutboxError::Unknown(err_text)) => {
+            let _ = store.update_mcp_audit_outcome(audit_id, false, "unknown", &err_text);
+            Ok(Err(super::tool_err(format!(
+                "SMTP delivery outcome unknown (connection interrupted after submission; do not auto-resend): {err_text}"
+            ))))
+        }
+        Err(e) => {
+            let err_text = e.to_string();
+            let _ = store.update_mcp_audit_outcome(audit_id, false, "smtp_error", &err_text);
+            Ok(Err(super::tool_err(format!("SMTP send failed: {err_text}"))))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustyfox_core::model::{Account, AccountKind, TlsMode};
+    use rustyfox_proto::{outbox::PreparedOutboxSend, smtp::SmtpDeliveryOutcome};
+    use rustyfox_storage::{OutboxMessage, OutboxStatus};
+
+    #[test]
+    fn mcp_phase_c_returns_success_when_open_stores_fails_after_smtp_accept() {
+        let acct = Account {
+            id: "acc_m1".into(),
+            kind: AccountKind::Imap,
+            email: "bot@example.com".into(),
+            display_name: "Bot".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "bot@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        let prepared = PreparedOutboxSend {
+            outbox: OutboxMessage {
+                id: "ob_m1".into(),
+                account_id: "acc_m1".into(),
+                rfc_message_id: "<m1@example.com>".into(),
+                subject: "Hello".into(),
+                to_addrs: "[\"to@example.com\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: "Outbox/acc_m1/ob_m1.eml".into(),
+                content_sha256: "abc".into(),
+                status: OutboxStatus::Sending,
+                not_before: 0,
+                draft_id: None,
+                sent_message_id: None,
+                sent_folder_imap: None,
+                append_claimed_by: None,
+                append_claimed_at: None,
+                attempts: 1,
+                last_error: String::new(),
+                created_at: 0,
+                updated_at: 0,
+            },
+            raw_eml: b"Subject: Hello\r\n\r\nBody".to_vec(),
+            all_recipients: vec!["to@example.com".into()],
+        };
+
+        let mut attempts = 0usize;
+        let res = finalize_mcp_send_phase_c(
+            || {
+                attempts += 1;
+                Err("sqlite disk offline".to_string())
+            },
+            &acct,
+            &prepared,
+            99,
+            "smtp-live",
+            SmtpDeliveryOutcome::Accepted,
+            true,
+            true,
+        )
+        .expect("must not return JSON-RPC error after SMTP accepted");
+
+        assert_eq!(attempts, 3, "should retry open_stores 3 times");
+        let (tool_val, oid, needs_append) = res.expect("must not return MCP isError after SMTP accepted");
+        assert_eq!(oid, "ob_m1");
+        assert!(!needs_append);
+        assert_ne!(tool_val["isError"], true);
+        assert_eq!(tool_val["structuredContent"]["status"], "sent");
+        assert_eq!(tool_val["structuredContent"]["message_id"], "<m1@example.com>");
+
+        // By contrast, when SMTP was Rejected and open_stores fails, an error IS returned.
+        let rej_res = finalize_mcp_send_phase_c(
+            || Err("sqlite disk offline".to_string()),
+            &acct,
+            &prepared,
+            99,
+            "smtp-live",
+            SmtpDeliveryOutcome::Rejected("550 rejected".into()),
+            true,
+            true,
+        );
+        assert!(rej_res.is_err());
+    }
 }

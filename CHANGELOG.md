@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.2.0] - 2026-12-26
+
+### Added
+- **Persistent Outbox & Send/Sync Reliability (A1–A5)**:
+  - Added SQLite migration `0011_outbox.sql` and unified persistent outbox (`scheduled` → `sending` → `sent` → `sent_copy_saved`, plus `failed` / `unknown` / `cancelled`) across Desktop, MCP, and CLI with backend `not_before` undo-send, single-message `flush_scheduled_outbox_ui(outbox_id)` vs app-exit flush-all, strict SMTP `Accepted` / `Rejected` / `Indeterminate` classification (never auto-resending `unknown`, never reporting failure once SMTP accepted), and `Message-ID`-deduplicated IMAP Sent copy upload.
+  - Added immediate initial-connect catch-up sync in `rustyfox-proto::idle` and independent staggered per-account periodic full-reconcile timers in `tray_idle.rs`.
+  - Distinguished transient network errors from server `NO`/`BAD` rejections in the offline pending IMAP op queue, and exposed `list_pending_imap_ops`, `retry_pending_imap_ops`, and `discard_pending_imap_ops` IPC commands wired to the StatusBar unsynced-operations drawer.
+  - Hardened `.eml` persistence with atomic temp-file + `sync_all` + rename writes and a 30-day local Quarantine directory (`<data_dir>/Quarantine/<YYYY-MM-DD>/`) for server-side deletions and UIDVALIDITY resets.
+  - Added SQLite migration `0012_account_delimiter.sql` to persist server IMAP hierarchy delimiters for accurate parent-folder cascade renames, per-account thread isolation, expanded high-risk attachment blocking + part-scoped cache paths, loopback-only `SMTP_HOST` override restriction, manual filter sync locks, local-timezone `after:`/`before:` search bounds, and redacted rolling diagnostics logs.
+- **Desktop Interactions & Mailbox Workflows (B1–B6, D1–D8)**:
+  - Rebuilt the mail list selection model (`listSelection.ts`) with single-Tab-stop DOM focus sync, Windows-style click / `Ctrl` / `Shift` / `Home` / `End` / `PageUp` / `PageDown` / `Esc` semantics, fixed-height `34px` in-place bulk bar replacement (0px list shift), multi-select ReadingPane summary view, and backend `bulk_action_by_query` ("select all N matching").
+  - Added 30-entry `UndoStack` (`Ctrl+Z` + 8-second undo toast), compose auto-focus & tab-switch cursor preservation with persistent inline retry bar, pinned Mail tab & narrow-window (`960px`) collapsible search/view toolbar, and Reply / Reply All / Forward at the top of the mail context menu.
+  - Added **Unified Inbox** (`unified_inbox` aggregating only Inbox folders across accounts), **Move To…** modal (`V` shortcut, fuzzy search, recent folders, context menu / bulk bar / command palette integration), selectable **Search Scope** (`Folder` / `Account` / `All`) with list subject/snippet highlights, and 2-second default mark-as-read delay for new users.
+  - Moved MCP status indicator from TitleBar to StatusBar (quiet in `RO`, emphasized in `RW`/error), enforced single-line sender truncation and `ResizeObserver` 1-row attachment collapse in ReadingPane, converted Accounts & Contacts tabs to list-first layouts, replaced technical jargon in Settings/MCP labels with plain copy (keys moved to tooltips), and expanded list checkbox hit targets to `24×24px`.
+- **Zero-Dependency Native Motion System (C1–C5)**:
+  - Added `apps/rustyfox-desktop/src/motion/` (WAAPI + `document.startViewTransition` + 4-level `System` / `Full` / `Reduced` / `Off` motion setting) and updated `docs/DESIGN.md` and `scripts/check_ui_hygiene.py`.
+  - Added intent-driven virtualized list exit/spring-reflow/undo-return/new-arrival animations with opaque `inert` ghost clones, star spring bounce + 8-dot burst (click & `S` shortcut), rolling unread counters, sidebar/segmented/command-palette sliding glides, undo countdown SVG ring, message title shared-element tab morph, directional tab & settings transitions (preserving mounted Mail/Compose tabs), and circular button-origin theme reveal with 150ms reading-pane `iframe` readiness guard.
+  - Added signature motion: folded copper-ear envelope dock & parabolic flight into Sidebar Sent (wired strictly to SMTP acceptance; unfolds on `failed`; stays stationary on `unknown`), active Inbox Zero fox-ear stroke draw (only on explicit user clear of the last Inbox/Unified Inbox item), and stacked drag-card ghosts with folder magnetic snap-in/absorb.
+
+### Fixed
+- Fixed `RecipientInput` fast-Enter race where stale pre-debounce contact suggestions could overwrite a freshly typed valid email address.
+- Fixed `delete_account` to clean up account `outbox_messages` rows and staged `.eml` files, and prevented pre-claim outbox errors from leaving orphaned `scheduled` rows.
+
 ## [0.1.4] - 2026-12-23
 
 ### Fixed

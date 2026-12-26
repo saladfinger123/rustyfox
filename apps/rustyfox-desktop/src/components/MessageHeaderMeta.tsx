@@ -228,7 +228,7 @@ function AddressLink({
         onOpenAddrMenu(e, role, addr, rowAddrs);
       }}
     >
-      <span>{hasDistinctName ? addr.name : addr.address}</span>
+      <span className="rf-addr-name">{hasDistinctName ? addr.name : addr.address}</span>
       {hasDistinctName && (
         <span className="rf-addr-email-muted">&lt;{addr.address}&gt;</span>
       )}
