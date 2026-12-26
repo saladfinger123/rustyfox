@@ -4,6 +4,7 @@
 [graph]
 targets = [
     "aarch64-pc-windows-msvc",
+    "x86_64-pc-windows-msvc",
 ]
 all-features = false
 
@@ -36,8 +37,8 @@ allow = [
 multiple-versions = "warn"
 wildcards = "allow"
 deny = [
-    { crate = "openssl", reason = "RustyFox mandates pure-Rust TLS (rustls + rustls-native-certs) on Windows ARM64" },
-    { crate = "openssl-sys", reason = "RustyFox mandates pure-Rust TLS (rustls + rustls-native-certs) on Windows ARM64" },
+    { crate = "openssl", reason = "RustyFox mandates pure-Rust TLS (rustls + rustls-native-certs) on Windows (ARM64 & x64)" },
+    { crate = "openssl-sys", reason = "RustyFox mandates pure-Rust TLS (rustls + rustls-native-certs) on Windows (ARM64 & x64)" },
 ]
 
 [sources]

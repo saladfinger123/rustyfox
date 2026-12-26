@@ -556,7 +556,7 @@ export function SettingsTab({
       {
         app: status?.app_name ?? "RustyFox",
         version: currentVersion,
-        arch: status?.arch ?? "aarch64",
+        arch: status?.arch ?? "unknown",
         demo_mode: status?.demo_mode ?? false,
         mica_applied: status?.mica_applied ?? false,
         mica_status: status?.mica_status ?? "unknown",
@@ -1764,7 +1764,7 @@ export function SettingsTab({
                       <div className="rf-setting-info">
                         <span className="rf-setting-title">{t("settings.aboutTitle")}</span>
                         <span className="rf-setting-desc">
-                          {t("settings.aboutLine1", { version: currentVersion })} <span className="mono">{status?.arch ?? "aarch64"}</span> ·{" "}
+                          {t("settings.aboutLine1", { version: currentVersion })} <span className="mono">{status?.arch ?? t("settings.unknown")}</span> ·{" "}
                           {status?.demo_mode ? t("settings.modeDemo") : t("settings.modeNormal")}
                         </span>
                         <span className="rf-setting-desc mono" style={{ fontSize: 11.5 }}>

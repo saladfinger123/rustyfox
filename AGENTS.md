@@ -1,6 +1,6 @@
 # RustyFox (`AGENTS.md`)
 
-> Native **Windows 11 ARM64 (`aarch64-pc-windows-msvc`)** desktop email client written in **Rust + Tauri 2 + React 19/TypeScript**, combining Foxmail-familiar desktop ergonomics, zero-lock-in open `.eml` storage, Thunderbird `mbox` streaming migration, and dual-mode MCP (`Streamable HTTP` + `stdio`).
+> Native **Windows 10/11 (`x86_64-pc-windows-msvc` & `aarch64-pc-windows-msvc`)** desktop email client written in **Rust + Tauri 2 + React 19/TypeScript**, combining Foxmail-familiar desktop ergonomics, zero-lock-in open `.eml` storage, Thunderbird `mbox` streaming migration, and dual-mode MCP (`Streamable HTTP` + `stdio`).
 
 ---
 
@@ -65,7 +65,8 @@ specs/
   app-gates/                        # rust-anything whole-app gates: mail-send, mcp-policy
 scripts/
   cargo-arm64.ps1                   # Wrapper that prepends ~/.cargo/bin + VS 2022 ARM64 clang to PATH
-  verify_pe_arm64.py                # Verifies PE Machine == 0xAA64 on built Windows binaries
+  verify_pe_arm64.py                # Verifies PE Machine == 0xAA64 (--arch arm64) or 0x8664 (--arch x64)
+  release-windows.ps1               # Dual-architecture (arm64/x64/all) signed NSIS release + updater manifest script
   check_ui_hygiene.py               # Static anti-AI-slop linter for apps/rustyfox-desktop/src
   bootstrap-env.ps1 / setup-rea-wsl.sh
 samples/                            # Gitignored local reference installers (never commit)

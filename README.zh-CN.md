@@ -5,7 +5,7 @@
     <img alt="RustyFox" src="assets/brand/rustyfox-lockup-light.svg" width="280" height="60" />
   </picture>
 
-  <p><strong>面向 Windows 11 ARM64 的原生桌面邮件客户端，基于 Rust 2024 + Tauri 2 + React 19 构建。</strong><br/>开放 <code>.eml</code> 本地存储、中英文双路检索、持久化发件箱、原生动效系统与策略受控的本机 MCP 服务。</p>
+  <p><strong>面向 Windows 10/11（x64 与 ARM64）的原生桌面邮件客户端，基于 Rust 2024 + Tauri 2 + React 19 构建。</strong><br/>开放 <code>.eml</code> 本地存储、中英文双路检索、持久化发件箱、原生动效系统与策略受控的本机 MCP 服务。</p>
 
   <p>
     <a href="README.md">English</a> · <strong>简体中文</strong> ·
@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <img alt="平台: Windows 11 ARM64" src="https://img.shields.io/badge/Windows%2011-ARM64%20(0xAA64)-0B68B2?style=flat-square" />
+    <img alt="平台: Windows x64 & ARM64" src="https://img.shields.io/badge/Windows%2010%2F11-x64%20%7C%20ARM64-0B68B2?style=flat-square" />
     <img alt="技术栈: Rust 2024 + Tauri 2 + React 19" src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20React%2019-161616?style=flat-square" />
     <img alt="MCP: 2025-11-25" src="https://img.shields.io/badge/MCP-2025--11--25%20(19%20tools)-C2410C?style=flat-square" />
     <img alt="许可: MIT" src="https://img.shields.io/badge/License-MIT-4B5563?style=flat-square" />
@@ -35,7 +35,7 @@
 
 ## 为什么做 RustyFox
 
-多数桌面邮件客户端要么背负沉重的 Electron 运行时，要么把历史邮件锁进专有二进制归档格式。RustyFox 专为 **Windows 11 ARM64（`aarch64-pc-windows-msvc`）** 原生构建：零 OpenSSL 依赖、以磁盘标准 `.eml` 目录树作为单一事实来源、支持离线容错的可靠收发，并内建默认只读的本机 MCP 协议接口供 AI Agent 协同。
+多数桌面邮件客户端要么背负沉重的 Electron 运行时，要么把历史邮件锁进专有二进制归档格式。RustyFox 专为 **Windows 10/11（`x86_64-pc-windows-msvc` 与 `aarch64-pc-windows-msvc`）** 原生构建：零 OpenSSL 依赖、以磁盘标准 `.eml` 目录树作为单一事实来源、支持离线容错的可靠收发，并内建默认只读的本机 MCP 协议接口供 AI Agent 协同。
 
 ## 核心能力
 
@@ -99,8 +99,12 @@
 
 ## 快速开始
 
-### 在 Windows 11 ARM64 上安装
-前往 [GitHub Releases](https://github.com/saladfinger123/rustyfox/releases/latest) 下载签名后的单文件安装包（`RustyFox_<version>_arm64-setup.exe`），一次安装即可同时配置桌面端（`rustyfox.exe`）并将 `rustyfox-cli.exe` 与 `rustyfox-mcp.exe` 加入用户 `PATH`。
+### 在 Windows 10/11（x64 / ARM64）上安装
+前往 [GitHub Releases](https://github.com/saladfinger123/rustyfox/releases/latest) 下载对应架构的签名安装包：
+- **x64（Intel / AMD 常见 PC）**：`RustyFox_<version>_x64-setup.exe`
+- **ARM64（Snapdragon / Windows on ARM）**：`RustyFox_<version>_arm64-setup.exe`
+
+单安装包一次即可同时配置桌面端（`rustyfox.exe`）并将 `rustyfox-cli.exe` 与 `rustyfox-mcp.exe` 加入用户 `PATH`，同时支持基于双架构 `latest.json` 的签名在线更新。
 
 ### 本地演示模式体验
 使用内置隔离演示数据启动（含多封会话、GB18030 中文发票与附件、`LocalArchive`、审计日志及本机 MCP）：
@@ -122,14 +126,14 @@ $env:RUSTYFOX_DEMO_DATA = "1"
 
 完整的前后端链路映射与 Agent 集成说明请见 [`docs/FEATURE_MAPPING.md`](docs/FEATURE_MAPPING.md) 与 [`skills/rustyfox/SKILL.md`](skills/rustyfox/SKILL.md)。
 
-## 构建与发版（Windows 11 ARM64）
+## 构建与发版（Windows x64 & ARM64）
 
 ```powershell
 # 1. 全量本地验证门禁（clippy、cargo-deny、cargo-machete、nextest、前端构建单测与 UI 规范检查）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check-all.ps1
 
-# 2. 标准化 ARM64 发版流程（整合桌面端 + CLI + MCP 的单安装包 NSIS）、PE 0xAA64 校验、行为门禁回放与更新清单生成
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-arm64.ps1 -Version 0.2.0 -DryRun
+# 2. 标准化双架构发版流程（整合桌面端 + CLI + MCP 的 x64/ARM64 单安装包 NSIS）、PE 架构校验、行为门禁回放与双架构更新清单生成
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1 -Version 0.2.0 -Arch all -DryRun
 ```
 
 ## 开源许可

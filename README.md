@@ -5,7 +5,7 @@
     <img alt="RustyFox" src="assets/brand/rustyfox-lockup-light.svg" width="280" height="60" />
   </picture>
 
-  <p><strong>Native Windows 11 ARM64 desktop email client built with Rust 2024, Tauri 2, and React 19.</strong><br/>Open <code>.eml</code> storage, dual-path CJK search, persistent outbox, native motion, and a local policy-gated MCP server.</p>
+  <p><strong>Native Windows 10/11 (x64 &amp; ARM64) desktop email client built with Rust 2024, Tauri 2, and React 19.</strong><br/>Open <code>.eml</code> storage, dual-path CJK search, persistent outbox, native motion, and a local policy-gated MCP server.</p>
 
   <p>
     <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> ·
@@ -16,7 +16,7 @@
   </p>
 
   <p>
-    <img alt="Platform: Windows 11 ARM64" src="https://img.shields.io/badge/Windows%2011-ARM64%20(0xAA64)-0B68B2?style=flat-square" />
+    <img alt="Platform: Windows x64 & ARM64" src="https://img.shields.io/badge/Windows%2010%2F11-x64%20%7C%20ARM64-0B68B2?style=flat-square" />
     <img alt="Stack: Rust 2024 + Tauri 2 + React 19" src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20React%2019-161616?style=flat-square" />
     <img alt="MCP: 2025-11-25" src="https://img.shields.io/badge/MCP-2025--11--25%20(19%20tools)-C2410C?style=flat-square" />
     <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-4B5563?style=flat-square" />
@@ -35,7 +35,7 @@
 
 ## Why RustyFox
 
-Most desktop mail clients either ship an Electron runtime or lock your archive inside proprietary binary databases. RustyFox is engineered natively for **Windows 11 ARM64 (`aarch64-pc-windows-msvc`)** with zero OpenSSL dependency, plain `.eml` files on disk as the single source of truth, reliable offline-tolerant IMAP/SMTP delivery, and a default-read-only local MCP interface for AI assistants.
+Most desktop mail clients either ship an Electron runtime or lock your archive inside proprietary binary databases. RustyFox is engineered natively for **Windows 10/11 (`x86_64-pc-windows-msvc` & `aarch64-pc-windows-msvc`)** with zero OpenSSL dependency, plain `.eml` files on disk as the single source of truth, reliable offline-tolerant IMAP/SMTP delivery, and a default-read-only local MCP interface for AI assistants.
 
 ## Key Capabilities
 
@@ -99,8 +99,12 @@ Most desktop mail clients either ship an Electron runtime or lock your archive i
 
 ## Quick Start
 
-### Install on Windows 11 ARM64
-Download the latest signed unified installer (`RustyFox_<version>_arm64-setup.exe`) from [GitHub Releases](https://github.com/saladfinger123/rustyfox/releases/latest). The installer bundles the desktop app (`rustyfox.exe`) together with `rustyfox-cli.exe` and `rustyfox-mcp.exe` on your user `PATH`.
+### Install on Windows 10/11 (x64 & ARM64)
+Download the latest signed unified installer from [GitHub Releases](https://github.com/saladfinger123/rustyfox/releases/latest):
+- **x64 (Intel / AMD)**: `RustyFox_<version>_x64-setup.exe`
+- **ARM64 (Snapdragon / Windows on ARM)**: `RustyFox_<version>_arm64-setup.exe`
+
+Each installer bundles the desktop app (`rustyfox.exe`) together with `rustyfox-cli.exe` and `rustyfox-mcp.exe` on your user `PATH`, and supports signed in-app updates via dual-arch `latest.json`.
 
 ### Try Demo Mode Locally
 Launch RustyFox with its built-in isolated demo mailbox (multi-message threads, GB18030/CJK invoice with attachments, `LocalArchive`, audit logs, and live localhost MCP):
@@ -122,14 +126,14 @@ $env:RUSTYFOX_DEMO_DATA = "1"
 
 See [`docs/FEATURE_MAPPING.md`](docs/FEATURE_MAPPING.md) and [`skills/rustyfox/SKILL.md`](skills/rustyfox/SKILL.md) for the complete UI-to-backend mapping and AI agent integration guide.
 
-## Building & Releasing (Windows 11 ARM64)
+## Building & Releasing (Windows x64 & ARM64)
 
 ```powershell
 # 1. Full local verification gate (clippy, cargo-deny, cargo-machete, nextest, frontend build/Vitest & UI hygiene)
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/check-all.ps1
 
-# 2. Standardized ARM64 release build (unified signed NSIS installer + CLI/MCP sidecars), PE 0xAA64 check, app-replay gates & updater manifest
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-arm64.ps1 -Version 0.2.0 -DryRun
+# 2. Standardized dual-arch Windows release build (signed x64 + ARM64 NSIS installers + CLI/MCP sidecars), PE checks, app-replay gates & dual-arch updater manifest
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1 -Version 0.2.0 -Arch all -DryRun
 ```
 
 ## License

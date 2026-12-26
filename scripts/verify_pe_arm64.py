@@ -1,11 +1,21 @@
-"""Verify that Windows PE executables target native ARM64 (IMAGE_FILE_MACHINE_ARM64 = 0xAA64)."""
+"""Verify that Windows PE executables match the expected architecture (ARM64 0xAA64 or x64 0x8664)."""
 from __future__ import annotations
 
+import argparse
 import pathlib
 import struct
 import sys
 
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+
+ARCH_TARGETS = {
+    "arm64": (IMAGE_FILE_MACHINE_ARM64, "ARM64"),
+    "aarch64": (IMAGE_FILE_MACHINE_ARM64, "ARM64"),
+    "x64": (IMAGE_FILE_MACHINE_AMD64, "x64 (AMD64)"),
+    "x86_64": (IMAGE_FILE_MACHINE_AMD64, "x64 (AMD64)"),
+}
+
 MACHINE_NAMES = {
     0x014C: "x86 (I386)",
     0x8664: "x64 (AMD64)",
@@ -25,11 +35,19 @@ def read_pe_machine(path: pathlib.Path) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        print("Usage: verify_pe_arm64.py <exe-or-dll> [...]", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--arch",
+        default="arm64",
+        choices=sorted(ARCH_TARGETS.keys()),
+        help="Expected PE target architecture (default: arm64)",
+    )
+    parser.add_argument("files", nargs="+", help="Executable or DLL paths to verify")
+    args = parser.parse_args(argv)
+
+    expected_machine, expected_label = ARCH_TARGETS[args.arch]
     failed = False
-    for raw in argv:
+    for raw in args.files:
         p = pathlib.Path(raw)
         if not p.is_file():
             print(f"[FAIL] {p}: file not found", file=sys.stderr)
@@ -37,10 +55,14 @@ def main(argv: list[str]) -> int:
             continue
         machine = read_pe_machine(p)
         name = MACHINE_NAMES.get(machine, f"0x{machine:04X}")
-        if machine == IMAGE_FILE_MACHINE_ARM64:
+        if machine == expected_machine:
             print(f"[PASS] {p}: {name} (0x{machine:04X})")
         else:
-            print(f"[FAIL] {p}: expected ARM64 (0xAA64), got {name} (0x{machine:04X})", file=sys.stderr)
+            print(
+                f"[FAIL] {p}: expected {expected_label} (0x{expected_machine:04X}), "
+                f"got {name} (0x{machine:04X})",
+                file=sys.stderr,
+            )
             failed = True
     return 1 if failed else 0
 

@@ -297,13 +297,20 @@ try {
     Copy-Item -LiteralPath $sigPath -Destination $stagedSig -Force
 
     Run-Checked 'Generate latest.json updater manifest & SHA256SUMS.txt' {
-        uv run python $genManifest `
-            --version $Version `
-            --notes $Notes `
-            --repo $Repo `
-            --installer $stagedInstaller `
-            --sig $stagedSig `
-            --out-dir $OutDir
+        $tmpNotes = [System.IO.Path]::GetTempFileName()
+        try {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($tmpNotes, $Notes, $utf8NoBom)
+            uv run python $genManifest `
+                --version $Version `
+                --notes-file $tmpNotes `
+                --repo $Repo `
+                --installer $stagedInstaller `
+                --sig $stagedSig `
+                --out-dir $OutDir
+        } finally {
+            Remove-Item -LiteralPath $tmpNotes -Force -ErrorAction SilentlyContinue
+        }
     }
 
     # Verify latest.json & SHA256SUMS.txt integrity
