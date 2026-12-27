@@ -380,6 +380,7 @@ export function AccountsAndArchiveTab({
           smtp_tls: preset.smtp_tls,
           send_imap_id: preset.send_imap_id,
           auto_append_sent: preset.auto_append_sent,
+          requires_oauth: preset.requires_oauth,
           auth_hint: preset.auth_hint,
         });
       }
@@ -428,6 +429,12 @@ export function AccountsAndArchiveTab({
       toast.error(t("acct.invalidPort"));
       return;
     }
+    if (!editingAccount && isPersonalOauth) {
+      const msg = t("acct.oauthPersonalNotice");
+      setTestError(msg);
+      toast.error(msg);
+      return;
+    }
     setTestingConn(true);
     setTestResult(null);
     setTestError(null);
@@ -454,7 +461,7 @@ export function AccountsAndArchiveTab({
         toast.success(t("acct.testSuccess", { count: res.folder_count }));
       }
     } catch (err) {
-      const msg = String(err);
+      const msg = requiresOauth ? t("acct.oauthPersonalNotice") : String(err);
       setTestError(msg);
       toast.error(msg);
     } finally {
@@ -466,6 +473,12 @@ export function AccountsAndArchiveTab({
     const cleanEmail = email.trim();
     if (!isValidRecipientEntry(cleanEmail)) {
       toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    if (isPersonalOauth) {
+      const msg = t("acct.oauthPersonalNotice");
+      setTestError(msg);
+      toast.error(msg);
       return;
     }
     if (!password.trim()) {
@@ -508,6 +521,12 @@ export function AccountsAndArchiveTab({
           curSmtpTls = activeCfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
           curSendImapId = activeCfg.send_imap_id;
           curAutoAppendSent = activeCfg.auto_append_sent;
+          if (activeCfg.requires_oauth && activeCfg.source === "preset") {
+            const msg = t("acct.oauthPersonalNotice");
+            setTestError(msg);
+            toast.error(msg);
+            return;
+          }
         } catch (err) {
           const msg = String(err);
           setTestError(msg);
@@ -534,9 +553,13 @@ export function AccountsAndArchiveTab({
           try_smtp_fallback: true,
         });
       } catch (err) {
-        const msg = String(err);
-        setTestError(`${msg} (${t("acct.verifyFailedExpandHint")})`);
-        setManualExpanded(true);
+        const rawErr = String(err);
+        const isOauthCfg = Boolean(activeCfg?.requires_oauth || requiresOauth);
+        const msg = isOauthCfg
+          ? t("acct.oauthPersonalNotice")
+          : `${rawErr} (${t("acct.verifyFailedExpandHint")})`;
+        setTestError(msg);
+        if (!isOauthCfg) setManualExpanded(true);
         toast.error(msg);
         return;
       }
@@ -554,9 +577,13 @@ export function AccountsAndArchiveTab({
 
       setTestResult(verifyRes);
       if (verifyRes.smtp_tested && !verifyRes.smtp_ok) {
-        const msg = verifyRes.smtp_error ?? t("acct.smtpFailed", { err: t("common.unknownError") });
-        setTestError(`${msg} (${t("acct.verifyFailedExpandHint")})`);
-        setManualExpanded(true);
+        const isOauthCfg = Boolean(activeCfg?.requires_oauth || requiresOauth);
+        const baseErr = verifyRes.smtp_error ?? t("acct.smtpFailed", { err: t("common.unknownError") });
+        const msg = isOauthCfg
+          ? t("acct.oauthPersonalNotice")
+          : `${baseErr} (${t("acct.verifyFailedExpandHint")})`;
+        setTestError(msg);
+        if (!isOauthCfg) setManualExpanded(true);
         toast.error(msg);
         return;
       }
@@ -770,10 +797,16 @@ export function AccountsAndArchiveTab({
   const imapAccounts = accounts.filter((a) => a.kind === "imap");
   const localizedPreset = matchedPreset ? localizePreset(matchedPreset, lang) : null;
   const activeDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
+  const requiresOauth = Boolean(matchedPreset?.requires_oauth || discoveredConfig?.requires_oauth);
+  const isPersonalOauth = Boolean(
+    matchedPreset?.requires_oauth || (discoveredConfig?.source === "preset" && discoveredConfig.requires_oauth),
+  );
   const effectiveLabel =
     localizedPreset?.label ?? discoveredConfig?.provider_label ?? null;
   const effectiveAuthHint =
-    localizedPreset?.auth_hint ?? discoveredConfig?.auth_hint ?? null;
+    requiresOauth && !isPersonalOauth
+      ? t("acct.oauthM365Hint")
+      : (localizedPreset?.auth_hint ?? discoveredConfig?.auth_hint ?? null);
   const showManualSection = editingAccount ? editingAccount.kind === "imap" : manualExpanded;
 
   return (
@@ -1067,7 +1100,14 @@ export function AccountsAndArchiveTab({
                     </div>
                   )}
                   {effectiveAuthHint && (
-                    <div style={{ lineHeight: 1.45 }}>{effectiveAuthHint}</div>
+                    <div
+                      style={{
+                        lineHeight: 1.45,
+                        color: requiresOauth ? "var(--status-danger)" : undefined,
+                      }}
+                    >
+                      {effectiveAuthHint}
+                    </div>
                   )}
                 </div>
               )}

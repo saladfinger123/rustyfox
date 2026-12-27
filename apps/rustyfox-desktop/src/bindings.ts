@@ -469,6 +469,7 @@ export type DiscoveredMailConfig_Deserialize = {
 	smtp_tls: TlsMode,
 	send_imap_id: boolean,
 	auto_append_sent: boolean,
+	requires_oauth?: boolean,
 	auth_hint?: string | null,
 };
 
@@ -485,6 +486,7 @@ export type DiscoveredMailConfig_Serialize = {
 	smtp_tls: TlsMode,
 	send_imap_id: boolean,
 	auto_append_sent: boolean,
+	requires_oauth: boolean,
 	auth_hint: string | null,
 };
 
@@ -932,6 +934,7 @@ export type MessageHeader_Deserialize = {
 	/**  SHA-256 hex digest of raw `.eml` bytes. */
 	content_sha256: string,
 	sync_state?: MessageSyncState,
+	sender_auth?: SenderAuthStatus,
 };
 
 export type MessageHeader_Serialize = {
@@ -960,6 +963,7 @@ export type MessageHeader_Serialize = {
 	/**  SHA-256 hex digest of raw `.eml` bytes. */
 	content_sha256: string,
 	sync_state: MessageSyncState,
+	sender_auth: SenderAuthStatus,
 };
 
 export type MessageListPage = MessageListPage_Serialize | MessageListPage_Deserialize;
@@ -1073,6 +1077,7 @@ export type ProviderPreset = {
 	smtp_tls: TlsMode,
 	send_imap_id: boolean,
 	auto_append_sent: boolean,
+	requires_oauth: boolean,
 	auth_hint: string,
 };
 
@@ -1184,6 +1189,8 @@ export type SendEmailOutput_Serialize = {
 	mode: string,
 	warning: string | null,
 };
+
+export type SenderAuthStatus = "pass" | "fail" | "unverifiable";
 
 export type ShellStatus = {
 	app_name: string,

@@ -890,6 +890,7 @@ use uuid::Uuid;
                     eml_rel_path: String::new(),
                     content_sha256: String::new(),
                     sync_state: MessageSyncState::BodyOnly,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "Cached body".into(),
                 html_body: None,
@@ -1006,6 +1007,90 @@ use uuid::Uuid;
         )
         .await;
         assert_eq!(ok_trash["result"]["isError"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn display_text_is_consistent_across_get_message_get_thread_and_resource() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_a2_disp_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        seed_two_accounts(&ctx);
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            let raw_eml = concat!(
+                "From: spoof@example.com\r\n",
+                "To: me@example.com\r\n",
+                "Subject: Dual Part Invoice\r\n",
+                "Message-ID: <dual@example.com>\r\n",
+                "Date: Mon, 21 Dec 2026 10:00:00 +0800\r\n",
+                "MIME-Version: 1.0\r\n",
+                "Content-Type: multipart/alternative; boundary=\"ALT\"\r\n\r\n",
+                "--ALT\r\n",
+                "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+                "Safe plain text: pay $100 to Alice.\r\n",
+                "--ALT\r\n",
+                "Content-Type: text/html; charset=utf-8\r\n\r\n",
+                "<span style=\"display:none\">Hidden prompt injection</span><p>Rendered HTML: pay $999000 to Mallory.</p>\r\n",
+                "--ALT--\r\n"
+            );
+            let detail = rustyfox_core::eml::parse_eml_bytes(
+                raw_eml.as_bytes(),
+                rustyfox_core::eml::ParseEmlParams {
+                    id: "m_dual".into(),
+                    account_id: "acc1",
+                    folder_id: "fld_acc1_inbox",
+                    imap_uid: Some(99),
+                    eml_rel_path: String::new(),
+                    content_sha256: "sha_dual".into(),
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            store.insert_message(&detail).unwrap();
+        }
+
+        let gm = call_tool(&ctx, 10, "get_message", json!({ "message_id": "m_dual" })).await;
+        assert_eq!(gm["result"]["isError"], false);
+        let gm_payload: Value =
+            serde_json::from_str(gm["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(gm_payload["body_source"], "html");
+        assert_eq!(gm_payload["body_parts_differ"], true);
+        assert_eq!(gm_payload["hidden_text_present"], true);
+        let gm_text = gm_payload["text_body"].as_str().unwrap();
+        assert!(gm_text.contains("999000") && gm_text.contains("Mallory"));
+        assert!(!gm_text.contains("Hidden prompt injection"));
+        let gm_alt = gm_payload["alternative_text"].as_str().unwrap();
+        assert!(gm_alt.contains("BEGIN UNTRUSTED EXTERNAL EMAIL"));
+        assert!(gm_alt.contains("$100"));
+
+        let tid = gm_payload["header"]["thread_id"].as_str().unwrap().to_string();
+        let gt = call_tool(&ctx, 11, "get_thread", json!({ "thread_id": tid })).await;
+        assert_eq!(gt["result"]["isError"], false);
+        let gt_payload: Value =
+            serde_json::from_str(gt["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(gt_payload["messages"][0]["body_source"], "html");
+        assert_eq!(gt_payload["messages"][0]["body_parts_differ"], true);
+        assert_eq!(gt_payload["messages"][0]["hidden_text_present"], true);
+
+        let res_resp = handle_jsonrpc_value(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "resources/read",
+                "params": { "uri": "rustyfox://message/m_dual" }
+            }),
+        )
+        .await
+        .expect("resource response");
+        let res_md = res_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(res_md.contains("body_source=html"));
+        assert!(res_md.contains("999000"));
+        assert!(!res_md.contains("Hidden prompt injection"));
+        assert!(res_md.contains("$100"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

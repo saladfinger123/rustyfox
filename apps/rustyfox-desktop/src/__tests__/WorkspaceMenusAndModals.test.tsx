@@ -67,6 +67,7 @@ const MSG: MessageHeader = {
   eml_rel_path: "Mail/acc1/INBOX/2026-12/msg1.eml",
   content_sha256: "sha1",
   sync_state: "full",
+  sender_auth: "unverifiable",
 };
 
 const LABELS: LabelWithCounts[] = [

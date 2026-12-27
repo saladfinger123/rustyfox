@@ -62,6 +62,7 @@ function makeMsg(idx: number): MessageHeader {
     eml_rel_path: `Mail/acc1/INBOX/2026-12/m${idx}.eml`,
     content_sha256: `sha_${idx}`,
     sync_state: "full",
+    sender_auth: "unverifiable",
   };
 }
 

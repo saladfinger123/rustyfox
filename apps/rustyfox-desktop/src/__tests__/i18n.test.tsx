@@ -153,6 +153,7 @@ describe("bilingual i18n dictionary & components", () => {
         smtp_tls: "implicit_tls",
         send_imap_id: false,
         auto_append_sent: true,
+        requires_oauth: host === "outlook.office365.com",
         auth_hint: "fallback",
       };
       const zh = localizePreset(dummyPreset, "zh-CN");
@@ -161,6 +162,12 @@ describe("bilingual i18n dictionary & components", () => {
       expect(zh.auth_hint.length).toBeGreaterThan(0);
       expect(en.label).not.toMatch(/[\u4e00-\u9fff]/);
       expect(en.auth_hint).not.toMatch(/[\u4e00-\u9fff]/);
+      if (host === "outlook.office365.com") {
+        expect(zh.auth_hint).toContain("OAuth2");
+        expect(zh.auth_hint).not.toContain("应用密码");
+        expect(en.auth_hint).toContain("OAuth2");
+        expect(en.auth_hint.toLowerCase()).not.toContain("app password");
+      }
     }
     expect(translate("en-US", "lang.zhCN")).toBe("简体中文");
   });

@@ -257,9 +257,10 @@ pub(super) async fn handle_send_family(
                     .filter(|c| !c.is_control())
                     .collect();
                 let note = input.note.unwrap_or_default();
+                let displayed_orig = rustyfox_core::display::display_text(&orig);
                 let body = format!(
                     "{note}\n\n------------------ Original ------------------\nFrom: {}\nSubject: {}\n\n{}",
-                    orig.header.from_addr, clean_orig_subj, orig.text_body
+                    orig.header.from_addr, clean_orig_subj, displayed_orig.text
                 );
                 (
                     orig.header.account_id,

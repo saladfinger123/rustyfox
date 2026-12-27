@@ -4,7 +4,10 @@ use async_imap::Session;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{NaiveDate, TimeZone, Utc};
 use rustyfox_core::{
-    eml::{ParseEmlParams, parse_eml_bytes, parse_header_only_bytes, strip_html_tags_for_text},
+    eml::{
+        ParseEmlParams, parse_eml_bytes_with_imap_host, parse_header_only_bytes_with_imap_host,
+        strip_html_tags_for_text,
+    },
     html::resolve_cid_images,
     mime::{decode_bytes_with_charset, decode_mutf7_folder, infer_folder_role},
     model::{
@@ -1618,7 +1621,7 @@ where
 
                 let msg_id = format!("msg_{}", Uuid::new_v4().simple());
                 let attachments = attachments_from_parsed_bs(&msg_id, &parsed_bs);
-                let mut detail = parse_header_only_bytes(
+                let mut detail = parse_header_only_bytes_with_imap_host(
                     raw_hdr,
                     ParseEmlParams {
                         id: msg_id,
@@ -1636,6 +1639,7 @@ where
                         raw_hdr.len() as u64
                     },
                     attachments,
+                    Some(account.imap_host.as_str()),
                 );
 
                 if has_bs
@@ -1691,7 +1695,7 @@ where
                 let Some(raw_eml) = item.body() else { continue };
                 let (is_read, is_starred) = flags_to_bools(item.flags());
                 let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-                let mut detail = parse_eml_bytes(
+                let mut detail = parse_eml_bytes_with_imap_host(
                     raw_eml,
                     ParseEmlParams {
                         id: msg_id.clone(),
@@ -1703,6 +1707,7 @@ where
                         is_read,
                         is_starred,
                     },
+                    Some(account.imap_host.as_str()),
                 );
 
                 let raw_sha256 = hex_sha256(raw_eml);
@@ -2113,7 +2118,7 @@ where
         } else {
             folder.imap_name.as_str()
         };
-        let mut parsed = parse_eml_bytes(
+        let mut parsed = parse_eml_bytes_with_imap_host(
             raw_eml,
             ParseEmlParams {
                 id: existing.header.id.clone(),
@@ -2125,6 +2130,7 @@ where
                 is_read: existing.header.is_read,
                 is_starred: existing.header.is_starred,
             },
+            Some(account.imap_host.as_str()),
         );
         let (eml_rel_path, content_sha256) = eml_store
             .write_eml(&account.id, folder_seg, parsed.header.date_ts, message_id, raw_eml)
@@ -4211,7 +4217,7 @@ mod tests {
         pol.download_scope = SyncDownloadScope::HeadersOnly;
         store.upsert_account_sync_policy(&pol).unwrap();
 
-        let hdr_detail = parse_header_only_bytes(
+        let hdr_detail = rustyfox_core::eml::parse_header_only_bytes(
             b"From: a@example.com\r\nSubject: No BS\r\n",
             ParseEmlParams {
                 id: "m_nobs".into(),
@@ -4297,7 +4303,7 @@ mod tests {
         let mut inbox = store.get_or_create_folder("acc_uv", "INBOX", FolderRole::Inbox).unwrap();
         inbox.uid_validity = Some(10);
         let pol = AccountSyncPolicy::default_for_account("acc_uv");
-        let hdr_detail = parse_header_only_bytes(
+        let hdr_detail = rustyfox_core::eml::parse_header_only_bytes(
             b"From: old@example.com\r\nSubject: Old Message\r\n",
             ParseEmlParams {
                 id: "msg_uv_7".into(),

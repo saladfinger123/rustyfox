@@ -695,11 +695,16 @@ pub fn rebuild_index(
     let existing_accounts = store.list_accounts()?;
     let mut acct_dir_to_id: std::collections::HashMap<String, String> =
         std::collections::HashMap::with_capacity(existing_accounts.len());
+    let mut acct_imap_hosts: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(existing_accounts.len());
     for acct in &existing_accounts {
         acct_dir_to_id.insert(
             rebuild_path_key(&crate::eml_store::safe_id_dir_segment(&acct.id)),
             acct.id.clone(),
         );
+        if acct.kind == rustyfox_core::model::AccountKind::Imap && !acct.imap_host.trim().is_empty() {
+            acct_imap_hosts.insert(acct.id.clone(), acct.imap_host.clone());
+        }
     }
 
     let (prev_folders, prev_msgs, prev_labels) = store.snapshot_rebuild_state()?;
@@ -786,6 +791,7 @@ pub fn rebuild_index(
     let chunk_size = batch_size.max(1);
     let mut stats = ImportStats::default();
     let mut seen_folders = std::collections::HashSet::new();
+    let mut seen_accounts = std::collections::HashSet::new();
     let mut seen_full_paths = std::collections::HashSet::new();
     let mut known_accounts: std::collections::HashSet<String> = existing_accounts
         .into_iter()
@@ -828,6 +834,7 @@ pub fn rebuild_index(
                     store.upsert_account(&acct)?;
                     known_accounts.insert(account_id.clone());
                 }
+                seen_accounts.insert(account_id.clone());
 
                 // Strip trailing filename and optional YYYY-MM bucket segment to recover logical folder path
                 let dir_parts = &parts[1..parts.len() - 1];
@@ -900,7 +907,7 @@ pub fn rebuild_index(
                     }
                 };
 
-                let detail = parse_eml_bytes(
+                let detail = rustyfox_core::eml::parse_eml_bytes_with_imap_host(
                     &raw_eml,
                     ParseEmlParams {
                         id: msg_id.clone(),
@@ -912,6 +919,7 @@ pub fn rebuild_index(
                         is_read,
                         is_starred,
                     },
+                    acct_imap_hosts.get(&account_id).map(String::as_str),
                 );
 
                 store.insert_message(&detail)?;
@@ -964,6 +972,10 @@ pub fn rebuild_index(
                 }
             }
         }
+    }
+
+    for acct_id in &seen_accounts {
+        let _ = store.rethread_account(acct_id)?;
     }
 
     store.refresh_folder_unread_counts()?;
@@ -1563,6 +1575,7 @@ mod tests {
                 eml_rel_path: String::new(),
                 content_sha256: String::new(),
                 sync_state: rustyfox_core::model::MessageSyncState::HeadersOnly,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: String::new(),
             html_body: None,

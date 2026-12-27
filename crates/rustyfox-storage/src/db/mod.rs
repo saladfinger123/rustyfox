@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{Local, NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, params};
-use rustyfox_core::model::{Account, AccountKind, FolderRole, MessageHeader, MessageSyncState, TlsMode};
+use rustyfox_core::model::{
+    Account, AccountKind, FolderRole, MessageHeader, MessageSyncState, SenderAuthStatus, TlsMode,
+};
 use thiserror::Error;
 
 use crate::eml_store::EmlStore;
@@ -37,7 +39,8 @@ const MIGRATION_0009: &str = include_str!("../../migrations/0009_pending_op_orig
 const MIGRATION_0010: &str = include_str!("../../migrations/0010_attachments_is_inline.sql");
 const MIGRATION_0011: &str = include_str!("../../migrations/0011_outbox.sql");
 const MIGRATION_0012: &str = include_str!("../../migrations/0012_account_delimiter.sql");
-const LATEST_SCHEMA_VERSION: i64 = 12;
+const MIGRATION_0013: &str = include_str!("../../migrations/0013_thread_rules_and_sender_auth.sql");
+const LATEST_SCHEMA_VERSION: i64 = 13;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -236,6 +239,10 @@ impl StorageStore {
                     conn.execute_batch(MIGRATION_0012)?;
                     conn.execute_batch("PRAGMA user_version = 12;")?;
                 }
+                if cur < 13 {
+                    conn.execute_batch(MIGRATION_0013)?;
+                    conn.execute_batch("PRAGMA user_version = 13;")?;
+                }
                 Ok(())
             })();
             match migrate {
@@ -287,6 +294,42 @@ impl StorageStore {
         let _ = self.conn.execute_batch("ROLLBACK;");
         Ok(())
     }
+
+    pub fn get_maintenance_task_status(
+        &self,
+        task_name: &str,
+        account_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        use rusqlite::OptionalExtension;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT status FROM maintenance_tasks WHERE task_name = ?1 AND account_id = ?2",
+        )?;
+        Ok(stmt
+            .query_row(params![task_name, account_id], |r| r.get::<_, String>(0))
+            .optional()?)
+    }
+
+    pub fn upsert_maintenance_task(
+        &self,
+        task_name: &str,
+        account_id: &str,
+        status: &str,
+        progress: i64,
+        total: i64,
+    ) -> Result<(), StorageError> {
+        let now = Utc::now().timestamp();
+        self.conn.execute(
+            "INSERT INTO maintenance_tasks (task_name, account_id, status, progress, total, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(task_name, account_id) DO UPDATE SET
+                status = excluded.status,
+                progress = excluded.progress,
+                total = excluded.total,
+                updated_at = excluded.updated_at",
+            params![task_name, account_id, status, progress, total, now],
+        )?;
+        Ok(())
+    }
 }
 
 pub(super) fn row_to_account(r: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -333,7 +376,24 @@ pub(super) fn row_to_message_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<M
         eml_rel_path: r.get(19)?,
         content_sha256: r.get(20)?,
         sync_state: str_to_sync_state(&r.get::<_, String>(21)?),
+        sender_auth: str_to_sender_auth(&r.get::<_, String>(22)?),
     })
+}
+
+pub(super) fn sender_auth_to_str(s: SenderAuthStatus) -> &'static str {
+    match s {
+        SenderAuthStatus::Pass => "pass",
+        SenderAuthStatus::Fail => "fail",
+        SenderAuthStatus::Unverifiable => "unverifiable",
+    }
+}
+
+pub(super) fn str_to_sender_auth(s: &str) -> SenderAuthStatus {
+    match s {
+        "pass" => SenderAuthStatus::Pass,
+        "fail" => SenderAuthStatus::Fail,
+        _ => SenderAuthStatus::Unverifiable,
+    }
 }
 
 pub(super) fn sync_state_to_str(s: MessageSyncState) -> &'static str {

@@ -28,6 +28,7 @@ function makeMsg(id: string, dateTs: number, subject = `Subject ${id}`): Message
     eml_rel_path: `Mail/acc1/INBOX/2026-12/${id}.eml`,
     content_sha256: `sha_${id}`,
     sync_state: "full",
+    sender_auth: "unverifiable",
   };
 }
 

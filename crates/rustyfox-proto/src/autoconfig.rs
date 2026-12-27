@@ -40,6 +40,8 @@ pub struct DiscoveredMailConfig {
     pub smtp_tls: TlsMode,
     pub send_imap_id: bool,
     pub auto_append_sent: bool,
+    #[serde(default)]
+    pub requires_oauth: bool,
     pub auth_hint: Option<String>,
 }
 
@@ -60,6 +62,7 @@ pub struct MxProviderMatch {
     pub smtp_tls: TlsMode,
     pub send_imap_id: bool,
     pub auto_append_sent: bool,
+    pub requires_oauth: bool,
     pub auth_hint: Option<&'static str>,
 }
 
@@ -337,6 +340,7 @@ pub fn parse_autoconfig_xml(
         .filter(|s| !s.is_empty())
         .or_else(|| extract_tag_text(xml, "displayShortName").filter(|s| !s.is_empty()));
     let (send_imap_id, auto_append_sent) = apply_provider_heuristics(&imap.host);
+    let requires_oauth = imap.host.eq_ignore_ascii_case("outlook.office365.com");
 
     Some(DiscoveredMailConfig {
         email: email.trim().to_string(),
@@ -351,6 +355,7 @@ pub fn parse_autoconfig_xml(
         smtp_tls: smtp.tls,
         send_imap_id,
         auto_append_sent,
+        requires_oauth,
         auth_hint: None,
     })
 }
@@ -463,6 +468,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: false,
+            requires_oauth: false,
             auth_hint: Some(
                 "检测到 Google Workspace 企业邮箱，请使用 Google 应用专用密码（App Password）；Gmail 会自动写入已发送。",
             ),
@@ -482,7 +488,10 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::StartTls,
             send_imap_id: false,
             auto_append_sent: true,
-            auth_hint: Some("检测到 Microsoft 365 托管邮箱，需使用支持的现代认证或应用专用密码。"),
+            requires_oauth: true,
+            auth_hint: Some(
+                "检测到 Microsoft 365 托管邮箱。当前版本不支持 Microsoft 登录（OAuth2），Outlook.com / Hotmail 通常无法添加；自定义域名需视租户是否允许基本认证而定。",
+            ),
         });
     }
 
@@ -498,6 +507,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到阿里云企业邮箱，请使用邮箱密码或客户端专用密码登录。"),
         });
     }
@@ -516,6 +526,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: true,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到网易企业邮箱（已自动启用 RFC 2971 IMAP ID 握手）。"),
         });
     }
@@ -531,6 +542,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到 Zoho Mail 中国区托管邮箱，如开启两步验证请使用应用专用密码。"),
         });
     }
@@ -546,6 +558,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: None,
         });
     }
@@ -561,6 +574,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到 Zoho Mail 托管邮箱，如开启两步验证请使用应用专用密码。"),
         });
     }
@@ -576,6 +590,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到 Fastmail 托管邮箱，请使用 Fastmail App Password。"),
         });
     }
@@ -591,6 +606,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到飞书企业邮箱，请在飞书邮箱安全设置中生成客户端专用密码。"),
         });
     }
@@ -606,6 +622,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到 Lark 托管邮箱，请使用客户端专用密码登录。"),
         });
     }
@@ -621,6 +638,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::StartTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到 iCloud+ 自定义域名邮箱，请在 appleid.apple.com 生成 App 专用密码。"),
         });
     }
@@ -636,6 +654,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: None,
         });
     }
@@ -651,6 +670,7 @@ pub fn lookup_provider_by_mx_host(mx_host: &str) -> Option<MxProviderMatch> {
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id: false,
             auto_append_sent: true,
+            requires_oauth: false,
             auth_hint: Some("检测到 Yahoo 托管邮箱，请使用 App Password 登录。"),
         });
     }
@@ -858,6 +878,7 @@ where
             smtp_tls: preset.smtp_tls,
             send_imap_id: preset.send_imap_id,
             auto_append_sent: preset.auto_append_sent,
+            requires_oauth: preset.requires_oauth,
             auth_hint: Some(preset.auth_hint.to_string()),
         });
     }
@@ -949,6 +970,7 @@ where
 
     if let (Some(imap), Some(smtp)) = (srv_imap, srv_smtp) {
         let (send_imap_id, auto_append_sent) = apply_provider_heuristics(&imap.host);
+        let requires_oauth = imap.host.eq_ignore_ascii_case("outlook.office365.com");
         return Ok(DiscoveredMailConfig {
             email: clean_email.to_string(),
             domain,
@@ -962,6 +984,7 @@ where
             smtp_tls: smtp.tls,
             send_imap_id,
             auto_append_sent,
+            requires_oauth,
             auth_hint: None,
         });
     }
@@ -985,6 +1008,7 @@ where
                 smtp_tls: matched.smtp_tls,
                 send_imap_id: matched.send_imap_id,
                 auto_append_sent: matched.auto_append_sent,
+                requires_oauth: matched.requires_oauth,
                 auth_hint: matched.auth_hint.map(str::to_string),
             });
         }
@@ -1073,6 +1097,7 @@ where
             smtp_tls: smtp.tls,
             send_imap_id,
             auto_append_sent,
+            requires_oauth: false,
             auth_hint: None,
         });
     }
@@ -1187,6 +1212,9 @@ mod tests {
         assert_eq!(m365.imap_host, "outlook.office365.com");
         assert_eq!(m365.smtp_port, 587);
         assert_eq!(m365.smtp_tls, TlsMode::StartTls);
+        assert!(m365.requires_oauth);
+        assert!(m365.auth_hint.is_some_and(|h| h.contains("OAuth2") && !h.contains("应用")));
+        assert!(!gw.requires_oauth);
 
         let ali = lookup_provider_by_mx_host("mxn.mxhichina.com").expect("aliyun qiye");
         assert_eq!(ali.imap_host, "imap.qiye.aliyun.com");

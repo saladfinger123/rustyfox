@@ -406,6 +406,106 @@ pub fn run() {
             // Recover any interrupted outbox deliveries (`sending -> unknown`) and flush due scheduled sends
             commands::compose_sync::recover_and_flush_outbox_on_startup(app.handle().clone());
 
+            // Background v0.2.2 maintenance tasks (A1 rethread + A3 sender_auth backfill).
+            // Runs off-thread per account under `account_sync_lock` so startup and UI stay responsive.
+            if !demo_mode {
+                let maint_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = maint_app.state::<AppState>();
+                    let pool = st.db_pool.clone();
+                    let accounts = match tokio::task::spawn_blocking({
+                        let pool = pool.clone();
+                        move || pool.get().and_then(|s| s.list_accounts())
+                    })
+                    .await
+                    {
+                        Ok(Ok(accts)) => accts,
+                        _ => return,
+                    };
+
+                    let mut any_changed = false;
+                    for acct in accounts {
+                        let pool_check = pool.clone();
+                        let aid_check = acct.id.clone();
+                        let needs = tokio::task::spawn_blocking(move || -> (bool, bool) {
+                            let Ok(store) = pool_check.get() else {
+                                return (false, false);
+                            };
+                            let need_rethread = store
+                                .get_maintenance_task_status("rethread_v022", &aid_check)
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                != Some("done");
+                            let need_auth = store
+                                .get_maintenance_task_status("sender_auth_v022", &aid_check)
+                                .ok()
+                                .flatten()
+                                .as_deref()
+                                != Some("done");
+                            (need_rethread, need_auth)
+                        })
+                        .await
+                        .unwrap_or((false, false));
+
+                        if !needs.0 && !needs.1 {
+                            continue;
+                        }
+
+                        let sync_lock = st.account_sync_lock(&acct.id);
+                        let _sync_guard = sync_lock.lock_owned().await;
+
+                        let pool_run = pool.clone();
+                        let acct_id = acct.id.clone();
+                        let imap_host = (acct.kind == AccountKind::Imap && !acct.imap_host.trim().is_empty())
+                            .then(|| acct.imap_host.clone());
+                        let changed = tokio::task::spawn_blocking(move || -> usize {
+                            let Ok(store) = pool_run.get() else {
+                                return 0;
+                            };
+                            let mut total_changed = 0usize;
+                            if needs.0 {
+                                let _ = store.upsert_maintenance_task("rethread_v022", &acct_id, "running", 0, 0);
+                                if let Ok(n) = store.rethread_account(&acct_id) {
+                                    total_changed += n;
+                                    let _ = store.upsert_maintenance_task(
+                                        "rethread_v022",
+                                        &acct_id,
+                                        "done",
+                                        n as i64,
+                                        n as i64,
+                                    );
+                                }
+                            }
+                            if needs.1 {
+                                let _ = store.upsert_maintenance_task("sender_auth_v022", &acct_id, "running", 0, 0);
+                                if let Ok(n) = store.backfill_sender_auth_account(&acct_id, imap_host.as_deref()) {
+                                    total_changed += n;
+                                    let _ = store.upsert_maintenance_task(
+                                        "sender_auth_v022",
+                                        &acct_id,
+                                        "done",
+                                        n as i64,
+                                        n as i64,
+                                    );
+                                }
+                            }
+                            total_changed
+                        })
+                        .await
+                        .unwrap_or(0);
+
+                        if changed > 0 {
+                            any_changed = true;
+                        }
+                    }
+
+                    if any_changed {
+                        let _ = maint_app.emit("mailbox-updated", ());
+                    }
+                });
+            }
+
             if !demo_mode
                 && let Ok(store) = db_pool.get()
                 && let Ok(accounts) = store.list_accounts()

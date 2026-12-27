@@ -56,6 +56,7 @@ const PREVIEW_PRESETS: ProviderPreset[] = [
     smtp_tls: "implicit_tls",
     send_imap_id: false,
     auto_append_sent: true,
+    requires_oauth: false,
     auth_hint: "请在 QQ 邮箱设置 -> 账户中开启 IMAP 并使用 16 位授权码登录。",
   },
   {
@@ -69,6 +70,7 @@ const PREVIEW_PRESETS: ProviderPreset[] = [
     smtp_tls: "implicit_tls",
     send_imap_id: true,
     auto_append_sent: true,
+    requires_oauth: false,
     auth_hint: "163 邮箱需开启 IMAP 服务并使用客户端授权密码（自动发送 RFC 2971 ID 握手）。",
   },
   {
@@ -82,7 +84,22 @@ const PREVIEW_PRESETS: ProviderPreset[] = [
     smtp_tls: "implicit_tls",
     send_imap_id: false,
     auto_append_sent: false,
+    requires_oauth: false,
     auth_hint: "请使用 Google 应用专用密码；Gmail 自动写入已发送，无需客户端重复追加。",
+  },
+  {
+    label: "Outlook / Hotmail",
+    domains: ["outlook.com", "hotmail.com", "live.com", "live.cn"],
+    imap_host: "outlook.office365.com",
+    imap_port: 993,
+    imap_tls: "implicit_tls",
+    smtp_host: "smtp-mail.outlook.com",
+    smtp_port: 587,
+    smtp_tls: "start_tls",
+    send_imap_id: false,
+    auto_append_sent: true,
+    requires_oauth: true,
+    auth_hint: "当前版本不支持 Microsoft 登录（OAuth2），Outlook.com / Hotmail 通常无法添加。",
   },
 ];
 
@@ -334,6 +351,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797758000_demo_m1.eml",
       content_sha256: "sha_demo_1",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。",
     sanitized_html:
@@ -375,6 +393,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797742000_demo_m2.eml",
       content_sha256: "sha_demo_2",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "团队好，本次架构评审确认 IMAP+SMTP 单轨、标准 .eml 目录树存储与 MCP 审计日志。",
     sanitized_html:
@@ -412,6 +431,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797752000_demo_m3.eml",
       content_sha256: "sha_demo_3",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。",
     sanitized_html:
@@ -446,6 +466,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797660000_demo_m4.eml",
       content_sha256: "sha_demo_4",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "All three Windows ARM64 binaries passed PE 0xAA64 header verification and clippy -D warnings.",
     sanitized_html: null,
@@ -478,6 +499,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_archive_tb/2025/项目合同/2025-06/1750000000_demo_m5.eml",
       content_sha256: "sha_demo_5",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，保留原始 RFC 5322 .eml 文件，可随时导出为标准 mbox 或重建索引。",
     sanitized_html: null,
@@ -510,6 +532,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797650000_demo_m6.eml",
       content_sha256: "sha_demo_6",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "Week 51 Engineering Digest: Review Q4 release readiness and open portal https://example.com/portal.",
     sanitized_html:
@@ -551,6 +574,7 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797640000_demo_m7.eml",
       content_sha256: "sha_demo_7",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body:
       "运维状态正常。\n\n详见发布文档：https://example.com/docs/arm64。\n" +
@@ -586,6 +610,7 @@ const previewDetails: Record<
       eml_rel_path: "",
       content_sha256: "",
       sync_state: "body_only",
+      sender_auth: "unverifiable",
     },
     text_body: "已整理 Q4 云资源扩容报价汇总。当前仅正文在本地，附件将在点击或双击打开时从服务器按需拉取。",
     sanitized_html:
@@ -621,6 +646,7 @@ const previewDetails: Record<
       eml_rel_path: "",
       content_sha256: "",
       sync_state: "headers_only",
+      sender_auth: "unverifiable",
     },
     text_body: "",
     sanitized_html: null,
@@ -736,6 +762,7 @@ export const previewApi = {
         smtp_tls: preset.smtp_tls,
         send_imap_id: preset.send_imap_id,
         auto_append_sent: preset.auto_append_sent,
+        requires_oauth: preset.requires_oauth,
         auth_hint: preset.auth_hint,
       };
     }
@@ -752,6 +779,7 @@ export const previewApi = {
       smtp_tls: "implicit_tls",
       send_imap_id: false,
       auto_append_sent: true,
+      requires_oauth: false,
       auth_hint: null,
     };
   },

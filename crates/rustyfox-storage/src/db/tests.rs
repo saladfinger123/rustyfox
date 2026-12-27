@@ -68,7 +68,8 @@ use crate::EmlStore;
                     size_bytes: 24_000,
                     eml_rel_path: "Mail/acc1/INBOX/2026-06/1782000000_m1.eml".into(),
                     content_sha256: "sha_m1".into(),
-                sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "你好，请核对 2026预算 以及增值税发票金额。".into(),
                 html_body: None,
@@ -108,7 +109,8 @@ use crate::EmlStore;
                     size_bytes: 5_200,
                     eml_rel_path: "Mail/acc1/INBOX/2026-06/1782100000_m2.eml".into(),
                     content_sha256: "sha_m2".into(),
-                sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "RustyFox 在 Windows ARM64 原生运行良好，待确认 163 邮箱 ID 握手。".into(),
                 html_body: None,
@@ -175,6 +177,7 @@ use crate::EmlStore;
                 eml_rel_path: "Mail/acc1/INBOX/2026-06/1782200000_m3.eml".into(),
                 content_sha256: "sha_m3".into(),
                 sync_state: rustyfox_core::model::MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "测试多封 NULL imap_uid 共存".into(),
             html_body: None,
@@ -863,6 +866,7 @@ use crate::EmlStore;
                 eml_rel_path: format!("Mail/acc_m3/INBOX/2026-12/{id}.eml"),
                 content_sha256: format!("sha_{id}"),
                 sync_state: rustyfox_core::model::MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: format!("body of {subject}"),
             html_body: None,
@@ -1156,7 +1160,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 12);
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
 
         let (norm_subj, msg_rowid): (String, i64) = store
             .conn
@@ -1208,6 +1212,7 @@ use crate::EmlStore;
                 eml_rel_path: "".into(),
                 content_sha256: "sha_leg2".into(),
                 sync_state: rustyfox_core::model::MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "新的审计批复文件已到达。".into(),
             html_body: None,
@@ -1386,6 +1391,7 @@ use crate::EmlStore;
                 eml_rel_path: format!("Mail/acc_cap/INBOX/2026-12/{id}.eml"),
                 content_sha256: format!("sha_{id}"),
                 sync_state: rustyfox_core::model::MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "body".into(),
             html_body: None,
@@ -1638,7 +1644,8 @@ use crate::EmlStore;
                         size_bytes: 256,
                         eml_rel_path: format!("Mail/{aid}/INBOX/2026-12/{mid}.eml"),
                         content_sha256: format!("sha_{mid}"),
-                sync_state: rustyfox_core::model::MessageSyncState::Full,
+                        sync_state: rustyfox_core::model::MessageSyncState::Full,
+                        sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                     },
                     text_body: "shared body".into(),
                     html_body: None,
@@ -1705,6 +1712,7 @@ use crate::EmlStore;
                 eml_rel_path: String::new(),
                 content_sha256: String::new(),
                 sync_state: MessageSyncState::HeadersOnly,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: String::new(),
             html_body: None,
@@ -1791,6 +1799,7 @@ use crate::EmlStore;
                 eml_rel_path: "Mail/acc1/INBOX/2023-11/m_exp.eml".into(),
                 content_sha256: "sha_exp".into(),
                 sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "old text".into(),
             html_body: None,
@@ -1860,7 +1869,7 @@ use crate::EmlStore;
         }
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 12);
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
         assert!(store.is_folder_sync_initialized("f_uv").unwrap());
         assert!(store.is_folder_sync_initialized("f_msg").unwrap());
         assert!(!store.is_folder_sync_initialized("f_empty").unwrap());
@@ -1921,6 +1930,7 @@ use crate::EmlStore;
                     eml_rel_path: rel.into(),
                     content_sha256: sha.into(),
                     sync_state: MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "hi".into(),
                 html_body: None,
@@ -2058,6 +2068,7 @@ use crate::EmlStore;
                 eml_rel_path: rel1,
                 content_sha256: sha1,
                 sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "Hello parent".into(),
             html_body: None,
@@ -2090,6 +2101,7 @@ use crate::EmlStore;
                 eml_rel_path: rel2,
                 content_sha256: sha2,
                 sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "Child subfolder".into(),
             html_body: None,
@@ -2141,6 +2153,7 @@ use crate::EmlStore;
                 eml_rel_path: rel,
                 content_sha256: sha,
                 sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "Body".into(),
             html_body: None,
@@ -2188,6 +2201,7 @@ use crate::EmlStore;
                     eml_rel_path: format!("Mail/acc_ts/INBOX/1970-01/{ts}_{id}.eml"),
                     content_sha256: id.into(),
                     sync_state: MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "body".into(),
                 html_body: None,
@@ -2336,6 +2350,7 @@ use crate::EmlStore;
                     eml_rel_path: String::new(),
                     content_sha256: "abc".into(),
                     sync_state: MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "hi".into(),
                 html_body: None,
@@ -2391,6 +2406,7 @@ use crate::EmlStore;
                     eml_rel_path: child_rel,
                     content_sha256: "xyz".into(),
                     sync_state: MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "body".into(),
                 html_body: None,
@@ -2496,6 +2512,7 @@ use crate::EmlStore;
                 eml_rel_path: format!("Mail/{aid}/{id}.eml"),
                 content_sha256: id.into(),
                 sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
             },
             text_body: subj.into(),
             html_body: None,
@@ -2606,4 +2623,354 @@ use crate::EmlStore;
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn threading_rules_separate_unrelated_same_subject_and_absorb_orphan_replies() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_thr", "Thread Rules");
+        store.upsert_account(&acct).unwrap();
+        let fld = store
+            .get_or_create_folder("acc_thr", "INBOX", FolderRole::Inbox)
+            .unwrap();
+
+        let mk = |id: &str, subj: &str, date_ts: i64, irt: Option<&str>, refs: Vec<&str>| MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: "acc_thr".into(),
+                folder_id: fld.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some(format!("<{id}@thr.local>")),
+                in_reply_to: irt.map(Into::into),
+                references: refs.into_iter().map(Into::into).collect(),
+                thread_id: format!("thr_{id}"),
+                subject: subj.into(),
+                from_name: None,
+                from_addr: "team@thr.local".into(),
+                to_addrs: "me@thr.local".into(),
+                cc_addrs: String::new(),
+                date_ts,
+                snippet: String::new(),
+                is_read: true,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 256,
+                eml_rel_path: format!("Mail/acc_thr/INBOX/2026-12/{id}.eml"),
+                content_sha256: format!("sha_{id}"),
+                sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+            },
+            text_body: "body".into(),
+            html_body: None,
+            attachments: vec![],
+        };
+
+        let t0 = 1_790_000_000i64;
+        // Two independent non-reply originals with identical subject (and [External] tag) MUST stay separate.
+        store.insert_message(&mk("d1", "日报", t0, None, vec![])).unwrap();
+        store.insert_message(&mk("d2", "[External] 日报", t0 + 86_400, None, vec![])).unwrap();
+        let td1 = store.get_message_detail("d1").unwrap().unwrap().header.thread_id;
+        let td2 = store.get_message_detail("d2").unwrap().unwrap().header.thread_id;
+        assert_ne!(td1, td2, "two non-reply originals must never merge by subject");
+
+        // Reply with Chinese fullwidth colon joins the most recent non-later same-subject thread (d2).
+        store.insert_message(&mk("d2_rep", "回复：日报", t0 + 86_400 + 3600, None, vec![])).unwrap();
+        let td2_rep = store.get_message_detail("d2_rep").unwrap().unwrap().header.thread_id;
+        assert_eq!(td2_rep, td2);
+        assert_ne!(td2_rep, td1);
+
+        // Late-arriving original absorbs an orphan reply that arrived first.
+        store.insert_message(&mk("o_rep", "Re: 合同审阅", t0 + 5000, None, vec![])).unwrap();
+        store.insert_message(&mk("o_orig", "合同审阅", t0 + 1000, None, vec![])).unwrap();
+        let to_rep = store.get_message_detail("o_rep").unwrap().unwrap().header.thread_id;
+        let to_orig = store.get_message_detail("o_orig").unwrap().unwrap().header.thread_id;
+        assert_eq!(to_orig, to_rep, "late-arriving original should absorb orphan reply");
+
+        // Missing-parent siblings sharing References[0] group together cleanly under rethread_account.
+        store
+            .insert_message(&mk("sib1", "Re: Missing Root", t0 + 10_000, Some("<gone@thr.local>"), vec!["<gone@thr.local>"]))
+            .unwrap();
+        store
+            .insert_message(&mk("sib2", "Re: Missing Root", t0 + 10_500, Some("<gone@thr.local>"), vec!["<gone@thr.local>"]))
+            .unwrap();
+        store.rethread_account("acc_thr").unwrap();
+        let ts1 = store.get_message_detail("sib1").unwrap().unwrap().header.thread_id;
+        let ts2 = store.get_message_detail("sib2").unwrap().unwrap().header.thread_id;
+        assert_eq!(ts1, ts2);
+    }
+
+    #[test]
+    fn migration_v12_to_v13_adds_columns_without_rethread_then_rethread_splits_legacy_merge() {
+        let dir = std::env::temp_dir().join(format!("rf_mig12_13_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(super::MIGRATION_0001).unwrap();
+            conn.execute_batch(super::MIGRATION_0002).unwrap();
+            conn.execute_batch(super::MIGRATION_0003).unwrap();
+            conn.execute_batch(super::MIGRATION_0004).unwrap();
+            conn.execute_batch(super::MIGRATION_0005).unwrap();
+            conn.execute_batch(super::MIGRATION_0006).unwrap();
+            conn.execute_batch(super::MIGRATION_0007).unwrap();
+            conn.execute_batch(super::MIGRATION_0008).unwrap();
+            conn.execute_batch(super::MIGRATION_0009).unwrap();
+            conn.execute_batch(super::MIGRATION_0010).unwrap();
+            conn.execute_batch(super::MIGRATION_0011).unwrap();
+            conn.execute_batch(super::MIGRATION_0012).unwrap();
+            conn.execute_batch("PRAGMA user_version = 12;").unwrap();
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                 VALUES ('a1', 'local_archive', 'a1@local.archive', 'A1', '', 0, 'implicit_tls', '', 0, 'implicit_tls', '', 0, 0, 1700000000)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
+                 VALUES ('f1', 'a1', 'INBOX', 'INBOX', 'inbox', NULL, 0, 0)",
+                [],
+            ).unwrap();
+            // Two unrelated originals mistakenly merged in v12 under the same thread_id `thr_legacy`.
+            for (id, ts, subj) in [
+                ("m1", 1_790_000_000i64, "Daily Standup"),
+                ("m2", 1_790_086_400i64, "Daily Standup"),
+                ("m3", 1_790_090_000i64, "Re: Daily Standup"),
+            ] {
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to, references_json, thread_id, subject, from_name, from_addr, to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment, size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject)
+                     VALUES (?1, 'a1', 'f1', NULL, ?2, NULL, '[]', 'thr_legacy', ?3, NULL, 'x@y.com', 'a@b.com', '', ?4, '', 1, 0, 0, 100, '', '', 'full', 'daily standup', 'daily standup')",
+                    params![id, format!("<{id}@y.com>"), subj, ts],
+                ).unwrap();
+            }
+        }
+
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 13);
+        // Upgrade transaction itself must NOT rewrite thread_id.
+        assert_eq!(store.get_message_detail("m1").unwrap().unwrap().header.thread_id, "thr_legacy");
+        assert_eq!(store.get_message_detail("m2").unwrap().unwrap().header.thread_id, "thr_legacy");
+        assert_eq!(
+            store.get_message_detail("m1").unwrap().unwrap().header.sender_auth,
+            rustyfox_core::model::SenderAuthStatus::Unverifiable
+        );
+
+        // Background rethread splits m1 vs (m2, m3) cleanly.
+        let changed = store.rethread_account("a1").unwrap();
+        assert!(changed >= 2);
+        let t1 = store.get_message_detail("m1").unwrap().unwrap().header.thread_id;
+        let t2 = store.get_message_detail("m2").unwrap().unwrap().header.thread_id;
+        let t3 = store.get_message_detail("m3").unwrap().unwrap().header.thread_id;
+        assert_ne!(t1, t2);
+        assert_eq!(t2, t3);
+
+        // Second run is idempotent (0 changes).
+        assert_eq!(store.rethread_account("a1").unwrap(), 0);
+
+        // Verify labels & unread counts remain preserved and v0.2.1-style SQL (omitting v13 columns)
+        // still succeeds against a schema v13 database thanks to NOT NULL DEFAULT values.
+        store.add_label_to_message("m1", "VIP").unwrap();
+        let before_count = store.count_folder_messages("f1").unwrap();
+        let before_unread: i64 = store
+            .conn
+            .query_row("SELECT unread_count FROM folders WHERE id = 'f1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before_count, 3);
+        let lbls = store.get_labels_for_messages(&["m1".to_string()]).unwrap();
+        let lbl_names: Vec<&str> = lbls
+            .get("m1")
+            .map(|v| v.iter().map(|l| l.name.as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(lbl_names, vec!["VIP"]);
+
+        // Simulate v0.2.1 (schema v12) opening a v13 DB: `version < 12` is false, explicit-column SELECT & INSERT work.
+        let v12_read_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM (SELECT id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to, references_json, thread_id, subject, from_name, from_addr, to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment, size_bytes, eml_rel_path, content_sha256, sync_state FROM messages)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v12_read_count, 3);
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages (id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to, references_json, thread_id, subject, from_name, from_addr, to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment, size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject)
+                 VALUES ('m_v12_compat', 'a1', 'f1', NULL, '<compat@y.com>', NULL, '[]', 'thr_compat', 'Compat', NULL, 'x@y.com', 'a@b.com', '', 1790100000, '', 0, 0, 0, 64, '', '', 'full', 'compat', 'compat')",
+                [],
+            )
+            .unwrap();
+        let compat_row = store.get_message_detail("m_v12_compat").unwrap().unwrap();
+        assert_eq!(
+            compat_row.header.sender_auth,
+            rustyfox_core::model::SenderAuthStatus::Unverifiable
+        );
+        let after_unread: i64 = store
+            .conn
+            .query_row("SELECT unread_count FROM folders WHERE id = 'f1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_unread, before_unread);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rethread_matches_fresh_rebuild_from_eml_tree() {
+        let dir = std::env::temp_dir().join(format!("rf_rethread_rebuild_{}", uuid::Uuid::new_v4().simple()));
+        let db_path = dir.join("rustyfox.db");
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let acct = Account::new_local_archive("acc_rb", "Rebuild Acc");
+        store.upsert_account(&acct).unwrap();
+        let fld = store.get_or_create_folder("acc_rb", "INBOX", FolderRole::Inbox).unwrap();
+
+        let raw_samples = [
+            ("e1", "Subject: Weekly Sync\r\nMessage-ID: <e1@rb.test>\r\nDate: Mon, 01 Dec 2026 09:00:00 +0000\r\nFrom: a@rb.test\r\nTo: b@rb.test\r\n\r\nOne\r\n"),
+            ("e2", "Subject: Re: Weekly Sync\r\nMessage-ID: <e2@rb.test>\r\nDate: Mon, 01 Dec 2026 10:00:00 +0000\r\nFrom: b@rb.test\r\nTo: a@rb.test\r\n\r\nTwo\r\n"),
+            ("e3", "Subject: Weekly Sync\r\nMessage-ID: <e3@rb.test>\r\nDate: Mon, 08 Dec 2026 09:00:00 +0000\r\nFrom: a@rb.test\r\nTo: b@rb.test\r\n\r\nThree\r\n"),
+            ("e4", "Subject: 回复：Weekly Sync\r\nMessage-ID: <e4@rb.test>\r\nDate: Mon, 08 Dec 2026 11:00:00 +0000\r\nFrom: b@rb.test\r\nTo: a@rb.test\r\n\r\nFour\r\n"),
+        ];
+        // Insert in scrambled order into store 1, then run rethread_account.
+        for &(id, raw) in &[raw_samples[3], raw_samples[0], raw_samples[2], raw_samples[1]] {
+            let (rel, sha) = eml_store.write_eml("acc_rb", "INBOX", 1_796_000_000, id, raw.as_bytes()).unwrap();
+            let detail = rustyfox_core::eml::parse_eml_bytes(
+                raw.as_bytes(),
+                rustyfox_core::eml::ParseEmlParams {
+                    id: id.into(),
+                    account_id: "acc_rb",
+                    folder_id: &fld.id,
+                    imap_uid: None,
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: true,
+                    is_starred: false,
+                },
+            );
+            store.insert_message(&detail).unwrap();
+        }
+        store.rethread_account("acc_rb").unwrap();
+
+        let groups_of = |s: &StorageStore| -> Vec<Vec<String>> {
+            let mut by_tid: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+            for m in s.search_messages("", 100).unwrap() {
+                if m.sync_state == MessageSyncState::Full {
+                    by_tid
+                        .entry(m.thread_id)
+                        .or_default()
+                        .push(m.rfc_message_id.unwrap_or(m.id));
+                }
+            }
+            let mut groups: Vec<Vec<String>> = by_tid
+                .into_values()
+                .map(|mut v| {
+                    v.sort();
+                    v
+                })
+                .collect();
+            groups.sort();
+            groups
+        };
+        let groups_after_rethread = groups_of(&store);
+        assert_eq!(
+            groups_after_rethread,
+            vec![
+                vec!["<e1@rb.test>".to_string(), "<e2@rb.test>".to_string()],
+                vec!["<e3@rb.test>".to_string(), "<e4@rb.test>".to_string()],
+            ]
+        );
+
+        // Rebuild from scratch on a brand-new SQLite DB from the same Mail/ tree.
+        drop(store);
+        std::fs::remove_file(&db_path).unwrap();
+        let fresh = StorageStore::open_file(&db_path).unwrap();
+        crate::mbox::rebuild_index(&fresh, &eml_store, 100).unwrap();
+        assert_eq!(groups_of(&fresh), groups_after_rethread);
+
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+        #[test]
+        fn prop_rethread_account_is_order_invariant(
+            specs in proptest::collection::vec(
+                (0u8..2, proptest::bool::ANY, 0i64..20, proptest::option::of(0usize..10)),
+                2..10
+            ),
+            perm_seed in proptest::prelude::any::<u64>(),
+        ) {
+            let base_ts = 1_790_000_000i64;
+            let build_msgs = || -> Vec<MessageDetail> {
+                specs.iter().enumerate().map(|(i, &(topic, is_rep, day_off, parent_opt))| {
+                    let base_subj = if topic == 0 { "日报" } else { "预算审阅" };
+                    let subject = if is_rep { format!("Re: {base_subj}") } else { base_subj.to_string() };
+                    let irt = parent_opt
+                        .filter(|&p| p < i)
+                        .map(|p| format!("<m{p}@prop.test>"));
+                    MessageDetail {
+                        header: MessageHeader {
+                            id: format!("m{i}"),
+                            account_id: "acc_p".into(),
+                            folder_id: "fld_p".into(),
+                            imap_uid: None,
+                            rfc_message_id: Some(format!("<m{i}@prop.test>")),
+                            in_reply_to: irt.clone(),
+                            references: irt.into_iter().collect(),
+                            thread_id: format!("thr_m{i}"),
+                            subject,
+                            from_name: None,
+                            from_addr: "u@prop.test".into(),
+                            to_addrs: "v@prop.test".into(),
+                            cc_addrs: String::new(),
+                            date_ts: base_ts + day_off * 3600 + i as i64,
+                            snippet: String::new(),
+                            is_read: true,
+                            is_starred: false,
+                            has_attachment: false,
+                            size_bytes: 128,
+                            eml_rel_path: format!("Mail/acc_p/INBOX/2026-12/m{i}.eml"),
+                            content_sha256: format!("sha_{i}"),
+                            sync_state: MessageSyncState::Full,
+                            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                        },
+                        text_body: "x".into(),
+                        html_body: None,
+                        attachments: vec![],
+                    }
+                }).collect()
+            };
+
+            let run_order = |order: &[usize]| -> Vec<Vec<String>> {
+                let store = StorageStore::open_in_memory().unwrap();
+                store.upsert_account(&Account::new_local_archive("acc_p", "P")).unwrap();
+                let fld = store.get_or_create_folder("acc_p", "INBOX", FolderRole::Inbox).unwrap();
+                let mut msgs = build_msgs();
+                for m in &mut msgs {
+                    m.header.folder_id = fld.id.clone();
+                }
+                for &idx in order {
+                    store.insert_message(&msgs[idx]).unwrap();
+                }
+                store.rethread_account("acc_p").unwrap();
+                let mut by_tid: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+                for m in store.search_messages("", 100).unwrap() {
+                    by_tid.entry(m.thread_id).or_default().push(m.id);
+                }
+                let mut groups: Vec<Vec<String>> = by_tid.into_values().map(|mut v| { v.sort(); v }).collect();
+                groups.sort();
+                groups
+            };
+
+            let forward: Vec<usize> = (0..specs.len()).collect();
+            let mut scrambled = forward.clone();
+            let mut state = perm_seed.wrapping_add(1);
+            for i in (1..scrambled.len()).rev() {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = (state as usize) % (i + 1);
+                scrambled.swap(i, j);
+            }
+            proptest::prop_assert_eq!(run_order(&forward), run_order(&scrambled));
+        }
     }

@@ -52,6 +52,7 @@ function makeMsg(id: string): MessageHeader {
     eml_rel_path: `Mail/acc-1/INBOX/2026-05/${id}.eml`,
     content_sha256: `sha-${id}`,
     sync_state: "full",
+    sender_auth: "unverifiable",
   };
 }
 

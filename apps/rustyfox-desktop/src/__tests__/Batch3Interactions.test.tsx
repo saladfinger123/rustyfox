@@ -283,6 +283,7 @@ describe("Batch 3 (D5 TitleBar/StatusBar MCP, D6 Header/Attachments, D7 List-fir
       eml_rel_path: "a.eml",
       content_sha256: "sha",
       sync_state: "full",
+      sender_auth: "unverifiable",
     };
 
     function ListProbe() {

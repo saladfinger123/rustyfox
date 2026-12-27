@@ -474,6 +474,7 @@ mod tests {
                     eml_rel_path: "Mail/acc1/INBOX/2023-11/1700000000_m1.eml".into(),
                     content_sha256: "sha1".into(),
                     sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body: "请审核报销单据".into(),
                 html_body: None,

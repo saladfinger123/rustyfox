@@ -52,6 +52,7 @@ function makeHeader(id: string, subject: string, fromAddr = "trusted@partner.cn"
     eml_rel_path: "",
     content_sha256: "",
     sync_state: "full",
+    sender_auth: "pass",
   };
 }
 

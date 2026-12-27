@@ -328,6 +328,15 @@ pub(crate) fn render_html_and_visible_attachments(
         return (None, visible);
     };
     let sanitized = sanitize_email_html(raw_html);
+    if sanitized.trim().is_empty() {
+        let visible = detail
+            .attachments
+            .iter()
+            .filter(|att| !att.is_hidden_inline(None, detail.header.sync_state))
+            .cloned()
+            .collect();
+        return (None, visible);
+    }
     let has_cids = detail.attachments.iter().any(|a| a.content_id.is_some());
     if !has_cids {
         let visible = detail

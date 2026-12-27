@@ -274,6 +274,7 @@ mod tests {
                 eml_rel_path: "Mail/acc1/INBOX/2026-12/m1.eml".into(),
                 content_sha256: "sha".into(),
                 sync_state: crate::model::MessageSyncState::Full,
+                sender_auth: crate::model::SenderAuthStatus::Unverifiable,
             },
             text_body: "请核对附件中的增值税发票与预算清单".into(),
             html_body: None,

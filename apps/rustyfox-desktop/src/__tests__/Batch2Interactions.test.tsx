@@ -96,6 +96,7 @@ function makeMsg(id: string, subject: string, snippet: string): MessageHeader {
     eml_rel_path: `Mail/acc1/INBOX/${id}.eml`,
     content_sha256: `sha_${id}`,
     sync_state: "full",
+    sender_auth: "unverifiable",
   };
 }
 

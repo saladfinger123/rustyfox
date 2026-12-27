@@ -51,6 +51,7 @@ function makeDetail(overrides?: Partial<RenderedMessage>): RenderedMessage {
       eml_rel_path: "Mail/acc1/INBOX/2026-12/m_1.eml",
       content_sha256: "sha",
       sync_state: "full",
+      sender_auth: "unverifiable",
     },
     text_body: "Your verification code is 482910.",
     sanitized_html: "<p>Your verification code is <strong>482910</strong>.</p>",

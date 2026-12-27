@@ -75,6 +75,7 @@ pub(crate) async fn discover_mail_config(
                 smtp_tls: preset.smtp_tls,
                 send_imap_id: preset.send_imap_id,
                 auto_append_sent: preset.auto_append_sent,
+                requires_oauth: preset.requires_oauth,
                 auth_hint: Some(preset.auth_hint.to_string()),
             });
         }
@@ -93,6 +94,7 @@ pub(crate) async fn discover_mail_config(
             smtp_tls: TlsMode::ImplicitTls,
             send_imap_id,
             auto_append_sent,
+            requires_oauth: false,
             auth_hint: None,
         });
     }
@@ -314,13 +316,24 @@ pub(crate) async fn test_imap_connection(
         auto_append_sent: true,
     };
 
+    let requires_oauth = preset.is_some_and(|p| p.requires_oauth)
+        || temp_acct.imap_host.eq_ignore_ascii_case("outlook.office365.com");
+    let oauth_reason = state.tr(
+        "当前版本不支持 Microsoft 登录（OAuth2），Outlook.com / Hotmail 通常无法添加。",
+        "Microsoft sign-in (OAuth2) is not supported in this version. Outlook.com / Hotmail accounts usually cannot be added.",
+    );
+
     let report = probe_imap_tls(&temp_acct, &password)
         .await
         .map_err(|e| {
-            format!(
-                "{}: {e}",
-                state.tr("IMAP 连接测试失败", "IMAP connection test failed")
-            )
+            if requires_oauth {
+                format!("{oauth_reason} ({e})")
+            } else {
+                format!(
+                    "{}: {e}",
+                    state.tr("IMAP 连接测试失败", "IMAP connection test failed")
+                )
+            }
         })?;
     let sample_folders = report
         .folders
@@ -361,10 +374,14 @@ pub(crate) async fn test_imap_connection(
                         (
                             true,
                             false,
-                            Some(format!(
-                                "{}: {first_msg}",
-                                state.tr("SMTP 验证失败", "SMTP verification failed")
-                            )),
+                            Some(if requires_oauth {
+                                format!("{oauth_reason} ({first_msg})")
+                            } else {
+                                format!(
+                                    "{}: {first_msg}",
+                                    state.tr("SMTP 验证失败", "SMTP verification failed")
+                                )
+                            }),
                             None,
                             None,
                         )

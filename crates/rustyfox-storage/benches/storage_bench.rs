@@ -105,6 +105,7 @@ impl BenchFixture {
                     eml_rel_path: format!("acct_bench/INBOX/2026-12/{msg_id}.eml"),
                     content_sha256: format!("sha_{i:04}"),
                     sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                 },
                 text_body,
                 html_body: None,

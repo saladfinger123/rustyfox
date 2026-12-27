@@ -234,6 +234,7 @@ describe("Phase 5 secondary tabs", () => {
           smtp_tls: "implicit_tls",
           send_imap_id: false,
           auto_append_sent: true,
+          requires_oauth: false,
           auth_hint: null,
         };
       }
@@ -323,6 +324,7 @@ describe("Phase 5 secondary tabs", () => {
           smtp_tls: "implicit_tls",
           send_imap_id: false,
           auto_append_sent: true,
+          requires_oauth: false,
           auth_hint: null,
         };
       }
@@ -452,6 +454,7 @@ describe("Phase 5 secondary tabs", () => {
           smtp_tls: "implicit_tls",
           send_imap_id: true,
           auto_append_sent: true,
+          requires_oauth: false,
           auth_hint: "",
         };
       }

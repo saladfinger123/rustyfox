@@ -3,9 +3,12 @@ use std::collections::HashSet;
 use mail_parser::{Address, Encoding, HeaderValue, Message, MessageParser, MessagePart, MimeHeaders, PartType};
 
 use crate::{
+    auth_results::evaluate_sender_auth,
     html::html_references_cid,
     mime::{decode_bytes_with_charset, decode_rfc2047_header, sanitize_windows_filename},
-    model::{AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState, is_image_attachment},
+    model::{
+        AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState, is_image_attachment,
+    },
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -237,7 +240,18 @@ pub struct ParseEmlParams<'a> {
 
 /// Parse raw RFC 5322 `.eml` bytes into a normalized `MessageDetail` using `mail-parser`
 /// plus RustyFox's GB18030 / RFC 2047 / Windows filename sanitization logic.
+/// Local imports pass `imap_host = None` (yielding `SenderAuthStatus::Unverifiable`).
 pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDetail {
+    parse_eml_bytes_with_imap_host(raw_eml, params, None)
+}
+
+/// Parse raw RFC 5322 `.eml` bytes and evaluate `Authentication-Results` against `imap_host`.
+pub fn parse_eml_bytes_with_imap_host(
+    raw_eml: &[u8],
+    params: ParseEmlParams<'_>,
+    imap_host: Option<&str>,
+) -> MessageDetail {
+    let sender_auth = evaluate_sender_auth(raw_eml, imap_host);
     let parser = MessageParser::default();
     let parsed = parser.parse(raw_eml);
 
@@ -371,6 +385,7 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             eml_rel_path: params.eml_rel_path,
             content_sha256: params.content_sha256,
             sync_state: MessageSyncState::Full,
+            sender_auth,
         };
 
         return MessageDetail {
@@ -408,6 +423,7 @@ pub fn parse_eml_bytes(raw_eml: &[u8], params: ParseEmlParams<'_>) -> MessageDet
             eml_rel_path: params.eml_rel_path,
             content_sha256: params.content_sha256,
             sync_state: MessageSyncState::Full,
+            sender_auth,
         },
         text_body: fallback_text,
         html_body: None,
@@ -423,6 +439,18 @@ pub fn parse_header_only_bytes(
     size_bytes: u64,
     attachments: Vec<AttachmentMeta>,
 ) -> MessageDetail {
+    parse_header_only_bytes_with_imap_host(raw_header, params, size_bytes, attachments, None)
+}
+
+/// Parse RFC 5322 header bytes and evaluate `Authentication-Results` against `imap_host`.
+pub fn parse_header_only_bytes_with_imap_host(
+    raw_header: &[u8],
+    params: ParseEmlParams<'_>,
+    size_bytes: u64,
+    attachments: Vec<AttachmentMeta>,
+    imap_host: Option<&str>,
+) -> MessageDetail {
+    let sender_auth = evaluate_sender_auth(raw_header, imap_host);
     let mut header_only_eml = Vec::with_capacity(raw_header.len() + 4);
     header_only_eml.extend_from_slice(raw_header);
     if !raw_header.ends_with(b"\r\n\r\n") && !raw_header.ends_with(b"\n\n") {
@@ -481,6 +509,7 @@ pub fn parse_header_only_bytes(
                 eml_rel_path: String::new(),
                 content_sha256: String::new(),
                 sync_state: MessageSyncState::HeadersOnly,
+                sender_auth,
             },
             text_body: String::new(),
             html_body: None,
@@ -515,6 +544,7 @@ pub fn parse_header_only_bytes(
             eml_rel_path: String::new(),
             content_sha256: String::new(),
             sync_state: MessageSyncState::HeadersOnly,
+            sender_auth,
         },
         text_body: String::new(),
         html_body: None,

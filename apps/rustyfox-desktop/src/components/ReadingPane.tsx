@@ -488,7 +488,7 @@ export function prepareBodyHtmlWithRemoteImages(
   loadingImageAlt = translate("zh-CN", "reading.loadingImageAlt"),
   failedImageAlt = translate("zh-CN", "reading.failedImageAlt"),
 ): { html: string; isPlainText: boolean } {
-  if (!sanitizedHtml) {
+  if (!sanitizedHtml || !sanitizedHtml.trim()) {
     return { html: formatPlaintextToSafeHtml(textBody), isPlainText: true };
   }
   try {
@@ -1067,7 +1067,8 @@ export function ReadingPane({
   const [quickReply, setQuickReply] = useState("");
   const [sendingQuick, setSendingQuick] = useState(false);
   const [confirmQuickSendOpen, setConfirmQuickSendOpen] = useState(false);
-  const [allowRemoteForMsg, setAllowRemoteForMsg] = useState(false);
+  const [allowRemoteForMsgId, setAllowRemoteForMsgId] = useState<string | null>(null);
+  const allowRemoteForMsg = Boolean(detail && allowRemoteForMsgId === detail.header.id);
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<{ messageId: string; att: AttachmentMeta } | null>(null);
@@ -1369,7 +1370,7 @@ export function ReadingPane({
     setLabelMenuOpen(false);
     setMoreMenuOpen(false);
     setSubjectMenu(null);
-    setAllowRemoteForMsg(false);
+    setAllowRemoteForMsgId(null);
     resolvedImagesRef.current = {};
     setResolvedImages({});
     setLoadingRemote(false);
@@ -1458,6 +1459,15 @@ export function ReadingPane({
     [trustedSet],
   );
 
+  // Decision 1 (A3): auto-load remote images ONLY when the sender is trusted AND
+  // receiving-server Authentication-Results passed (`sender_auth === "pass"`).
+  // `fail` and `unverifiable` never auto-load; manual load remains available per message.
+  const isSenderAutoRemoteAllowed = useCallback(
+    (header: { from_addr?: string; sender_auth?: string } | undefined) =>
+      Boolean(header && isSenderTrusted(header.from_addr) && header.sender_auth === "pass"),
+    [isSenderTrusted],
+  );
+
   const triggerHydrate = useCallback(
     async (messageId: string, downloadFull: boolean): Promise<boolean> => {
       if (onHydrateMessage) {
@@ -1527,20 +1537,40 @@ export function ReadingPane({
       allowedUrls: [] as string[],
       blockedUrls: [] as string[],
       blockedSenders: [] as string[],
+      trustedBlockedFail: false,
+      trustedBlockedUnverifiable: false,
     };
     if (!detail) return empty;
-    const sources: Array<{ fromAddr: string; html: string }> = isStackedConv
+    const sources: Array<{ fromAddr: string; senderAuth: string; html: string }> = isStackedConv
       ? effectiveThread
           .filter((t) => t.body_loaded && Boolean(t.sanitized_html))
-          .map((t) => ({ fromAddr: t.header.from_addr, html: t.sanitized_html as string }))
+          .map((t) => ({
+            fromAddr: t.header.from_addr,
+            senderAuth: t.header.sender_auth ?? "unverifiable",
+            html: t.sanitized_html as string,
+          }))
       : detail.sanitized_html
-        ? [{ fromAddr: detail.header.from_addr, html: detail.sanitized_html }]
+        ? [
+            {
+              fromAddr: detail.header.from_addr,
+              senderAuth: detail.header.sender_auth ?? "unverifiable",
+              html: detail.sanitized_html,
+            },
+          ]
         : [];
     const allowedSet = new Set<string>();
     const blockedSet = new Set<string>();
     const blockedSenderMap = new Map<string, string>();
+    let trustedBlockedFail = false;
+    let trustedBlockedUnverifiable = false;
     for (const srcItem of sources) {
-      const itemAllowed = allowRemoteForMsg || isSenderTrusted(srcItem.fromAddr);
+      const addrTrusted = isSenderTrusted(srcItem.fromAddr);
+      const itemAllowed =
+        allowRemoteForMsg ||
+        isSenderAutoRemoteAllowed({
+          from_addr: srcItem.fromAddr,
+          sender_auth: srcItem.senderAuth,
+        });
       let hasRemoteInItem = false;
       try {
         const doc = new DOMParser().parseFromString(srcItem.html, "text/html");
@@ -1558,10 +1588,18 @@ export function ReadingPane({
       } catch {
         // ignore parse errors
       }
-      if (hasRemoteInItem && !itemAllowed && srcItem.fromAddr.trim()) {
-        const key = srcItem.fromAddr.trim().toLowerCase();
-        if (!blockedSenderMap.has(key)) {
-          blockedSenderMap.set(key, srcItem.fromAddr.trim());
+      if (hasRemoteInItem && !itemAllowed) {
+        if (addrTrusted) {
+          if (srcItem.senderAuth === "fail") {
+            trustedBlockedFail = true;
+          } else {
+            trustedBlockedUnverifiable = true;
+          }
+        } else if (srcItem.fromAddr.trim()) {
+          const key = srcItem.fromAddr.trim().toLowerCase();
+          if (!blockedSenderMap.has(key)) {
+            blockedSenderMap.set(key, srcItem.fromAddr.trim());
+          }
         }
       }
     }
@@ -1569,17 +1607,19 @@ export function ReadingPane({
       allowedUrls: Array.from(allowedSet),
       blockedUrls: Array.from(blockedSet),
       blockedSenders: Array.from(blockedSenderMap.values()),
+      trustedBlockedFail,
+      trustedBlockedUnverifiable,
     };
-  }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted]);
+  }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted, isSenderAutoRemoteAllowed]);
 
-  const senderTrusted = isSenderTrusted(detail?.header.from_addr);
+  const senderAutoRemoteAllowed = isSenderAutoRemoteAllowed(detail?.header);
   const allowedUrlsKey = useMemo(
     () => [...remoteImageAnalysis.allowedUrls].sort().join("\n"),
     [remoteImageAnalysis.allowedUrls],
   );
   const shouldLoadRemote = allowedUrlsKey.length > 0;
   const shouldLoadSingleRemote = Boolean(
-    detail && (allowRemoteForMsg || senderTrusted) && shouldLoadRemote,
+    detail && (allowRemoteForMsg || senderAutoRemoteAllowed) && shouldLoadRemote,
   );
 
   useEffect(() => {
@@ -1824,7 +1864,7 @@ export function ReadingPane({
         const { html } = prepareBodyHtmlWithRemoteImages(
           item.sanitized_html,
           item.text_body,
-          allowRemoteForMsg || isSenderTrusted(item.header.from_addr),
+          allowRemoteForMsg || isSenderAutoRemoteAllowed(item.header),
           resolvedImages,
           t("reading.blockedImageAlt"),
         );
@@ -1891,7 +1931,7 @@ export function ReadingPane({
     } catch {
       window.print();
     }
-  }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted, resolvedImages, t]);
+  }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderAutoRemoteAllowed, resolvedImages, t]);
 
   // Ctrl+P prints the currently displayed message (only when this ReadingPane is visible and no modal is open)
   useEffect(() => {
@@ -2928,19 +2968,36 @@ export function ReadingPane({
             flexWrap: "wrap",
           }}
         >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+          <span
+            style={{
+              display: "inline-flex",
+              alignItems: "center",
+              gap: 6,
+              color: remoteImageAnalysis.trustedBlockedFail
+                ? "var(--status-danger)"
+                : undefined,
+            }}
+          >
             <ShieldAlert size={13} strokeWidth={strokeW} />
             <span>
-              {t("reading.blockedRemoteBanner", {
-                count: remoteImageAnalysis.blockedUrls.length,
-              })}
+              {remoteImageAnalysis.trustedBlockedFail
+                ? t("reading.blockedRemoteAuthFail", {
+                    count: remoteImageAnalysis.blockedUrls.length,
+                  })
+                : remoteImageAnalysis.trustedBlockedUnverifiable
+                  ? t("reading.blockedRemoteAuthUnverifiable", {
+                      count: remoteImageAnalysis.blockedUrls.length,
+                    })
+                  : t("reading.blockedRemoteBanner", {
+                      count: remoteImageAnalysis.blockedUrls.length,
+                    })}
             </span>
           </span>
           <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
               className="rf-btn-secondary"
-              onClick={() => setAllowRemoteForMsg(true)}
+              onClick={() => setAllowRemoteForMsgId(detail.header.id)}
             >
               {t("reading.showOnce")}
             </button>
@@ -3000,7 +3057,7 @@ export function ReadingPane({
               accounts={accounts}
               folders={folders}
               trustedSenders={trustedSenders}
-              shouldLoadRemote={allowRemoteForMsg || isSenderTrusted(item.header.from_addr)}
+              shouldLoadRemote={allowRemoteForMsg || isSenderAutoRemoteAllowed(item.header)}
               loadingRemote={loadingRemote}
               resolvedImages={resolvedImages}
               onToggleExpand={() => {

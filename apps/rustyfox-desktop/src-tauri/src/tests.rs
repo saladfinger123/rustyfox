@@ -131,6 +131,7 @@ use crate::{
             eml_rel_path: "Mail/a1/INBOX/2026-12/m.eml".into(),
             content_sha256: "sha".into(),
             sync_state: rustyfox_core::model::MessageSyncState::Full,
+            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
         };
         let (t1, b1) = format_new_mail_notification(&[sample_hdr("m1", Some("周明"), "发票核对", "请查看附件")], true).unwrap();
         assert_eq!(t1, "周明");
@@ -596,6 +597,7 @@ use crate::{
             eml_rel_path: String::new(),
             content_sha256: String::new(),
             sync_state,
+            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
         };
 
         let atts = vec![

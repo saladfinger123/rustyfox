@@ -38,6 +38,7 @@ function sampleDetail(overrides?: Partial<RenderedMessage>): RenderedMessage {
       eml_rel_path: "Mail/acc1/INBOX/2026-12/msg_rp_1.eml",
       content_sha256: "sha_rp",
       sync_state: "full",
+      sender_auth: "pass",
     },
     text_body: "你好，请核对增值税发票。",
     sanitized_html:
@@ -521,6 +522,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
         ...sampleDetail().header,
         id: "msg_hdr_only",
         sync_state: "headers_only",
+        sender_auth: "unverifiable",
         eml_rel_path: "",
       },
       text_body: "",
@@ -559,6 +561,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
         ...sampleDetail().header,
         id: "msg_body_only",
         sync_state: "body_only",
+        sender_auth: "unverifiable",
         eml_rel_path: "",
       },
       attachments: [
@@ -929,6 +932,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
         id: "msg_phase_a",
         folder_id: "fld_drafts",
         sync_state: "headers_only",
+        sender_auth: "unverifiable",
         eml_rel_path: "",
       },
       attachments: manyAtts,
@@ -1151,5 +1155,154 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     expect(screen.queryByRole("menuitem", { name: /查看原始源码/ })).toBeNull();
     expect(screen.getByRole("menuitem", { name: "导出为 .eml" })).toBeTruthy();
     expect(screen.getByRole("menuitem", { name: /打印/ })).toBeTruthy();
+  });
+
+  it("A2: prepareBodyHtmlWithRemoteImages matches Rust display_text selection rules", () => {
+    // Non-empty sanitized HTML -> HTML mode (even when text_body exists)
+    const htmlChosen = prepareBodyHtmlWithRemoteImages(
+      "<p>HTML body</p>",
+      "Plain body",
+      false,
+      {},
+    );
+    expect(htmlChosen.isPlainText).toBe(false);
+
+    // Image-only sanitized HTML -> still HTML mode
+    const imgOnly = prepareBodyHtmlWithRemoteImages(
+      '<img src="https://cdn.example.com/banner.png" />',
+      "",
+      false,
+      {},
+    );
+    expect(imgOnly.isPlainText).toBe(false);
+
+    // Null or whitespace-only sanitized HTML -> plaintext fallback
+    expect(prepareBodyHtmlWithRemoteImages(null, "Plain body", false, {}).isPlainText).toBe(true);
+    expect(prepareBodyHtmlWithRemoteImages("   \n ", "Plain body", false, {}).isPlainText).toBe(true);
+  });
+
+  it("A3 Decision 1: trusted sender only auto-loads remote images when sender_auth is pass across single, thread, and print paths", async () => {
+    const fetchedUrls: string[][] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "fetch_remote_images") {
+        const urls = (args as { urls: string[] }).urls;
+        fetchedUrls.push(urls);
+        return { "https://cdn.example.com/logo.png": "data:image/png;base64,AA==" };
+      }
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+
+    const base = sampleDetail();
+    // 1. Trusted sender + unverifiable -> MUST NOT auto-load, shows neutral copy, manual click loads
+    const unvDetail: RenderedMessage = {
+      ...base,
+      header: { ...base.header, id: "msg_auth_unv", sender_auth: "unverifiable" },
+    };
+    const { rerender } = render(
+      <ReadingPane
+        detail={unvDetail}
+        allLabels={[]}
+        trustedSenders={["sender@example.com"]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    expect(
+      await screen.findByText("无法验证发件人，图片未自动加载（已拦截 1 张远程图片）"),
+    ).toBeTruthy();
+    expect(fetchedUrls).toHaveLength(0);
+
+    // Print path must also keep remote image blocked for unverifiable trusted sender
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /打印/ }));
+    const printFrames1 = document.querySelectorAll("iframe[srcdoc]");
+    const lastPrintDoc1 = printFrames1[printFrames1.length - 1]?.getAttribute("srcdoc") ?? "";
+    expect(lastPrintDoc1).toContain("data-rf-blocked");
+    expect(lastPrintDoc1).not.toContain("data:image/png;base64,AA==");
+
+    // Manual "本次显示" loads images for this message
+    fireEvent.click(screen.getByRole("button", { name: "本次显示" }));
+    await waitFor(() => expect(fetchedUrls).toEqual([["https://cdn.example.com/logo.png"]]));
+
+    // 2. Trusted sender + fail in Conversation Mode -> MUST NOT auto-load, shows warning copy
+    fetchedUrls.length = 0;
+    const failDetail: RenderedMessage = {
+      ...base,
+      header: { ...base.header, id: "msg_auth_fail", sender_auth: "fail" },
+      thread: [
+        {
+          header: { ...base.header, id: "msg_auth_fail", sender_auth: "fail" },
+          text_body: base.text_body,
+          sanitized_html: base.sanitized_html,
+          attachments: [],
+          body_loaded: true,
+        },
+      ],
+    };
+    rerender(
+      <ReadingPane
+        detail={failDetail}
+        allLabels={[]}
+        trustedSenders={["sender@example.com"]}
+        resolvedTheme="light"
+        fontSize={14}
+        conversationMode
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText("发件人认证未通过，图片未自动加载（已拦截 1 张远程图片）"),
+    ).toBeTruthy();
+    expect(fetchedUrls).toHaveLength(0);
+
+    // 3. Trusted sender + pass -> auto-loads without manual click
+    const passDetail: RenderedMessage = {
+      ...base,
+      header: { ...base.header, id: "msg_auth_pass", sender_auth: "pass" },
+    };
+    rerender(
+      <ReadingPane
+        detail={passDetail}
+        allLabels={[]}
+        trustedSenders={["sender@example.com"]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+    await waitFor(() => expect(fetchedUrls).toEqual([["https://cdn.example.com/logo.png"]]));
   });
 });

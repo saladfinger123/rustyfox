@@ -44,6 +44,7 @@ const SAMPLE_MSG: MessageHeader = {
   eml_rel_path: "Mail/acc1/INBOX/2026-12/m1.eml",
   content_sha256: "abc",
   sync_state: "full",
+  sender_auth: "unverifiable",
 };
 
 afterEach(() => {

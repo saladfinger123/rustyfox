@@ -327,12 +327,12 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_with::<GetMessageInput, UntrustedMessageOutput>(
             "get_message",
-            "Read a single message's headers, untrusted plain-text body (or optional sanitized HTML), and attachment metadata.",
+            "Read a single message's headers, untrusted display body (aligned with the reading pane; HTML takes precedence when present, with explicit inline hidden CSS stripped—does not claim to catch visual tricks like white-on-white text), optional sanitized HTML, and attachment metadata.",
             read_only.clone(),
         ),
         tool_with::<GetThreadInput, GetThreadOutput>(
             "get_thread",
-            "Return all messages in a conversation thread ordered chronologically with untrusted content framing.",
+            "Return all messages in a conversation thread ordered chronologically with untrusted content framing and reading-pane-aligned display text.",
             read_only.clone(),
         ),
         tool_with::<ExtractAttachmentInput, ExtractAttachmentOutput>(

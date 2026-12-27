@@ -160,3 +160,12 @@ Command: `.\scripts\cargo-arm64.ps1 bench -p rustyfox-storage --bench scale_50k_
 3. **Defer / keep low priority (measured already fast)**:
    - `get_labels_for_100_messages` (`193.6 µs`), `batch_flag_update_500_msgs` (`2.368 ms`), and `thread_200_list_headers` (`251.9 µs` vs `3.173 ms` eager full load, already mitigated by P0-4/P0-5).
    - `suggest_contacts_prefix` runs in `2.842 ms` (though `1.796 MB` / `31k` allocs per keystroke warrants a small P1 sender-cache table or debouncing).
+
+---
+
+## 8. v0.2.2 Threading Rules & 50k `rethread_account` Measurement
+
+- **Index fix in `0013_thread_rules_and_sender_auth.sql`**: Adding `idx_messages_acct_thread(account_id, thread_id)` eliminated the correlated subquery full-account scan in `resolve_thread_id` (keeping 50,000-message fixture build time at `28.54s` vs `29.41s` baseline) and removed `USE TEMP B-TREE FOR GROUP BY` from `search_threads_page_inbox`.
+- **`rethread_50k_account` (`scale_50k_bench`, 50,000 messages, ARM64 release)**:
+  - Initial pass (splitting legacy merged threads + batched 500-row SQLite commits): **`4.934 s`** (`39.16 MB` max heap).
+  - Subsequent idempotent pass (50,000 rows read + full in-memory ID/subject rethreading, 0 rows changed): **`290.4 ms` fastest / `307.6 ms` median** (`36.23 MB` max heap).

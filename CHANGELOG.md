@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.2] - 2026-12-27
+
+### Security & Consistency
+- **Threading Accuracy & Background Rethread (A1)**:
+  - Added `parse_subject_threading` / `is_reply_subject` in `rustyfox-core::threading` (excluding `[External]` / `[外部]` tags from reply prefixes) and tightened `resolve_thread_id` subject-fallback rules so two independent non-reply messages with identical subjects never merge, while replies join the latest non-later matching thread within 30 days and late-arriving originals absorb orphan-reply threads.
+  - Added DDL-only SQLite migration `0013_thread_rules_and_sender_auth.sql` (`messages.subject_is_reply`, `messages.sender_auth`, and `maintenance_tasks`) so schema upgrades never hold a long migration lock; added deterministic batched `rethread_account` executed on desktop startup under `account_sync_lock` and at the end of `rebuild_index`.
+  - **Upgrade & Rollback Note**: Back up `rustyfox.db` before upgrading. Schema v13 only adds `NOT NULL DEFAULT` columns and a new table, so existing message counts, labels, and unread counts are preserved (only previously over-merged threads split cleanly), and `v0.2.1` binaries remain able to read/insert against a v13 database if you need to roll back.
+- **Unified Display Text Across ReadingPane, MCP & CLI (A2)**:
+  - Added `rustyfox_core::display::display_text` aligned with `ReadingPane` HTML-vs-plaintext selection, decoding HTML entities, preserving line breaks, stripping explicitly inline-hidden elements (`display:none`, `visibility:hidden`, `font-size:0`, `opacity:0`, `mso-hide:all`, zero-size `overflow:hidden`, `hidden`), and flagging meaningful plain/HTML discrepancies (`body_source`, `body_parts_differ`, `hidden_text_present`, and boundary-framed `alternative_text`).
+  - Unified `get_message`, `get_thread`, `rustyfox://message/`, `forward_email` quoting, and `rustyfox-cli get-message` onto `display_text`.
+- **Sender Authentication Gate for Trusted Remote Images (A3)**:
+  - Added RFC 8601 `Authentication-Results` parser (`rustyfox-core::auth_results`) with provider-scoped `authserv-id` and `Received:` boundary enforcement, ignoring `ARC-*` / `X-*` headers and SPF-only passes, plus `backfill_sender_auth_account` startup maintenance and `docs/sender-auth-sampling.md`. Unsampled providers and `LocalArchive` / imported archives strictly evaluate to `unverifiable`.
+  - Updated `ReadingPane` across single-message, conversation-expand, and print paths to auto-load remote images only when the sender is both trusted and authenticated (`sender_auth === "pass"`), showing neutral (`unverifiable`) or warning (`fail`) single-line notices while keeping manual per-message loading available. Fixed a stale-frame state bug by scoping manual image overrides to the active `messageId`.
+- **Outlook / Microsoft 365 OAuth2 Notice (A4)**:
+  - Added `requires_oauth` to `ProviderPreset` and `DiscoveredMailConfig`, moved Outlook / Hotmail to the end of the preset list, removed outdated app-password guidance across presets, autoconfig, and bilingual UI copy, blocked password submission for personal Outlook presets before network probes, and surfaced the OAuth2 unsupported reason on Microsoft 365 custom-domain connection failures.
+
 ## [0.2.1] - 2026-12-27
 
 ### Security & Reliability

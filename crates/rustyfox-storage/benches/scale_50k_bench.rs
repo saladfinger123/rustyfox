@@ -293,6 +293,7 @@ impl Scale50kFixture {
                             eml_rel_path: format!("Mail/acct_50k/{folder_id}/2026-12/{msg_id}.eml"),
                             content_sha256: format!("sha_{i:05}"),
                             sync_state: rustyfox_core::model::MessageSyncState::Full,
+                            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
                         },
                         text_body,
                         html_body,
@@ -675,6 +676,12 @@ fn concurrent_mixed_read_write() -> usize {
         .set_message_flags_quiet(&FIXTURE.inbox_500_ids[idx], None, Some(idx.is_multiple_of(2)))
         .expect("mixed write");
     black_box(rows.len())
+}
+
+#[divan::bench(sample_count = 3, sample_size = 1)]
+fn rethread_50k_account() -> usize {
+    let store = FIXTURE.pool.get().expect("pool get");
+    black_box(store.rethread_account("acct_50k").expect("rethread 50k"))
 }
 
 fn main() {

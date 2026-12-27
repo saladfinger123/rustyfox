@@ -7,12 +7,12 @@ use rustyfox_core::{
         MessageSortBy, RetentionPolicy, ThreadSummary,
     },
     search::{compile_fts5_trigram_match, parse_search_query},
-    threading::normalize_subject,
+    threading::parse_subject_threading,
 };
 
 use super::{
     StorageError, StorageStore, iso_date_end_ts, iso_date_start_ts, like_contains,
-    row_to_message_header, sync_state_to_str,
+    row_to_message_header, sender_auth_to_str, sync_state_to_str,
 };
 
 fn append_date_bounds(
@@ -126,6 +126,7 @@ impl StorageStore {
     pub fn resolve_thread_id(
         &self,
         account_id: &str,
+        exclude_message_id: Option<&str>,
         rfc_message_id: Option<&str>,
         in_reply_to: Option<&str>,
         references: &[String],
@@ -133,14 +134,15 @@ impl StorageStore {
         date_ts: i64,
         fallback_thread_id: &str,
     ) -> Result<String, StorageError> {
+        let excl = exclude_message_id.unwrap_or("");
         if let Some(irt) = in_reply_to.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT thread_id FROM messages
-                 WHERE account_id = ?1 AND rfc_message_id = ?2
+                 WHERE account_id = ?1 AND rfc_message_id = ?2 AND id != ?3
                  ORDER BY date_ts ASC LIMIT 1",
             )?;
             if let Some(tid) = stmt
-                .query_row(params![account_id, irt], |r| r.get::<_, String>(0))
+                .query_row(params![account_id, irt, excl], |r| r.get::<_, String>(0))
                 .optional()?
                 && self.thread_has_capacity(account_id, &tid)?
             {
@@ -151,7 +153,7 @@ impl StorageStore {
         if !references.is_empty() {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT thread_id FROM messages
-                 WHERE account_id = ?1 AND rfc_message_id = ?2
+                 WHERE account_id = ?1 AND rfc_message_id = ?2 AND id != ?3
                  ORDER BY date_ts ASC LIMIT 1",
             )?;
             for r in references.iter().rev() {
@@ -160,7 +162,9 @@ impl StorageStore {
                     continue;
                 }
                 if let Some(tid) = stmt
-                    .query_row(params![account_id, trimmed], |r| r.get::<_, String>(0))
+                    .query_row(params![account_id, trimmed, excl], |r| {
+                        r.get::<_, String>(0)
+                    })
                     .optional()?
                     && self.thread_has_capacity(account_id, &tid)?
                 {
@@ -172,11 +176,11 @@ impl StorageStore {
         if let Some(mid) = rfc_message_id.map(str::trim).filter(|s| !s.is_empty()) {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT thread_id FROM messages
-                 WHERE account_id = ?1 AND in_reply_to = ?2
+                 WHERE account_id = ?1 AND in_reply_to = ?2 AND id != ?3
                  ORDER BY date_ts ASC LIMIT 1",
             )?;
             if let Some(tid) = stmt
-                .query_row(params![account_id, mid], |r| r.get::<_, String>(0))
+                .query_row(params![account_id, mid, excl], |r| r.get::<_, String>(0))
                 .optional()?
                 && self.thread_has_capacity(account_id, &tid)?
             {
@@ -184,28 +188,365 @@ impl StorageStore {
             }
         }
 
-        let norm = normalize_subject(subject).to_lowercase();
+        let (norm_raw, is_reply) = parse_subject_threading(subject);
+        let norm = norm_raw.to_lowercase();
         if !norm.is_empty() && date_ts > 0 {
-            let min_ts = date_ts.saturating_sub(SUBJECT_THREAD_WINDOW_SECS);
-            let max_ts = date_ts.saturating_add(SUBJECT_THREAD_WINDOW_SECS);
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT thread_id FROM messages
-                 WHERE account_id = ?1 AND norm_subject = ?2
-                   AND date_ts >= ?3 AND date_ts <= ?4
-                 ORDER BY date_ts DESC LIMIT 1",
-            )?;
-            if let Some(tid) = stmt
-                .query_row(params![account_id, norm, min_ts, max_ts], |r| {
-                    r.get::<_, String>(0)
-                })
-                .optional()?
-                && self.thread_has_capacity(account_id, &tid)?
-            {
-                return Ok(tid);
+            if is_reply {
+                // Reply/forward: join the most recent same-subject thread not later than this message (within 30d).
+                let min_ts = date_ts.saturating_sub(SUBJECT_THREAD_WINDOW_SECS);
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT thread_id FROM messages
+                     WHERE account_id = ?1 AND norm_subject = ?2 AND id != ?3
+                       AND date_ts >= ?4 AND date_ts <= ?5
+                     ORDER BY date_ts DESC, id DESC LIMIT 1",
+                )?;
+                if let Some(tid) = stmt
+                    .query_row(params![account_id, norm, excl, min_ts, date_ts], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                    && self.thread_has_capacity(account_id, &tid)?
+                {
+                    return Ok(tid);
+                }
+            } else {
+                // Non-reply original: only absorb a later orphan-reply thread (no non-reply root yet) within 30d.
+                let max_ts = date_ts.saturating_add(SUBJECT_THREAD_WINDOW_SECS);
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT m.thread_id FROM messages m
+                     WHERE m.account_id = ?1 AND m.norm_subject = ?2 AND m.id != ?3
+                       AND m.date_ts >= ?4 AND m.date_ts <= ?5
+                       AND m.subject_is_reply = 1
+                       AND NOT EXISTS (
+                           SELECT 1 FROM messages m2
+                           WHERE m2.account_id = m.account_id
+                             AND m2.thread_id = m.thread_id
+                             AND m2.id != ?3
+                             AND m2.subject_is_reply = 0
+                       )
+                     ORDER BY m.date_ts ASC, m.id ASC LIMIT 1",
+                )?;
+                if let Some(tid) = stmt
+                    .query_row(params![account_id, norm, excl, date_ts, max_ts], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                    && self.thread_has_capacity(account_id, &tid)?
+                {
+                    return Ok(tid);
+                }
             }
         }
 
         Ok(fallback_thread_id.to_string())
+    }
+
+    /// Recompute `thread_id`, `norm_subject`, and `subject_is_reply` for every message in
+    /// `account_id` from scratch (ignoring any stale `thread_id`), committing only changed rows
+    /// in batches of 500. Deterministic regardless of message insertion order.
+    pub fn rethread_account(&self, account_id: &str) -> Result<usize, StorageError> {
+        struct Row {
+            id: String,
+            rfc_message_id: Option<String>,
+            in_reply_to: Option<String>,
+            references: Vec<String>,
+            date_ts: i64,
+            old_thread_id: String,
+            old_subject_is_reply: bool,
+            old_norm_subject: String,
+            norm_subject: String,
+            subject_is_reply: bool,
+            content_sha256: String,
+        }
+
+        let mut rows: Vec<Row> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, rfc_message_id, in_reply_to, references_json, subject, date_ts,
+                        thread_id, subject_is_reply, norm_subject, content_sha256
+                 FROM messages
+                 WHERE account_id = ?1",
+            )?;
+            let mapped = stmt.query_map(params![account_id], |r| {
+                let refs_raw: String = r.get(3)?;
+                let references: Vec<String> = serde_json::from_str(&refs_raw).unwrap_or_default();
+                let subject: String = r.get(4)?;
+                let (norm_raw, subject_is_reply) = parse_subject_threading(&subject);
+                Ok(Row {
+                    id: r.get(0)?,
+                    rfc_message_id: r.get(1)?,
+                    in_reply_to: r.get(2)?,
+                    references,
+                    date_ts: r.get(5)?,
+                    old_thread_id: r.get(6)?,
+                    old_subject_is_reply: r.get::<_, i32>(7)? != 0,
+                    old_norm_subject: r.get(8)?,
+                    norm_subject: norm_raw.to_lowercase(),
+                    subject_is_reply,
+                    content_sha256: r.get(9)?,
+                })
+            })?;
+            for item in mapped {
+                rows.push(item?);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        // Canonical chronological sort: non-replies before replies on equal timestamps so
+        // insertion order never affects grouping.
+        rows.sort_by(|a, b| {
+            a.date_ts
+                .cmp(&b.date_ts)
+                .then_with(|| a.subject_is_reply.cmp(&b.subject_is_reply))
+                .then_with(|| a.rfc_message_id.cmp(&b.rfc_message_id))
+                .then_with(|| a.norm_subject.cmp(&b.norm_subject))
+                .then_with(|| a.content_sha256.cmp(&b.content_sha256))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let n = rows.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        let mut size: Vec<usize> = vec![1; n];
+
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        fn union_capped(parent: &mut [usize], size: &mut [usize], a: usize, b: usize) -> bool {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra == rb {
+                return true;
+            }
+            if size[ra] + size[rb] > MAX_THREAD_MESSAGES {
+                return false;
+            }
+            // Keep the smaller canonical index as root (earliest message in the group).
+            let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+            parent[drop] = keep;
+            size[keep] += size[drop];
+            true
+        }
+
+        // Pass 1: ID-based linking (`In-Reply-To` and `References`), always highest priority.
+        let mut mid_to_idx: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(mid) = row.rfc_message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                mid_to_idx.entry(mid).or_insert(i);
+            }
+        }
+        let mut missing_ref_owner: HashMap<&str, usize> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            let mut linked_existing = false;
+            if let Some(irt) = row.in_reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(&target) = mid_to_idx.get(irt) {
+                    union_capped(&mut parent, &mut size, i, target);
+                    linked_existing = true;
+                } else if let Some(&owner) = missing_ref_owner.get(irt) {
+                    union_capped(&mut parent, &mut size, i, owner);
+                } else {
+                    missing_ref_owner.insert(irt, i);
+                }
+            }
+            if !linked_existing {
+                for r in row.references.iter().rev() {
+                    let trimmed = r.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(&target) = mid_to_idx.get(trimmed) {
+                        union_capped(&mut parent, &mut size, i, target);
+                        break;
+                    } else if let Some(&owner) = missing_ref_owner.get(trimmed) {
+                        union_capped(&mut parent, &mut size, i, owner);
+                        break;
+                    } else {
+                        missing_ref_owner.insert(trimmed, i);
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Subject-based fallback in chronological order.
+        // For each `norm_subject`, track seen messages `(date_ts, row_idx)` so replies join the
+        // most recent same-subject thread with `date_ts <= cur.date_ts` within 30 days, while
+        // two non-replies never merge with each other.
+        let mut seen_by_subject: HashMap<&str, Vec<(i64, usize)>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            if row.norm_subject.is_empty() || row.date_ts <= 0 {
+                continue;
+            }
+            let list = seen_by_subject.entry(row.norm_subject.as_str()).or_default();
+            if row.subject_is_reply {
+                let min_ts = row.date_ts.saturating_sub(SUBJECT_THREAD_WINDOW_SECS);
+                let cur_root = find(&mut parent, i);
+                if let Some(&(_, cand_idx)) = list.iter().rev().find(|&&(ts, idx)| {
+                    ts >= min_ts && ts <= row.date_ts && find(&mut parent, idx) != cur_root
+                }) {
+                    let _ = union_capped(&mut parent, &mut size, i, cand_idx);
+                }
+            }
+            list.push((row.date_ts, i));
+        }
+
+        // Assign deterministic canonical `thread_id` per group from its earliest member.
+        let mut root_to_tid: HashMap<usize, String> = HashMap::new();
+        let mut used_tids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for i in 0..n {
+            let root = find(&mut parent, i);
+            if root_to_tid.contains_key(&root) {
+                continue;
+            }
+            let r = &rows[root];
+            let base = r
+                .references
+                .first()
+                .map(String::as_str)
+                .or(r.in_reply_to.as_deref())
+                .or(r.rfc_message_id.as_deref())
+                .map(|m| format!("thr_{m}"))
+                .unwrap_or_else(|| format!("thr_{}", r.id));
+            let tid = if used_tids.insert(base.clone()) {
+                base
+            } else {
+                let unique = format!("thr_{}", r.id);
+                used_tids.insert(unique.clone());
+                unique
+            };
+            root_to_tid.insert(root, tid);
+        }
+
+        let mut changes: Vec<(&str, &str, i32, &str)> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let root = find(&mut parent, i);
+            let new_tid = root_to_tid[&root].as_str();
+            if row.old_thread_id != new_tid
+                || row.old_subject_is_reply != row.subject_is_reply
+                || row.old_norm_subject != row.norm_subject
+            {
+                changes.push((
+                    new_tid,
+                    row.norm_subject.as_str(),
+                    i32::from(row.subject_is_reply),
+                    row.id.as_str(),
+                ));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(0);
+        }
+
+        let total_changed = changes.len();
+        const BATCH_SIZE: usize = 500;
+        let own_tx = self.conn.is_autocommit();
+        for chunk in changes.chunks(BATCH_SIZE) {
+            if own_tx {
+                self.begin_tx()?;
+            }
+            let batch_res = (|| -> Result<(), StorageError> {
+                let mut upd = self.conn.prepare_cached(
+                    "UPDATE messages
+                     SET thread_id = ?1, norm_subject = ?2, subject_is_reply = ?3
+                     WHERE id = ?4",
+                )?;
+                for &(tid, norm, is_rep, id) in chunk {
+                    upd.execute(params![tid, norm, is_rep, id])?;
+                }
+                Ok(())
+            })();
+            match batch_res {
+                Ok(()) => {
+                    if own_tx {
+                        self.commit_tx()?;
+                    }
+                }
+                Err(e) => {
+                    if own_tx {
+                        let _ = self.rollback_tx();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(total_changed)
+    }
+
+    /// Recompute `sender_auth` for all `full` messages in `account_id` from their SSOT `.eml`
+    /// files against the account's `imap_host`, committing changed rows in batches of 500.
+    pub fn backfill_sender_auth_account(
+        &self,
+        account_id: &str,
+        imap_host: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        let mut rows: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, eml_rel_path, sender_auth
+                 FROM messages
+                 WHERE account_id = ?1 AND sync_state = 'full' AND eml_rel_path != ''",
+            )?;
+            let mapped = stmt.query_map(params![account_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            for item in mapped {
+                rows.push(item?);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updates: Vec<(String, &'static str)> = Vec::new();
+        for (id, rel_path, old_auth) in rows {
+            let new_status = match self.read_eml_bytes(&rel_path)? {
+                Some(bytes) => rustyfox_core::auth_results::evaluate_sender_auth(&bytes, imap_host),
+                None => rustyfox_core::model::SenderAuthStatus::Unverifiable,
+            };
+            let new_str = sender_auth_to_str(new_status);
+            if old_auth != new_str {
+                updates.push((id, new_str));
+            }
+        }
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let total_changed = updates.len();
+        const BATCH_SIZE: usize = 500;
+        let own_tx = self.conn.is_autocommit();
+        for chunk in updates.chunks(BATCH_SIZE) {
+            if own_tx {
+                self.begin_tx()?;
+            }
+            let res = (|| -> Result<(), StorageError> {
+                let mut upd = self
+                    .conn
+                    .prepare_cached("UPDATE messages SET sender_auth = ?1 WHERE id = ?2")?;
+                for (id, auth_str) in chunk {
+                    upd.execute(params![auth_str, id])?;
+                }
+                Ok(())
+            })();
+            match res {
+                Ok(()) => {
+                    if own_tx {
+                        self.commit_tx()?;
+                    }
+                }
+                Err(e) => {
+                    if own_tx {
+                        let _ = self.rollback_tx();
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(total_changed)
     }
 
     pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
@@ -234,6 +575,7 @@ impl StorageStore {
         let h = &detail.header;
         let resolved_thread_id = self.resolve_thread_id(
             &h.account_id,
+            Some(&h.id),
             h.rfc_message_id.as_deref(),
             h.in_reply_to.as_deref(),
             &h.references,
@@ -241,7 +583,8 @@ impl StorageStore {
             h.date_ts,
             &h.thread_id,
         )?;
-        let norm_subject = normalize_subject(&h.subject).to_lowercase();
+        let (norm_raw, subject_is_reply) = parse_subject_threading(&h.subject);
+        let norm_subject = norm_raw.to_lowercase();
         let refs_json = serde_json::to_string(&h.references)?;
         let att_names: String = detail
             .attachments
@@ -302,10 +645,12 @@ impl StorageStore {
                     id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
                     references_json, thread_id, subject, from_name, from_addr, to_addrs,
                     cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
-                    size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject
+                    size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject,
+                    subject_is_reply, sender_auth
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24
+                    ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                    ?25, ?26
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     account_id = excluded.account_id,
@@ -330,7 +675,9 @@ impl StorageStore {
                     content_sha256 = excluded.content_sha256,
                     sync_state = excluded.sync_state,
                     search_norm = excluded.search_norm,
-                    norm_subject = excluded.norm_subject",
+                    norm_subject = excluded.norm_subject,
+                    subject_is_reply = excluded.subject_is_reply,
+                    sender_auth = excluded.sender_auth",
             )?;
             ins_msg.execute(params![
                 h.id,
@@ -357,6 +704,8 @@ impl StorageStore {
                 sync_state_to_str(h.sync_state),
                 search_norm,
                 norm_subject,
+                i32::from(subject_is_reply),
+                sender_auth_to_str(h.sender_auth),
             ])?;
         }
         let msg_rowid: i64 = match existing_rowid {
@@ -437,7 +786,7 @@ impl StorageStore {
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
                     m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state,
-                    b.text_body, b.html_body
+                    m.sender_auth, b.text_body, b.html_body
              FROM messages m
              LEFT JOIN message_bodies b ON b.message_id = m.id
              WHERE m.id = ?1",
@@ -445,8 +794,8 @@ impl StorageStore {
         let row = stmt
             .query_row(params![message_id], |r| {
                 let header = row_to_message_header(r)?;
-                let text_body: String = r.get::<_, Option<String>>(22)?.unwrap_or_default();
-                let html_body: Option<String> = r.get(23)?;
+                let text_body: String = r.get::<_, Option<String>>(23)?.unwrap_or_default();
+                let html_body: Option<String> = r.get(24)?;
                 Ok((header, text_body, html_body))
             })
             .optional()?;
@@ -472,7 +821,8 @@ impl StorageStore {
             "SELECT id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
                     references_json, thread_id, subject, from_name, from_addr,
                     to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred,
-                    has_attachment, size_bytes, eml_rel_path, content_sha256, sync_state
+                    has_attachment, size_bytes, eml_rel_path, content_sha256, sync_state,
+                    sender_auth
              FROM messages
              WHERE folder_id = ?1
              ORDER BY date_ts DESC
@@ -840,7 +1190,7 @@ impl StorageStore {
         let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
-                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m";
         let (joins, where_clause, mut args) =
             Self::build_search_filter_with_accounts(raw_query, None, Some(allowed_accounts), None);
@@ -934,7 +1284,7 @@ impl StorageStore {
         let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
-                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m";
         let (joins, where_clause, mut args) =
             Self::build_search_filter(raw_query, account_id, folder_id);
@@ -1138,7 +1488,7 @@ impl StorageStore {
             "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
-                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m
              WHERE ({tuple_clauses}){extra_filter}
              ORDER BY m.date_ts ASC, m.id ASC"
@@ -1215,7 +1565,7 @@ impl StorageStore {
             "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
-                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m
              WHERE m.thread_id = ?1
              ORDER BY m.date_ts ASC, m.id ASC",
@@ -1237,7 +1587,7 @@ impl StorageStore {
             "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
-                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state
+                    m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m
              WHERE m.account_id = ?1 AND m.thread_id = ?2
              ORDER BY m.date_ts ASC, m.id ASC",
@@ -1569,7 +1919,8 @@ impl StorageStore {
                 att_names
             )
             .to_lowercase();
-            let norm_subject = normalize_subject(&h.subject).to_lowercase();
+            let (norm_raw, subject_is_reply) = parse_subject_threading(&h.subject);
+            let norm_subject = norm_raw.to_lowercase();
             self.conn.execute(
                 "UPDATE messages SET
                     subject = ?1,
@@ -1584,8 +1935,10 @@ impl StorageStore {
                     content_sha256 = ?10,
                     sync_state = 'full',
                     search_norm = ?11,
-                    norm_subject = ?12
-                 WHERE id = ?13",
+                    norm_subject = ?12,
+                    subject_is_reply = ?13,
+                    sender_auth = ?14
+                 WHERE id = ?15",
                 params![
                     h.subject,
                     h.from_name,
@@ -1599,6 +1952,8 @@ impl StorageStore {
                     h.content_sha256,
                     search_norm,
                     norm_subject,
+                    i32::from(subject_is_reply),
+                    sender_auth_to_str(h.sender_auth),
                     message_id,
                 ],
             )?;

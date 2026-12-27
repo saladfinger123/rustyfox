@@ -106,6 +106,15 @@ pub enum MessageSyncState {
     Full,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SenderAuthStatus {
+    Pass,
+    Fail,
+    #[default]
+    Unverifiable,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -301,6 +310,8 @@ pub struct MessageHeader {
     pub content_sha256: String,
     #[serde(default)]
     pub sync_state: MessageSyncState,
+    #[serde(default)]
+    pub sender_auth: SenderAuthStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]

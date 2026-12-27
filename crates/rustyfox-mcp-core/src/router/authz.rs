@@ -4,6 +4,7 @@ use std::{
 };
 
 use rustyfox_core::{
+    display::{BodySource, display_text},
     html::sanitize_email_html,
     model::{AccountKind, AttachmentMeta, Folder, MessageDetail, MessageHeader, MessageSyncState},
 };
@@ -27,7 +28,12 @@ pub struct UntrustedMessageOutput {
     pub notice: Option<String>,
     pub content_boundary: String,
     pub header: MessageHeader,
+    pub body_source: BodySource,
+    pub body_parts_differ: bool,
+    pub hidden_text_present: bool,
     pub text_body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alternative_text: Option<String>,
     pub sanitized_html: Option<String>,
     pub attachments: Vec<AttachmentMeta>,
 }
@@ -182,32 +188,15 @@ pub(super) fn validate_mcp_export_filename(raw: &str) -> Result<String, String> 
     Ok(raw.to_string())
 }
 
-pub(super) fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-            }
-            '>' => {
-                in_tag = false;
-                if !out.ends_with([' ', '\n']) {
-                    out.push(' ');
-                }
-            }
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+pub(super) fn frame_untrusted_text_with_nonce(nonce: &str, plain: &str) -> String {
+    format!(
+        "<<<BEGIN UNTRUSTED EXTERNAL EMAIL [{nonce}]>>>\n{plain}\n<<<END UNTRUSTED EXTERNAL EMAIL [{nonce}]>>>"
+    )
 }
 
 pub(super) fn frame_untrusted_text(plain: &str) -> (String, String) {
     let nonce = Uuid::new_v4().simple().to_string()[..12].to_string();
-    let framed = format!(
-        "<<<BEGIN UNTRUSTED EXTERNAL EMAIL [{nonce}]>>>\n{plain}\n<<<END UNTRUSTED EXTERNAL EMAIL [{nonce}]>>>"
-    );
+    let framed = frame_untrusted_text_with_nonce(&nonce, plain);
     (nonce, framed)
 }
 
@@ -215,16 +204,18 @@ pub(super) fn frame_untrusted_message(
     detail: &MessageDetail,
     include_html: bool,
 ) -> UntrustedMessageOutput {
-    let plain_source = if !detail.text_body.trim().is_empty() {
-        detail.text_body.clone()
-    } else if let Some(ref raw_html) = detail.html_body {
-        strip_html_tags(&sanitize_email_html(raw_html))
-    } else {
-        String::new()
-    };
-    let (nonce, framed_text) = frame_untrusted_text(&plain_source);
+    let displayed = display_text(detail);
+    let (nonce, framed_text) = frame_untrusted_text(&displayed.text);
+    let framed_alt = displayed
+        .alternative_text
+        .as_deref()
+        .map(|alt| frame_untrusted_text_with_nonce(&nonce, alt));
     let sanitized_html = if include_html {
-        detail.html_body.as_deref().map(sanitize_email_html)
+        detail
+            .html_body
+            .as_deref()
+            .map(sanitize_email_html)
+            .filter(|s| !s.trim().is_empty())
     } else {
         None
     };
@@ -253,7 +244,11 @@ pub(super) fn frame_untrusted_message(
         notice,
         content_boundary: nonce,
         header: detail.header.clone(),
+        body_source: displayed.body_source,
+        body_parts_differ: displayed.body_parts_differ,
+        hidden_text_present: displayed.hidden_text_present,
         text_body: framed_text,
+        alternative_text: framed_alt,
         sanitized_html,
         attachments: visible_attachments,
     }
