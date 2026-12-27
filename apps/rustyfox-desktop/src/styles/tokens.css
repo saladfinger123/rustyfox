@@ -295,26 +295,7 @@ input[type="range"] {
   animation-timing-function: var(--ease-spring);
 }
 
-/* C3: Micro-interactions (star burst, rolling number, undo countdown ring, sliding glides) */
-.rf-star-burst {
-  position: fixed;
-  width: 0;
-  height: 0;
-  pointer-events: none;
-  z-index: 9999;
-}
-
-.rf-star-burst-dot {
-  position: absolute;
-  left: -1.5px;
-  top: -1.5px;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: var(--brand-ear);
-  pointer-events: none;
-}
-
+/* C3: Micro-interactions (rolling number, undo countdown ring, sliding glides) */
 .rf-rolling-num-clip {
   display: inline-flex;
   align-items: center;

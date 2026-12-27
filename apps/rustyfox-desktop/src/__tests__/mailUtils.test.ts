@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildReplySubject,
   dedupeAddresses,
+  detectLinkDomainMismatch,
   escapeHtmlInline,
   extractBareEmail,
   formatAddressFull,
@@ -81,5 +82,23 @@ describe("mail utility helpers", () => {
     expect(formatAddressListCopy(deduped, ", ")).toBe(
       "张三 <zhang@cn.org>, dup@corp.cn, Bob \"B\" <bob@test.io>",
     );
+  });
+
+  it("flags mismatched link domains while allowing subdomains, two-level suffixes, and prose", () => {
+    expect(
+      detectLinkDomainMismatch("https://bank.example.com/login", "https://evil-phish.net/steal"),
+    ).toEqual({ displayedHost: "bank.example.com", actualHost: "evil-phish.net" });
+    expect(
+      detectLinkDomainMismatch("www.contoso.com", "https://click.tracker.io/r?u=1"),
+    ).toEqual({ displayedHost: "www.contoso.com", actualHost: "click.tracker.io" });
+    expect(
+      detectLinkDomainMismatch("https://contoso.com", "https://portal.contoso.com/login"),
+    ).toBeNull();
+    expect(
+      detectLinkDomainMismatch("https://portal.corp.com.tw/pay", "https://auth.corp.com.tw/ok"),
+    ).toBeNull();
+    expect(
+      detectLinkDomainMismatch("Click here to view invoice", "https://click.mailchimp.com/track"),
+    ).toBeNull();
   });
 });

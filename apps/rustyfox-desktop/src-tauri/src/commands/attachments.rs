@@ -15,7 +15,7 @@ use rustyfox_core::{
     },
 };
 use rustyfox_proto::sync::fetch_imap_attachment_section;
-use rustyfox_storage::{SecretStore, WindowsCredentialStore, eml_store::safe_id_dir_segment};
+use rustyfox_storage::{WindowsCredentialStore, eml_store::safe_id_dir_segment};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;

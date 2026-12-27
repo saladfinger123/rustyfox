@@ -70,35 +70,18 @@ describe("Batch 4 — C3 Micro-Interactions & C4 Spatial Transitions", () => {
     cleanup();
     vi.restoreAllMocks();
     vi.useRealTimers();
-    document.querySelectorAll(".rf-star-burst").forEach((n) => n.remove());
     delete (document as unknown as { startViewTransition?: unknown }).startViewTransition;
   });
 
-  it("C3: triggerStarBurst spawns 8 radial dots in full mode, cleans up on finish, and skips dots in reduced/off", async () => {
+  it("C3: triggerStarBurst bounces the star icon without injecting particle dots, and skips in off mode", () => {
     const btn = document.createElement("button");
     btn.innerHTML = "<svg></svg>";
     document.body.appendChild(btn);
-    vi.spyOn(btn, "getBoundingClientRect").mockReturnValue({
-      left: 100,
-      top: 50,
-      width: 24,
-      height: 24,
-      right: 124,
-      bottom: 74,
-      x: 100,
-      y: 50,
-      toJSON: () => ({}),
-    });
 
-    const resolvers: Array<() => void> = [];
-    const mockAnimate = vi.fn().mockImplementation(() => {
-      let resolveFinish!: () => void;
-      const finished = new Promise<void>((resolve) => {
-        resolveFinish = resolve;
-      });
-      resolvers.push(resolveFinish);
-      return { finished, cancel: vi.fn() };
-    });
+    const mockAnimate = vi.fn().mockImplementation(() => ({
+      finished: Promise.resolve(),
+      cancel: vi.fn(),
+    }));
     Object.defineProperty(HTMLElement.prototype, "animate", {
       configurable: true,
       writable: true,
@@ -111,20 +94,15 @@ describe("Batch 4 — C3 Micro-Interactions & C4 Spatial Transitions", () => {
     });
 
     triggerStarBurst(btn, "full");
-    const host = document.querySelector(".rf-star-burst");
-    expect(host).not.toBeNull();
-    expect(host?.querySelectorAll(".rf-star-burst-dot").length).toBe(8);
-
-    resolvers.forEach((r) => r());
-    await waitFor(() => {
-      expect(document.querySelector(".rf-star-burst")).toBeNull();
-    });
-
-    // Reduced mode should NOT spawn burst dots
-    triggerStarBurst(btn, "reduced");
+    expect(mockAnimate).toHaveBeenCalledTimes(1);
     expect(document.querySelector(".rf-star-burst")).toBeNull();
 
-    // Off mode should NOT spawn burst dots or call animate
+    // Reduced mode uses opacity fade on icon only, zero dots
+    triggerStarBurst(btn, "reduced");
+    expect(mockAnimate).toHaveBeenCalledTimes(2);
+    expect(document.querySelector(".rf-star-burst")).toBeNull();
+
+    // Off mode does not call animate
     const beforeCalls = mockAnimate.mock.calls.length;
     triggerStarBurst(btn, "off");
     expect(document.querySelector(".rf-star-burst")).toBeNull();

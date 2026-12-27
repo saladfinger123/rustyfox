@@ -12,7 +12,7 @@ use rustyfox_core::{
 };
 use rustyfox_mcp_core::{McpApprovalBroker, McpEventBus, McpPolicy, http::validate_bearer_token};
 use rustyfox_proto::sync::SyncMode;
-use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
+use rustyfox_storage::{PooledStorage, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use uuid::Uuid;

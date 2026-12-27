@@ -14,7 +14,7 @@ use rustyfox_proto::{
     sync::sync_account_imap,
 };
 use rustyfox_storage::{
-    EmlStore, ImportOptions, SecretStore, StorageStore, WindowsCredentialStore, export_mbox_folder,
+    EmlStore, ImportOptions, StorageStore, WindowsCredentialStore, export_mbox_folder,
     import_eml_dir, import_mbox_path, rebuild_index,
 };
 use serde_json::{Value, json};

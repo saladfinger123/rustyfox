@@ -161,6 +161,9 @@ export const tauriEvents = {
 	dragLeave: makeEvent<null>("tauri://drag-leave"),
 };
 
+/* Constants */
+export const TWO_LEVEL_PUBLIC_SUFFIXES = ["co.uk","org.uk","ac.uk","gov.uk","com.cn","net.cn","org.cn","gov.cn","edu.cn","com.hk","com.tw","com.sg","com.au","co.jp","ne.jp","or.jp","co.kr","com.br","com.mx","com.sa","co.in","com.tr","co.za","co.nz"] as const;
+
 /* Types */
 /**  IMAP + SMTP or offline LocalArchive account configuration (no POP3 or Tencent Exmail fields). */
 export type Account = {

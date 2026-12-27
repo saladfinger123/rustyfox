@@ -10,18 +10,12 @@ pub enum SecretError {
     Backend(String),
 }
 
-pub trait SecretStore: Send + Sync {
-    fn set(&self, key: &str, secret: &str) -> Result<(), SecretError>;
-    fn get(&self, key: &str) -> Result<String, SecretError>;
-    fn delete(&self, key: &str) -> Result<(), SecretError>;
-}
-
 /// Windows Credential Manager backed secret store (`CredReadW` / `CredWriteW`).
 #[derive(Debug, Default)]
 pub struct WindowsCredentialStore;
 
-impl SecretStore for WindowsCredentialStore {
-    fn set(&self, key: &str, secret: &str) -> Result<(), SecretError> {
+impl WindowsCredentialStore {
+    pub fn set(&self, key: &str, secret: &str) -> Result<(), SecretError> {
         let entry = keyring::Entry::new(SERVICE_NAME, key)
             .map_err(|e| SecretError::Backend(e.to_string()))?;
         entry
@@ -29,7 +23,7 @@ impl SecretStore for WindowsCredentialStore {
             .map_err(|e| SecretError::Backend(e.to_string()))
     }
 
-    fn get(&self, key: &str) -> Result<String, SecretError> {
+    pub fn get(&self, key: &str) -> Result<String, SecretError> {
         let entry = keyring::Entry::new(SERVICE_NAME, key)
             .map_err(|e| SecretError::Backend(e.to_string()))?;
         match entry.get_password() {
@@ -39,7 +33,7 @@ impl SecretStore for WindowsCredentialStore {
         }
     }
 
-    fn delete(&self, key: &str) -> Result<(), SecretError> {
+    pub fn delete(&self, key: &str) -> Result<(), SecretError> {
         let entry = keyring::Entry::new(SERVICE_NAME, key)
             .map_err(|e| SecretError::Backend(e.to_string()))?;
         match entry.delete_credential() {

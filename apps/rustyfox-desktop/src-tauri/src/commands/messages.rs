@@ -19,7 +19,7 @@ use rustyfox_proto::{
     sync::hydrate_message_from_imap,
     unsubscribe::{extract_https_domain, send_one_click_unsubscribe},
 };
-use rustyfox_storage::{EmlStore, SecretStore, WindowsCredentialStore};
+use rustyfox_storage::{EmlStore, WindowsCredentialStore};
 use tauri::State;
 
 use crate::state::{

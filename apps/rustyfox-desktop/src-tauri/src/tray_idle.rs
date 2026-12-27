@@ -14,7 +14,7 @@ use rustyfox_proto::{
     idle::{IdleConnectionState, is_auth_error_msg, run_account_idle_loop_with_status},
     sync::{SyncMode, SyncProgressEvent, sync_account_imap_with_progress},
 };
-use rustyfox_storage::{EmlStore, SecretStore, StoragePool, WindowsCredentialStore};
+use rustyfox_storage::{EmlStore, StoragePool, WindowsCredentialStore};
 use tauri::{
     Emitter, Manager, State,
     menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem},

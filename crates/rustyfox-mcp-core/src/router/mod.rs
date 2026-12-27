@@ -21,7 +21,7 @@ use rmcp::{
     service::{Peer, RequestContext},
 };
 use rustyfox_storage::{
-    EmlStore, McpAuditRecord, PooledStorage, SecretStore, StoragePool, StorageStore,
+    EmlStore, McpAuditRecord, PooledStorage, StoragePool, StorageStore,
     WindowsCredentialStore, eml_store::hex_sha256,
 };
 use serde_json::{Value, json};

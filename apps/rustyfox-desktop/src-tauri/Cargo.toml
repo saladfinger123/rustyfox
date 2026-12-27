@@ -12,7 +12,6 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 default = []
-dev-mcp-bridge = ["dep:tauri-plugin-mcp-bridge"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -36,11 +35,11 @@ tauri-specta = { version = "=2.0.0-rc.30", features = ["typescript"] }
 tauri-plugin-decorum = "1.1"
 tauri-plugin-deep-link = "2"
 tauri-plugin-dialog = "2"
-tauri-plugin-mcp-bridge = { version = "0.13", optional = true }
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
+# Requires >= 2.14 so `Update::verify()` and `Update::install()` enforce minisign verification on pre-downloaded range bytes.
+tauri-plugin-updater = { version = "2.14", default-features = false, features = ["rustls-tls", "system-proxy"] }
 tauri-plugin-window-state = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 uuid = { version = "1", features = ["v4"] }

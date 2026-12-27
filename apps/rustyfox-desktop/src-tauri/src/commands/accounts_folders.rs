@@ -18,7 +18,7 @@ use rustyfox_proto::{
     },
     smtp::probe_smtp_tls,
 };
-use rustyfox_storage::{EmlStore, FolderStats, SecretStore, WindowsCredentialStore};
+use rustyfox_storage::{EmlStore, FolderStats, WindowsCredentialStore};
 use tauri::State;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;

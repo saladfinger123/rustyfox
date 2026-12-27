@@ -89,3 +89,4 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
 - **Static Hygiene Constraints (`scripts/check_ui_hygiene.py`)**:
   - Disallows `transition: all` / `transition-all`, container `width`/`height` layout transitions on `.rf-rail`, and decorative `infinite` animations (functional loading spinners and indeterminate progress bars require an explicit `ui-hygiene-allow` annotation).
 - **Interruptible Modals**: `apps/rustyfox-desktop/src/hooks/useAnimatedPresence.ts` drives `data-state` enter/exit transitions with `Escape` and focus return.
+- **High-Frequency Restraint**: Starring a message uses only the spring icon scale bounce (no particle burst DOM injection).

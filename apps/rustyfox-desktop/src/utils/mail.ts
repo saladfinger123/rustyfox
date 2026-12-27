@@ -341,24 +341,21 @@ export function extractHttpsHost(rawUrl: string): string {
   }
 }
 
-const TWO_LEVEL_PUBLIC_SUFFIXES = new Set([
-  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-  "com.hk", "com.tw", "com.sg", "com.au", "co.jp", "ne.jp", "or.jp", "co.kr", "com.br",
-  "com.mx", "com.sa", "co.in", "com.tr", "co.za", "co.nz",
-]);
+import { TWO_LEVEL_PUBLIC_SUFFIXES } from "../bindings";
+import type { OutgoingWarning } from "../types";
+import type { I18nKey } from "../i18n";
+
+const TWO_LEVEL_PUBLIC_SUFFIX_SET = new Set<string>(TWO_LEVEL_PUBLIC_SUFFIXES);
 
 function registrableDomainClient(host: string): string {
   const labels = host.trim().replace(/\.+$/, "").toLowerCase().split(".").filter(Boolean);
   if (labels.length <= 2) return labels.join(".");
   const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
-  if (TWO_LEVEL_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+  if (TWO_LEVEL_PUBLIC_SUFFIX_SET.has(lastTwo) && labels.length >= 3) {
     return `${labels[labels.length - 3]}.${lastTwo}`;
   }
   return lastTwo;
 }
-
-import type { OutgoingWarning } from "../types";
-import type { I18nKey } from "../i18n";
 
 export function formatOutgoingWarning(
   warning: OutgoingWarning,

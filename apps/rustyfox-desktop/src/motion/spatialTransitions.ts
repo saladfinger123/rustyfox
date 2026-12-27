@@ -2,7 +2,14 @@ import { flushSync } from "react-dom";
 import type { ResolvedMotion } from "../types";
 import { safeAnimate } from "./animate";
 import { getDocumentMotionMode, MOTION_DURATIONS, MOTION_EASINGS, MOTION_LIMITS } from "./tokens";
-import { supportsDocumentViewTransition } from "./viewTransition";
+
+function supportsDocumentViewTransition(): boolean {
+  return (
+    typeof document !== "undefined" &&
+    typeof (document as Document & { startViewTransition?: unknown }).startViewTransition ===
+      "function"
+  );
+}
 
 export interface PointOrigin {
   x: number;

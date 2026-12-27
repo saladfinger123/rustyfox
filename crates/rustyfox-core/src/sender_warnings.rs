@@ -3,7 +3,7 @@
 //! Pure, deterministic heuristics with zero network calls:
 //! - Incoming: explicit server DMARC fail, lookalike sender domains (1-edit or
 //!   homoglyph/punycode against known contacts/accounts), display-name email
-//!   spoofing, Reply-To mismatch, and per-link display-vs-href host mismatch.
+//!   spoofing, and Reply-To mismatch.
 //! - Outgoing: lookalike recipient address/domain, and bulk external recipients
 //!   across multiple external domains mutually visible in To/Cc.
 
@@ -116,7 +116,7 @@ const PUBLIC_EMAIL_PROVIDERS: &[&str] = &[
 ];
 
 /// Common two-level public suffixes so `corp.co.uk` extracts `corp.co.uk` rather than `co.uk`.
-const TWO_LEVEL_TLDS: &[&str] = &[
+pub const TWO_LEVEL_PUBLIC_SUFFIXES: &[&str] = &[
     "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
     "com.hk", "com.tw", "com.sg", "com.au", "co.jp", "ne.jp", "or.jp", "co.kr", "com.br",
     "com.mx", "com.sa", "co.in", "com.tr", "co.za", "co.nz",
@@ -170,7 +170,7 @@ pub fn registrable_domain(host: &str) -> String {
         return labels.join(".");
     }
     let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if TWO_LEVEL_TLDS.contains(&last_two.as_str()) && labels.len() >= 3 {
+    if TWO_LEVEL_PUBLIC_SUFFIXES.contains(&last_two.as_str()) && labels.len() >= 3 {
         format!("{}.{last_two}", labels[labels.len() - 3])
     } else {
         last_two
@@ -488,82 +488,6 @@ pub fn evaluate_incoming_warnings(
     warnings
 }
 
-/// Extract a URL host if `text` explicitly presents itself as a URL or domain name.
-fn extract_explicit_host_from_link_text(link_text: &str) -> Option<String> {
-    let trimmed = link_text.trim().trim_matches(|c: char| matches!(c, '<' | '>' | '[' | ']' | '(' | ')' | '"' | '\''));
-    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains(char::is_whitespace) {
-        return None;
-    }
-    let without_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
-        rest
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        rest
-    } else if trimmed.to_ascii_lowercase().starts_with("www.") {
-        trimmed
-    } else {
-        // Bare domain like `bank.example.com/login` (must not contain `@`)
-        if trimmed.contains('@') {
-            return None;
-        }
-        let host_part = trimmed.split(['/', '?', '#']).next().unwrap_or("");
-        let labels: Vec<&str> = host_part.split('.').collect();
-        if labels.len() < 2 {
-            return None;
-        }
-        let tld = labels.last().copied().unwrap_or("");
-        if tld.len() < 2
-            || tld.len() > 10
-            || !tld.chars().all(|c| c.is_ascii_alphabetic())
-            || !labels
-                .iter()
-                .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-        {
-            return None;
-        }
-        trimmed
-    };
-
-    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return None;
-    }
-    let host = authority.split(':').next().unwrap_or("").trim_end_matches('.').to_lowercase();
-    if host.is_empty() || !host.contains('.') {
-        None
-    } else {
-        Some(host)
-    }
-}
-
-fn extract_host_from_href(href: &str) -> Option<String> {
-    let trimmed = href.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_port.split(':').next()?.trim_end_matches('.').to_lowercase();
-    if host.is_empty() || !host.contains('.') {
-        None
-    } else {
-        Some(host)
-    }
-}
-
-/// Returns `Some((displayed_host, actual_host))` when anchor text explicitly
-/// displays a URL/domain pointing to a different registrable host than `href`.
-pub fn detect_link_domain_mismatch(link_text: &str, href: &str) -> Option<(String, String)> {
-    let shown = extract_explicit_host_from_link_text(link_text)?;
-    let actual = extract_host_from_href(href)?;
-    if shown == actual {
-        return None;
-    }
-    if registrable_domain(&shown) == registrable_domain(&actual) {
-        return None;
-    }
-    Some((shown, actual))
-}
-
 /// Evaluate outgoing recipient security warnings prior to send.
 pub fn evaluate_outgoing_warnings(
     to_addrs: &[String],
@@ -789,28 +713,6 @@ mod tests {
             &own,
         );
         assert!(w_zh.is_empty());
-    }
-
-    #[test]
-    fn link_mismatch_flags_different_host_but_allows_subdomains_and_prose() {
-        assert_eq!(
-            detect_link_domain_mismatch("https://bank.example.com/login", "https://evil-phish.net/steal"),
-            Some(("bank.example.com".into(), "evil-phish.net".into()))
-        );
-        assert_eq!(
-            detect_link_domain_mismatch("www.contoso.com", "https://click.tracker.io/r?u=1"),
-            Some(("www.contoso.com".into(), "click.tracker.io".into()))
-        );
-        // Subdomain under same registrable domain is NOT flagged
-        assert_eq!(
-            detect_link_domain_mismatch("https://contoso.com", "https://portal.contoso.com/login"),
-            None
-        );
-        // Normal prose link to tracking domain is NOT flagged
-        assert_eq!(
-            detect_link_domain_mismatch("Click here to view invoice", "https://click.mailchimp.com/track"),
-            None
-        );
     }
 
     #[test]

@@ -23,7 +23,7 @@ use rustyfox_proto::{
     },
 };
 use rustyfox_storage::{
-    EmlStore, ImportOptions, ImportStats, OutboxMessage, OutboxStatus, PendingImapOp, SecretStore,
+    EmlStore, ImportOptions, ImportStats, OutboxMessage, OutboxStatus, PendingImapOp,
     WindowsCredentialStore, export_mbox_folder, import_eml_dir_with_progress,
     import_mbox_path_with_progress, rebuild_index,
 };

@@ -339,6 +339,13 @@ impl Drop for UpdateInFlightGuard<'_> {
     }
 }
 
+fn accept_verified_parallel_bytes<E>(
+    candidate: Option<Vec<u8>>,
+    verify: impl FnOnce(&[u8]) -> Result<(), E>,
+) -> Option<Vec<u8>> {
+    candidate.filter(|bytes| verify(bytes).is_ok())
+}
+
 #[tauri::command]
 pub(crate) async fn install_pending_update(
     app: tauri::AppHandle,
@@ -386,16 +393,19 @@ pub(crate) async fn install_pending_update(
     let parallel_app = app.clone();
     let parallel_throttler_cb = Arc::clone(&parallel_throttler);
 
-    let parallel_bytes = download_parallel_ranges(
-        update.download_url.as_str(),
-        false,
-        move |acc, total| {
-            emit_downloading_progress(&parallel_app, &parallel_throttler_cb, acc, total);
-        },
-    )
-    .await
-    .ok()
-    .flatten();
+    let parallel_bytes = accept_verified_parallel_bytes(
+        download_parallel_ranges(
+            update.download_url.as_str(),
+            false,
+            move |acc, total| {
+                emit_downloading_progress(&parallel_app, &parallel_throttler_cb, acc, total);
+            },
+        )
+        .await
+        .ok()
+        .flatten(),
+        |bytes| update.verify(bytes),
+    );
 
     let bytes = if let Some(bytes) = parallel_bytes {
         let total = bytes.len() as u64;
@@ -591,5 +601,16 @@ mod tests {
             .await
             .expect("head succeeds");
         assert!(res.is_none());
+    }
+
+    #[test]
+    fn tampered_parallel_bytes_fall_back_instead_of_installing() {
+        let tampered = Some(vec![1, 2, 3, 4]);
+        let rejected = accept_verified_parallel_bytes(tampered, |_| Err("bad signature"));
+        assert!(rejected.is_none());
+
+        let valid = Some(vec![5, 6, 7, 8]);
+        let accepted = accept_verified_parallel_bytes(valid, |_| Ok::<(), &str>(()));
+        assert_eq!(accepted, Some(vec![5, 6, 7, 8]));
     }
 }

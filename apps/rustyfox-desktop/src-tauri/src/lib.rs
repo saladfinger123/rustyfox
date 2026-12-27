@@ -159,6 +159,10 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::updater::check_for_update,
             commands::updater::install_pending_update,
         ])
+        .constant(
+            "TWO_LEVEL_PUBLIC_SUFFIXES",
+            rustyfox_core::sender_warnings::TWO_LEVEL_PUBLIC_SUFFIXES,
+        )
         .dangerously_cast_bigints_to_number()
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
 }
@@ -202,8 +206,7 @@ pub fn run() {
     let launch_args: Vec<String> = std::env::args().collect();
     let initial_mailto = extract_mailto_from_args(&launch_args);
 
-    #[cfg_attr(not(feature = "dev-mcp-bridge"), allow(unused_mut))]
-    let mut builder = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Register single-instance FIRST so duplicate launches exit before binding MCP HTTP/SQLite
         // and forward any Windows `mailto:` argument to the already-running instance.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
@@ -224,15 +227,6 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_decorum::init())
         .plugin(tauri_plugin_updater::Builder::new().build());
-
-    #[cfg(feature = "dev-mcp-bridge")]
-    {
-        builder = builder.plugin(
-            tauri_plugin_mcp_bridge::Builder::new()
-                .bind_address("127.0.0.1")
-                .build(),
-        );
-    }
 
     builder
         .setup(move |app| {

@@ -1,14 +1,11 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import type { ResolvedMotion } from "../types";
-import { safeAnimate, supportsWebAnimations } from "./animate";
+import { safeAnimate } from "./animate";
 import { getDocumentMotionMode, MOTION_DURATIONS, MOTION_EASINGS, resolveSpringEasing } from "./tokens";
 
-const BURST_ANGLES_DEG = [0, 45, 90, 135, 180, 225, 270, 315] as const;
-
 /**
- * C3: Star icon spring bounce + 8 radial micro-dots burst.
- * Uses pure compositor properties (`translate`, `scale`, `opacity`), zero gradients/glow,
- * `pointer-events: none`, and guarantees DOM cleanup on completion or cancellation.
+ * C3: Star icon spring bounce (icon scale only — restrained for high-frequency starring).
+ * Uses pure compositor properties (`scale`, `opacity`), zero extra DOM nodes.
  */
 export function triggerStarBurst(
   anchorEl: HTMLElement | null | undefined,
@@ -35,54 +32,6 @@ export function triggerStarBurst(
       reducedDuration: MOTION_DURATIONS.reducedFade,
     },
   );
-
-  if (mode !== "full" || typeof document === "undefined" || !supportsWebAnimations(anchorEl)) {
-    return;
-  }
-
-  const rect = anchorEl.getBoundingClientRect();
-  if (rect.width <= 0 && rect.height <= 0) return;
-
-  const cx = rect.left + rect.width / 2;
-  const cy = rect.top + rect.height / 2;
-  const host = document.createElement("div");
-  host.className = "rf-star-burst";
-  host.setAttribute("aria-hidden", "true");
-  host.style.left = `${cx}px`;
-  host.style.top = `${cy}px`;
-
-  const finishes: Promise<void>[] = [];
-  for (let i = 0; i < BURST_ANGLES_DEG.length; i += 1) {
-    const dot = document.createElement("span");
-    dot.className = "rf-star-burst-dot";
-    const rad = (BURST_ANGLES_DEG[i] * Math.PI) / 180;
-    const dist = i % 2 === 0 ? 15 : 11;
-    const dx = Math.cos(rad) * dist;
-    const dy = Math.sin(rad) * dist;
-    host.appendChild(dot);
-
-    const handle = safeAnimate(
-      dot,
-      [
-        { translate: "0px 0px", scale: "0.4", opacity: 1 },
-        { translate: `${dx.toFixed(1)}px ${dy.toFixed(1)}px`, scale: "1", opacity: 1, offset: 0.55 },
-        { translate: `${(dx * 1.18).toFixed(1)}px ${(dy * 1.18).toFixed(1)}px`, scale: "0.2", opacity: 0 },
-      ],
-      {
-        duration: 320,
-        easing: MOTION_EASINGS.out,
-        fill: "forwards",
-        motionMode: mode,
-        reducedKeyframes: null,
-      },
-    );
-    finishes.push(handle.finished);
-  }
-
-  document.body.appendChild(host);
-  void Promise.all(finishes).finally(() => {
-    host.remove();
-  });
 }
 
 /**

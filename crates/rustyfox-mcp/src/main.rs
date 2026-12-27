@@ -7,7 +7,7 @@ use rustyfox_mcp_core::{
     McpContext, RustyFoxMcpServer, generate_health_nonce, handle_jsonrpc_line,
     policy::default_policy_path, validate_bearer_token, verify_health_hmac,
 };
-use rustyfox_storage::{SecretStore, WindowsCredentialStore};
+use rustyfox_storage::WindowsCredentialStore;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},

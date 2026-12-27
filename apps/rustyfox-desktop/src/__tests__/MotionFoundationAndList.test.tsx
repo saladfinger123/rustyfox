@@ -7,7 +7,6 @@ import { I18nProvider } from "../i18n";
 import { safeAnimate } from "../motion/animate";
 import { resolveMotionMode } from "../motion/tokens";
 import type { ListMotionIntent } from "../motion/useListMotion";
-import { runViewTransition } from "../motion/viewTransition";
 import type { MessageHeader, MotionPreference, ResolvedMotion } from "../types";
 
 vi.mock("@tanstack/react-virtual", () => ({
@@ -249,18 +248,6 @@ describe("C1 Motion Foundation", () => {
     } finally {
       mock.restore();
     }
-  });
-
-  it("runViewTransition falls back directly to update when unsupported or motionMode is off", async () => {
-    let ran = 0;
-    const res = await runViewTransition({
-      motionMode: "off",
-      update: () => {
-        ran += 1;
-      },
-    });
-    expect(res).toBeNull();
-    expect(ran).toBe(1);
   });
 
   it("renders 4-level Motion preference in SettingsTab and dispatches changes", () => {

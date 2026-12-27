@@ -146,14 +146,3 @@ export function getVisualTranslateY(el: HTMLElement | null | undefined): number 
     return 0;
   }
 }
-
-export function cancelElementAnimations(el: Element | null | undefined): void {
-  if (!el || typeof el.getAnimations !== "function") return;
-  try {
-    for (const anim of el.getAnimations()) {
-      anim.cancel();
-    }
-  } catch {
-    // Ignore unsupported or detached elements
-  }
-}

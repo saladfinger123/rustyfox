@@ -683,20 +683,11 @@ pub fn extract_registrable_base_domain(host: &str) -> Option<String> {
     if !is_valid_mail_hostname(&clean) {
         return None;
     }
-    let labels: Vec<&str> = clean.split('.').collect();
-    if labels.len() < 2 {
-        return None;
-    }
-    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if labels.len() >= 3
-        && matches!(
-            last2.as_str(),
-            "com.cn" | "net.cn" | "org.cn" | "gov.cn" | "co.uk" | "org.uk" | "co.jp" | "com.au" | "com.hk"
-        )
-    {
-        Some(format!("{}.{last2}", labels[labels.len() - 3]))
+    let reg = rustyfox_core::sender_warnings::registrable_domain(&clean);
+    if reg.contains('.') {
+        Some(reg)
     } else {
-        Some(last2)
+        None
     }
 }
 
@@ -1382,6 +1373,15 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|u| u.contains("thunderbird.net/v1.1/qq.com"))
+        );
+
+        assert_eq!(
+            extract_registrable_base_domain("mx.host.com.tw").as_deref(),
+            Some("host.com.tw")
+        );
+        assert_eq!(
+            extract_registrable_base_domain("mail.aramco.com.sa").as_deref(),
+            Some("aramco.com.sa")
         );
     }
 }
