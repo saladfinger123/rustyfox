@@ -576,6 +576,8 @@ pub(crate) struct ThreadItem {
     pub(crate) sanitized_html: Option<String>,
     pub(crate) attachments: Vec<AttachmentMeta>,
     pub(crate) body_loaded: bool,
+    pub(crate) reply_to: Option<String>,
+    pub(crate) warnings: Vec<rustyfox_core::sender_warnings::MessageWarning>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

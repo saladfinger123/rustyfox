@@ -470,6 +470,7 @@ export function App() {
   const [bulkLabelMenuOpen, setBulkLabelMenuOpen] = useState(false);
   const [singleLabelMenuTrigger, setSingleLabelMenuTrigger] = useState(0);
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
+  const [mcpDirtyCloseConfirmOpen, setMcpDirtyCloseConfirmOpen] = useState(false);
   const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(false);
   const [permDeleteTarget, setPermDeleteTarget] = useState<{
     ids: string[];
@@ -991,20 +992,25 @@ export function App() {
         setDirtyCloseTabId(tabId);
         return;
       }
+      if (target.kind === "mcp" && target.dirty) {
+        setMcpDirtyCloseConfirmOpen(true);
+        return;
+      }
       forceCloseTab(tabId);
     },
     [tabs, forceCloseTab, lang],
   );
 
   const closeOtherTabs = (keepId: string) => {
-    const isProtectedCompose = (t: WorkspaceTab) =>
-      t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending));
+    const isProtectedTab = (t: WorkspaceTab) =>
+      (t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending))) ||
+      (t.kind === "mcp" && Boolean(t.dirty));
     const closingIds = tabsRef.current
-      .filter((t) => t.closable && t.id !== keepId && !isProtectedCompose(t))
+      .filter((t) => t.closable && t.id !== keepId && !isProtectedTab(t))
       .flatMap((t) => (t.kind === "message" ? [t.messageId] : []));
     mailbox.evictTabDetails(closingIds);
     setTabs((prev) =>
-      prev.filter((t) => !t.closable || t.id === keepId || isProtectedCompose(t)),
+      prev.filter((t) => !t.closable || t.id === keepId || isProtectedTab(t)),
     );
     setActiveTabId(keepId);
   };
@@ -1012,14 +1018,15 @@ export function App() {
   const closeTabsToRight = (pivotId: string) => {
     const idx = tabsRef.current.findIndex((t) => t.id === pivotId);
     if (idx < 0) return;
-    const isProtectedCompose = (t: WorkspaceTab) =>
-      t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending));
+    const isProtectedTab = (t: WorkspaceTab) =>
+      (t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending))) ||
+      (t.kind === "mcp" && Boolean(t.dirty));
     const closingIds = tabsRef.current
-      .filter((t, i) => i > idx && t.closable && !isProtectedCompose(t))
+      .filter((t, i) => i > idx && t.closable && !isProtectedTab(t))
       .flatMap((t) => (t.kind === "message" ? [t.messageId] : []));
     mailbox.evictTabDetails(closingIds);
     setTabs((prev) =>
-      prev.filter((t, i) => i <= idx || !t.closable || isProtectedCompose(t)),
+      prev.filter((t, i) => i <= idx || !t.closable || isProtectedTab(t)),
     );
     const activeIdx = tabsRef.current.findIndex((t) => t.id === activeTabId);
     if (activeIdx > idx) setActiveTabId(pivotId);
@@ -1499,6 +1506,8 @@ export function App() {
     Boolean(folderDeleteTarget) ||
     Boolean(emptyTrashTarget) ||
     Boolean(dirtyCloseTabId) ||
+    mcpDirtyCloseConfirmOpen ||
+    mcpApprovals.length > 0 ||
     windowCloseConfirmOpen ||
     Boolean(permDeleteTarget) ||
     Boolean(rawSourceTarget);
@@ -2038,7 +2047,16 @@ export function App() {
             }}
           />
         ) : activeTab.kind === "mcp" ? (
-          <McpTab onPolicySaved={() => void mailbox.refreshShellAndAccounts()} />
+          <McpTab
+            onPolicySaved={() => void mailbox.refreshShellAndAccounts()}
+            onDirtyChange={(dirty) => {
+              setTabs((prev) =>
+                prev.map((tab) =>
+                  tab.kind === "mcp" && Boolean(tab.dirty) !== dirty ? { ...tab, dirty } : tab,
+                ),
+              );
+            }}
+          />
         ) : activeTab.kind === "settings" ? (
           <SettingsTab
             section={activeTab.section}
@@ -2786,6 +2804,19 @@ export function App() {
             .finally(() => {
               setUnsubConfirmBusy(false);
             });
+        }}
+      />
+      <ConfirmDialog
+        open={mcpDirtyCloseConfirmOpen}
+        title={translate(lang, "mcp.unsavedConfirmCloseTitle")}
+        description={translate(lang, "mcp.unsavedConfirmCloseDesc")}
+        cancelLabel={translate(lang, "common.cancel")}
+        confirmLabel={translate(lang, "mcp.discardChangesBtn")}
+        confirmDanger
+        onCancel={() => setMcpDirtyCloseConfirmOpen(false)}
+        onConfirm={() => {
+          setMcpDirtyCloseConfirmOpen(false);
+          forceCloseTab("tab_mcp");
         }}
       />
       <McpApprovalModal

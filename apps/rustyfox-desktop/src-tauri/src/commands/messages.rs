@@ -438,7 +438,64 @@ pub(crate) fn render_html_and_visible_attachments(
     (Some(resolved), visible_attachments)
 }
 
-fn build_rendered_message_sync(
+fn load_known_contacts_and_accounts(
+    store: &rustyfox_storage::StorageStore,
+) -> (Vec<String>, Vec<String>) {
+    let known_contacts: Vec<String> = store
+        .list_contacts(None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.email)
+        .collect();
+    let own_accounts: Vec<String> = store
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.email)
+        .collect();
+    (known_contacts, own_accounts)
+}
+
+pub(crate) fn build_thread_item_sync(
+    store: &rustyfox_storage::StorageStore,
+    eml_store: Option<&EmlStore>,
+    message_id: &str,
+) -> Result<Option<ThreadItem>, String> {
+    let Some(detail) = store
+        .get_message_detail(message_id)
+        .map_err(|e| e.to_string())?
+    else {
+        return Ok(None);
+    };
+    let raw_item = (!detail.header.eml_rel_path.is_empty())
+        .then(|| {
+            eml_store.and_then(|es| es.read_eml(&detail.header.eml_rel_path).ok())
+        })
+        .flatten();
+    let reply_to = raw_item.as_deref().and_then(extract_reply_to);
+    let (known_contacts, own_accounts) = load_known_contacts_and_accounts(store);
+    let warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
+        detail.header.from_name.as_deref(),
+        &detail.header.from_addr,
+        reply_to.as_deref(),
+        detail.header.sender_auth,
+        &known_contacts,
+        &own_accounts,
+    );
+    let (sanitized_html, visible_attachments) =
+        render_html_and_visible_attachments(eml_store, &detail, raw_item.as_deref());
+    Ok(Some(ThreadItem {
+        header: detail.header,
+        text_body: detail.text_body,
+        sanitized_html,
+        attachments: visible_attachments,
+        body_loaded: true,
+        reply_to,
+        warnings,
+    }))
+}
+
+pub(crate) fn build_rendered_message_sync(
     store: &rustyfox_storage::StorageStore,
     eml_store: Option<&EmlStore>,
     message_id: &str,
@@ -470,6 +527,16 @@ fn build_rendered_message_sync(
         .map_err(|e| e.to_string())?;
     let labels = labels_map.get(&detail.header.id).cloned().unwrap_or_default();
 
+    let (known_contacts, own_accounts) = load_known_contacts_and_accounts(store);
+    let warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
+        detail.header.from_name.as_deref(),
+        &detail.header.from_addr,
+        reply_to.as_deref(),
+        detail.header.sender_auth,
+        &known_contacts,
+        &own_accounts,
+    );
+
     let (sanitized_html, visible_attachments) =
         render_html_and_visible_attachments(eml_store, &detail, raw_main.as_deref());
     let headers = store
@@ -482,6 +549,8 @@ fn build_rendered_message_sync(
             sanitized_html: sanitized_html.clone(),
             attachments: visible_attachments.clone(),
             body_loaded: true,
+            reply_to: reply_to.clone(),
+            warnings: warnings.clone(),
         }]
     } else {
         headers
@@ -494,40 +563,31 @@ fn build_rendered_message_sync(
                         sanitized_html: sanitized_html.clone(),
                         attachments: visible_attachments.clone(),
                         body_loaded: true,
+                        reply_to: reply_to.clone(),
+                        warnings: warnings.clone(),
                     }
                 } else {
+                    let item_warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
+                        header.from_name.as_deref(),
+                        &header.from_addr,
+                        None,
+                        header.sender_auth,
+                        &known_contacts,
+                        &own_accounts,
+                    );
                     ThreadItem {
                         header,
                         text_body: String::new(),
                         sanitized_html: None,
                         attachments: Vec::new(),
                         body_loaded: false,
+                        reply_to: None,
+                        warnings: item_warnings,
                     }
                 }
             })
             .collect()
     };
-
-    let known_contacts: Vec<String> = store
-        .list_contacts(None, None)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| c.email)
-        .collect();
-    let own_accounts: Vec<String> = store
-        .list_accounts()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|a| a.email)
-        .collect();
-    let warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
-        detail.header.from_name.as_deref(),
-        &detail.header.from_addr,
-        reply_to.as_deref(),
-        detail.header.sender_auth,
-        &known_contacts,
-        &own_accounts,
-    );
 
     Ok(Some(RenderedMessage {
         header: detail.header,
@@ -901,21 +961,7 @@ pub(crate) async fn get_thread_item_body(
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).ok();
-        let Some(detail) = store
-            .get_message_detail(&message_id)
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
-        };
-        let (sanitized_html, visible_attachments) =
-            render_html_and_visible_attachments(eml_store.as_ref(), &detail, None);
-        Ok(Some(ThreadItem {
-            header: detail.header,
-            text_body: detail.text_body,
-            sanitized_html,
-            attachments: visible_attachments,
-            body_loaded: true,
-        }))
+        build_thread_item_sync(&store, eml_store.as_ref(), &message_id)
     })
     .await
     .map_err(|e| e.to_string())?

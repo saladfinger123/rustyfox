@@ -1228,6 +1228,10 @@ export const previewApi = {
           sanitized_html: isSelected ? d.sanitized_html : null,
           attachments: isSelected ? d.attachments : [],
           body_loaded: isSelected,
+          reply_to: isSelected ? (d.reply_to ?? null) : null,
+          warnings: isSelected
+            ? (d.warnings ?? [])
+            : (d.warnings ?? []).filter((w) => w.kind !== "reply_to_mismatch"),
         };
       });
     return {
@@ -1249,6 +1253,8 @@ export const previewApi = {
       sanitized_html: item.sanitized_html,
       attachments: item.attachments,
       body_loaded: true,
+      reply_to: item.reply_to ?? null,
+      warnings: item.warnings ?? [],
     };
   },
 

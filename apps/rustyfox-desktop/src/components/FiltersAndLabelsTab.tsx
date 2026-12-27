@@ -628,17 +628,17 @@ export function FiltersAndLabelsTab({
                     placeholder={t("filters.ruleNamePlaceholder")}
                   />
                 </div>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                  <div className="rf-field">
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 8 }}>
+                  <div className="rf-field" style={{ minWidth: 0 }}>
                     <label>{t("filters.matchLogicLabel")}</label>
-                    <select className="rf-input" value={matchMode} onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)}>
+                    <select className="rf-input" style={{ width: "100%", maxWidth: "100%", minWidth: 0 }} value={matchMode} onChange={(e) => setMatchMode(e.target.value as FilterMatchMode)}>
                       <option value="all">{t("filters.matchAllLong")}</option>
                       <option value="any">{t("filters.matchAnyLong")}</option>
                     </select>
                   </div>
-                  <div className="rf-field">
+                  <div className="rf-field" style={{ minWidth: 0 }}>
                     <label>{t("filters.scopeAccountLabel")}</label>
-                    <select className="rf-input" value={ruleAccountId} onChange={(e) => setRuleAccountId(e.target.value)}>
+                    <select className="rf-input" style={{ width: "100%", maxWidth: "100%", minWidth: 0 }} value={ruleAccountId} onChange={(e) => setRuleAccountId(e.target.value)}>
                       <option value="">{t("attach.allAccounts")}</option>
                       {accounts.map((a) => (
                         <option key={a.id} value={a.id}>

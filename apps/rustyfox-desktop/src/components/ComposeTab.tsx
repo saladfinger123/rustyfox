@@ -57,7 +57,12 @@ import {
 import { ConfirmDialog } from "./ConfirmDialog";
 import { adaptHtmlForDarkPaper } from "./ReadingPane";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
-import { detectMissingAttachmentHint, formatSize, parseEmailList } from "../utils/mail";
+import {
+  detectMissingAttachmentHint,
+  formatOutgoingWarning,
+  formatSize,
+  parseEmailList,
+} from "../utils/mail";
 
 interface ComposeTabProps {
   tabId: string;
@@ -917,29 +922,29 @@ export function ComposeTab({
 
   const executeSendNow = useCallback(async () => {
     if (sendInFlightRef.current || sentFlagRef.current) return;
-    clearUndoTimers();
-    if (saveInFlightRef.current) {
-      await saveInFlightRef.current.catch(() => null);
-    }
-    const snap = flushPendingRecipients();
-    if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
-      toast.error(t("compose.noValidImap"));
-      return;
-    }
-    const validated = validateRecipientsForSend(snap);
-    if (!validated) return;
-
     sendInFlightRef.current = true;
-    setSending(true);
-    setSendError(null);
-    setSendErrorUnknown(false);
-    const staleFailedId = staleFailedOutboxIdRef.current ?? failedOutboxIdRef.current;
-    if (staleFailedId) {
-      failedOutboxIdRef.current = null;
-      staleFailedOutboxIdRef.current = null;
-      void api.discardOutboxMessage(staleFailedId).catch(() => {});
-    }
+    clearUndoTimers();
     try {
+      if (saveInFlightRef.current) {
+        await saveInFlightRef.current.catch(() => null);
+      }
+      const snap = flushPendingRecipients();
+      if (!snap.accountId || !sendableAccounts.some((a) => a.id === snap.accountId)) {
+        toast.error(t("compose.noValidImap"));
+        return;
+      }
+      const validated = validateRecipientsForSend(snap);
+      if (!validated) return;
+
+      setSending(true);
+      setSendError(null);
+      setSendErrorUnknown(false);
+      const staleFailedId = staleFailedOutboxIdRef.current ?? failedOutboxIdRef.current;
+      if (staleFailedId) {
+        failedOutboxIdRef.current = null;
+        staleFailedOutboxIdRef.current = null;
+        void api.discardOutboxMessage(staleFailedId).catch(() => {});
+      }
       const res = await api.sendEmail(buildSendPayload(snap, validated));
       sentFlagRef.current = true;
       launchSendEnvelopeFlight({
@@ -1973,6 +1978,7 @@ export function ComposeTab({
         cancelLabel={t("compose.keepEditing")}
         secondaryLabel={t("compose.missingAttachAddBtn")}
         confirmLabel={t("compose.missingAttachSendAnyway")}
+        initialFocus="cancel"
         onCancel={() => setConfirmMissingAttachOpen(false)}
         onSecondary={() => {
           setConfirmMissingAttachOpen(false);
@@ -1992,17 +1998,7 @@ export function ComposeTab({
             ? outgoingWarnDialog.checkError
               ? t("compose.outgoingWarnCheckFailed", { err: outgoingWarnDialog.checkError })
               : outgoingWarnDialog.warnings
-                  .map((w) =>
-                    w.kind === "lookalike_recipient"
-                      ? t("compose.outgoingWarnLookalike", {
-                          addr: w.affected_addresses.join(", "),
-                          ref: w.reference_value ?? "",
-                        })
-                      : t("compose.outgoingWarnMultiExternal", {
-                          count: w.affected_addresses.length,
-                          domains: w.external_domain_count ?? 2,
-                        }),
-                  )
+                  .map((w) => formatOutgoingWarning(w, t))
                   .join("\n")
             : ""
         }

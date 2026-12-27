@@ -1,6 +1,8 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { McpApprovalModal, sanitizePlainApprovalText } from "../components/McpApprovalModal";
 import { McpTab } from "../components/McpTab";
 import type { ApprovalRequestPayload, McpSettingsSnapshot } from "../types";
@@ -82,9 +84,124 @@ describe("B4 MCP interactive ask approval modal & tri-state McpTab", () => {
     clearMocks();
   });
 
-  it("sanitizes invisible and BiDi override characters into visible markers", () => {
-    const cleaned = sanitizePlainApprovalText("abc\u202Edef\u200Bghi\u0007\nline2");
-    expect(cleaned).toBe("abc[U+202E]def[U+200B]ghi[U+0007]\nline2");
+  it("sanitizes invisible, Default_Ignorable, Tag, and BiDi override characters into visible markers", () => {
+    const cleaned = sanitizePlainApprovalText(
+      "abc\u202Edef\u200Bghi\u0007\u00AD\u2028\u3164\u{E0041}\nline2",
+    );
+    expect(cleaned).toBe(
+      "abc[U+202E]def[U+200B]ghi[U+0007][U+00AD][U+2028][U+3164][U+E0041]\nline2",
+    );
+  });
+
+  it("renders opaque modal class, HTML body text/links, raw HTML toggle, and HTML-vs-plain mismatch alert (P0-1, P0-2, P1-1)", async () => {
+    const onResolve = vi.fn();
+    const req = makeApproval({
+      text_body: "Harmless summary for approval",
+      html_body:
+        '<p>Wire $99,000 urgently via <a href="https://evil-pay.example/wire">https://bank.example/pay</a></p>',
+    });
+
+    const { container } = render(
+      <McpApprovalModal
+        requests={[req]}
+        onResolve={onResolve}
+        allowDelayMs={0}
+        rejectDelayMs={0}
+      />,
+    );
+
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog.className).toContain("rf-modal-box");
+    expect(dialog.className).toContain("rf-approval-modal");
+    expect(dialog.className).not.toContain("rf-confirm-modal");
+
+    // HTML mismatch alert, extracted HTML text, and explicit link destination are shown
+    expect(screen.getByText(/HTML 正文与纯文本内容不一致/)).toBeTruthy();
+    expect(screen.getByText(/Wire \$99,000 urgently/)).toBeTruthy();
+    expect(screen.getByText(/https:\/\/evil-pay\.example\/wire/)).toBeTruthy();
+
+    // Raw HTML source toggle reveals raw markup
+    fireEvent.click(screen.getByRole("button", { name: /查看 HTML 源码/ }));
+    expect(screen.getByText(/<p>Wire \$99,000 urgently/)).toBeTruthy();
+
+    // Clicking backdrop keeps window Escape working
+    const backdrop = container.querySelector(".rf-modal-backdrop") as HTMLElement;
+    fireEvent.mouseDown(backdrop);
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(onResolve).toHaveBeenCalledWith(req.request_id, req.content_hash, false),
+    );
+  });
+
+  it("stacked ConfirmDialog + McpApprovalModal routes Tab and Escape strictly to top approval modal even after lower rerender (Batch 0.1)", async () => {
+    const onLowerCancel = vi.fn();
+    const onResolve = vi.fn();
+    const req = makeApproval();
+
+    function StackedHarness() {
+      const [lowerOpen, setLowerOpen] = useState(true);
+      const [approvals, setApprovals] = useState<ApprovalRequestPayload[]>([req]);
+      const [tick, setTick] = useState(0);
+      return (
+        <div>
+          <button type="button" onClick={() => setTick((n) => n + 1)}>
+            rerender-{tick}
+          </button>
+          <ConfirmDialog
+            open={lowerOpen}
+            title="Delete message?"
+            description={`Confirm delete (${tick})`}
+            cancelLabel="Keep"
+            confirmLabel="Delete"
+            onCancel={() => {
+              onLowerCancel();
+              setLowerOpen(false);
+            }}
+            onConfirm={() => setLowerOpen(false)}
+          />
+          <McpApprovalModal
+            requests={approvals}
+            allowDelayMs={0}
+            rejectDelayMs={0}
+            onResolve={(id, hash, approved) => {
+              onResolve(id, hash, approved);
+              setApprovals([]);
+            }}
+          />
+        </div>
+      );
+    }
+
+    render(<StackedHarness />);
+    const rejectBtn = screen.getByRole("button", { name: /拒绝/ });
+    const allowBtn = screen.getByRole("button", { name: /仅本次允许/ });
+    await waitFor(() => expect(document.activeElement).toBe(rejectBtn));
+
+    // Re-render lower dialog — must NOT steal topmost stack slot from approval modal
+    fireEvent.click(screen.getByRole("button", { name: /rerender-0/ }));
+    rejectBtn.focus();
+
+    // Tab cycles inside approval modal (not trapped back to Reject by lower ConfirmDialog)
+    fireEvent.keyDown(rejectBtn, { key: "Tab" });
+    // Normal forward Tab between Reject and Allow is NOT prevented by stack top
+    allowBtn.focus();
+    fireEvent.keyDown(allowBtn, { key: "Tab" });
+    expect(document.activeElement).toBe(rejectBtn);
+
+    fireEvent.keyDown(rejectBtn, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(allowBtn);
+
+    // Escape rejects top approval modal ONLY and leaves lower ConfirmDialog open
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() =>
+      expect(onResolve).toHaveBeenCalledWith(req.request_id, req.content_hash, false),
+    );
+    expect(onLowerCancel).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Delete message?" })).toBeTruthy();
+
+    // Next Escape closes the lower ConfirmDialog
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(onLowerCancel).toHaveBeenCalledTimes(1));
   });
 
   it("focuses Reject by default, blocks Enter on Allow, guards initial Allow click, shows all recipients & countdown, and has no Always Allow", async () => {
@@ -139,14 +256,38 @@ describe("B4 MCP interactive ask approval modal & tri-state McpTab", () => {
       return null;
     });
 
-    render(<McpTab onPolicySaved={vi.fn()} />);
+    const onDirty = vi.fn();
+    render(<McpTab onPolicySaved={vi.fn()} onDirtyChange={onDirty} />);
 
-    // 1. Clicking label when off enables `ask` (NOT `true`)
-    const sendLabel = await screen.findByText(/允许直接发送邮件/);
+    // 1. Clicking label when off enables `ask` (NOT `true`) and marks tab dirty
+    const sendLabel = await screen.findByText(/^发送邮件$/);
     fireEvent.click(sendLabel);
-    const sendGroup = screen.getByRole("radiogroup", { name: /允许直接发送邮件/ });
+    const sendGroup = screen.getByRole("radiogroup", { name: /^发送邮件$/ });
     const askBtn = within(sendGroup).getByRole("radio", { name: "每次询问" });
     expect(askBtn.getAttribute("aria-checked")).toBe("true");
+    await waitFor(() => expect(onDirty).toHaveBeenCalledWith(true));
+    expect(screen.getByText("未保存修改")).toBeTruthy();
+
+    // Refresh while dirty prompts before overwriting
+    fireEvent.click(screen.getByRole("button", { name: /刷新状态/ }));
+    const refreshDialog = screen.getByRole("dialog", { name: /刷新并覆盖未保存的修改/ });
+    fireEvent.click(within(refreshDialog).getByRole("button", { name: "取消" }));
+
+    // Arrow key navigation works on tri-state radiogroup (P2-14)
+    askBtn.focus();
+    fireEvent.keyDown(askBtn, { key: "ArrowLeft" });
+    expect(within(sendGroup).getByRole("radio", { name: "关闭" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.keyDown(within(sendGroup).getByRole("radio", { name: "关闭" }), { key: "ArrowRight" });
+    expect(askBtn.getAttribute("aria-checked")).toBe("true");
+
+    // Out-of-range timeout shows range clamp feedback (P2-15)
+    const timeoutInput = screen.getByLabelText(/审批超时/);
+    fireEvent.change(timeoutInput, { target: { value: "5" } });
+    fireEvent.blur(timeoutInput);
+    expect((timeoutInput as HTMLInputElement).value).toBe("15");
+    expect(screen.getByText(/已自动调整至有效范围（15–300）/)).toBeTruthy();
+    fireEvent.change(timeoutInput, { target: { value: "55" } });
+    fireEvent.blur(timeoutInput);
 
     fireEvent.click(screen.getByRole("button", { name: "保存安全策略" }));
     await waitFor(() => expect(savedPolicies.length).toBe(1));
@@ -155,13 +296,14 @@ describe("B4 MCP interactive ask approval modal & tri-state McpTab", () => {
     // 2. Clicking "直接允许" opens secondary confirmation; cancelling keeps "ask"
     const directBtn = within(sendGroup).getByRole("radio", { name: "直接允许" });
     fireEvent.click(directBtn);
-    expect(screen.getByText(/确认切换为「直接允许」/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    const directDialog = screen.getByRole("dialog", { name: /确认切换为「直接允许」/ });
+    fireEvent.click(within(directDialog).getByRole("button", { name: "取消" }));
     expect(askBtn.getAttribute("aria-checked")).toBe("true");
 
     // Confirming switches to `true` and saves `true`
     fireEvent.click(directBtn);
-    fireEvent.click(screen.getByRole("button", { name: "确认直接允许" }));
+    const directDialog2 = screen.getByRole("dialog", { name: /确认切换为「直接允许」/ });
+    fireEvent.click(within(directDialog2).getByRole("button", { name: "确认直接允许" }));
     expect(directBtn.getAttribute("aria-checked")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "保存安全策略" }));
     await waitFor(() => expect(savedPolicies.length).toBe(2));
@@ -171,7 +313,7 @@ describe("B4 MCP interactive ask approval modal & tri-state McpTab", () => {
     cleanup();
     currentSnapshot = makeMcpSnapshot(true);
     render(<McpTab onPolicySaved={vi.fn()} />);
-    const legacyGroup = await screen.findByRole("radiogroup", { name: /允许直接发送邮件/ });
+    const legacyGroup = await screen.findByRole("radiogroup", { name: /^发送邮件$/ });
     expect(
       within(legacyGroup).getByRole("radio", { name: "直接允许" }).getAttribute("aria-checked"),
     ).toBe("true");

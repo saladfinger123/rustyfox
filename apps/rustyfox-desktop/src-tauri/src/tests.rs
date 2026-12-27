@@ -895,3 +895,80 @@ use crate::{
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn thread_open_skips_old_eml_reads_and_expand_loads_reply_to_and_warnings() {
+        let dir = std::env::temp_dir().join(format!("rf_thr_lazy_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = rustyfox_storage::StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = rustyfox_storage::EmlStore::new(&dir).unwrap();
+
+        let acct = rustyfox_core::model::Account::new_local_archive("a_thr", "Thread");
+        store.upsert_account(&acct).unwrap();
+        let inbox = store
+            .get_or_create_folder("a_thr", "INBOX", rustyfox_core::model::FolderRole::Inbox)
+            .unwrap();
+
+        let insert_msg = |id: &str, raw: &[u8], auth: rustyfox_core::model::SenderAuthStatus| {
+            let (rel, sha) = eml_store.write_eml("a_thr", "INBOX", 1_790_000_000, id, raw).unwrap();
+            let mut detail = rustyfox_core::eml::parse_eml_bytes(
+                raw,
+                rustyfox_core::eml::ParseEmlParams {
+                    id: id.into(),
+                    account_id: "a_thr",
+                    folder_id: &inbox.id,
+                    imap_uid: None,
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: true,
+                    is_starred: false,
+                },
+            );
+            detail.header.thread_id = "thr_shared_1".into();
+            detail.header.sender_auth = auth;
+            store.insert_message(&detail).unwrap();
+        };
+
+        insert_msg(
+            "m_old_1",
+            b"From: Alice <alice@example.com>\r\nReply-To: attacker@evil.com\r\nSubject: Q4 Plan\r\nMessage-ID: <m1@ex>\r\nDate: Mon, 01 Dec 2026 10:00:00 +0000\r\n\r\nFirst\r\n",
+            rustyfox_core::model::SenderAuthStatus::Fail,
+        );
+        insert_msg(
+            "m_old_2",
+            b"From: Bob <bob@example.com>\r\nSubject: Re: Q4 Plan\r\nMessage-ID: <m2@ex>\r\nIn-Reply-To: <m1@ex>\r\nDate: Mon, 01 Dec 2026 11:00:00 +0000\r\n\r\nSecond\r\n",
+            rustyfox_core::model::SenderAuthStatus::Pass,
+        );
+        insert_msg(
+            "m_cur_3",
+            b"From: Carol <carol@example.com>\r\nSubject: Re: Q4 Plan\r\nMessage-ID: <m3@ex>\r\nIn-Reply-To: <m2@ex>\r\nDate: Mon, 01 Dec 2026 12:00:00 +0000\r\n\r\nLatest\r\n",
+            rustyfox_core::model::SenderAuthStatus::Pass,
+        );
+
+        let rendered = crate::commands::messages::build_rendered_message_sync(
+            &store,
+            Some(&eml_store),
+            "m_cur_3",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(rendered.thread.len(), 3);
+        let old1 = rendered.thread.iter().find(|it| it.header.id == "m_old_1").unwrap();
+        assert!(!old1.body_loaded);
+        assert!(old1.reply_to.is_none());
+        assert!(old1.warnings.iter().any(|w| w.kind == rustyfox_core::sender_warnings::MessageWarningKind::AuthFailed));
+        assert!(!old1.warnings.iter().any(|w| w.kind == rustyfox_core::sender_warnings::MessageWarningKind::ReplyToMismatch));
+
+        let expanded = crate::commands::messages::build_thread_item_sync(
+            &store,
+            Some(&eml_store),
+            "m_old_1",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(expanded.body_loaded);
+        assert_eq!(expanded.reply_to.as_deref(), Some("attacker@evil.com"));
+        assert!(expanded.warnings.iter().any(|w| w.kind == rustyfox_core::sender_warnings::MessageWarningKind::ReplyToMismatch));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }

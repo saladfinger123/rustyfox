@@ -100,7 +100,7 @@ describe("Phase 5 secondary tabs", () => {
     expect(domainsInput.value).toBe("company.com,");
     fireEvent.change(domainsInput, { target: { value: "company.com, partner.cn" } });
 
-    const permDeleteGroup = screen.getByRole("radiogroup", { name: /允许永久删除邮件/ });
+    const permDeleteGroup = screen.getByRole("radiogroup", { name: /永久删除邮件/ });
     const askRadio = permDeleteGroup.querySelector('button[role="radio"]:nth-child(2)') as HTMLButtonElement;
     fireEvent.click(askRadio);
 

@@ -232,6 +232,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: '<p>Promo <img src="https://evil.com/pixel.png" /></p>',
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         },
         {
           header: { ...base.header, id: "m_trusted", from_addr: "colleague@company.com" },
@@ -239,6 +241,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: '<p>Hi <img src="https://trusted.example.com/ok.png" /></p>',
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         },
       ],
     };
@@ -290,6 +294,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: "<p>懒加载历史正文内容</p>",
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         };
       }
       if (cmd === "get_draft") return null;
@@ -314,6 +320,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: null,
           attachments: [],
           body_loaded: false,
+          reply_to: null,
+          warnings: [],
         },
         {
           header: { ...base.header, id: "m_latest", is_read: true, from_name: "当前发件人" },
@@ -321,6 +329,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: "<p>最新一封正文</p>",
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         },
       ],
     };
@@ -1024,6 +1034,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: "<p>早先内容</p>",
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         },
         {
           header: base.header,
@@ -1031,6 +1043,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: base.sanitized_html,
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         },
       ],
     };
@@ -1250,6 +1264,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
           sanitized_html: base.sanitized_html,
           attachments: [],
           body_loaded: true,
+          reply_to: null,
+          warnings: [],
         },
       ],
     };
@@ -1305,5 +1321,71 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       />,
     );
     await waitFor(() => expect(fetchedUrls).toEqual([["https://cdn.example.com/logo.png"]]));
+  });
+
+  it("blocks replying to an unloaded thread card when loading its body fails (Batch 0.2)", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "get_thread_item_body") throw new Error("disk read error");
+      return null;
+    });
+
+    const onReply = vi.fn();
+    const base = sampleDetail();
+    const detail: RenderedMessage = {
+      ...base,
+      thread: [
+        {
+          header: { ...base.header, id: "m_unloaded_old", from_name: "Old Sender", from_addr: "old@example.com" },
+          text_body: "",
+          sanitized_html: null,
+          attachments: [],
+          body_loaded: false,
+          reply_to: null,
+          warnings: [],
+        },
+        {
+          header: base.header,
+          text_body: base.text_body,
+          sanitized_html: base.sanitized_html,
+          attachments: [],
+          body_loaded: true,
+          reply_to: null,
+          warnings: [],
+        },
+      ],
+    };
+
+    render(
+      <ReadingPane
+        detail={detail}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        conversationMode
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={onReply}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // Expand old unloaded card -> body load fails
+    fireEvent.click(screen.getByText("Old Sender"));
+    await waitFor(() => expect(screen.getByText("未能加载该封邮件正文")).toBeTruthy());
+
+    // Clicking Reply on the unloaded card must NOT invoke onReply (would drop Reply-To)
+    const replyBtns = screen.getAllByTitle("回复此封");
+    fireEvent.click(replyBtns[0]);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(onReply).not.toHaveBeenCalled();
   });
 });

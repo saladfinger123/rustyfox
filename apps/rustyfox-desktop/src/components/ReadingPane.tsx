@@ -50,6 +50,7 @@ import type {
   Folder,
   LabelWithCounts,
   MessageHeader,
+  OutgoingWarning,
   RenderedMessage,
   ResolvedLanguage,
   ResolvedTheme,
@@ -61,6 +62,7 @@ import {
   buildReplySubject,
   detectLinkDomainMismatch,
   extractHttpsHost,
+  formatOutgoingWarning,
   formatSize,
 } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
@@ -373,7 +375,7 @@ function escapeHtmlPlain(s: string): string {
 
 function linkifyPlainLine(escapedLine: string): string {
   return escapedLine.replace(
-    /((?:https?:\/\/|mailto:)[^\s<>"'\u3002\uff0c\uff1b\uff1a\uff1f\uff01\u3001\uff09\u3011\u300b]+)/gi,
+    /((?:https?:\/\/|mailto:)[^\s<>"'\u3002\uff0c\uff1b\uff1a\uff1f\uff01\u3001\uff08\uff09\u3010\u3011\u300a\u300b]+)/gi,
     (match) => {
       const stripped = match.replace(/[.,);:!?]+$/, "");
       const suffix = match.slice(stripped.length);
@@ -453,6 +455,7 @@ export function buildSandboxedSrcDoc(
   const darkBaseCss = darkPaper
     ? `html { color-scheme: dark; }
   th { background-color: #242424; font-weight: 600; }
+  table, th, td { border-color: ${border} !important; }
   .rf-quote-meta, .rf-quote-divider { color: ${muted} !important; }
   blockquote.rf-quote { border-left-color: ${quoteBorder} !important; }`
     : `html { color-scheme: light; }
@@ -572,10 +575,12 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
   const [expanded, setExpanded] = useState(false);
   const [singleRowLimit, setSingleRowLimit] = useState<number | null>(null);
   const [tnefState, setTnefState] = useState<
-    Record<number, { open: boolean; loading: boolean; listing?: TnefListing; error?: string }>
+    Record<string, { open: boolean; loading: boolean; listing?: TnefListing; error?: string }>
   >({});
   const containerRef = useRef<HTMLDivElement | null>(null);
   const clickTimerRef = useRef<number | null>(null);
+  const currentMessageIdRef = useRef(messageId);
+  currentMessageIdRef.current = messageId;
   useEffect(() => {
     setExpanded(false);
     setSingleRowLimit(null);
@@ -606,9 +611,9 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
         return;
       }
       // Reserve space for "+N more" + "Save all" controls so collapsed strip stays strictly on 1 row
-      const reservePx = visibleAttachments.length > 1 ? 185 : 0;
+      const reservePx = visibleAttachments.length > 1 ? 220 : 0;
       const budget = Math.max(180, w - reservePx);
-      const estimatedChipPx = 228;
+      const estimatedChipPx = 256;
       const fit = Math.max(1, Math.floor(budget / estimatedChipPx));
       setSingleRowLimit(fit < visibleAttachments.length ? fit : null);
     };
@@ -658,26 +663,30 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
   };
 
   const handleToggleTnef = (att: AttachmentMeta) => {
+    const reqMessageId = messageId;
     const idx = att.part_index;
-    const cur = tnefState[idx];
+    const key = `${reqMessageId}:${idx}`;
+    const cur = tnefState[key];
     if (cur?.open) {
-      setTnefState((prev) => ({ ...prev, [idx]: { ...prev[idx], open: false } }));
+      setTnefState((prev) => ({ ...prev, [key]: { ...prev[key], open: false } }));
       return;
     }
     if (cur?.listing) {
-      setTnefState((prev) => ({ ...prev, [idx]: { ...prev[idx], open: true } }));
+      setTnefState((prev) => ({ ...prev, [key]: { ...prev[key], open: true } }));
       return;
     }
-    setTnefState((prev) => ({ ...prev, [idx]: { open: true, loading: true } }));
+    setTnefState((prev) => ({ ...prev, [key]: { open: true, loading: true } }));
     void api
-      .listTnefAttachments(messageId, idx)
+      .listTnefAttachments(reqMessageId, idx)
       .then((listing) => {
-        setTnefState((prev) => ({ ...prev, [idx]: { open: true, loading: false, listing } }));
+        if (currentMessageIdRef.current !== reqMessageId) return;
+        setTnefState((prev) => ({ ...prev, [key]: { open: true, loading: false, listing } }));
       })
       .catch((err) => {
+        if (currentMessageIdRef.current !== reqMessageId) return;
         setTnefState((prev) => ({
           ...prev,
-          [idx]: { open: true, loading: false, error: String(err) },
+          [key]: { open: true, loading: false, error: String(err) },
         }));
       });
   };
@@ -700,7 +709,7 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
   };
 
   const openTnefEntries = visibleAttachments.filter(
-    (att) => isTnefAttachmentMeta(att) && tnefState[att.part_index]?.open,
+    (att) => isTnefAttachmentMeta(att) && tnefState[`${messageId}:${att.part_index}`]?.open,
   );
 
   return (
@@ -711,12 +720,13 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
       >
         {displayedAttachments.map((att) => {
           const isTnef = isTnefAttachmentMeta(att);
-          const tState = tnefState[att.part_index];
+          const tState = tnefState[`${messageId}:${att.part_index}`];
           return (
             <div key={att.id} className="rf-attach-chip-group">
               <button
                 type="button"
                 className="rf-attach-chip-main"
+                aria-expanded={isTnef ? Boolean(tState?.open) : undefined}
                 onClick={() => {
                   if (isTnef) {
                     handleToggleTnef(att);
@@ -745,7 +755,7 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
                     : t("reading.openAttachmentSystemTip")
                 }
               >
-                <Paperclip size={12} strokeWidth={strokeW} />
+                <Paperclip size={12} strokeWidth={strokeW} style={{ flexShrink: 0 }} />
                 {att.is_cached === false && (
                   <span title={t("reading.uncachedAttachmentTip")} style={{ display: "inline-flex", color: "var(--ink-tertiary)", flexShrink: 0 }}>
                     <Cloud size={11} />
@@ -754,7 +764,7 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
                 <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {att.filename}
                 </span>
-                <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+                <span className="tabular" style={{ color: "var(--ink-tertiary)", whiteSpace: "nowrap", flexShrink: 0 }}>
                   {formatSize(att.size_bytes)}
                 </span>
               </button>
@@ -762,7 +772,8 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
                 <button
                   type="button"
                   className="rf-attach-chip-act"
-                  style={{ width: "auto", padding: "0 6px", fontSize: 11 }}
+                  style={{ width: "auto", padding: "0 6px", fontSize: 11, whiteSpace: "nowrap" }}
+                  aria-expanded={Boolean(tState?.open)}
                   onClick={() => handleToggleTnef(att)}
                   title={tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
                 >
@@ -833,7 +844,7 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
         )}
       </div>
       {openTnefEntries.map((att) => {
-        const st = tnefState[att.part_index];
+        const st = tnefState[`${messageId}:${att.part_index}`];
         if (!st) return null;
         return (
           <div
@@ -863,18 +874,30 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
                         <button
                           type="button"
                           className="rf-attach-chip-main"
-                          onClick={() => onPreview(messageId, att, inner)}
+                          onClick={() => {
+                            if (clickTimerRef.current !== null) {
+                              window.clearTimeout(clickTimerRef.current);
+                            }
+                            clickTimerRef.current = window.setTimeout(() => {
+                              clickTimerRef.current = null;
+                              onPreview(messageId, att, inner);
+                            }, 220);
+                          }}
                           onDoubleClick={(e) => {
                             e.preventDefault();
+                            if (clickTimerRef.current !== null) {
+                              window.clearTimeout(clickTimerRef.current);
+                              clickTimerRef.current = null;
+                            }
                             handleOpenTnefSystem(att, inner);
                           }}
                           title={t("reading.openAttachmentSystemTip")}
                         >
-                          <Paperclip size={11} strokeWidth={strokeW} />
+                          <Paperclip size={11} strokeWidth={strokeW} style={{ flexShrink: 0 }} />
                           <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {inner.filename}
                           </span>
-                          <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+                          <span className="tabular" style={{ color: "var(--ink-tertiary)", whiteSpace: "nowrap", flexShrink: 0 }}>
                             {formatSize(inner.size_bytes)}
                           </span>
                         </button>
@@ -1077,6 +1100,8 @@ function StackedThreadCard({
           <div className="rf-conv-card-subbar">
             <MessageHeaderMeta
               header={item.header}
+              replyTo={item.reply_to ?? null}
+              warnings={item.warnings}
               variant="compact"
               expanded={headerExpanded}
               onToggleExpanded={() => setHeaderExpanded((v) => !v)}
@@ -1258,6 +1283,15 @@ export function ReadingPane({
   const [quickReply, setQuickReply] = useState("");
   const [sendingQuick, setSendingQuick] = useState(false);
   const [confirmQuickSendOpen, setConfirmQuickSendOpen] = useState(false);
+  const [quickOutgoingWarnDialog, setQuickOutgoingWarnDialog] = useState<{
+    warnings: OutgoingWarning[];
+    replyToMismatch?: { replyTo: string; from: string };
+    checkError?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setQuickOutgoingWarnDialog(null);
+  }, [detail?.header.id]);
   const [allowRemoteForMsgId, setAllowRemoteForMsgId] = useState<string | null>(null);
   const allowRemoteForMsg = Boolean(detail && allowRemoteForMsgId === detail.header.id);
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
@@ -2035,7 +2069,7 @@ export function ReadingPane({
         const isSingleKey =
           !ctrl &&
           !evt.altKey &&
-          (["j", "k", "r", "a", "f", "s", "e", "l", "c", "o", "/", "#", "?"].includes(lower) ||
+          (["j", "k", "r", "a", "f", "s", "e", "l", "c", "o", "v", "/", "#", "?"].includes(lower) ||
             ["Delete", "Backspace", "Escape", "F3", "F5", "F9", "Insert", "Enter"].includes(evt.key) ||
             (evt.shiftKey && evt.key === "Delete"));
         const isAppModifier =
@@ -2178,7 +2212,13 @@ export function ReadingPane({
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (paneRef.current && paneRef.current.offsetParent === null) return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (
+        document.querySelector(
+          '[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]',
+        )
+      ) {
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         handlePrint();
@@ -2188,10 +2228,43 @@ export function ReadingPane({
     return () => window.removeEventListener("keydown", onKey);
   }, [detail, handlePrint]);
 
-  const handleQuickReplySubmit = async () => {
+  const handleQuickReplySubmit = async (bypassOutgoingWarn = false) => {
     if (!detail || !quickReply.trim() || sendingQuick) return;
     setSendingQuick(true);
     try {
+      if (!bypassOutgoingWarn) {
+        const replyToTrimmed = detail.reply_to?.trim() ?? "";
+        const targetAddr = replyToTrimmed || detail.header.from_addr;
+        const replyToMismatch =
+          replyToTrimmed &&
+          replyToTrimmed.toLowerCase() !== detail.header.from_addr.trim().toLowerCase()
+            ? { replyTo: replyToTrimmed, from: detail.header.from_addr }
+            : undefined;
+        const imapAcct =
+          accounts.find((a) => a.id === detail.header.account_id && a.kind === "imap") ??
+          accounts.find((a) => a.kind === "imap");
+        const checkAcctId = imapAcct?.id ?? detail.header.account_id;
+        let warnings: OutgoingWarning[] = [];
+        let checkError: string | undefined;
+        if (checkAcctId && targetAddr) {
+          try {
+            const res = await api.checkOutgoingRecipients(
+              checkAcctId,
+              [targetAddr],
+              [],
+              [],
+              detail.header.rfc_message_id ?? null,
+            );
+            if (Array.isArray(res)) warnings = res;
+          } catch (err) {
+            checkError = String(err);
+          }
+        }
+        if (warnings.length > 0 || replyToMismatch || checkError) {
+          setQuickOutgoingWarnDialog({ warnings, replyToMismatch, checkError });
+          return;
+        }
+      }
       await onQuickSend(detail, quickReply.trim());
       hadQuickDraftRef.current = false;
       quickEditedRef.current = false;
@@ -2412,10 +2485,15 @@ export function ReadingPane({
     attachments: item.attachments,
     labels: item.header.id === detail.header.id ? detail.labels : [],
     thread: detail.thread,
-    reply_to: item.header.id === detail.header.id ? detail.reply_to : null,
+    reply_to: item.reply_to ?? (item.header.id === detail.header.id ? detail.reply_to : null),
     one_click_unsubscribe_url: item.header.id === detail.header.id ? detail.one_click_unsubscribe_url : null,
     auth_info: item.header.id === detail.header.id ? detail.auth_info : null,
-    warnings: item.header.id === detail.header.id ? detail.warnings : [],
+    warnings:
+      item.warnings && item.warnings.length > 0
+        ? item.warnings
+        : item.header.id === detail.header.id
+          ? detail.warnings
+          : [],
   });
 
   const unsubscribeDomain = detail.one_click_unsubscribe_url
@@ -3288,8 +3366,9 @@ export function ReadingPane({
         </div>
       )}
 
-      {isStackedConv ? (
-        <div className="rf-conv-stack" data-dark-safe-paper={darkSafePaper ? "1" : "0"}>
+      <div className="rf-reading-viewport">
+        {isStackedConv ? (
+          <div className="rf-conv-stack" data-dark-safe-paper={darkSafePaper ? "1" : "0"}>
           {effectiveThread.map((item) => (
             <StackedThreadCard
               key={item.header.id}
@@ -3320,14 +3399,24 @@ export function ReadingPane({
               }}
               onRetryLoad={(it) => void ensureItemLoaded(it)}
               onReplyItem={(mode, it) => {
-                void ensureItemLoaded(it).then((loaded) => onReply(mode, toRenderedFromItem(loaded)));
+                void ensureItemLoaded(it).then((loaded) => {
+                  if (!loaded.body_loaded) {
+                    toast.error(t("reading.loadItemFailed"));
+                    return;
+                  }
+                  onReply(mode, toRenderedFromItem(loaded));
+                });
               }}
               onReplyOnlyItem={
                 onReplyToAddress
                   ? (it, addr) => {
-                      void ensureItemLoaded(it).then((loaded) =>
-                        onReplyToAddress(toRenderedFromItem(loaded), addr),
-                      );
+                      void ensureItemLoaded(it).then((loaded) => {
+                        if (!loaded.body_loaded) {
+                          toast.error(t("reading.loadItemFailed"));
+                          return;
+                        }
+                        onReplyToAddress(toRenderedFromItem(loaded), addr);
+                      });
                     }
                   : undefined
               }
@@ -3358,48 +3447,50 @@ export function ReadingPane({
             />
           ))}
         </div>
-      ) : (
-        <div className="rf-reading-body" style={{ position: "relative" }}>
-          <iframe
-            ref={iframeRef}
-            className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
-            data-dark-safe-paper={darkSafePaper ? "1" : "0"}
-            title={t("reading.paneAria")}
-            sandbox="allow-same-origin"
-            srcDoc={srcDoc}
-            onLoad={() => bindIframeEvents(iframeRef.current, false)}
-          />
-          {hoveredLink && (
-            <div
-              role="status"
-              className="mono"
-              style={{
-                position: "absolute",
-                left: 0,
-                right: 0,
-                bottom: 0,
-                padding: "3px 10px",
-                fontSize: 11,
-                lineHeight: 1.4,
-                background: "var(--surface-1)",
-                borderTop: "1px solid var(--edge)",
-                color: hoveredLink.mismatch ? "var(--status-danger)" : "var(--ink-secondary)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-                pointerEvents: "none",
-              }}
-            >
-              {hoveredLink.mismatch
-                ? t("reading.linkHoverMismatch", {
-                    href: hoveredLink.href,
-                    displayed: hoveredLink.mismatch.displayedHost,
-                  })
-                : hoveredLink.href}
-            </div>
-          )}
-        </div>
-      )}
+        ) : (
+          <div className="rf-reading-body">
+            <iframe
+              ref={iframeRef}
+              className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
+              data-dark-safe-paper={darkSafePaper ? "1" : "0"}
+              title={t("reading.paneAria")}
+              sandbox="allow-same-origin"
+              srcDoc={srcDoc}
+              onLoad={() => bindIframeEvents(iframeRef.current, false)}
+            />
+          </div>
+        )}
+        {hoveredLink && (
+          <div
+            role="status"
+            className="mono"
+            style={{
+              position: "absolute",
+              left: 0,
+              right: 0,
+              bottom: 0,
+              padding: "3px 10px",
+              fontSize: 11,
+              lineHeight: 1.4,
+              background: "var(--surface-1)",
+              borderTop: "1px solid var(--edge)",
+              color: hoveredLink.mismatch ? "var(--status-danger)" : "var(--ink-secondary)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              pointerEvents: "none",
+              zIndex: 5,
+            }}
+          >
+            {hoveredLink.mismatch
+              ? t("reading.linkHoverMismatch", {
+                  href: hoveredLink.href,
+                  displayed: hoveredLink.mismatch.displayedHost,
+                })
+              : hoveredLink.href}
+          </div>
+        )}
+      </div>
 
       <div className="rf-quick-reply">
         <input
@@ -3409,6 +3500,7 @@ export function ReadingPane({
             setQuickReply(e.target.value);
           }}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
               e.preventDefault();
               if (confirmShortcutSend && quickReply.trim().length > 0 && !sendingQuick) {
@@ -3419,7 +3511,11 @@ export function ReadingPane({
             }
           }}
           placeholder={t("reading.quickReplyPlaceholder", {
-            name: detail.header.from_name || detail.header.from_addr,
+            name:
+              detail.reply_to?.trim() &&
+              detail.reply_to.trim().toLowerCase() !== detail.header.from_addr.trim().toLowerCase()
+                ? detail.reply_to.trim()
+                : detail.header.from_name || detail.header.from_addr,
           })}
         />
         {onPopOutQuickReply && (
@@ -3462,6 +3558,37 @@ export function ReadingPane({
         onConfirm={() => {
           setConfirmQuickSendOpen(false);
           void handleQuickReplySubmit();
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(quickOutgoingWarnDialog)}
+        title={t("compose.outgoingWarnTitle")}
+        description={
+          quickOutgoingWarnDialog
+            ? [
+                ...(quickOutgoingWarnDialog.replyToMismatch
+                  ? [
+                      t("reading.quickReplyToMismatchWarn", {
+                        replyTo: quickOutgoingWarnDialog.replyToMismatch.replyTo,
+                        from: quickOutgoingWarnDialog.replyToMismatch.from,
+                      }),
+                    ]
+                  : []),
+                ...quickOutgoingWarnDialog.warnings.map((w) => formatOutgoingWarning(w, t)),
+                ...(quickOutgoingWarnDialog.checkError
+                  ? [t("compose.outgoingWarnCheckFailed", { err: quickOutgoingWarnDialog.checkError })]
+                  : []),
+              ].join("\n")
+            : ""
+        }
+        cancelLabel={t("compose.outgoingWarnCancelBtn")}
+        confirmLabel={t("compose.outgoingWarnSendAnywayBtn")}
+        confirmDanger
+        onCancel={() => setQuickOutgoingWarnDialog(null)}
+        onConfirm={() => {
+          setQuickOutgoingWarnDialog(null);
+          void handleQuickReplySubmit(true);
         }}
       />
 

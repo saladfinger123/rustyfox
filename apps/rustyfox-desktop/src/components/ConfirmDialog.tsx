@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef } from "react";
 import type React from "react";
 import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
+import { MODAL_FOCUSABLE_SELECTOR, useModalKeyTrap } from "../hooks/useModalKeyTrap";
 import { useI18n } from "../i18n";
 
 interface ConfirmDialogProps {
@@ -12,14 +13,15 @@ interface ConfirmDialogProps {
   secondaryDanger?: boolean;
   confirmLabel: string;
   confirmDanger?: boolean;
+  /** Explicitly choose which button receives initial focus ("cancel" defaults to first/cancel button). */
+  initialFocus?: "confirm" | "cancel";
   busy?: boolean;
   onCancel: () => void;
   onSecondary?: () => void;
   onConfirm: () => void;
 }
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE_SELECTOR = MODAL_FOCUSABLE_SELECTOR;
 
 export function ConfirmDialog({
   open,
@@ -30,6 +32,7 @@ export function ConfirmDialog({
   secondaryDanger = false,
   confirmLabel,
   confirmDanger = false,
+  initialFocus,
   busy = false,
   onCancel,
   onSecondary,
@@ -53,11 +56,24 @@ export function ConfirmDialog({
     if (!open) return;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
     const releaseScroll = acquireScrollLock();
-    const focusTimer = window.setTimeout(() => {
+    return () => {
+      releaseScroll();
+      const active = document.activeElement;
+      if (!active || active === document.body || dialogRef.current?.contains(active)) {
+        previousFocusRef.current?.focus();
+      }
+    };
+  }, [open]);
+
+  // Run focus after `mounted` is true so `dialogRef.current` is guaranteed to exist in DOM.
+  useEffect(() => {
+    if (!open || !mounted) return;
+    const focusDialog = () => {
       const box = dialogRef.current;
       if (!box) return;
       const focusables = box.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-      const initial = confirmDanger
+      const preferCancel = initialFocus === "cancel" || (initialFocus !== "confirm" && confirmDanger);
+      const initial = preferCancel
         ? focusables[0]
         : (focusables[focusables.length - 1] ?? focusables[0]);
       if (initial) {
@@ -65,60 +81,32 @@ export function ConfirmDialog({
       } else {
         box.focus();
       }
-    }, 0);
-    return () => {
-      window.clearTimeout(focusTimer);
-      releaseScroll();
-      const active = document.activeElement;
-      if (!active || active === document.body || dialogRef.current?.contains(active)) {
-        previousFocusRef.current?.focus();
-      }
     };
-  }, [open, confirmDanger]);
+    focusDialog();
+    const rafId = window.requestAnimationFrame(() => {
+      const box = dialogRef.current;
+      if (box && !box.contains(document.activeElement)) {
+        focusDialog();
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [open, mounted, confirmDanger, initialFocus]);
 
-  // Capture Escape at window level while open so disabled buttons during `busy`
-  // cannot leak Escape to global shortcut handlers and dismiss the modal mid-flight.
-  useEffect(() => {
-    if (!open) return;
-    const onWinKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        if (!busy) onCancel();
-      }
-    };
-    window.addEventListener("keydown", onWinKeyDown, true);
-    return () => window.removeEventListener("keydown", onWinKeyDown, true);
-  }, [open, busy, onCancel]);
+  useModalKeyTrap({
+    active: open && mounted,
+    containerRef: dialogRef,
+    onEscape: () => {
+      if (!busy) onCancel();
+    },
+  });
 
   if (!mounted) return null;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape") {
-      e.stopPropagation();
-      if (!busy) onCancel();
+    if (e.key === "Escape" || e.key === "Tab") {
       return;
     }
-    if (e.key !== "Tab") {
-      e.stopPropagation();
-      return;
-    }
-    const box = dialogRef.current;
-    if (!box) return;
-    const focusables = Array.from(box.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-    if (focusables.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
+    e.stopPropagation();
   };
 
   return (
@@ -143,7 +131,7 @@ export function ConfirmDialog({
         <strong id={titleId} style={{ fontSize: 14 }}>
           {snap.title}
         </strong>
-        <div id={descId} style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+        <div id={descId} style={{ fontSize: 12.5, color: "var(--ink-secondary)", whiteSpace: "pre-line" }}>
           {snap.description}
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>

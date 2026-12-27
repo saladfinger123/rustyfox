@@ -357,6 +357,55 @@ function registrableDomainClient(host: string): string {
   return lastTwo;
 }
 
+import type { OutgoingWarning } from "../types";
+import type { I18nKey } from "../i18n";
+
+export function formatOutgoingWarning(
+  warning: OutgoingWarning,
+  t: (key: I18nKey, vars?: Record<string, string | number>) => string,
+  sanitize: (value: string) => string = (value) => value,
+): string {
+  if (warning.kind === "lookalike_recipient") {
+    return t("compose.outgoingWarnLookalike", {
+      addr: sanitize(warning.affected_addresses.join(", ")),
+      ref: sanitize(warning.reference_value ?? ""),
+    });
+  }
+  return t("compose.outgoingWarnMultiExternal", {
+    count: warning.affected_addresses.length,
+    domains: warning.external_domain_count ?? 2,
+  });
+}
+
+function extractDisplayedHostCandidate(token: string): string | null {
+  const cleaned = token
+    .trim()
+    .replace(/^[<[\]("'\u2018\u201c\uff08\u3010\u300a]+|[>[\])"'\u2019\u201d.,;:!?\uff09\u3011\u300b]+$/g, "");
+  if (!cleaned || cleaned.length > 256) return null;
+
+  let withoutScheme: string;
+  if (/^https?:\/\//i.test(cleaned)) {
+    withoutScheme = cleaned.replace(/^https?:\/\//i, "");
+  } else if (/^www\./i.test(cleaned)) {
+    withoutScheme = cleaned;
+  } else {
+    if (cleaned.includes("@")) return null;
+    const hostPart = cleaned.split(/[/?#]/)[0] ?? "";
+    const labels = hostPart.split(".");
+    if (labels.length < 2) return null;
+    const tld = labels[labels.length - 1] ?? "";
+    if (!/^[a-z]{2,10}$/i.test(tld)) return null;
+    if (!labels.every((l) => /^[a-z0-9-]+$/i.test(l))) return null;
+    withoutScheme = cleaned;
+  }
+
+  const authority = withoutScheme.split(/[/?#]/)[0] ?? "";
+  if (authority.includes("@")) return null;
+  const displayedHost = authority.split(":")[0].replace(/\.+$/, "").toLowerCase();
+  if (!displayedHost || !displayedHost.includes(".")) return null;
+  return displayedHost;
+}
+
 /**
  * Returns `{ displayedHost, actualHost }` when anchor visible text explicitly
  * displays a URL or domain name pointing to a different registrable domain than `href`.
@@ -365,29 +414,8 @@ export function detectLinkDomainMismatch(
   linkText: string,
   href: string,
 ): { displayedHost: string; actualHost: string } | null {
-  const trimmed = linkText.trim().replace(/^[<[\]("']+|[>[\])"']+$/g, "");
-  if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) return null;
-
-  let withoutScheme: string;
-  if (/^https?:\/\//i.test(trimmed)) {
-    withoutScheme = trimmed.replace(/^https?:\/\//i, "");
-  } else if (/^www\./i.test(trimmed)) {
-    withoutScheme = trimmed;
-  } else {
-    if (trimmed.includes("@")) return null;
-    const hostPart = trimmed.split(/[/?#]/)[0] ?? "";
-    const labels = hostPart.split(".");
-    if (labels.length < 2) return null;
-    const tld = labels[labels.length - 1] ?? "";
-    if (!/^[a-z]{2,10}$/i.test(tld)) return null;
-    if (!labels.every((l) => /^[a-z0-9-]+$/i.test(l))) return null;
-    withoutScheme = trimmed;
-  }
-
-  const authority = withoutScheme.split(/[/?#]/)[0] ?? "";
-  if (authority.includes("@")) return null;
-  const displayedHost = authority.split(":")[0].replace(/\.+$/, "").toLowerCase();
-  if (!displayedHost || !displayedHost.includes(".")) return null;
+  const trimmed = linkText.trim();
+  if (!trimmed || trimmed.length > 512) return null;
 
   let actualHost = "";
   try {
@@ -397,7 +425,16 @@ export function detectLinkDomainMismatch(
   } catch {
     return null;
   }
-  if (!actualHost || displayedHost === actualHost) return null;
-  if (registrableDomainClient(displayedHost) === registrableDomainClient(actualHost)) return null;
-  return { displayedHost, actualHost };
+  if (!actualHost) return null;
+  const actualReg = registrableDomainClient(actualHost);
+
+  const tokens = /\s/.test(trimmed) ? trimmed.split(/\s+/) : [trimmed];
+  for (const tok of tokens) {
+    const displayedHost = extractDisplayedHostCandidate(tok);
+    if (!displayedHost || displayedHost === actualHost) continue;
+    if (registrableDomainClient(displayedHost) !== actualReg) {
+      return { displayedHost, actualHost };
+    }
+  }
+  return null;
 }

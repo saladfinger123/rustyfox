@@ -8,7 +8,7 @@
 1. **No gradients**: Zero `linear-gradient`, `radial-gradient`, or `conic-gradient` on buttons, cards, badges, or backgrounds.
 2. **No purple/indigo AI palettes**: Never use violet/indigo accent hues or neon dark templates.
 3. **No fake glass inside content**: Windows 11 native Mica (`window-vibrancy`) applies strictly to the outer window frame/sidebar rail. Message list, reading pane, compose, and management tabs use solid opaque surfaces (`backdrop-filter: none`).
-4. **No AI cliché iconography or copy**: Never use `Sparkles`, `Wand2`, `Bot`, or `Brain` icons; never display promotional AI slogans. The MCP control uses quiet factual monospace status (`MCP :47291 · RO` / `RW` / `OFF`).
+4. **No AI cliché iconography or copy**: Never use `Sparkles`, `Wand2`, `Bot`, or `Brain` icons; never display promotional AI slogans. The MCP control uses quiet factual monospace status (`MCP · RO` / `RW` / `OFF`, with local endpoint `:47291` in tooltip).
 5. **1px crisp edge-to-edge splitters**: Flat structural hairlines (`1px solid var(--edge)`) separate panes — no nested card-in-card containers or heavy drop shadows (`shadow-xl`/`2xl`).
 6. **Clean desktop geometry**: Controls `4px`, sidebar & list rows `6px`, dialogs/menus/tabs `6–8px`, pill counters `9999px`.
 

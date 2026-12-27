@@ -596,6 +596,10 @@ input[type="range"] {
   transition: transform 80ms var(--ease-press);
 }
 
+.rf-tab-main > svg {
+  flex-shrink: 0;
+}
+
 .rf-tab-main:active {
   transform: scale(0.98);
 }
@@ -651,13 +655,13 @@ input[type="range"] {
 }
 
 /* Search Bar */
-.rf-search-toggle {
+.rf-icon-btn.rf-search-toggle {
   display: none;
   flex-shrink: 0;
 }
 
 .rf-search-bar {
-  width: 210px;
+  width: 236px;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -672,25 +676,21 @@ input[type="range"] {
 }
 
 @media (max-width: 1120px) {
-  .rf-search-toggle {
+  .rf-icon-btn.rf-search-toggle {
     display: inline-flex;
   }
 
-  .rf-search-bar {
+  .rf-titlebar .rf-search-bar {
     display: none;
   }
 
-  .rf-search-bar.narrow-open {
+  .rf-titlebar .rf-search-bar.narrow-open {
     display: flex;
     position: absolute;
     top: 6px;
     right: 146px;
     width: 260px;
     z-index: 30;
-  }
-
-  .rf-mcp-port {
-    display: none;
   }
 
   .rf-tab {
@@ -747,34 +747,6 @@ input[type="range"] {
   gap: 2px;
   height: 100%;
   flex-shrink: 0;
-}
-
-.rf-mcp-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 24px;
-  padding: 0 8px;
-  margin-right: 2px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-control);
-  background: var(--surface-canvas);
-  color: var(--ink-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  cursor: pointer;
-  transition: border-color var(--ease-fast), color var(--ease-fast), background var(--ease-fast), transform 80ms var(--ease-press);
-}
-
-.rf-mcp-pill:hover,
-.rf-mcp-pill.active {
-  border-color: var(--border-strong);
-  color: var(--ink-primary);
-  background: var(--surface-hover);
-}
-
-.rf-mcp-pill:active {
-  transform: scale(0.96);
 }
 
 .rf-mcp-dot {
@@ -2429,6 +2401,11 @@ button.rf-label-pill {
   flex-shrink: 1;
 }
 
+.rf-attachments > .rf-btn-secondary {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .rf-attachments-compose {
   max-height: 92px;
   overflow-y: auto;
@@ -2505,15 +2482,27 @@ button.rf-label-pill {
   border-color: var(--accent);
 }
 
+.rf-reading-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
 .rf-reading-body {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .rf-iframe-paper {
   flex: 1;
+  height: 0;
+  min-height: 0;
   width: 100%;
   border: 0;
   background: #ffffff;
@@ -2682,12 +2671,17 @@ button.rf-label-pill {
 .rf-compose-input,
 .rf-compose-select {
   flex: 1;
+  min-width: 0;
   border: 0;
   outline: none;
   background: transparent;
   color: var(--ink-primary);
   font-size: 13px;
-  padding: 4px 0;
+  padding: 4px 4px;
+}
+
+.rf-compose-select {
+  padding-left: 0;
 }
 
 .rf-compose-input:focus-visible,
@@ -2982,6 +2976,22 @@ select option,
   opacity: 0;
   transform: scale(0.97) translateY(-4px);
   transition: opacity var(--dur-exit) var(--ease-in), transform var(--dur-exit) var(--ease-in);
+}
+
+.rf-approval-modal {
+  width: min(620px, 94vw);
+  max-width: 94vw;
+  max-height: 86vh;
+  gap: 0;
+}
+
+.rf-approval-modal-actions {
+  border-top: 1px solid var(--edge);
+  padding-top: 10px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 /* Command Palette (cmdk) */
@@ -3285,7 +3295,7 @@ select option,
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 2px 4px;
+  padding: 2px 0;
   min-height: 28px;
   cursor: text;
 }
@@ -3585,6 +3595,8 @@ select option,
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
   height: 100%;
   padding: 0 8px;
   border: none;
@@ -3607,6 +3619,7 @@ select option,
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 24px;
   height: 100%;
   border: none;
@@ -4661,7 +4674,6 @@ select option,
 :root[data-motion="reduced"] .rf-tab-main:active,
 :root[data-motion="reduced"] .rf-tab-close:active,
 :root[data-motion="reduced"] .rf-search-kbd:active,
-:root[data-motion="reduced"] .rf-mcp-pill:active,
 :root[data-motion="reduced"] .rf-icon-btn:active:not(:disabled),
 :root[data-motion="reduced"] .rf-nav-item:active,
 :root[data-motion="reduced"] .rf-chip:active,
@@ -4750,7 +4762,6 @@ select option,
   :root:not([data-motion="full"]) .rf-tab-main:active,
   :root:not([data-motion="full"]) .rf-tab-close:active,
   :root:not([data-motion="full"]) .rf-search-kbd:active,
-  :root:not([data-motion="full"]) .rf-mcp-pill:active,
   :root:not([data-motion="full"]) .rf-icon-btn:active:not(:disabled),
   :root:not([data-motion="full"]) .rf-nav-item:active,
   :root:not([data-motion="full"]) .rf-chip:active,

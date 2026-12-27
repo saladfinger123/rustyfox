@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Check, Copy, Eye, EyeOff, RefreshCw, Shield } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -8,6 +8,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 
 interface McpTabProps {
   onPolicySaved: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 function fmtTs(ts: number): string {
@@ -16,7 +17,7 @@ function fmtTs(ts: number): string {
   return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-export function McpTab({ onPolicySaved }: McpTabProps) {
+export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
   const { t } = useI18n();
   const tokenInputId = useId();
   const accountsInputId = useId();
@@ -40,6 +41,8 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
     field: "allow_delete" | "allow_permanent_delete" | "allow_send";
     label: string;
   } | null>(null);
+  const [confirmRefreshOpen, setConfirmRefreshOpen] = useState(false);
+  const [timeoutRangeHint, setTimeoutRangeHint] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const syncDraftsFromPolicy = useCallback((p: McpPolicy) => {
@@ -104,23 +107,51 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
       .map((s) => s.trim())
       .filter(Boolean);
 
-  const buildNormalizedPolicy = (base: McpPolicy): McpPolicy => ({
-    ...base,
-    limits: {
-      ...base.limits,
-      max_sends_per_hour: clampInt(maxSendsDraft, base.limits.max_sends_per_hour, 1, 500),
-      max_recipients_per_send: clampInt(maxRecipientsDraft, base.limits.max_recipients_per_send, 1, 100),
-      max_attachment_read_mb: clampInt(maxAttachMbDraft, base.limits.max_attachment_read_mb, 1, 100),
-      approval_timeout_secs: clampInt(
-        approvalTimeoutDraft,
-        base.limits.approval_timeout_secs ?? 55,
-        15,
-        300,
-      ),
-      allowed_accounts: splitList(accountsDraft),
-      allowed_recipient_domains: splitList(domainsDraft),
-    },
-  });
+  const buildNormalizedPolicy = useCallback(
+    (base: McpPolicy): McpPolicy => ({
+      ...base,
+      limits: {
+        ...base.limits,
+        max_sends_per_hour: clampInt(maxSendsDraft, base.limits.max_sends_per_hour, 1, 500),
+        max_recipients_per_send: clampInt(maxRecipientsDraft, base.limits.max_recipients_per_send, 1, 100),
+        max_attachment_read_mb: clampInt(maxAttachMbDraft, base.limits.max_attachment_read_mb, 1, 100),
+        approval_timeout_secs: clampInt(
+          approvalTimeoutDraft,
+          base.limits.approval_timeout_secs ?? 55,
+          15,
+          300,
+        ),
+        allowed_accounts: splitList(accountsDraft),
+        allowed_recipient_domains: splitList(domainsDraft),
+      },
+    }),
+    [
+      accountsDraft,
+      approvalTimeoutDraft,
+      domainsDraft,
+      maxAttachMbDraft,
+      maxRecipientsDraft,
+      maxSendsDraft,
+    ],
+  );
+
+  const isDirty = useMemo(() => {
+    if (!policy || !snapshot) return false;
+    return JSON.stringify(buildNormalizedPolicy(policy)) !== JSON.stringify(snapshot.policy);
+  }, [policy, snapshot, buildNormalizedPolicy]);
+
+  const onDirtyChangeRef = useRef(onDirtyChange);
+  onDirtyChangeRef.current = onDirtyChange;
+
+  useEffect(() => {
+    onDirtyChangeRef.current?.(isDirty);
+  }, [isDirty]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChangeRef.current?.(false);
+    };
+  }, []);
 
   type BoolPermField =
     | "allow_read"
@@ -202,7 +233,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
           aria-label={label}
           style={{ display: "inline-flex", gap: 3, flexShrink: 0 }}
         >
-          {modes.map((m) => {
+          {modes.map((m, idx) => {
             const selected = cur === m.value;
             return (
               <button
@@ -210,9 +241,28 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={selected ? 0 : -1}
                 className={`rf-chip${selected ? " active" : ""}`}
                 style={{ fontSize: 11, height: 24, padding: "0 7px" }}
                 onClick={() => requestTriPerm(field, m.value, label)}
+                onKeyDown={(e) => {
+                  if (
+                    e.key !== "ArrowLeft" &&
+                    e.key !== "ArrowRight" &&
+                    e.key !== "ArrowUp" &&
+                    e.key !== "ArrowDown"
+                  ) {
+                    return;
+                  }
+                  e.preventDefault();
+                  const delta = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
+                  const nextIdx = (idx + delta + modes.length) % modes.length;
+                  const nextMode = modes[nextIdx];
+                  requestTriPerm(field, nextMode.value, label);
+                  const radios =
+                    e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+                  radios?.[nextIdx]?.focus();
+                }}
               >
                 {m.text}
               </button>
@@ -253,16 +303,41 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
         <div className="rf-page-title">
           <Shield size={15} strokeWidth={1.75} />
           <span>{t("mcp.headerTitle")}</span>
+          {isDirty && (
+            <span
+              className="mono"
+              style={{
+                fontSize: 11,
+                padding: "1px 6px",
+                borderRadius: 4,
+                border: "1px solid color-mix(in oklch, var(--status-warn) 45%, var(--edge))",
+                background: "color-mix(in oklch, var(--status-warn) 10%, var(--surface-0))",
+                color: "var(--status-warn)",
+              }}
+            >
+              {t("mcp.unsavedBadge")}
+            </span>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button type="button" className="rf-btn-secondary" onClick={() => void loadAll()}>
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            onClick={() => {
+              if (isDirty) {
+                setConfirmRefreshOpen(true);
+              } else {
+                void loadAll();
+              }
+            }}
+          >
             <RefreshCw size={13} />
             <span>{t("mcp.refreshStatus")}</span>
           </button>
           <button
             type="button"
             className="rf-btn-primary"
-            disabled={saving || !policy || !snapshot || JSON.stringify(policy) === JSON.stringify(snapshot.policy)}
+            disabled={saving || !policy || !snapshot || !isDirty}
             onClick={() => void handleSave()}
           >
             {saving ? t("common.saving") : t("mcp.savePolicy")}
@@ -494,30 +569,49 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     }}
                   />
                 </label>
-                <label className="rf-toggle-row" title="limits.approval_timeout_secs (15..=300)">
-                  <span>{t("mcp.limitApprovalTimeoutSecs")}</span>
-                  <input
-                    type="number"
-                    min={15}
-                    max={300}
-                    className="rf-input tabular mono"
-                    style={{ width: 88, height: 26 }}
-                    value={approvalTimeoutDraft}
-                    onChange={(e) => setApprovalTimeoutDraft(e.target.value)}
-                    onBlur={() => {
-                      const nextVal = clampInt(
-                        approvalTimeoutDraft,
-                        policy.limits.approval_timeout_secs ?? 55,
-                        15,
-                        300,
-                      );
-                      setApprovalTimeoutDraft(String(nextVal));
-                      setPolicy((prev) =>
-                        prev ? { ...prev, limits: { ...prev.limits, approval_timeout_secs: nextVal } } : prev,
-                      );
-                    }}
-                  />
-                </label>
+                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <label className="rf-toggle-row" title="limits.approval_timeout_secs (15..=300)">
+                    <span>{t("mcp.limitApprovalTimeoutSecs")}</span>
+                    <input
+                      type="number"
+                      min={15}
+                      max={300}
+                      className="rf-input tabular mono"
+                      style={{ width: 88, height: 26 }}
+                      value={approvalTimeoutDraft}
+                      onChange={(e) => {
+                        setApprovalTimeoutDraft(e.target.value);
+                        setTimeoutRangeHint(null);
+                      }}
+                      onBlur={() => {
+                        const rawParsed = Number.parseInt(approvalTimeoutDraft.trim(), 10);
+                        const nextVal = clampInt(
+                          approvalTimeoutDraft,
+                          policy.limits.approval_timeout_secs ?? 55,
+                          15,
+                          300,
+                        );
+                        if (!Number.isFinite(rawParsed) || rawParsed !== nextVal) {
+                          setTimeoutRangeHint(t("mcp.limitRangeClampedHint", { min: 15, max: 300 }));
+                        } else {
+                          setTimeoutRangeHint(null);
+                        }
+                        setApprovalTimeoutDraft(String(nextVal));
+                        setPolicy((prev) =>
+                          prev ? { ...prev, limits: { ...prev.limits, approval_timeout_secs: nextVal } } : prev,
+                        );
+                      }}
+                    />
+                  </label>
+                  {timeoutRangeHint && (
+                    <div
+                      role="status"
+                      style={{ fontSize: 11, color: "var(--status-warn)", textAlign: "right" }}
+                    >
+                      {timeoutRangeHint}
+                    </div>
+                  )}
+                </div>
                 <div className="rf-field" style={{ marginTop: 8 }}>
                   <label htmlFor={accountsInputId}>{t("mcp.limitAccountsLabel")}</label>
                   <input
@@ -611,6 +705,21 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
           </div>
         ) : null}
       </div>
+
+      <ConfirmDialog
+        open={confirmRefreshOpen}
+        title={t("mcp.unsavedConfirmRefreshTitle")}
+        description={t("mcp.unsavedConfirmRefreshDesc")}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("mcp.discardChangesBtn")}
+        confirmDanger
+        onCancel={() => setConfirmRefreshOpen(false)}
+        onConfirm={() => {
+          setConfirmRefreshOpen(false);
+          setTimeoutRangeHint(null);
+          void loadAll();
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDirectAllow)}

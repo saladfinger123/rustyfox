@@ -2,7 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ComposeTab } from "../components/ComposeTab";
-import { ReadingPane } from "../components/ReadingPane";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ReadingPane, formatPlaintextToSafeHtml } from "../components/ReadingPane";
+import { detectLinkDomainMismatch } from "../utils/mail";
 import type { Account, ComposeData, RenderedMessage } from "../types";
 
 function makeAccount(): Account {
@@ -289,5 +291,163 @@ describe("B5 TNEF winmail.dat & B3 incoming/outgoing security warnings", () => {
     // Click "仍然发送" -> enqueues exactly once
     fireEvent.click(screen.getByRole("button", { name: "仍然发送" }));
     await waitFor(() => expect(scheduleCalls).toBe(1));
+  });
+
+  it("guards quick reply when Reply-To differs from From and shows actual Reply-To address (P1-2)", async () => {
+    const onQuickSend = vi.fn(async () => {});
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "check_outgoing_recipients") return [];
+      return null;
+    });
+
+    const detail = makeDetail({
+      reply_to: "attacker@evil.com",
+      warnings: [],
+    });
+
+    render(
+      <ReadingPane
+        detail={detail}
+        accounts={[makeAccount()]}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={onQuickSend}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByPlaceholderText(/attacker@evil\.com/) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "Sending now" } });
+    fireEvent.click(screen.getByRole("button", { name: /^发送$/ }));
+
+    await waitFor(() => expect(screen.getByText("发信前安全提示")).toBeTruthy());
+    expect(screen.getByText(/attacker@evil\.com/)).toBeTruthy();
+    expect(onQuickSend).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "仍然发送" }));
+    await waitFor(() => expect(onQuickSend).toHaveBeenCalledTimes(1));
+  });
+
+  it("drops stale TNEF expansion responses when switching messages (P1-7)", async () => {
+    let resolveA!: (val: unknown) => void;
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "list_tnef_attachments") {
+        return new Promise((resolve) => {
+          resolveA = resolve;
+        });
+      }
+      return null;
+    });
+
+    const detailA = makeDetail({ header: { ...makeDetail().header, id: "msg_a" } });
+    const detailB = makeDetail({ header: { ...makeDetail().header, id: "msg_b" } });
+
+    const { rerender } = render(
+      <ReadingPane
+        detail={detailA}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "展开内容" }));
+
+    // Switch to message B before A's TNEF listing returns
+    rerender(
+      <ReadingPane
+        detail={detailB}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    resolveA({
+      files: [{ index: 0, filename: "stale_from_a.pdf", content_type: "application/pdf", size_bytes: 100 }],
+      unexpandable_items: [],
+      partial_warning: false,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.queryByText("stale_from_a.pdf")).toBeNull();
+  });
+
+  it("focuses ConfirmDialog after mounted transition, excludes full-width bracket from plain URL, and detects spaced link mismatch (P1-8, P2-16, P2-20)", async () => {
+    const { rerender } = render(
+      <ConfirmDialog
+        open={false}
+        title="Check Focus"
+        description={"Line 1\nLine 2"}
+        cancelLabel="Back"
+        confirmLabel="Proceed"
+        initialFocus="cancel"
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    rerender(
+      <ConfirmDialog
+        open={true}
+        title="Check Focus"
+        description={"Line 1\nLine 2"}
+        cancelLabel="Back"
+        confirmLabel="Proceed"
+        initialFocus="cancel"
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+    const backBtn = await screen.findByRole("button", { name: "Back" });
+    await waitFor(() => expect(document.activeElement).toBe(backBtn));
+
+    const html = formatPlaintextToSafeHtml("状态：https://example.com/status（已验证）");
+    expect(html).toContain('href="https://example.com/status"');
+    expect(html).not.toContain('href="https://example.com/status（');
+
+    const mismatch = detectLinkDomainMismatch(
+      "Visit https://bank.example.com/login now",
+      "https://evil-phish.net/steal",
+    );
+    expect(mismatch).toEqual({
+      displayedHost: "bank.example.com",
+      actualHost: "evil-phish.net",
+    });
   });
 });

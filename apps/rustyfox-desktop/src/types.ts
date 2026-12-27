@@ -308,7 +308,7 @@ export type WorkspaceTab =
     }
   | { id: "tab_contacts"; kind: "contacts"; title: string; closable: true; initialSearch?: string }
   | { id: "tab_attachments"; kind: "attachments"; title: string; closable: true }
-  | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true }
+  | { id: "tab_mcp"; kind: "mcp"; title: string; closable: true; dirty?: boolean }
   | {
       id: "tab_settings";
       kind: "settings";

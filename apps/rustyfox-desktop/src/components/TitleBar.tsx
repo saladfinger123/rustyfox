@@ -214,7 +214,8 @@ export function TitleBar({
         >
           {tab.title}
         </span>
-        {tab.kind === "compose" && tab.compose.dirty && (
+        {((tab.kind === "compose" && tab.compose.dirty) ||
+          (tab.kind === "mcp" && Boolean(tab.dirty))) && (
           <span
             className="rf-tab-dirty"
             aria-label={t("titlebar.dirtyLabel")}
@@ -366,6 +367,7 @@ export function TitleBar({
           }}
           onChange={(e) => onSearchInputChange(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();

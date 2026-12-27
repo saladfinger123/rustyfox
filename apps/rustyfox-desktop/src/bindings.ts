@@ -1418,6 +1418,8 @@ export type ThreadItem_Deserialize = {
 	sanitized_html?: string | null,
 	attachments: AttachmentMeta_Deserialize[],
 	body_loaded: boolean,
+	reply_to?: string | null,
+	warnings: MessageWarning_Deserialize[],
 };
 
 export type ThreadItem_Serialize = {
@@ -1426,6 +1428,8 @@ export type ThreadItem_Serialize = {
 	sanitized_html: string | null,
 	attachments: AttachmentMeta_Serialize[],
 	body_loaded: boolean,
+	reply_to: string | null,
+	warnings: MessageWarning_Serialize[],
 };
 
 export type ThreadSummary = ThreadSummary_Serialize | ThreadSummary_Deserialize;

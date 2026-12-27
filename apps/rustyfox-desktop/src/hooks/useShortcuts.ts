@@ -115,7 +115,9 @@ export function useShortcuts({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
-      const hasActiveModalDialog = Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+      const hasActiveModalDialog = Boolean(
+        document.querySelector('[role="dialog"][aria-modal="true"], [role="alertdialog"][aria-modal="true"]'),
+      );
       if (hasActiveModalDialog) {
         // Active modal dialogs own Escape (including busy guards) and block background shortcuts.
         return;
