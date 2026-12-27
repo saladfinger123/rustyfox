@@ -207,7 +207,13 @@ impl StorageStore {
                         let _ = eml_store.delete_outbox_eml(&rel);
                     }
                     if delete_local_emls {
-                        eml_store.delete_account_dir(account_id)?;
+                        let retained_ids: Vec<String> = self
+                            .list_accounts()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|a| a.id)
+                            .collect();
+                        eml_store.delete_account_dir_with_retained(account_id, &retained_ids)?;
                     }
                 }
                 Ok(deleted)

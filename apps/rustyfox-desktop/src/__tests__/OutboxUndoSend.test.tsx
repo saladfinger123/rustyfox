@@ -367,4 +367,92 @@ describe("A2 Persistent Outbox backend Undo-Send", () => {
     await waitFor(() => expect(scheduleSpy).toHaveBeenCalledTimes(2));
     expect(discardSpy).toHaveBeenCalledWith("out_old_fail");
   });
+
+  it("P0-1: discarding pending sends on window close invokes onDiscardPendingSends before quitting", async () => {
+    const { WorkspaceModals } = await import("../components/WorkspaceModals");
+    const discardPending = vi.fn().mockResolvedValue(undefined);
+    const allowWindowCloseRef = { current: false };
+    const setWindowCloseConfirmOpen = vi.fn();
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <WorkspaceModals
+          folderNameModal={null}
+          setFolderNameModal={vi.fn()}
+          folderDeleteTarget={null}
+          setFolderDeleteTarget={vi.fn()}
+          emptyTrashTarget={null}
+          setEmptyTrashTarget={vi.fn()}
+          dirtyCloseTabId={null}
+          setDirtyCloseTabId={vi.fn()}
+          windowCloseConfirmOpen={true}
+          setWindowCloseConfirmOpen={setWindowCloseConfirmOpen}
+          permDeleteTarget={null}
+          setPermDeleteTarget={vi.fn()}
+          rawSourceTarget={null}
+          setRawSourceTarget={vi.fn()}
+          cmdkOpen={false}
+          setCmdkOpen={vi.fn()}
+          tabs={[
+            {
+              id: "cmp_pending",
+              kind: "compose",
+              title: "Pending",
+              closable: true,
+              compose: {
+                accountId: "acc1",
+                to: "bob@example.com",
+                cc: "",
+                bcc: "",
+                subject: "Pending",
+                htmlBody: "<p>hi</p>",
+                textBody: "hi",
+                references: [],
+                attachments: [],
+                composeKind: "new",
+                dirty: true,
+                sendingPending: true,
+              },
+            },
+          ]}
+          allowWindowCloseRef={allowWindowCloseRef}
+          themePref="light"
+          density="comfortable"
+          accent="blue"
+          layout="right"
+          shortcutScheme="default"
+          canViewRawSource={false}
+          onCreateFolder={vi.fn()}
+          onRenameFolder={vi.fn()}
+          onDeleteFolder={vi.fn()}
+          onEmptyTrashFolder={vi.fn()}
+          onForceCloseTab={vi.fn()}
+          onDiscardPendingSends={discardPending}
+          onRefreshMessages={vi.fn()}
+          onDeletePermanently={vi.fn()}
+          onCompose={vi.fn()}
+          onSync={vi.fn()}
+          onViewCurrentRawSource={vi.fn()}
+          onCycleTheme={vi.fn()}
+          onToggleDensity={vi.fn()}
+          onToggleAccent={vi.fn()}
+          onToggleLayout={vi.fn()}
+          onCycleShortcuts={vi.fn()}
+          onOpenMcpTab={vi.fn()}
+          onOpenAccountsTab={vi.fn()}
+          onOpenArchiveTab={vi.fn()}
+          onOpenFiltersTab={vi.fn()}
+          onOpenContactsTab={vi.fn()}
+          onOpenAttachmentsTab={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onRebuildIndex={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    const discardBtn = await screen.findByRole("button", { name: /中止发送并退出/ });
+    fireEvent.click(discardBtn);
+    await waitFor(() => expect(discardPending).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(allowWindowCloseRef.current).toBe(true));
+  });
 });

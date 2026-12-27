@@ -429,6 +429,7 @@ Section Install
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\rustyfox-mcp.exe" "${PRODUCTNAME} MCP"
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -587,6 +588,7 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\rustyfox-mcp.exe" "${PRODUCTNAME} MCP"
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -688,6 +690,17 @@ Section Uninstall
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; Also remove MCP policy dir and legacy v0.1.x-v0.2.0 data artifacts if user opted to delete data.
+    RmDir /r "$APPDATA\RustyFox"
+    Delete "$LOCALAPPDATA\RustyFox\rustyfox.db"
+    Delete "$LOCALAPPDATA\RustyFox\rustyfox.db-wal"
+    Delete "$LOCALAPPDATA\RustyFox\rustyfox.db-shm"
+    RmDir /r "$LOCALAPPDATA\RustyFox\Mail"
+    RmDir /r "$LOCALAPPDATA\RustyFox\Outbox"
+    RmDir /r "$LOCALAPPDATA\RustyFox\Quarantine"
+    RmDir /r "$LOCALAPPDATA\RustyFox\AttachmentCache"
+    RmDir /r "$LOCALAPPDATA\RustyFox\DraftStaging"
+    RmDir /r "$LOCALAPPDATA\RustyFox\logs"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL

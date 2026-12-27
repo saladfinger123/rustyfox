@@ -403,6 +403,7 @@ use crate::{
             global_storage_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             last_full_reconcile: Mutex::new(HashMap::new()),
             sync_dirty: Mutex::new(HashMap::new()),
+            bg_sync_active: Mutex::new(HashSet::new()),
             account_statuses: Mutex::new(HashMap::new()),
             recent_otps: Mutex::new(std::collections::VecDeque::new()),
         };
@@ -748,4 +749,146 @@ use crate::{
             .await
             .expect("shutdown interrupts reconcile timer promptly")
             .expect("task clean");
+    }
+
+    #[test]
+    fn p1_resolve_search_scope_preserves_special_views_with_non_empty_query() {
+        let s_unread = crate::commands::messages::resolve_search_scope(
+            "invoice",
+            Some("acc1"),
+            Some("fld1"),
+            Some("unread"),
+        );
+        assert_eq!(s_unread.effective_query, "is:unread invoice");
+        assert!(s_unread.effective_account.is_none());
+
+        let s_label = crate::commands::messages::resolve_search_scope(
+            "contract",
+            Some("acc1"),
+            None,
+            Some("label:VIP Client"),
+        );
+        assert_eq!(s_label.effective_query, "label:\"VIP Client\" contract");
+
+        let s_today = crate::commands::messages::resolve_search_scope(
+            "report",
+            None,
+            None,
+            Some("today"),
+        );
+        assert_eq!(s_today.effective_query, "report");
+        assert!(s_today.min_date_ts.is_some());
+        assert!(s_today.max_date_ts.is_some());
+
+        let s_unified = crate::commands::messages::resolve_search_scope(
+            "alert",
+            Some("acc1"),
+            Some("fld1"),
+            Some("unified_inbox"),
+        );
+        assert_eq!(s_unified.effective_query, "alert");
+        assert_eq!(s_unified.effective_folder_role.as_deref(), Some("inbox"));
+    }
+
+    #[test]
+    fn p1_save_draft_updates_account_id_and_discard_refuses_sending_or_sent() {
+        let dir = std::env::temp_dir().join(format!("rf_p1_db_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = rustyfox_storage::StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let a1 = rustyfox_core::model::Account::new_local_archive("a1", "A1");
+        let a2 = rustyfox_core::model::Account::new_local_archive("a2", "A2");
+        store.upsert_account(&a1).unwrap();
+        store.upsert_account(&a2).unwrap();
+
+        let mut d = rustyfox_core::model::Draft {
+            id: "d1".into(),
+            account_id: "a1".into(),
+            to_addrs: "bob@example.com".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "Subj".into(),
+            html_body: "<p>hi</p>".into(),
+            text_body: "hi".into(),
+            in_reply_to: None,
+            updated_at: 100,
+        };
+        store.save_draft(&d).unwrap();
+        d.account_id = "a2".into();
+        d.updated_at = 200;
+        store.save_draft(&d).unwrap();
+        assert_eq!(store.get_draft("d1").unwrap().unwrap().account_id, "a2");
+
+        // Discardable guard: `sending` and `sent` rows must NOT be deleted
+        let row_sending = rustyfox_storage::NewOutboxMessage {
+            id: "ob_sending".into(),
+            account_id: "a1".into(),
+            draft_id: None,
+            rfc_message_id: "<ob1@ex>".into(),
+            to_addrs: "[\"b@ex.com\"]".into(),
+            cc_addrs: "[]".into(),
+            bcc_addrs: "[]".into(),
+            subject: "S".into(),
+            eml_rel_path: "Outbox/ob1.eml".into(),
+            content_sha256: "sha".into(),
+            not_before: 0,
+            sent_folder_imap: None,
+        };
+        store.enqueue_outbox_message(&row_sending).unwrap();
+        assert!(store.claim_outbox_for_sending("ob_sending").unwrap());
+        assert!(!store.delete_discardable_outbox_message("ob_sending").unwrap());
+        assert!(store.mark_outbox_sent("ob_sending", Some("Sent")).unwrap());
+        assert!(!store.delete_discardable_outbox_message("ob_sending").unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_data_dir_compat_attachment_blocklist_and_unicode_lower() {
+        // 1. Fresh install uses `%LOCALAPPDATA%\dev.rustyfox.mail`; existing legacy DB stays in `RustyFox`
+        let tmp = std::env::temp_dir().join(format!("rf_p2_dir_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fresh = crate::state::resolve_data_dir(false, None, tmp.to_str());
+        assert_eq!(fresh, tmp.join("dev.rustyfox.mail"));
+
+        let legacy_dir = tmp.join("RustyFox");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("rustyfox.db"), b"").unwrap();
+        let legacy = crate::state::resolve_data_dir(false, None, tmp.to_str());
+        assert_eq!(legacy, legacy_dir);
+
+        // 2. Attachment blocklist: extensionless "img/one" must NOT be blocked; risky extensions MUST be blocked
+        assert!(!crate::commands::attachments::is_blocked_executable_attachment("img/one"));
+        assert!(!crate::commands::attachments::is_blocked_executable_attachment("README"));
+        for risky in ["evil.rtf", "addon.xll", "script.sct", "run.ws", "find.search-ms", "app.appinstaller", "conn.rdp"] {
+            assert!(
+                crate::commands::attachments::is_blocked_executable_attachment(risky),
+                "{risky} must be blocked"
+            );
+        }
+
+        // 3. Unicode case-insensitive LOWER() in SQLite matches Über / Müller
+        let store = rustyfox_storage::StorageStore::open_in_memory().unwrap();
+        let acct = rustyfox_core::model::Account::new_local_archive("a_uni", "Uni");
+        store.upsert_account(&acct).unwrap();
+        let inbox = store.get_or_create_folder("a_uni", "INBOX", rustyfox_core::model::FolderRole::Inbox).unwrap();
+        let raw = b"From: Mueller <mueller@example.com>\r\nSubject: =?UTF-8?B?w5xiZXIgTcO8bGxlciBSZXBvcnQ=?=\r\n\r\nBody\r\n";
+        let detail = rustyfox_core::eml::parse_eml_bytes(
+            raw,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "m_uni".into(),
+                account_id: "a_uni",
+                folder_id: &inbox.id,
+                imap_uid: None,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&detail).unwrap();
+        let found = store.search_messages("subject:über", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "m_uni");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }

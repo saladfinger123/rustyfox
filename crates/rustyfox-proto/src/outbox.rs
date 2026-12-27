@@ -282,14 +282,11 @@ pub fn prepare_outbox_send(
         .map_err(|e| OutboxError::Prepare(e.to_string()))?
         .ok_or_else(|| OutboxError::NotFound(outbox_id.to_string()))?;
 
-    let claimed = match store.claim_outbox_for_sending(outbox_id) {
-        Ok(c) => c,
-        Err(e) => {
-            let msg = e.to_string();
-            let _ = store.mark_outbox_failed(outbox_id, &msg);
-            return Err(OutboxError::Prepare(msg));
-        }
-    };
+    // On DB error (e.g. SQLITE_BUSY), NEVER mark the row `failed`: another worker may have
+    // concurrently claimed it into `sending`.
+    let claimed = store
+        .claim_outbox_for_sending(outbox_id)
+        .map_err(|e| OutboxError::Prepare(e.to_string()))?;
     if !claimed {
         return Err(OutboxError::NotScheduled(outbox_id.to_string()));
     }
@@ -321,8 +318,15 @@ pub async fn submit_prepared_outbox_smtp(
     prepared: &PreparedOutboxSend,
     demo_mode: bool,
 ) -> (&'static str, SmtpDeliveryOutcome) {
-    if demo_mode || account.kind == AccountKind::LocalArchive {
+    if demo_mode {
         ("demo-local", SmtpDeliveryOutcome::Accepted)
+    } else if account.kind == AccountKind::LocalArchive {
+        (
+            "local-rejected",
+            SmtpDeliveryOutcome::Rejected(
+                "Cannot send email from a LocalArchive (offline) account".to_string(),
+            ),
+        )
     } else {
         let outcome = send_raw_eml_classified(
             account,
@@ -367,8 +371,12 @@ pub fn finalize_outbox_smtp_outcome(
     let mut mark_sent_err: Option<String> = None;
     for attempt in 0..3 {
         match store.mark_outbox_sent(outbox_id, prepared.outbox.sent_folder_imap.as_deref()) {
-            Ok(_) => {
+            Ok(true) => {
                 mark_sent_err = None;
+                break;
+            }
+            Ok(false) => {
+                mark_sent_err = Some("outbox row was no longer in 'sending' state".to_string());
                 break;
             }
             Err(e) => {
@@ -703,9 +711,17 @@ where
         };
 
         if !account.auto_append_sent {
-            let _ = store.mark_outbox_sent_copy_saved(&outbox.id, local_mid.as_deref());
-            let _ = eml_store.delete_outbox_eml(&outbox.eml_rel_path);
-            completed += 1;
+            if local_mid.is_some() {
+                let _ = store.mark_outbox_sent_copy_saved(&outbox.id, local_mid.as_deref());
+                let _ = eml_store.delete_outbox_eml(&outbox.eml_rel_path);
+                completed += 1;
+            } else {
+                let _ = store.release_outbox_append_claim(
+                    &outbox.id,
+                    &worker_id,
+                    "local Sent copy persistence failed; retrying on next sync",
+                );
+            }
             continue;
         }
 
@@ -1262,6 +1278,91 @@ mod tests {
             OutboxStatus::Failed
         );
         srv550.abort();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_outbox_preclaim_isolation_cancel_all_and_local_archive_rejection() {
+        let dir = std::env::temp_dir().join(format!("rf_p0_outbox_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let mut local_acct = test_account(false);
+        local_acct.id = "acc_local".into();
+        local_acct.kind = AccountKind::LocalArchive;
+        store.upsert_account(&local_acct).unwrap();
+
+        let row1 = enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &local_acct,
+            OutgoingEmail {
+                from: "Archive <archive@local>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "LocalArchive reject".into(),
+                text_body: "Nope".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            false,
+        )
+        .unwrap();
+        let row2 = enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &local_acct,
+            OutgoingEmail {
+                from: "Archive <archive@local>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "Scheduled for cancel".into(),
+                text_body: "Cancel me".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            60,
+            false,
+        )
+        .unwrap();
+
+        // Claim row1 into `sending`, verify `mark_scheduled_outbox_failed` CANNOT clobber `sending`
+        let prep1 = prepare_outbox_send(&store, &eml_store, &row1.id).unwrap();
+        assert!(!store.mark_scheduled_outbox_failed(&row1.id, "busy").unwrap());
+        assert_eq!(
+            store.get_outbox_message(&row1.id).unwrap().unwrap().status,
+            OutboxStatus::Sending
+        );
+
+        // `cancel_all_scheduled_outbox` cancels row2 (scheduled) without touching row1 (sending)
+        let cancelled = store.cancel_all_scheduled_outbox().unwrap();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(
+            store.get_outbox_message(&row2.id).unwrap().unwrap().status,
+            OutboxStatus::Cancelled
+        );
+        assert_eq!(
+            store.get_outbox_message(&row1.id).unwrap().unwrap().status,
+            OutboxStatus::Sending
+        );
+
+        // `submit_prepared_outbox_smtp` rejects LocalArchive when demo_mode == false
+        let (_mode, outcome) = submit_prepared_outbox_smtp(&local_acct, "", &prep1, false).await;
+        assert!(matches!(outcome, SmtpDeliveryOutcome::Rejected(_)));
+        let err = finalize_outbox_smtp_outcome(
+            &store,
+            &eml_store,
+            &local_acct,
+            &prep1,
+            "local-rejected",
+            outcome,
+            false,
+            false,
+            false,
+        )
+        .expect_err("LocalArchive non-demo send must fail");
+        assert!(matches!(err, OutboxError::Failed(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

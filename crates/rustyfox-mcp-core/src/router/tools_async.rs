@@ -310,6 +310,10 @@ pub(super) async fn handle_send_family(
         else {
             return Ok(Err(super::tool_err(format!("Account not found: {account_id}"))));
         };
+        if acct.kind == rustyfox_core::model::AccountKind::LocalArchive {
+            super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "denied", "local_archive_cannot_send")?;
+            return Ok(Err(super::tool_err("Cannot send email from a LocalArchive (offline) account")));
+        }
 
         let from_header = rustyfox_proto::smtp::format_from_header(&acct.display_name, &acct.email);
         let outgoing = OutgoingEmail {
@@ -381,7 +385,7 @@ pub(super) async fn handle_send_family(
             Err(e) => {
                 let err_msg = e.to_string();
                 if !matches!(e, OutboxError::NotScheduled(_)) {
-                    let _ = store.mark_outbox_failed(&outbox.id, &err_msg);
+                    let _ = store.mark_scheduled_outbox_failed(&outbox.id, &err_msg);
                 }
                 let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &err_msg);
                 return Ok(Err(super::tool_err(format!("Outbox claim failed: {err_msg}"))));
@@ -470,34 +474,47 @@ pub(super) async fn handle_send_family(
 
     // Phase D: claim append lease -> Message-ID dedup IMAP APPEND -> mark sent_copy_saved
     // (on transient error, lease is released so next sync finishes uploading Sent copy).
+    // When running inside the long-lived desktop HTTP server, spawn Phase D in the background so
+    // HTTP/stdio clients receive the send confirmation immediately after SMTP acceptance and
+    // local Sent persistence without risking a proxy timeout & duplicate agent retry.
     if needs_append {
-        let ctx_d1 = ctx.clone();
-        let acct_d1 = acct_for_append.clone();
-        let oid_d1 = outbox_id.clone();
-        let prep_append = tokio::task::spawn_blocking(move || {
-            let (store, eml_store) = ctx_d1.open_stores().ok()?;
-            prepare_outbox_append(&store, &eml_store, &acct_d1, &oid_d1, false).ok().flatten()
-        })
-        .await
-        .ok()
-        .flatten();
-        if let Some(pa) = prep_append {
-            let append_res = imap_append_message_dedup(
-                &acct_for_append,
-                &secret,
-                &pa.target_folder,
-                &pa.rfc_message_id,
-                &pa.raw_eml,
-                true,
-            )
-            .await;
-            let ctx_d2 = ctx.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Ok((store, eml_store)) = ctx_d2.open_stores() {
-                    let _ = finalize_outbox_append(&store, &eml_store, &pa, append_res);
-                }
+        let ctx_d = ctx.clone();
+        let acct_d = acct_for_append.clone();
+        let secret_d = secret;
+        let oid_d = outbox_id.clone();
+        let append_fut = async move {
+            let ctx_d1 = ctx_d.clone();
+            let acct_d1 = acct_d.clone();
+            let oid_d1 = oid_d.clone();
+            let prep_append = tokio::task::spawn_blocking(move || {
+                let (store, eml_store) = ctx_d1.open_stores().ok()?;
+                prepare_outbox_append(&store, &eml_store, &acct_d1, &oid_d1, false).ok().flatten()
             })
-            .await;
+            .await
+            .ok()
+            .flatten();
+            if let Some(pa) = prep_append {
+                let append_res = imap_append_message_dedup(
+                    &acct_d,
+                    &secret_d,
+                    &pa.target_folder,
+                    &pa.rfc_message_id,
+                    &pa.raw_eml,
+                    true,
+                )
+                .await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok((store, eml_store)) = ctx_d.open_stores() {
+                        let _ = finalize_outbox_append(&store, &eml_store, &pa, append_res);
+                    }
+                })
+                .await;
+            }
+        };
+        if ctx.transport_name == "http" {
+            tokio::spawn(append_fut);
+        } else {
+            append_fut.await;
         }
     }
 
@@ -597,7 +614,9 @@ where
             )))
         }
         Err(OutboxError::Unknown(err_text)) => {
-            let _ = store.update_mcp_audit_outcome(audit_id, false, "unknown", &err_text);
+            // Keep `allowed = true` so indeterminate sends still consume the rolling hourly send
+            // quota and cannot be abused to bypass `max_sends_per_hour`.
+            let _ = store.update_mcp_audit_outcome(audit_id, true, "unknown", &err_text);
             Ok(Err(super::tool_err(format!(
                 "SMTP delivery outcome unknown (connection interrupted after submission; do not auto-resend): {err_text}"
             ))))

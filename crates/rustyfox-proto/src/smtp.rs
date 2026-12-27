@@ -278,12 +278,47 @@ fn error_chain_has_io(err: &(dyn std::error::Error + 'static)) -> bool {
     false
 }
 
+fn find_io_error_kind(err: &dyn std::error::Error) -> Option<std::io::ErrorKind> {
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            return Some(io_err.kind());
+        }
+        cur = src.source();
+    }
+    None
+}
+
 fn classify_lettre_smtp_error(err: &lettre::transport::smtp::Error) -> SmtpDeliveryOutcome {
     let msg = err.to_string();
     let lower = msg.to_ascii_lowercase();
     // Definite SMTP 4xx/5xx server rejection or local client/envelope error.
     if err.status().is_some() || err.is_client() {
         return SmtpDeliveryOutcome::Rejected(msg);
+    }
+    // Inspect typed std::io::ErrorKind first so localized Windows Winsock error messages
+    // (Chinese/Japanese/German OS locales) classify accurately.
+    if let Some(kind) = find_io_error_kind(err) {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::ConnectionRefused
+            | ErrorKind::AddrNotAvailable
+            | ErrorKind::AddrInUse
+            | ErrorKind::PermissionDenied
+            | ErrorKind::NotFound => {
+                return SmtpDeliveryOutcome::Rejected(msg);
+            }
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::TimedOut
+            | ErrorKind::Interrupted
+            | ErrorKind::WriteZero => {
+                return SmtpDeliveryOutcome::Indeterminate(msg);
+            }
+            _ => {}
+        }
     }
     if lower.contains("connection refused")
         || lower.contains("failed to lookup address")

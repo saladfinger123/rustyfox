@@ -297,11 +297,12 @@ export function MailList({
 
   const hasMulti = !isDraftsView && (checkedIds.size > 0 || allMatchingSelected);
   const loadedIdCount = useMemo(() => countLoadedIds(items), [items]);
+  const loadedRowCount = conversationMode ? threads.length : loadedIdCount;
   const canExpandAllMatching =
     hasMulti &&
     !allMatchingSelected &&
     Boolean(onSelectAllMatching) &&
-    totalMessages > loadedIdCount &&
+    totalMessages > loadedRowCount &&
     checkedIds.size >= loadedIdCount &&
     loadedIdCount > 0;
 
@@ -532,7 +533,6 @@ export function MailList({
 
   useEffect(() => {
     if (
-      !isDraftsView &&
       hasMoreMessages &&
       !loadingMore &&
       !loadMoreFailed &&
@@ -541,7 +541,7 @@ export function MailList({
     ) {
       void onLoadMore();
     }
-  }, [isDraftsView, hasMoreMessages, loadingMore, loadMoreFailed, lastVirtualIndex, displayRows.length, onLoadMore]);
+  }, [hasMoreMessages, loadingMore, loadMoreFailed, lastVirtualIndex, displayRows.length, onLoadMore]);
 
   const handleToggleThreadExpand = useCallback(async (threadId: string, accountId?: string) => {
     if (expandedThreads[threadId] || loadingThreadIds.has(threadId)) {
@@ -884,7 +884,11 @@ export function MailList({
     ],
   );
 
-  const rawItemCount = isDraftsView ? drafts.length : conversationMode ? threads.length : messages.length;
+  const rawItemCount = isDraftsView
+    ? drafts.length + messages.length
+    : conversationMode
+      ? threads.length
+      : messages.length;
 
   useEffect(() => {
     const curKey = viewKey ?? "";
@@ -959,7 +963,7 @@ export function MailList({
           </strong>
           <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", flexShrink: 0 }}>
             {isDraftsView
-              ? t("list.countDrafts", { count: drafts.length })
+              ? t("list.countDrafts", { count: drafts.length + Math.max(messages.length, totalMessages) })
               : rawItemCount < totalMessages
                 ? `${rawItemCount}/${totalMessages}`
                 : conversationMode
@@ -1956,7 +1960,7 @@ export function MailList({
               );
             })}
           </div>
-          {!isDraftsView && (hasMoreMessages || loadingMore) && (
+          {(hasMoreMessages || loadingMore) && (
             <div style={{ display: "flex", justifyContent: "center", padding: "10px 0" }}>
               <button
                 type="button"
@@ -1966,7 +1970,10 @@ export function MailList({
               >
                 {loadingMore
                   ? t("common.loading")
-                  : t("list.loadMore", { shown: rawItemCount, total: totalMessages })}
+                  : t("list.loadMore", {
+                      shown: isDraftsView ? messages.length : rawItemCount,
+                      total: totalMessages,
+                    })}
               </button>
             </div>
           )}

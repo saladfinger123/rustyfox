@@ -1050,6 +1050,7 @@ export function ReadingPane({
     setShowThreadList(paneLayout !== "bottom");
   }, [paneLayout]);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
+  const prevThreadInitKeyRef = useRef<string | null>(null);
   const [loadedItems, setLoadedItems] = useState<Record<string, ThreadItem>>({});
   const [loadingItemIds, setLoadingItemIds] = useState<Record<string, boolean>>({});
   const [multiLabelMenuOpen, setMultiLabelMenuOpen] = useState(false);
@@ -1316,11 +1317,18 @@ export function ReadingPane({
   }, []);
 
   // Initialize stacked conversation card expansion: selected + latest + up to 3 latest unread expanded; older collapsed.
+  // Only re-initialize when the active thread/message/mode changes so 2s auto-mark-read does not collapse manually expanded cards.
   useEffect(() => {
     if (!detail || !conversationMode || detail.thread.length <= 1) {
+      prevThreadInitKeyRef.current = null;
       setExpandedCards({});
       return;
     }
+    const threadKey = `${detail.header.thread_id}|${detail.header.id}|${detail.thread.length}`;
+    if (prevThreadInitKeyRef.current === threadKey) {
+      return;
+    }
+    prevThreadInitKeyRef.current = threadKey;
     const next: Record<string, boolean> = {};
     const autoUnreadIds = new Set<string>();
     for (let i = detail.thread.length - 1; i >= 0 && autoUnreadIds.size < MAX_AUTO_EXPAND_UNREAD; i--) {
@@ -1362,6 +1370,7 @@ export function ReadingPane({
     setMoreMenuOpen(false);
     setSubjectMenu(null);
     setAllowRemoteForMsg(false);
+    resolvedImagesRef.current = {};
     setResolvedImages({});
     setLoadingRemote(false);
     hadQuickDraftRef.current = false;
@@ -1595,7 +1604,7 @@ export function ReadingPane({
     return () => {
       cancelled = true;
     };
-  }, [shouldLoadRemote, allowedUrlsKey]);
+  }, [shouldLoadRemote, allowedUrlsKey, detail?.header.id]);
 
   const srcDoc = useMemo(() => {
     if (!detail || isStackedConv) return "";
@@ -1884,11 +1893,12 @@ export function ReadingPane({
     }
   }, [detail, isStackedConv, effectiveThread, allowRemoteForMsg, isSenderTrusted, resolvedImages, t]);
 
-  // Ctrl+P prints the currently displayed message (only when no modal is open)
+  // Ctrl+P prints the currently displayed message (only when this ReadingPane is visible and no modal is open)
   useEffect(() => {
     if (!detail) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
+      if (paneRef.current && paneRef.current.offsetParent === null) return;
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         e.preventDefault();

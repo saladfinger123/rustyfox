@@ -27,6 +27,7 @@ impl StorageStore {
             "INSERT INTO drafts (id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(id) DO UPDATE SET
+                account_id = excluded.account_id,
                 to_addrs = excluded.to_addrs,
                 cc_addrs = excluded.cc_addrs,
                 bcc_addrs = excluded.bcc_addrs,
@@ -439,6 +440,33 @@ impl StorageStore {
             return Ok(n > 0);
         }
         Ok(false)
+    }
+
+    /// Backfill a moved message's newly assigned IMAP UID in `target_folder_id` (if free and still NULL)
+    /// so immediate Undo or subsequent flag/move/delete actions sync to IMAP right away.
+    pub fn set_message_imap_uid(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+        new_uid: u32,
+    ) -> Result<bool, StorageError> {
+        let occupied: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 LIMIT 1",
+                params![target_folder_id, new_uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if occupied.is_some() {
+            return Ok(false);
+        }
+        let n = self.conn.execute(
+            "UPDATE messages SET imap_uid = ?1
+             WHERE id = ?2 AND folder_id = ?3 AND imap_uid IS NULL",
+            params![new_uid, message_id, target_folder_id],
+        )?;
+        Ok(n > 0)
     }
 
     pub fn list_pending_imap_ops(&self, account_id: &str) -> Result<Vec<PendingImapOp>, StorageError> {

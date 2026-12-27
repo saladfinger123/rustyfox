@@ -930,3 +930,83 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn p0_move_to_trash_requires_allow_delete_and_local_archive_cannot_send() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_p0_guards_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        seed_two_accounts(&ctx);
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            store
+                .upsert_folder(&Folder {
+                    id: "fld_acc2_trash".into(),
+                    account_id: "acc2".into(),
+                    imap_name: "Trash".into(),
+                    display_name: "已删除".into(),
+                    role: FolderRole::Trash,
+                    uid_validity: Some(1),
+                    last_uid: 1,
+                    unread_count: 0,
+                })
+                .unwrap();
+            store
+                .upsert_account(&Account::new_local_archive("local1", "Local Archive"))
+                .unwrap();
+        }
+
+        let mut policy = McpPolicy::default();
+        policy.permissions.allow_move_archive_label = true;
+        policy.permissions.allow_delete = false;
+        policy.permissions.allow_send = true;
+        crate::policy::save_policy(&policy_path, &policy).expect("save policy");
+
+        // 1. Moving to Trash with allow_move_archive_label=true & allow_delete=false MUST be denied
+        let denied_trash = call_tool(
+            &ctx,
+            1,
+            "move_message",
+            json!({ "message_id": "m_acc2", "target_folder_id": "fld_acc2_trash" }),
+        )
+        .await;
+        assert_eq!(denied_trash["result"]["isError"], true);
+        assert!(denied_trash["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("allow_delete=true"));
+
+        // 2. Sending from a LocalArchive account MUST be denied
+        let denied_local = call_tool(
+            &ctx,
+            2,
+            "send_email",
+            json!({
+                "account_id": "local1",
+                "to": ["bob@example.com"],
+                "subject": "From archive",
+                "text_body": "Should fail"
+            }),
+        )
+        .await;
+        assert_eq!(denied_local["result"]["isError"], true);
+        assert!(denied_local["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("LocalArchive"));
+
+        // 3. Enabling allow_delete permits move_message -> Trash
+        policy.permissions.allow_delete = true;
+        crate::policy::save_policy(&policy_path, &policy).expect("save policy");
+        let ok_trash = call_tool(
+            &ctx,
+            3,
+            "move_message",
+            json!({ "message_id": "m_acc2", "target_folder_id": "fld_acc2_trash" }),
+        )
+        .await;
+        assert_eq!(ok_trash["result"]["isError"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

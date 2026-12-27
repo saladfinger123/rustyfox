@@ -12,7 +12,8 @@ use rustyfox_proto::{
         discover_mail_config as run_mail_discovery, extract_email_domain,
     },
     imap::{
-        imap_create_folder, imap_delete_folder, imap_delete_permanently, imap_move_messages,
+        imap_create_folder, imap_delete_folder, imap_delete_permanently,
+        imap_move_messages_and_resolve_uids,
         imap_rename_folder, imap_set_flags, probe_imap_tls,
     },
     smtp::probe_smtp_tls,
@@ -1080,17 +1081,21 @@ pub(crate) async fn mark_folder_all_read(
         let _global_guard = state.global_storage_lock.read().await;
         let sync_lock = state.account_sync_lock(&acct.id);
         let _sync_guard = sync_lock.lock().await;
-        let pw = WindowsCredentialStore
-            .get(&format!("account:{}", acct.id))
-            .unwrap_or_default();
-        let outcome = if pw.is_empty() {
-            Err((true, "Missing account credential for IMAP mark_folder_all_read".to_string()))
-        } else {
-            imap_set_flags(&acct, &pw, &folder_imap, &uids, Some(true), None)
-                .await
-                .map_err(|e| (e.is_transient_network(), e.to_string()))
-        };
-        finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
+        let (active_op_ids, active_uids) =
+            crate::commands::messages::filter_still_pending_ops(&state, &op_ids).await;
+        if !active_op_ids.is_empty() && !active_uids.is_empty() {
+            let pw = WindowsCredentialStore
+                .get(&format!("account:{}", acct.id))
+                .unwrap_or_default();
+            let outcome = if pw.is_empty() {
+                Err((true, "Missing account credential for IMAP mark_folder_all_read".to_string()))
+            } else {
+                imap_set_flags(&acct, &pw, &folder_imap, &active_uids, Some(true), None)
+                    .await
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
+            };
+            finalize_folder_imap_writeback(&state, &active_op_ids, outcome).await;
+        }
     }
 
     Ok(updated)
@@ -1163,17 +1168,21 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
         let _global_guard = state.global_storage_lock.read().await;
         let sync_lock = state.account_sync_lock(&acct.id);
         let _sync_guard = sync_lock.lock().await;
-        let pw = WindowsCredentialStore
-            .get(&format!("account:{}", acct.id))
-            .unwrap_or_default();
-        let outcome = if pw.is_empty() {
-            Err((true, "Missing account credential for IMAP empty_trash".to_string()))
-        } else {
-            imap_delete_permanently(&acct, &pw, &folder_imap, &uids)
-                .await
-                .map_err(|e| (e.is_transient_network(), e.to_string()))
-        };
-        finalize_folder_imap_writeback(&state, &op_ids, outcome).await;
+        let (active_op_ids, active_uids) =
+            crate::commands::messages::filter_still_pending_ops(&state, &op_ids).await;
+        if !active_op_ids.is_empty() && !active_uids.is_empty() {
+            let pw = WindowsCredentialStore
+                .get(&format!("account:{}", acct.id))
+                .unwrap_or_default();
+            let outcome = if pw.is_empty() {
+                Err((true, "Missing account credential for IMAP empty_trash".to_string()))
+            } else {
+                imap_delete_permanently(&acct, &pw, &folder_imap, &active_uids)
+                    .await
+                    .map_err(|e| (e.is_transient_network(), e.to_string()))
+            };
+            finalize_folder_imap_writeback(&state, &active_op_ids, outcome).await;
+        }
     }
 
     Ok(deleted)
@@ -1188,7 +1197,7 @@ pub(crate) async fn move_messages_to_folder_inner(
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
-    type ImapMoveGroup = (Account, String, String, Vec<u32>, Vec<i64>);
+    type ImapMoveGroup = (Account, String, String, String, Vec<u32>, Vec<i64>, Vec<(String, String)>);
     let (moved_items, groups) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<RestoreFolderItem>, Vec<ImapMoveGroup>), String> {
             let store = pool.get().map_err(|e| e.to_string())?;
@@ -1271,12 +1280,17 @@ pub(crate) async fn move_messages_to_folder_inner(
                                 );
                                 let entry = grouped
                                     .entry(key)
-                                    .or_insert_with(|| (acct, src_imap, target.imap_name.clone(), Vec::new(), Vec::new()));
-                                if !entry.3.contains(&uid) {
-                                    entry.3.push(uid);
+                                    .or_insert_with(|| (acct, src_imap, target.imap_name.clone(), target.id.clone(), Vec::new(), Vec::new(), Vec::new()));
+                                if !entry.4.contains(&uid) {
+                                    entry.4.push(uid);
                                 }
-                                if !entry.4.contains(&op_id) {
-                                    entry.4.push(op_id);
+                                if !entry.5.contains(&op_id) {
+                                    entry.5.push(op_id);
+                                }
+                                if let Some(ref rfc_id) = detail.header.rfc_message_id
+                                    && !rfc_id.trim().is_empty()
+                                {
+                                    entry.6.push((id.clone(), rfc_id.clone()));
                                 }
                             }
                         }
@@ -1300,21 +1314,39 @@ pub(crate) async fn move_messages_to_folder_inner(
         .map_err(|e| e.to_string())??;
 
     if !demo_mode {
-        for (acct, src_imap, dst_imap, uids, op_ids) in groups {
+        for (acct, src_imap, dst_imap, target_fid, _uids, op_ids, msg_rfc_ids) in groups {
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
+            let (active_op_ids, active_uids) =
+                crate::commands::messages::filter_still_pending_ops(state, &op_ids).await;
+            if active_op_ids.is_empty() || active_uids.is_empty() {
+                continue;
+            }
             let pw = WindowsCredentialStore
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
                 Err((true, "Missing account credential for IMAP move_folder".to_string()))
             } else {
-                imap_move_messages(&acct, &pw, &src_imap, &dst_imap, &uids)
-                    .await
-                    .map_err(|e| (e.is_transient_network(), e.to_string()))
+                match imap_move_messages_and_resolve_uids(
+                    &acct,
+                    &pw,
+                    &src_imap,
+                    &dst_imap,
+                    &active_uids,
+                    &msg_rfc_ids,
+                )
+                .await
+                {
+                    Ok(resolved) => {
+                        crate::commands::messages::backfill_moved_uids(state, &target_fid, resolved).await;
+                        Ok(())
+                    }
+                    Err(e) => Err((e.is_transient_network(), e.to_string())),
+                }
             };
-            finalize_folder_imap_writeback(state, &op_ids, outcome).await;
+            finalize_folder_imap_writeback(state, &active_op_ids, outcome).await;
         }
     }
 

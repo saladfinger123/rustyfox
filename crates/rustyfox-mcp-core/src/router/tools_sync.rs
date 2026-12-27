@@ -297,6 +297,10 @@ pub(super) fn dispatch_sync_tool(
                 super::audit(&store, ctx, name, None, args, false, "denied", "allow_draft=false")?;
                 return Ok(super::tool_err("Policy denied: allow_draft is disabled"));
             }
+            if !policy.permissions.allow_read {
+                super::audit(&store, ctx, name, None, args, false, "denied", "allow_read=false for update_draft")?;
+                return Ok(super::tool_err("Policy denied: update_draft requires allow_read=true"));
+            }
             let input: UpdateDraftInput = match serde_json::from_value(args.clone()) {
                 Ok(v) => v,
                 Err(e) => return Err((-32602, format!("invalid update_draft params: {e}"))),
@@ -427,6 +431,10 @@ pub(super) fn dispatch_sync_tool(
             if target_folder.account_id != detail.header.account_id {
                 super::audit(&store, ctx, name, Some(&detail.header.account_id), args, false, "denied", "cross-account move denied")?;
                 return Ok(super::tool_err("Policy denied: target folder belongs to a different account"));
+            }
+            if target_folder.role == FolderRole::Trash && !policy.permissions.allow_delete {
+                super::audit(&store, ctx, name, Some(&detail.header.account_id), args, false, "denied", "allow_delete=false for trash move")?;
+                return Ok(super::tool_err("Policy denied: moving to Trash requires allow_delete=true in RustyFox Settings"));
             }
             let src_folder = store
                 .get_folder(&detail.header.folder_id)

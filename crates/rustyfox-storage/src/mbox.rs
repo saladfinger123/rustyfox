@@ -666,6 +666,17 @@ fn collect_eml_files(
     Ok(())
 }
 
+fn rebuild_path_key(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        path.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string()
+    }
+}
+
 /// Rebuild the SQLite metadata + FTS5 trigram index from the SSOT `Mail/` `.eml` tree in place.
 /// Preserves existing `accounts`, `folders` (`id`/`uid_validity`/`last_uid`/`sync_initialized`),
 /// `headers_only`/`body_only` rows, flags, `imap_uid`, labels, and `mcp_audit_log`; commits in
@@ -686,7 +697,7 @@ pub fn rebuild_index(
         std::collections::HashMap::with_capacity(existing_accounts.len());
     for acct in &existing_accounts {
         acct_dir_to_id.insert(
-            crate::eml_store::safe_id_dir_segment(&acct.id),
+            rebuild_path_key(&crate::eml_store::safe_id_dir_segment(&acct.id)),
             acct.id.clone(),
         );
     }
@@ -705,7 +716,7 @@ pub fn rebuild_index(
             .join("/");
         if !disp_seg.is_empty() {
             folder_hints
-                .entry((f.account_id.clone(), disp_seg))
+                .entry((f.account_id.clone(), rebuild_path_key(&disp_seg)))
                 .or_insert_with(|| f.clone());
         }
         let imap_seg = f
@@ -718,7 +729,7 @@ pub fn rebuild_index(
             .join("/");
         if !imap_seg.is_empty() {
             folder_hints
-                .entry((f.account_id.clone(), imap_seg))
+                .entry((f.account_id.clone(), rebuild_path_key(&imap_seg)))
                 .or_insert(f);
         }
     }
@@ -742,8 +753,9 @@ pub fn rebuild_index(
                 .entry((row.account_id.clone(), row.content_sha256.clone()))
                 .or_insert(0) += 1;
         }
-        stale_full_candidates.push((row.id.clone(), row.eml_rel_path.clone()));
-        msgs_by_path.insert(row.eml_rel_path.clone(), row);
+        let path_key = rebuild_path_key(&row.eml_rel_path);
+        stale_full_candidates.push((row.id.clone(), path_key.clone()));
+        msgs_by_path.insert(path_key, row);
     }
 
     let mut labels_by_path: std::collections::HashMap<String, Vec<String>> =
@@ -751,7 +763,7 @@ pub fn rebuild_index(
     for (rel_path, _sha, lbl) in &prev_labels {
         if !rel_path.is_empty() {
             labels_by_path
-                .entry(rel_path.clone())
+                .entry(rebuild_path_key(rel_path))
                 .or_default()
                 .push(lbl.clone());
         }
@@ -762,7 +774,7 @@ pub fn rebuild_index(
         if sha.is_empty() {
             continue;
         }
-        let Some(owner) = msgs_by_path.get(&rel_path) else {
+        let Some(owner) = msgs_by_path.get(&rebuild_path_key(&rel_path)) else {
             continue;
         };
         let key = (owner.account_id.clone(), sha);
@@ -808,7 +820,7 @@ pub fn rebuild_index(
                     continue;
                 }
                 let account_id = acct_dir_to_id
-                    .get(&parts[0])
+                    .get(&rebuild_path_key(&parts[0]))
                     .cloned()
                     .unwrap_or_else(|| parts[0].clone());
                 if !known_accounts.contains(&account_id) {
@@ -832,7 +844,7 @@ pub fn rebuild_index(
                 };
 
                 let folder = if let Some(hint) =
-                    folder_hints.get(&(account_id.clone(), disk_folder_path.clone()))
+                    folder_hints.get(&(account_id.clone(), rebuild_path_key(&disk_folder_path)))
                 {
                     store.get_or_create_folder_with_display(
                         &account_id,
@@ -857,7 +869,8 @@ pub fn rebuild_index(
                 };
                 let content_sha256 = hex_sha256(&raw_eml);
                 let eml_rel_path = format!("Mail/{}", parts.join("/"));
-                let prev = msgs_by_path.get(&eml_rel_path);
+                let eml_path_key = rebuild_path_key(&eml_rel_path);
+                let prev = msgs_by_path.get(&eml_path_key);
                 let mut msg_id = match prev {
                     Some(p) => p.id.clone(),
                     None => {
@@ -902,9 +915,9 @@ pub fn rebuild_index(
                 );
 
                 store.insert_message(&detail)?;
-                seen_full_paths.insert(eml_rel_path.clone());
+                seen_full_paths.insert(eml_path_key.clone());
 
-                if let Some(lbls) = labels_by_path.get(&eml_rel_path) {
+                if let Some(lbls) = labels_by_path.get(&eml_path_key) {
                     for lbl in lbls {
                         store.add_label_to_message(&msg_id, lbl)?;
                     }
@@ -1656,6 +1669,46 @@ mod tests {
         // Stale full row cleaned up
         assert!(store.get_message_detail("m_stale").unwrap().is_none());
         assert_eq!(inbox_after.unread_count, 3); // m_hdr + m_body + m_keep
+
+        // P1-3: On Windows NTFS, case difference between DB eml_rel_path (`INBOX`) and disk (`Inbox`)
+        // must still preserve message ID, imap_uid, read/starred flags, and labels.
+        #[cfg(windows)]
+        {
+            let rel_upper = eml_store
+                .write_eml("acc_case", "INBOX", 1_797_750_000, "m_case", b"From: c@example.com\r\nSubject: CaseTest\r\n\r\nBody\r\n")
+                .unwrap();
+            let acct_case = Account::new_local_archive("acc_case", "Case");
+            store.upsert_account(&acct_case).unwrap();
+            let fld_case = store.get_or_create_folder("acc_case", "INBOX", rustyfox_core::model::FolderRole::Inbox).unwrap();
+            let mut det_case = parse_eml_bytes(
+                b"From: c@example.com\r\nSubject: CaseTest\r\n\r\nBody\r\n",
+                ParseEmlParams {
+                    id: "m_case".into(),
+                    account_id: "acc_case",
+                    folder_id: &fld_case.id,
+                    imap_uid: Some(77),
+                    // Store mixed-case path in DB while disk has uppercase `INBOX`
+                    eml_rel_path: rel_upper.0.replace("/INBOX/", "/Inbox/"),
+                    content_sha256: rel_upper.1,
+                    is_read: false,
+                    is_starred: true,
+                },
+            );
+            det_case.header.sync_state = rustyfox_core::model::MessageSyncState::Full;
+            store.insert_message(&det_case).unwrap();
+            store.add_label_to_message("m_case", "KeepCase").unwrap();
+
+            rebuild_index(&store, &eml_store, 50).unwrap();
+            let after = store.get_message_detail("m_case").unwrap().expect("m_case preserved");
+            assert_eq!(after.header.imap_uid, Some(77));
+            assert!(!after.header.is_read);
+            assert!(after.header.is_starred);
+            let lbls = store.get_labels_for_messages(&["m_case".to_string()]).unwrap();
+            assert_eq!(
+                lbls.get("m_case").map(|v| v.iter().map(|l| l.name.as_str()).collect::<Vec<_>>()),
+                Some(vec!["KeepCase"])
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

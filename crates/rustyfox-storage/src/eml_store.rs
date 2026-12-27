@@ -39,17 +39,27 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), StorageError> {
         return Err(e);
     }
 
-    if let Err(rename_err) = std::fs::rename(&tmp_path, dest) {
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
-            if let Err(retry_err) = std::fs::rename(&tmp_path, dest) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(retry_err.into());
+    // Rust's `std::fs::rename` replaces existing targets atomically on both Unix and Windows
+    // (`SetFileInformationByHandle(FileRenameInfo, ReplaceIfExists=TRUE)`). Retry transiently
+    // locked targets instead of ever calling `remove_file(dest)` before rename.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, dest) {
+            Ok(()) => {
+                last_err = None;
+                break;
             }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(rename_err.into());
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+                }
+            }
         }
+    }
+    if let Some(rename_err) = last_err {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(rename_err.into());
     }
     Ok(())
 }
@@ -409,7 +419,24 @@ impl EmlStore {
     }
 
     pub fn delete_account_dir(&self, account_id: &str) -> Result<bool, StorageError> {
+        self.delete_account_dir_with_retained(account_id, &[])
+    }
+
+    /// Delete the `.eml` directory for `account_id` while refusing to delete any directory segment
+    /// (including legacy unsalted segments) still owned by any remaining account in `retained_account_ids`.
+    pub fn delete_account_dir_with_retained(
+        &self,
+        account_id: &str,
+        retained_account_ids: &[String],
+    ) -> Result<bool, StorageError> {
         let acct_seg = safe_id_dir_segment(account_id);
+        let seg_owned_by_other = |seg: &str| {
+            retained_account_ids.iter().any(|other| {
+                other != account_id
+                    && (safe_id_dir_segment(other).eq_ignore_ascii_case(seg)
+                        || sanitize_path_segment(other).eq_ignore_ascii_case(seg))
+            })
+        };
         let rel = format!("Mail/{acct_seg}");
         let full = self.resolve_rel_path(&rel)?;
         let mail_root = self.mail_root();
@@ -419,14 +446,14 @@ impl EmlStore {
                 format!("refusing to delete unsafe account dir: {rel}"),
             )));
         }
-        let existed = if full.exists() {
+        let existed = if full.exists() && !seg_owned_by_other(&acct_seg) {
             std::fs::remove_dir_all(&full)?;
             true
         } else {
             false
         };
         let legacy_seg = sanitize_path_segment(account_id);
-        if legacy_seg != acct_seg {
+        if legacy_seg != acct_seg && !seg_owned_by_other(&legacy_seg) {
             let legacy_rel = format!("Mail/{legacy_seg}");
             if let Ok(legacy_full) = self.resolve_rel_path(&legacy_rel)
                 && legacy_full != mail_root
@@ -800,6 +827,28 @@ mod tests {
         assert_eq!(store.purge_expired_quarantine_as_of(d_today, 30), 1);
         assert!(!store.resolve_rel_path(&q_old).unwrap().exists());
         assert!(store.resolve_rel_path(&q_new).unwrap().is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p1_delete_account_dir_with_retained_never_deletes_other_accounts_legacy_dir() {
+        let dir = std::env::temp_dir().join(format!("rf_p1_acct_del_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = EmlStore::new(&dir).unwrap();
+
+        // Suppose account `alice` owns `Mail/alice` (legacy unsalted dir) and another account
+        // `team/alice` sanitizes to legacy segment `alice` (or `team_alice` vs `team/alice`).
+        let legacy_dir = store.mail_root().join("team_alice");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let kept_file = legacy_dir.join("keep.eml");
+        std::fs::write(&kept_file, b"From: a@b.com\r\n\r\nhi\r\n").unwrap();
+
+        // Deleting `team/alice` while `team_alice` is still retained MUST preserve `Mail/team_alice`!
+        let _ = store
+            .delete_account_dir_with_retained("team/alice", &["team_alice".to_string()])
+            .unwrap();
+        assert!(kept_file.is_file(), "retained account dir must never be deleted");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

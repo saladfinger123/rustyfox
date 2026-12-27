@@ -102,6 +102,7 @@ export interface WorkspaceModalsProps {
   onEmptyTrashFolder: (folderId: string) => Promise<void>;
   onForceCloseTab: (tabId: string) => void;
   onFlushPendingSends?: () => Promise<void>;
+  onDiscardPendingSends?: () => Promise<void>;
   onRefreshMessages: () => Promise<void>;
   onDeletePermanently: (ids: string[]) => Promise<void>;
   onDeleteAllMatchingPermanently?: () => Promise<void>;
@@ -176,6 +177,7 @@ export function WorkspaceModals({
   onEmptyTrashFolder,
   onForceCloseTab,
   onFlushPendingSends,
+  onDiscardPendingSends,
   onRefreshMessages,
   onDeletePermanently,
   onDeleteAllMatchingPermanently,
@@ -634,9 +636,21 @@ export function WorkspaceModals({
             busy={savingWindowClose}
             onCancel={() => setWindowCloseConfirmOpen(false)}
             onSecondary={() => {
-              allowWindowCloseRef.current = true;
-              setWindowCloseConfirmOpen(false);
-              if (isTauriRuntime()) void api.quitApp();
+              setSavingWindowClose(true);
+              void (async () => {
+                try {
+                  if (hasPendingSends && onDiscardPendingSends) {
+                    await onDiscardPendingSends();
+                  }
+                  allowWindowCloseRef.current = true;
+                  setWindowCloseConfirmOpen(false);
+                  if (isTauriRuntime()) await api.quitApp();
+                } catch (err) {
+                  toast.error(t("modal.saveDraftQuitFailed", { err: String(err) }));
+                } finally {
+                  setSavingWindowClose(false);
+                }
+              })();
             }}
             onConfirm={() => {
               const dirtyCompose = tabs.filter(

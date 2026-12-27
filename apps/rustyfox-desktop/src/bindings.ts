@@ -67,6 +67,7 @@ export const commands = {
 	sendEmailUi: (input: SendEmailInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("send_email_ui", { input }, options),
 	scheduleSendEmailUi: (input: SendEmailInput_Deserialize, delaySecs: number, options?: InvokeOptions) => __TAURI_INVOKE<ScheduledSendOutput>("schedule_send_email_ui", { input, delaySecs }, options),
 	cancelScheduledSendUi: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_scheduled_send_ui", { outboxId }, options),
+	cancelAllScheduledOutboxUi: (options?: InvokeOptions) => __TAURI_INVOKE<number>("cancel_all_scheduled_outbox_ui", undefined, options),
 	flushScheduledOutboxUi: (outboxId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("flush_scheduled_outbox_ui", { outboxId }, options),
 	listOutboxMessages: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OutboxMessage_Serialize[]>("list_outbox_messages", { accountId }, options),
 	retryOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("retry_outbox_message", { outboxId }, options),

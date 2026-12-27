@@ -479,7 +479,7 @@ async fn deliver_outbox_id_desktop(
             Ok(es) => es,
             Err(e) => {
                 let msg = e.to_string();
-                let _ = store.mark_outbox_failed(&oid, &msg);
+                let _ = store.mark_scheduled_outbox_failed(&oid, &msg);
                 return Err(OutboxError::Prepare(msg));
             }
         };
@@ -497,7 +497,7 @@ async fn deliver_outbox_id_desktop(
             Some(a) => a,
             None => {
                 let msg = format!("account not found: {}", row.account_id);
-                let _ = store.mark_outbox_failed(&oid, &msg);
+                let _ = store.mark_scheduled_outbox_failed(&oid, &msg);
                 return Err(OutboxError::Prepare(msg));
             }
         };
@@ -837,6 +837,30 @@ pub(crate) async fn cancel_scheduled_send_ui(
 }
 
 #[tauri::command]
+pub(crate) async fn cancel_all_scheduled_outbox_ui(
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let cancelled_paths = store
+            .cancel_all_scheduled_outbox()
+            .map_err(|e| e.to_string())?;
+        if !cancelled_paths.is_empty()
+            && let Ok(eml_store) = EmlStore::new(&data_dir)
+        {
+            for rel in &cancelled_paths {
+                let _ = eml_store.delete_outbox_eml(rel);
+            }
+        }
+        Ok(cancelled_paths.len())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn flush_scheduled_outbox_ui(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
@@ -960,7 +984,7 @@ pub(crate) async fn discard_outbox_message(
         let store = pool.get().map_err(|e| e.to_string())?;
         let row = store.get_outbox_message(&outbox_id).map_err(|e| e.to_string())?;
         let deleted = store
-            .delete_outbox_message(&outbox_id)
+            .delete_discardable_outbox_message(&outbox_id)
             .map_err(|e| e.to_string())?;
         if deleted
             && let Some(r) = row

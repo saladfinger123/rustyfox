@@ -174,7 +174,7 @@ where
     // Subtract 1 day timezone slack because IMAP SINCE compares calendar dates ignoring time-of-day.
     let since_str = format_imap_date_utc(cutoff_ts.saturating_sub(86_400));
     let query = format!("SINCE {since_str}");
-    if let Ok(uids) = with_imap_timeout("IMAP UID SEARCH SINCE", async {
+    match with_imap_timeout("IMAP UID SEARCH SINCE", async {
         session
             .uid_search(&query)
             .await
@@ -182,7 +182,10 @@ where
     })
     .await
     {
-        return Ok(uids);
+        Ok(uids) => return Ok(uids),
+        // Never reuse a timed-out or broken TCP stream: the IMAP protocol framing is desynchronized.
+        Err(e) if e.is_transient_network() => return Err(e),
+        Err(_) => {}
     }
 
     // Fallback for IMAP servers without working SEARCH SINCE: inspect INTERNALDATE locally.
@@ -2063,13 +2066,21 @@ where
             "cannot hydrate offline message without IMAP UID".into(),
         ));
     };
-    with_imap_timeout("IMAP SELECT HYDRATE", async {
+    let mailbox = with_imap_timeout("IMAP SELECT HYDRATE", async {
         session
             .select(&folder.imap_name)
             .await
             .map_err(|e| map_imap_err(&format!("SELECT '{}' failed", folder.imap_name), e))
     })
     .await?;
+    if let (Some(expected_uv), Some(actual_uv)) = (folder.uid_validity, mailbox.uid_validity)
+        && expected_uv != actual_uv
+    {
+        return Err(ImapError::Protocol(format!(
+            "UIDVALIDITY changed for '{}' (local={}, server={}); sync folder before hydrating",
+            folder.imap_name, expected_uv, actual_uv
+        )));
+    }
 
     let uid_str = uid.to_string();
     let message_id = existing.header.id.as_str();
@@ -2185,6 +2196,7 @@ pub async fn fetch_imap_attachment_section(
     account: &Account,
     password: &str,
     folder_imap_name: &str,
+    expected_uid_validity: Option<u32>,
     uid: u32,
     imap_section: &str,
 ) -> Result<Vec<u8>, ImapError> {
@@ -2195,6 +2207,7 @@ pub async fn fetch_imap_attachment_section(
     let res = fetch_imap_attachment_section_with_reconnect(
         &mut session,
         folder_imap_name,
+        expected_uid_validity,
         uid,
         imap_section,
         Some(&mut reconnector),
@@ -2207,6 +2220,7 @@ pub async fn fetch_imap_attachment_section(
 async fn fetch_imap_attachment_section_with_reconnect<T, R>(
     session: &mut Session<T>,
     folder_imap_name: &str,
+    expected_uid_validity: Option<u32>,
     uid: u32,
     imap_section: &str,
     mut reconnector: Option<&mut R>,
@@ -2215,7 +2229,15 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
     R: ImapReconnector<T>,
 {
-    match fetch_imap_attachment_section_on_session(session, folder_imap_name, uid, imap_section).await {
+    match fetch_imap_attachment_section_on_session(
+        session,
+        folder_imap_name,
+        expected_uid_validity,
+        uid,
+        imap_section,
+    )
+    .await
+    {
         Ok(bytes) => Ok(bytes),
         Err(err) if is_bodystructure_parse_error(&err) && reconnector.is_some() => {
             eprintln!(
@@ -2226,6 +2248,7 @@ where
             fetch_imap_attachment_section_no_bs_on_session(
                 session,
                 folder_imap_name,
+                expected_uid_validity,
                 uid,
                 imap_section,
             )
@@ -2238,6 +2261,7 @@ where
 async fn fetch_imap_attachment_section_no_bs_on_session<T>(
     session: &mut Session<T>,
     folder_imap_name: &str,
+    expected_uid_validity: Option<u32>,
     uid: u32,
     imap_section: &str,
 ) -> Result<Vec<u8>, ImapError>
@@ -2248,13 +2272,20 @@ where
         .ok_or_else(|| ImapError::Protocol(format!("invalid IMAP section '{imap_section}'")))?;
     let mime_path = section_str_to_mime_path(imap_section)
         .ok_or_else(|| ImapError::Protocol(format!("invalid IMAP section '{imap_section}'")))?;
-    with_imap_timeout("IMAP SELECT ATT FALLBACK", async {
+    let mailbox = with_imap_timeout("IMAP SELECT ATT FALLBACK", async {
         session
             .select(folder_imap_name)
             .await
             .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))
     })
     .await?;
+    if let (Some(expected_uv), Some(actual_uv)) = (expected_uid_validity, mailbox.uid_validity)
+        && expected_uv != actual_uv
+    {
+        return Err(ImapError::Protocol(format!(
+            "UIDVALIDITY changed for '{folder_imap_name}' (local={expected_uv}, server={actual_uv}); sync folder before downloading attachment"
+        )));
+    }
 
     let uid_str = uid.to_string();
     let query = format!("(UID BODY.PEEK[{imap_section}.MIME] BODY.PEEK[{imap_section}])");
@@ -2289,6 +2320,7 @@ where
 pub(crate) async fn fetch_imap_attachment_section_on_session<T>(
     session: &mut Session<T>,
     folder_imap_name: &str,
+    expected_uid_validity: Option<u32>,
     uid: u32,
     imap_section: &str,
 ) -> Result<Vec<u8>, ImapError>
@@ -2297,13 +2329,20 @@ where
 {
     let sec_path = section_str_to_path(imap_section)
         .ok_or_else(|| ImapError::Protocol(format!("invalid IMAP section '{imap_section}'")))?;
-    with_imap_timeout("IMAP SELECT ATT", async {
+    let mailbox = with_imap_timeout("IMAP SELECT ATT", async {
         session
             .select(folder_imap_name)
             .await
             .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))
     })
     .await?;
+    if let (Some(expected_uv), Some(actual_uv)) = (expected_uid_validity, mailbox.uid_validity)
+        && expected_uv != actual_uv
+    {
+        return Err(ImapError::Protocol(format!(
+            "UIDVALIDITY changed for '{folder_imap_name}' (local={expected_uv}, server={actual_uv}); sync folder before downloading attachment"
+        )));
+    }
 
     let uid_str = uid.to_string();
     let query = format!("(UID BODYSTRUCTURE BODY.PEEK[{imap_section}])");
@@ -3433,7 +3472,7 @@ mod tests {
         assert!(!pdf_after_body.is_cached);
 
         // 3) On-demand single attachment section fetch decodes exact PDF bytes without downloading full .eml!
-        let pdf_bytes = fetch_imap_attachment_section_on_session(&mut s2, "INBOX", 2, "4")
+        let pdf_bytes = fetch_imap_attachment_section_on_session(&mut s2, "INBOX", inbox.uid_validity, 2, "4")
             .await
             .unwrap();
         assert_eq!(pdf_bytes, b"%PDF-1.4\n%FAKE-PDF");
@@ -3778,7 +3817,7 @@ mod tests {
 
         // Site 3: attachment section fallback parses .MIME Content-Transfer-Encoding (quoted-printable, not base64).
         let att_bytes = fetch_imap_attachment_section_with_reconnect(
-            &mut s1, "01 Projects/MGS-III", 5352, "2", Some(&mut recon),
+            &mut s1, "01 Projects/MGS-III", mgs.uid_validity, 5352, "2", Some(&mut recon),
         )
         .await
         .unwrap();
@@ -4037,7 +4076,7 @@ mod tests {
 
         // fetch_imap_attachment_section_on_session does NOT decode unknown encoding as base64.
         state.lock().unwrap().sections.insert(("INBOX".into(), 2, "2".into()), b"PlainRaw!".to_vec());
-        let got_bytes = fetch_imap_attachment_section_on_session(&mut s, "INBOX", 2, "2").await.unwrap();
+        let got_bytes = fetch_imap_attachment_section_on_session(&mut s, "INBOX", None, 2, "2").await.unwrap();
         assert_eq!(got_bytes, b"PlainRaw!");
 
         let _ = s.logout().await;
@@ -4210,6 +4249,91 @@ mod tests {
         let _ = s.logout().await;
         assert_eq!(hydrated.header.sync_state, MessageSyncState::Full);
         assert!(hydrated.text_body.contains("Full fallback body"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn p0_hydrate_rejects_uidvalidity_mismatch_without_overwriting_eml() {
+        let now_rfc = chrono::Utc::now().to_rfc2822();
+        let raw = format!(
+            "From: a@example.com\r\nTo: b@example.com\r\nMessage-ID: <uv@example.com>\r\nSubject: Wrong UID\r\nDate: {now_rfc}\r\n\r\nDifferent message\r\n"
+        );
+        // Server reports UIDVALIDITY = 999 while local folder recorded UIDVALIDITY = 10.
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![(
+                "INBOX".into(),
+                "\\HasNoChildren".into(),
+                999,
+                vec![MockMsg {
+                    uid: 7,
+                    seen: false,
+                    flagged: false,
+                    raw: raw.into_bytes(),
+                }],
+            )],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state).await;
+        let dir = std::env::temp_dir().join(format!("rustyfox_uv_mismatch_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_uv".into(),
+            kind: AccountKind::Imap,
+            email: "b@example.com".into(),
+            display_name: "B".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "b@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let mut inbox = store.get_or_create_folder("acc_uv", "INBOX", FolderRole::Inbox).unwrap();
+        inbox.uid_validity = Some(10);
+        let pol = AccountSyncPolicy::default_for_account("acc_uv");
+        let hdr_detail = parse_header_only_bytes(
+            b"From: old@example.com\r\nSubject: Old Message\r\n",
+            ParseEmlParams {
+                id: "msg_uv_7".into(),
+                account_id: "acc_uv",
+                folder_id: &inbox.id,
+                imap_uid: Some(7),
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                is_read: false,
+                is_starred: false,
+            },
+            256,
+            vec![],
+        );
+        store.insert_message(&hdr_detail).unwrap();
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, _caps) = login_and_prepare_session(c, "b@example.com", "pw", false).await.unwrap();
+        let err = hydrate_message_on_session(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s,
+            &hdr_detail,
+            &inbox,
+            &pol,
+            true,
+        )
+        .await
+        .expect_err("UIDVALIDITY mismatch must abort hydration");
+        assert!(err.to_string().contains("UIDVALIDITY changed"));
+        let unchanged = store.get_message_detail("msg_uv_7").unwrap().unwrap();
+        assert_eq!(unchanged.header.sync_state, MessageSyncState::HeadersOnly);
+        assert!(unchanged.header.eml_rel_path.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -493,6 +493,23 @@ fn is_send_tool(req: &Value) -> bool {
     )
 }
 
+fn proxy_timeout_for_request(req: &Value) -> Duration {
+    if is_send_tool(req) {
+        return Duration::from_secs(95);
+    }
+    if req.get("method").and_then(Value::as_str) == Some("tools/call")
+        && matches!(
+            req.get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str),
+            Some("sync_now")
+        )
+    {
+        return Duration::from_secs(120);
+    }
+    Duration::from_secs(30)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_stdio_line(
     ctx: &McpContext,
@@ -525,7 +542,7 @@ async fn process_stdio_line(
         bearer_token,
         session.session_id.as_deref(),
         trimmed,
-        Duration::from_secs(30),
+        proxy_timeout_for_request(&req),
     )
     .await
     {
@@ -1004,6 +1021,19 @@ mod tests {
         assert_eq!(sv["error"]["code"], -32003);
         let (store, _) = ctx.open_stores().unwrap();
         assert!(store.list_mcp_audit_log(10).unwrap().is_empty());
+
+        assert_eq!(
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"send_email"}})),
+            Duration::from_secs(95)
+        );
+        assert_eq!(
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"sync_now"}})),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"list_messages"}})),
+            Duration::from_secs(30)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -102,6 +102,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::send_email_ui,
             commands::compose_sync::schedule_send_email_ui,
             commands::compose_sync::cancel_scheduled_send_ui,
+            commands::compose_sync::cancel_all_scheduled_outbox_ui,
             commands::compose_sync::flush_scheduled_outbox_ui,
             commands::compose_sync::list_outbox_messages,
             commands::compose_sync::retry_outbox_message,
@@ -297,6 +298,7 @@ pub fn run() {
                 global_storage_lock: std::sync::Arc::clone(&global_storage_lock),
                 last_full_reconcile: Mutex::new(HashMap::new()),
                 sync_dirty: Mutex::new(HashMap::new()),
+                bg_sync_active: Mutex::new(HashSet::new()),
                 account_statuses: Mutex::new(initial_statuses),
                 recent_otps: Mutex::new(std::collections::VecDeque::new()),
             });

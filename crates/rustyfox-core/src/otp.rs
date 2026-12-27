@@ -310,7 +310,9 @@ fn is_valid_otp_token(tok: &str) -> bool {
 }
 
 fn extract_otp_from_text(text: &str, base_bonus: i32) -> Option<(String, i32)> {
-    let lower = text.to_lowercase();
+    // Use ASCII-only lowercasing so UTF-8 byte indices stay 1:1 with `text` even for
+    // Unicode characters whose full case folding changes byte length (e.g. `İ` U+0130, `K` U+212A).
+    let lower = text.to_ascii_lowercase();
     let kw_spans = find_all_keyword_spans(&lower);
     if kw_spans.is_empty() {
         return None;
@@ -481,7 +483,7 @@ fn extract_html_anchors(html: &str) -> Vec<(String, String)> {
         let close_pos = lower[tag_end + 1..]
             .find("</a>")
             .map(|p| tag_end + 1 + p)
-            .unwrap_or_else(|| (tag_end + 1 + 120).min(html.len()));
+            .unwrap_or_else(|| html.floor_char_boundary((tag_end + 1 + 120).min(html.len())));
         let inner_text = strip_html_tags_for_text(&html[tag_end + 1..close_pos]);
         if let Some(h) = href {
             out.push((h, inner_text));
@@ -673,5 +675,27 @@ mod tests {
             None,
         );
         assert!(unsub_only.magic_link.is_none());
+    }
+
+    #[test]
+    fn handles_utf8_case_expanding_chars_and_unclosed_cjk_anchors_without_panic() {
+        // Turkish capital dotted I (`İ` U+0130 -> 3 bytes in to_lowercase vs 2 bytes original)
+        // and Kelvin sign (`K` U+212A -> 1 byte 'k' vs 3 bytes original).
+        let turkish = detect_auth_info("İXXX otp 123456", "İİstanbul verification code: 123456", None);
+        assert_eq!(turkish.otp_code.as_deref(), Some("123456"));
+
+        let kelvin = detect_auth_info("K验证码 654321", "KKK您的验证码为 654321", None);
+        assert_eq!(kelvin.otp_code.as_deref(), Some("654321"));
+
+        // Unclosed anchor whose +120 byte window lands inside a 3-byte CJK character.
+        let unclosed_cjk = format!(
+            r#"<a href="https://id.example.org/login/verify?token=ok">{}"#,
+            "点击验证登录".repeat(25)
+        );
+        let res = detect_auth_info("验证登录", "", Some(&unclosed_cjk));
+        assert_eq!(
+            res.magic_link.as_ref().map(|m| m.domain.as_str()),
+            Some("id.example.org")
+        );
     }
 }

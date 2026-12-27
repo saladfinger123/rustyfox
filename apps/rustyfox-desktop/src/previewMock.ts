@@ -1353,7 +1353,7 @@ export const previewApi = {
   async getDiagnosticsSummary(): Promise<string> {
     return [
       "RustyFox Diagnostics (preview)",
-      "version: 0.2.0",
+      "version: 0.2.1",
       "os_arch: windows/aarch64",
       "demo_mode: true",
       `outbox: total=${previewOutbox.length}`,
@@ -1706,6 +1706,24 @@ export const previewApi = {
     row.status = "cancelled";
     row.updated_at = Math.floor(Date.now() / 1000);
     return true;
+  },
+
+  async cancelAllScheduledOutbox(): Promise<number> {
+    let cancelled = 0;
+    const now = Math.floor(Date.now() / 1000);
+    for (const row of previewOutbox) {
+      if (row.status === "scheduled") {
+        const timer = previewOutboxTimers.get(row.id);
+        if (timer) {
+          clearTimeout(timer);
+          previewOutboxTimers.delete(row.id);
+        }
+        row.status = "cancelled";
+        row.updated_at = now;
+        cancelled += 1;
+      }
+    }
+    return cancelled;
   },
 
   async flushScheduledOutbox(outboxId?: string | null): Promise<number> {

@@ -269,6 +269,9 @@ export function App() {
     await Promise.all(fns.map((fn) => fn()));
     await api.flushScheduledOutbox().catch(() => 0);
   }, []);
+  const discardAllPendingSends = useCallback(async () => {
+    await api.cancelAllScheduledOutbox();
+  }, []);
 
   // Thunderbird-style Workspace Tabs
   const initialTabs = useMemo(() => {
@@ -480,6 +483,15 @@ export function App() {
     activeTabId,
     settings.markReadDelayMs,
   ]);
+
+  // Refresh unsynced ops badge shortly after mailbox mutations/folder updates so offline IMAP
+  // writeback failures surface immediately in the status bar.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void refreshUnsyncedOps();
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [mailbox.messages, mailbox.allFolders, refreshUnsyncedOps]);
 
   const selectMessageByUser = useCallback(
     (msgId: string, isReadHint?: boolean) => {
@@ -2588,6 +2600,7 @@ export function App() {
         onEmptyTrashFolder={mailbox.handleEmptyTrashFolder}
         onForceCloseTab={forceCloseTab}
         onFlushPendingSends={flushAllPendingSends}
+        onDiscardPendingSends={discardAllPendingSends}
         onRefreshMessages={async () => {
           await Promise.all([mailbox.refreshMessages(), mailbox.refreshDraftCounts()]);
         }}

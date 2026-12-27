@@ -25,17 +25,37 @@ pub(crate) fn log_file_path(data_dir: &Path) -> PathBuf {
 /// leak user addresses, subjects, bodies, or secrets.
 pub(crate) fn redact_sensitive(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
+    let mut redact_next = false;
     for (idx, token) in input.split_whitespace().enumerate() {
         if idx > 0 {
             out.push(' ');
         }
         let lower = token.to_ascii_lowercase();
-        if lower.starts_with("bearer") && token.len() > 6 {
+        let trimmed_lower = lower.trim_end_matches([':', ';', ',']);
+        if redact_next {
+            if matches!(trimmed_lower, "bearer" | "basic" | "token") {
+                out.push_str("[redacted-scheme]");
+                // Keep `redact_next = true` so the credential immediately following the scheme is scrubbed.
+            } else {
+                out.push_str("[redacted-token]");
+                redact_next = false;
+            }
+            continue;
+        }
+        if matches!(trimmed_lower, "bearer" | "authorization" | "x-api-key")
+            || lower == "token:"
+            || lower == "password:"
+            || lower == "secret:"
+        {
+            out.push_str("[redacted-auth]");
+            redact_next = true;
+        } else if lower.starts_with("bearer") && token.len() > 6 {
             out.push_str("[redacted-token]");
         } else if lower.contains("password=")
             || lower.contains("token=")
             || lower.contains("secret=")
             || lower.contains("authorization:")
+            || lower.contains("authorization=")
         {
             out.push_str("[redacted-secret]");
         } else if token.contains('@') && token.len() >= 5 {
@@ -194,6 +214,18 @@ mod tests {
         assert!(s.contains("[redacted-email]"));
         assert!(s.contains("[redacted-secret]"));
         assert!(s.contains("[redacted-token]"));
+
+        // Regression: space-separated "Authorization: Bearer <secret>" and "Bearer <secret>" must be redacted
+        let auth_hdr = redact_sensitive("HTTP 401 Authorization: Bearer eyJhbGciOi.secret.sig failed");
+        assert!(!auth_hdr.contains("eyJhbGciOi"));
+        assert!(!auth_hdr.contains("secret.sig"));
+        assert!(auth_hdr.contains("[redacted-token]"));
+        assert!(auth_hdr.ends_with("failed"));
+
+        let bearer_only = redact_sensitive("Header Bearer top-secret-token-99 rejected");
+        assert!(!bearer_only.contains("top-secret-token-99"));
+        assert!(bearer_only.contains("[redacted-token]"));
+        assert!(bearer_only.ends_with("rejected"));
 
         let dir = std::env::temp_dir().join(format!("rf_log_test_{}", uuid::Uuid::new_v4().simple()));
         log_info(&dir, "startup", "booted cleanly for alice@example.com");

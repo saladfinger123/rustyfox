@@ -524,6 +524,11 @@ export const api = {
     return (await getPreviewApi()).cancelScheduledSend(outboxId);
   },
 
+  async cancelAllScheduledOutbox(): Promise<number> {
+    if (isTauriRuntime()) return commands.cancelAllScheduledOutboxUi();
+    return (await getPreviewApi()).cancelAllScheduledOutbox();
+  },
+
   async flushScheduledOutbox(outboxId?: string | null): Promise<number> {
     if (isTauriRuntime()) return commands.flushScheduledOutboxUi(outboxId ?? null);
     return (await getPreviewApi()).flushScheduledOutbox(outboxId ?? null);

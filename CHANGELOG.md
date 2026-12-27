@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.2.1] - 2026-12-27
+
+### Security & Reliability
+- **Outbox & Exit Safety**:
+  - Added `cancel_all_scheduled_outbox_ui` IPC and wired "Discard pending sends & quit" in `WorkspaceModals.tsx` to cancel SQLite `scheduled` outbox rows and delete staged `.eml` files before exiting, preventing discarded messages from sending on next launch.
+  - Isolated pre-claim outbox failures (`mark_scheduled_outbox_failed`) from active `sending` rows so `SQLITE_BUSY` or concurrent worker errors never mark an in-flight send as `failed`, and guarded `discard_outbox_message` (`delete_discardable_outbox_message`) against deleting `sending` or `sent` rows.
+  - Rejected `LocalArchive` accounts from sending in `submit_prepared_outbox_smtp`, MCP `send_email` / `reply_email` / `forward_email`, and `rustyfox-cli send`.
+  - Fixed Gmail `auto_append_sent = false` outbox cleanup so staged `.eml` files are only deleted after local Sent persistence succeeds (`local_mid.is_some()`).
+  - Improved SMTP error classification in `rustyfox-proto::smtp` using typed `std::io::ErrorKind` before message-string matching so localized Windows Winsock errors classify accurately.
+- **IMAP Sync, Hydration & Storage Integrity**:
+  - Validated `UIDVALIDITY` in `hydrate_message_on_session`, `fetch_imap_attachment_section_on_session`, and its fallback path to prevent overwriting `.eml` files after server-side `UIDVALIDITY` resets.
+  - Aborted immediately on transient network/timeout errors in `imap_append_message_dedup_on_session` and `search_window_uids` instead of reusing a desynchronized IMAP session.
+  - Resolved post-move IMAP UIDs (`imap_move_messages_and_resolve_uids` + `set_message_imap_uid`), filtered already-flushed pending ops after acquiring `account_sync_lock`, and changed `trigger_background_account_sync` to single-flight wait behind non-sync lock holders so IDLE pushes are never stranded in `sync_dirty`.
+  - Shortened IMAP `IDLE_RENEW_INTERVAL` to 14 minutes to stay inside typical NAT/firewall idle timeouts, and tolerated HTTPS servers that omit TLS `close_notify` after sending full HTTP responses in `remote_img.rs` and `unsubscribe.rs`.
+  - Protected `delete_account_dir_with_retained` against removing any directory segment still owned by another account, and made `rebuild_index` case-insensitive on Windows NTFS so folder/path casing differences never lose `imap_uid`, flags, or labels.
+  - Fixed `save_draft` `ON CONFLICT DO UPDATE` to persist `account_id` changes, and registered a Unicode-aware SQLite `LOWER()` scalar function for non-ASCII case-insensitive search (`Über`, `Müller`, etc.).
+- **Crash, Policy & Sanitization Hardening**:
+  - Fixed UTF-8 byte-slicing panics in `rustyfox-core::otp` (`extract_otp_from_text` ASCII-only lowercasing for byte-length-changing Unicode chars like `İ`/`K`; `extract_html_anchors` `floor_char_boundary` for unclosed CJK anchors).
+  - Fixed `logging.rs` `redact_sensitive` to scrub space-separated `Authorization: Bearer <secret>` / `Bearer <secret>` tokens.
+  - Replaced delete-before-rename in `policy.rs::save_policy` and `eml_store.rs::write_file_atomic` with retryable atomic `std::fs::rename` so `mcp_policy.toml` is never deleted on a transient lock.
+  - Closed MCP policy gaps: `move_message` into `Trash` now requires `allow_delete = true`; `update_draft` requires `allow_read = true`; `OutboxError::Unknown` keeps `allowed = true` in audit logs so indeterminate attempts count against `max_sends_per_hour`; `POST /mcp` enforces a 4 MiB body limit; SSE watchers stop pushing when `http_enabled = false`; `rustyfox-mcp` proxy extends timeouts for send (`95s`) and sync (`120s`) tools while Desktop HTTP spawns Phase D IMAP `APPEND` in the background.
+  - Hardened email HTML/CSS sanitization (`strip_nested_at_rule_blocks` prevents `@media` rules from hiding desktop body content; blocks CSS `image-set()` and inspects every `url(...)` in chained declarations; supports `%40`-encoded `cid:` inline images), expanded blocked risky attachment extensions (`.rtf`, `.xll`, `.sct`, `.ws`, `.search-ms`, `.application`, `.appinstaller`, `.diagcab`, `.rdp`), fixed `is_blocked_executable_attachment` for extensionless filenames like `img/one`, and trimmed trailing spaces before `.` when checking Windows reserved device names.
+  - Separated fresh-install data directory (`%LOCALAPPDATA%\dev.rustyfox.mail`) from the NSIS install directory while preserving legacy `%LOCALAPPDATA%\RustyFox` for existing users, and updated `installer.nsi` to check running `rustyfox-mcp.exe` and clean legacy data artifacts when "Delete app data" is opted in.
+
+### Fixed (Desktop UI)
+- Drafts view now includes remote IMAP drafts in item count, empty state, and pagination even when local drafts count is 0.
+- Draft auto-save (`ComposeTab.tsx`) no longer overwrites concurrent attachment additions/removals while a save request is in flight, and a synchronous `sendInFlightRef` guard prevents rapid `Ctrl+Enter` double-sends and duplicate "Send Now" flushes.
+- Scoped search (`resolve_search_scope` & `useMailbox.ts`) now preserves active special views (`unified_inbox`, `unread`, `starred`, `has_attachment`, `today`, `label:*`) when a search query is entered.
+- Conversation mode now compares `threads.length < totalMessages` so the "Select all N matching" banner appears accurately.
+- Fixed rapid `Ctrl+Z` losing an undo entry before checking `undoRunningRef`, `ReadingPane` trusted-sender remote image reloads when switching between messages sharing identical URLs, `MoveToModal` Enter handling during IME composition, inactive-tab `Ctrl+P` print triggering, 2-second auto-mark-read collapsing manually expanded conversation cards, and StatusBar unsynced-ops refresh after offline IMAP failures.
+
 ## [0.2.0] - 2026-12-26
 
 ### Added

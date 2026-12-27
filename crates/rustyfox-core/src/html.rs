@@ -16,10 +16,24 @@ fn sanitize_style_declaration_list(raw_style: &str) -> String {
             || lower.contains("javascript:")
             || lower.contains("-moz-binding")
             || lower.contains("behavior:")
+            || lower.contains("image-set(")
         {
             continue;
         }
-        if lower.contains("url(") && !lower.contains("url(\"cid:") && !lower.contains("url('cid:") && !lower.contains("url(cid:") {
+        // Inspect EVERY `url(...)` occurrence (a declaration may chain `url(cid:a), url(https://...)`).
+        let mut bad_url = false;
+        let mut scan = 0usize;
+        while let Some(rel) = lower[scan..].find("url(") {
+            let after_open = scan + rel + 4;
+            let rest = lower[after_open..].trim_start();
+            let unquoted = rest.strip_prefix('"').or_else(|| rest.strip_prefix('\'')).unwrap_or(rest);
+            if !unquoted.starts_with("cid:") {
+                bad_url = true;
+                break;
+            }
+            scan = after_open;
+        }
+        if bad_url {
             continue;
         }
         kept.push(trimmed);
@@ -35,6 +49,48 @@ fn is_safe_img_data_uri(src: &str) -> bool {
         || lower.starts_with("data:image/gif;")
         || lower.starts_with("data:image/webp;")
         || lower.starts_with("data:image/bmp;")
+}
+
+/// Strip nested `@media` / `@supports` / `@container` / `@keyframes` blocks so responsive
+/// mobile-only rules like `@media (max-width: 600px) { .desktop-only { display: none; } }`
+/// are never misinterpreted as unconditionally hidden preheader classes.
+fn strip_nested_at_rule_blocks(css: &str) -> String {
+    let bytes = css.as_bytes();
+    let mut out = String::with_capacity(css.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            // Find the next `{` or `;`
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'{' && bytes[i] != b';' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b';' {
+                i += 1;
+                continue;
+            }
+            if i < bytes.len() && bytes[i] == b'{' {
+                let mut depth = 1usize;
+                i += 1;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'{' {
+                        depth += 1;
+                    } else if bytes[i] == b'}' {
+                        depth -= 1;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            // Unclosed at-rule: drop remainder conservatively
+            let _ = start;
+            break;
+        }
+        let ch = css[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
@@ -53,7 +109,7 @@ fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
         let Some(rel_end) = lower[body_start..].find("</style>") else {
             break;
         };
-        let css_block = &raw_html[body_start..body_start + rel_end];
+        let css_block = strip_nested_at_rule_blocks(&raw_html[body_start..body_start + rel_end]);
         for rule in css_block.split('}') {
             let Some((sel, body)) = rule.split_once('{') else {
                 continue;
@@ -304,6 +360,9 @@ pub fn resolve_cid_images(html: &str, cid_map: &HashMap<String, String>) -> Stri
         if decoded != clean {
             entries.push((decoded, data_uri.as_str()));
         }
+        if clean.contains('@') {
+            entries.push((clean.replace('@', "%40"), data_uri.as_str()));
+        }
     }
     if entries.is_empty() {
         return html.to_string();
@@ -498,6 +557,24 @@ mod tests {
         map.insert(" <logo@rf> ".to_string(), "data:image/png;base64,XYZ".to_string());
         let resolved = resolve_cid_images(&clean, &map);
         assert!(resolved.contains("data:image/png;base64,XYZ"));
+
+        // P1-10: %40-encoded CID references (Outlook / Apple Mail) must resolve too
+        let pct_html = r#"<img src="cid:logo%40rf">"#;
+        let resolved_pct = resolve_cid_images(pct_html, &map);
+        assert!(resolved_pct.contains("data:image/png;base64,XYZ"));
+
+        // P2-3: @media responsive display:none must NOT hide desktop body content, and
+        // chained url(cid:...) + url(https://...) or image-set(...) must be stripped.
+        let media_html = r#"<style>@media (max-width: 600px) { .desktop-body { display: none; } } .real-preheader { display: none; }</style><div class="desktop-body">Keep me visible</div><span class="real-preheader">Hide me</span><p style="background: url(cid:ok), url(https://tracker.evil/p.png); color: #222;">X</p><p style="background: image-set(url(https://tracker.evil/2.png) 1x); padding: 4px;">Y</p>"#;
+        let clean_media = sanitize_email_html(media_html);
+        assert!(
+            !clean_media.contains(r#"class="desktop-body" style="display:none""#),
+            "@media display:none must not hide desktop-body: {clean_media}"
+        );
+        assert!(clean_media.contains(r#"class="real-preheader" style="display:none""#));
+        assert!(!clean_media.contains("tracker.evil"));
+        assert!(!clean_media.contains("image-set"));
+        assert!(clean_media.contains("color:#222") || clean_media.contains("color: #222"));
     }
 
     proptest::proptest! {

@@ -3,7 +3,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, Method, Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -167,6 +167,7 @@ pub async fn spawn_embedded_http_server(
 
     let mcp_router = Router::new()
         .route_service("/mcp", streamable_service)
+        .layer(DefaultBodyLimit::max(MAX_LEGACY_POST_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             enforce_mcp_auth_and_compat,

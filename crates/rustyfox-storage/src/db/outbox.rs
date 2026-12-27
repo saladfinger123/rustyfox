@@ -217,6 +217,32 @@ impl StorageStore {
         Ok(n > 0)
     }
 
+    /// Cancel all currently `scheduled` outbox rows (e.g. user chooses "Discard pending sends & quit").
+    /// Returns the staged `eml_rel_path`s for cleanup.
+    pub fn cancel_all_scheduled_outbox(&self) -> Result<Vec<String>, StorageError> {
+        let now = Utc::now().timestamp();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, eml_rel_path FROM outbox_messages WHERE status = 'scheduled'",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        let mut cancelled_paths = Vec::new();
+        for (id, eml_rel_path) in rows {
+            let n = self.conn.execute(
+                "UPDATE outbox_messages
+                 SET status = 'cancelled', updated_at = ?1
+                 WHERE id = ?2 AND status = 'scheduled'",
+                params![now, id],
+            )?;
+            if n > 0 {
+                cancelled_paths.push(eml_rel_path);
+            }
+        }
+        Ok(cancelled_paths)
+    }
+
     /// Atomically transition `scheduled -> sending` so at most one worker ever submits a message.
     pub fn claim_outbox_for_sending(&self, id: &str) -> Result<bool, StorageError> {
         let now = Utc::now().timestamp();
@@ -260,13 +286,27 @@ impl StorageStore {
         Ok(n > 0)
     }
 
-    /// Mark an outbox message as explicitly rejected before/by SMTP (`scheduled|sending -> failed`).
+    /// Mark a claimed (`sending`) outbox message as explicitly rejected (`sending -> failed`).
+    /// Never matches `scheduled` rows; use [`Self::mark_scheduled_outbox_failed`] for pre-claim errors.
     pub fn mark_outbox_failed(&self, id: &str, err: &str) -> Result<bool, StorageError> {
         let now = Utc::now().timestamp();
         let n = self.conn.execute(
             "UPDATE outbox_messages
              SET status = 'failed', last_error = ?1, updated_at = ?2
-             WHERE id = ?3 AND status IN ('scheduled', 'sending')",
+             WHERE id = ?3 AND status = 'sending'",
+            params![err, now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Mark an unclaimed (`scheduled`) outbox message as failed before submission (`scheduled -> failed`).
+    /// Never modifies a row that another worker already claimed into `sending`.
+    pub fn mark_scheduled_outbox_failed(&self, id: &str, err: &str) -> Result<bool, StorageError> {
+        let now = Utc::now().timestamp();
+        let n = self.conn.execute(
+            "UPDATE outbox_messages
+             SET status = 'failed', last_error = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'scheduled'",
             params![err, now, id],
         )?;
         Ok(n > 0)
@@ -388,6 +428,17 @@ impl StorageStore {
         let n = self
             .conn
             .execute("DELETE FROM outbox_messages WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Delete an outbox row only when it is safe to discard (never while `sending` or awaiting
+    /// Sent-copy completion in `sent`).
+    pub fn delete_discardable_outbox_message(&self, id: &str) -> Result<bool, StorageError> {
+        let n = self.conn.execute(
+            "DELETE FROM outbox_messages
+             WHERE id = ?1 AND status IN ('failed', 'unknown', 'cancelled', 'scheduled')",
+            params![id],
+        )?;
         Ok(n > 0)
     }
 

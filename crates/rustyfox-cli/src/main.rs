@@ -371,6 +371,12 @@ async fn run_command(cli: Cli) -> Result<(Value, bool), CliErr> {
                     format!("account not found: {account_id}"),
                 )
             })?;
+            if acct.kind == AccountKind::LocalArchive {
+                return Err(CliErr::new(
+                    "local_archive_cannot_send",
+                    "cannot send email from a LocalArchive (offline) account",
+                ));
+            }
             let secret = match password {
                 Some(p) => p,
                 None => WindowsCredentialStore

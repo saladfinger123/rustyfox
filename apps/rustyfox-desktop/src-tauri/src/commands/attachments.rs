@@ -379,6 +379,7 @@ pub(crate) async fn resolve_attachment_bytes(
         FetchSection {
             acct: rustyfox_core::model::Account,
             folder_imap: String,
+            uid_validity: Option<u32>,
             uid: u32,
             section: String,
             filename: String,
@@ -419,17 +420,28 @@ pub(crate) async fn resolve_attachment_bytes(
                 store
                     .get_folder(&detail.header.folder_id)
                     .map_err(|e| e.to_string())?
-                    .map(|f| (f.imap_name, uid))
+                    .map(|f| (f.imap_name, f.uid_validity, uid))
             } else {
                 store
                     .get_pending_move_origin(&detail.header.id)
                     .map_err(|e| e.to_string())?
-                    .map(|(_, src_imap, uid)| (src_imap, uid))
+                    .map(|(_, src_imap, uid)| {
+                        let uv = store
+                            .list_folders(&acct.id)
+                            .ok()
+                            .and_then(|fs| {
+                                fs.into_iter()
+                                    .find(|f| f.imap_name == src_imap)
+                                    .and_then(|f| f.uid_validity)
+                            });
+                        (src_imap, uv, uid)
+                    })
             };
-            if let Some((folder_imap, uid)) = origin {
+            if let Some((folder_imap, uid_validity, uid)) = origin {
                 return Ok(LocalResolution::FetchSection {
                     acct,
                     folder_imap,
+                    uid_validity,
                     uid,
                     section: sec.clone(),
                     filename: m.filename.clone(),
@@ -448,6 +460,7 @@ pub(crate) async fn resolve_attachment_bytes(
         LocalResolution::FetchSection {
             acct,
             folder_imap,
+            uid_validity,
             uid,
             section,
             filename,
@@ -471,7 +484,14 @@ pub(crate) async fn resolve_attachment_bytes(
                 })?;
             let _global_guard = state.global_storage_lock.read().await;
             let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
-            let bytes = fetch_imap_attachment_section(&acct, &password, &folder_imap, uid, &section)
+            let bytes = fetch_imap_attachment_section(
+                &acct,
+                &password,
+                &folder_imap,
+                uid_validity,
+                uid,
+                &section,
+            )
                 .await
                 .map_err(|e| e.to_string())?;
             Ok((filename, content_type, bytes))
@@ -502,10 +522,12 @@ pub(crate) async fn resolve_attachment_bytes(
 pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
     let clean = sanitize_windows_filename(filename);
     let ext = clean
-        .rsplit('.')
-        .next()
-        .map(|s| s.trim().to_ascii_lowercase())
+        .rsplit_once('.')
+        .map(|(_, e)| e.trim().to_ascii_lowercase())
         .unwrap_or_default();
+    if ext.is_empty() {
+        return false;
+    }
     matches!(
         ext.as_str(),
         // Executables, installers, scripts, shortcuts & Windows handlers
@@ -518,6 +540,9 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
             | "mst"
             | "msix"
             | "appx"
+            | "application"
+            | "appinstaller"
+            | "diagcab"
             | "ps1"
             | "psm1"
             | "psd1"
@@ -525,8 +550,10 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
             | "vbe"
             | "js"
             | "jse"
+            | "ws"
             | "wsf"
             | "wsh"
+            | "sct"
             | "scr"
             | "pif"
             | "hta"
@@ -535,6 +562,7 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
             | "scf"
             | "cpl"
             | "msc"
+            | "rdp"
             | "jar"
             | "jnlp"
             | "dll"
@@ -550,6 +578,7 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
             | "sh"
             | "settingcontent-ms"
             | "library-ms"
+            | "search-ms"
             | "searchconnector-ms"
             // Active web / vector / markup documents that execute scripts in browsers
             | "html"
@@ -571,14 +600,16 @@ pub(crate) fn is_blocked_executable_attachment(filename: &str) -> bool {
             | "vmdk"
             | "cab"
             | "wim"
-            // Compiled help & macro-enabled Office documents
+            // Compiled help & macro/exploit-prone Office documents
             | "chm"
             | "hlp"
+            | "rtf"
             | "docm"
             | "dotm"
             | "xlsm"
             | "xltm"
             | "xlam"
+            | "xll"
             | "pptm"
             | "potm"
             | "ppam"

@@ -394,8 +394,11 @@ export function useMailbox({
 
   const effectiveQuerySpecialView = useMemo(() => {
     if (!isSearching) return specialView;
-    return searchScope === "all" ? "all" : null;
-  }, [isSearching, searchScope, specialView]);
+    if (searchScopePref === "all") return "all";
+    if (searchScopePref === "folder" || searchScopePref === "account") return null;
+    // Auto scope preserves active special views (unified_inbox, unread, starred, label:*, today).
+    return specialView ?? (searchScope === "all" ? "all" : null);
+  }, [isSearching, searchScopePref, searchScope, specialView]);
 
   const isDraftsView = !specialView && !isSearching && activeFolder?.role === "drafts";
   const viewKey = `${effectiveQueryAccountId ?? ""}|${effectiveQueryFolderId ?? ""}|${effectiveQuerySpecialView ?? ""}|${debouncedQuery}|${isSearching ? searchScope : ""}|${conversationMode ? "1" : "0"}|${mailSort}|${isDraftsView ? "1" : "0"}`;
@@ -1023,6 +1026,7 @@ export function useMailbox({
         action: {
           label: t("mailbox.undo"),
           onClick: () => {
+            if (undoRunningRef.current) return;
             const taken = undoStackRef.current.takeById(id);
             if (taken) {
               void executeUndoEntry(taken);
@@ -1035,6 +1039,7 @@ export function useMailbox({
   );
 
   const handleUndo = useCallback(async () => {
+    if (undoRunningRef.current) return;
     const entry = undoStackRef.current.popLatest();
     if (!entry) return;
     await executeUndoEntry(entry);

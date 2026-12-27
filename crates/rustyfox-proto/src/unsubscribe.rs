@@ -78,10 +78,15 @@ where
         tls.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
         tls.flush().await.map_err(|e| e.to_string())?;
         let mut limited = tls.take(MAX_RESPONSE_BYTES);
-        timeout(UNSUBSCRIBE_TIMEOUT, limited.read_to_end(&mut buf))
+        match timeout(UNSUBSCRIBE_TIMEOUT, limited.read_to_end(&mut buf))
             .await
             .map_err(|_| "Unsubscribe response timed out".to_string())?
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(_) => {}
+            // Tolerate HTTPS servers that close TCP without sending TLS `close_notify`.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && buf.contains(&b'\n') => {}
+            Err(e) => return Err(e.to_string()),
+        }
     } else {
         let mut tcp = tcp;
         tcp.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;

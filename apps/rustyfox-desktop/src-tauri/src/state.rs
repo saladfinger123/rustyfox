@@ -123,6 +123,7 @@ pub(crate) struct AppState {
     pub(crate) global_storage_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
     pub(crate) sync_dirty: Mutex<HashMap<String, SyncMode>>,
+    pub(crate) bg_sync_active: Mutex<HashSet<String>>,
     pub(crate) account_statuses: Mutex<HashMap<String, AccountStatusEntry>>,
     pub(crate) recent_otps: Mutex<VecDeque<RecentOtpEntry>>,
 }
@@ -189,6 +190,19 @@ impl AppState {
 
     pub(crate) fn take_sync_dirty(&self, account_id: &str) -> bool {
         self.take_sync_dirty_mode(account_id).is_some()
+    }
+
+    /// Claim the single-flight background sync slot for `account_id`.
+    /// Returns `true` if the caller owns the slot; `false` if a background sync is already
+    /// running or waiting for this account (caller should mark `sync_dirty_mode` instead).
+    pub(crate) fn try_claim_bg_sync(&self, account_id: &str) -> bool {
+        let mut guard = self.bg_sync_active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(account_id.to_string())
+    }
+
+    pub(crate) fn release_bg_sync(&self, account_id: &str) {
+        let mut guard = self.bg_sync_active.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(account_id);
     }
 
     pub(crate) fn should_run_full_reconcile(&self, account_id: &str, interval: Duration) -> bool {
@@ -835,7 +849,14 @@ pub(crate) fn resolve_data_dir(
     if let Some(local) = local_appdata
         && !local.trim().is_empty()
     {
-        return PathBuf::from(local).join("RustyFox");
+        // Preserve legacy `%LOCALAPPDATA%\RustyFox` data dir for existing upgrades so users never
+        // lose their database or `.eml` tree; fresh installs use `%LOCALAPPDATA%\dev.rustyfox.mail`
+        // to stay cleanly isolated from the NSIS install directory (`%LOCALAPPDATA%\RustyFox`).
+        let legacy = PathBuf::from(local).join("RustyFox");
+        if legacy.join("rustyfox.db").exists() || legacy.join("Mail").exists() {
+            return legacy;
+        }
+        return PathBuf::from(local).join("dev.rustyfox.mail");
     }
     PathBuf::from(".rustyfox-data")
 }

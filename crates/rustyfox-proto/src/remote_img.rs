@@ -336,10 +336,15 @@ where
             tls.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
             tls.flush().await.map_err(|e| e.to_string())?;
             let mut limited = tls.take((MAX_REMOTE_IMAGE_BYTES + 64 * 1024) as u64);
-            timeout(REMOTE_TIMEOUT, limited.read_to_end(&mut buf))
+            match timeout(REMOTE_TIMEOUT, limited.read_to_end(&mut buf))
                 .await
                 .map_err(|_| "Remote image read timed out".to_string())?
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(_) => {}
+                // Many HTTPS servers close TCP without TLS `close_notify` after sending `Connection: close`.
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && buf.windows(4).any(|w| w == b"\r\n\r\n") => {}
+                Err(e) => return Err(e.to_string()),
+            }
         } else {
             let mut tcp = tcp;
             tcp.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;

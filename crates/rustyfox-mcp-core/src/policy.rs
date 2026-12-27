@@ -248,18 +248,28 @@ pub fn save_policy(path: &Path, policy: &McpPolicy) -> Result<(), PolicyError> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
-    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
-        // Windows `rename` can fail if target exists; remove-then-rename after temp is synced.
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            if let Err(e2) = std::fs::rename(&tmp_path, path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(PolicyError::Io(e2));
+    // Rust's `std::fs::rename` replaces existing targets atomically on Unix and Windows
+    // (`ReplaceIfExists = TRUE`). Retry transient locks instead of ever deleting `path` first,
+    // because removing `mcp_policy.toml` before rename could leave the file missing and trigger
+    // `McpPolicy::default()` fail-open on reload.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
             }
-        } else {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(PolicyError::Io(rename_err));
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(10u64 << attempt));
+                }
+            }
         }
+    }
+    if let Some(rename_err) = last_err {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PolicyError::Io(rename_err));
     }
     Ok(())
 }

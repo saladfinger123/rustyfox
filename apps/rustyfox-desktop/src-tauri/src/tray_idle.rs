@@ -533,18 +533,37 @@ pub(crate) fn trigger_background_account_sync(
     aid: String,
     initial_mode: SyncMode,
 ) {
+    // Deduplicate against an already-running or lock-waiting background sync for this account,
+    // while awaiting `account_sync_lock` / `global_storage_lock` when held by non-sync operations
+    // (flag/move/send/rename) so IDLE pushes are never stranded in `sync_dirty`.
+    if !app2.state::<AppState>().try_claim_bg_sync(&aid) {
+        app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
+        return;
+    }
+    struct BgSyncGuard {
+        app: tauri::AppHandle,
+        aid: String,
+    }
+    impl Drop for BgSyncGuard {
+        fn drop(&mut self) {
+            self.app.state::<AppState>().release_bg_sync(&self.aid);
+        }
+    }
     tauri::async_runtime::spawn(async move {
+        let _bg_guard = BgSyncGuard {
+            app: app2.clone(),
+            aid: aid.clone(),
+        };
         let global_lock = app2.state::<AppState>().global_storage_lock.clone();
-        let Ok(_global_guard) = global_lock.try_read_owned() else {
-            app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
-            return;
-        };
+        let _global_guard = global_lock.read_owned().await;
         let lock = app2.state::<AppState>().account_sync_lock(&aid);
-        let Ok(_sync_guard) = lock.try_lock_owned() else {
-            app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
-            return;
-        };
+        let _sync_guard = lock.lock_owned().await;
         let mut mode = initial_mode;
+        if let Some(dirty_mode) = app2.state::<AppState>().take_sync_dirty_mode(&aid)
+            && dirty_mode == SyncMode::Full
+        {
+            mode = SyncMode::Full;
+        }
         for _ in 0..=MAX_DIRTY_RERUNS {
             let st = app2.state::<AppState>();
             let pool_pol = st.db_pool.clone();

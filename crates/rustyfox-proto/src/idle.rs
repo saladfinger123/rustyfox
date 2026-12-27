@@ -11,7 +11,9 @@ use crate::imap::{
     IMAP_IO_TIMEOUT, ImapError, connect_imap_tls, has_cap, login_and_prepare_session,
 };
 
-pub const IDLE_RENEW_INTERVAL: Duration = Duration::from_secs(25 * 60);
+// Renew IDLE every 14 minutes so NAT/firewall idle timeouts (commonly 15-25 min) do not
+// silently half-open the TCP socket and stall push notifications.
+pub const IDLE_RENEW_INTERVAL: Duration = Duration::from_secs(14 * 60);
 const POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(120);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);

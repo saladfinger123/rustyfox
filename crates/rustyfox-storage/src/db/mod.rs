@@ -77,6 +77,28 @@ impl StorageStore {
     }
 
     fn init(conn: Connection, data_dir: Option<PathBuf>) -> Result<Self, StorageError> {
+        // Override SQLite's ASCII-only built-in LOWER() with Unicode-aware lowercasing so
+        // non-ASCII queries (e.g. Über/Müller, Cyrillic, Greek) match case-insensitively.
+        conn.create_scalar_function(
+            "lower",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                let val = ctx.get_raw(0);
+                match val {
+                    rusqlite::types::ValueRef::Null => Ok(rusqlite::types::Value::Null),
+                    rusqlite::types::ValueRef::Integer(i) => Ok(rusqlite::types::Value::Integer(i)),
+                    rusqlite::types::ValueRef::Real(f) => Ok(rusqlite::types::Value::Real(f)),
+                    rusqlite::types::ValueRef::Blob(b) => Ok(rusqlite::types::Value::Blob(b.to_vec())),
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        let s = std::str::from_utf8(bytes)
+                            .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                        Ok(rusqlite::types::Value::Text(s.to_lowercase()))
+                    }
+                }
+            },
+        )?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;

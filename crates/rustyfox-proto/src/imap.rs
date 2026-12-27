@@ -694,26 +694,33 @@ where
 {
     let clean_id = sanitize_imap_search_atom(rfc_message_id);
     if !clean_id.is_empty() {
-        let examined = with_imap_timeout("IMAP EXAMINE before APPEND dedup", async {
+        match with_imap_timeout("IMAP EXAMINE before APPEND dedup", async {
             session
                 .examine(folder_imap_name)
                 .await
                 .map_err(|e| map_imap_err(&format!("EXAMINE '{folder_imap_name}' failed"), e))
         })
-        .await;
-        if examined.is_ok() {
-            let query = format!("HEADER Message-ID \"{clean_id}\"");
-            if let Ok(uids) = with_imap_timeout("IMAP UID SEARCH Message-ID", async {
-                session
-                    .uid_search(&query)
-                    .await
-                    .map_err(|e| map_imap_err("UID SEARCH Message-ID failed", e))
-            })
-            .await
-                && !uids.is_empty()
-            {
-                return Ok(AppendOutcome::AlreadyPresent);
+        .await
+        {
+            Ok(_) => {
+                let query = format!("HEADER Message-ID \"{clean_id}\"");
+                match with_imap_timeout("IMAP UID SEARCH Message-ID", async {
+                    session
+                        .uid_search(&query)
+                        .await
+                        .map_err(|e| map_imap_err("UID SEARCH Message-ID failed", e))
+                })
+                .await
+                {
+                    Ok(uids) if !uids.is_empty() => return Ok(AppendOutcome::AlreadyPresent),
+                    Ok(_) => {}
+                    // Abort immediately on timeout/IO error: the stream is desynchronized and must not be reused.
+                    Err(e) if e.is_transient_network() => return Err(e),
+                    Err(_) => {}
+                }
             }
+            Err(e) if e.is_transient_network() => return Err(e),
+            Err(_) => {}
         }
     }
     imap_append_message_on_session(session, folder_imap_name, raw_eml, seen).await?;
@@ -772,6 +779,61 @@ pub async fn imap_move_messages(
     let res = imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
     logout_with_timeout(&mut session).await;
     res
+}
+
+/// Move `uids` from `src_folder` to `target_folder` and best-effort resolve the newly assigned
+/// UIDs in `target_folder` using `UID SEARCH HEADER Message-ID` on the same session so immediate
+/// undo or subsequent flag/move/delete actions sync cleanly to IMAP.
+pub async fn imap_move_messages_and_resolve_uids(
+    account: &Account,
+    password: &str,
+    src_folder: &str,
+    target_folder: &str,
+    uids: &[u32],
+    msg_rfc_ids: &[(String, String)],
+) -> Result<std::collections::HashMap<String, u32>, ImapError> {
+    let client = connect_imap_tls(account).await?;
+    let (mut session, caps) =
+        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let move_res =
+        imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
+    let mut resolved = std::collections::HashMap::new();
+    if move_res.is_ok() && !msg_rfc_ids.is_empty() && src_folder != target_folder {
+        let examined = with_imap_timeout("IMAP EXAMINE after MOVE", async {
+            session
+                .examine(target_folder)
+                .await
+                .map_err(|e| map_imap_err(&format!("EXAMINE '{target_folder}' failed"), e))
+        })
+        .await;
+        if examined.is_ok() {
+            for (msg_id, rfc_id) in msg_rfc_ids {
+                let clean = sanitize_imap_search_atom(rfc_id);
+                if clean.is_empty() {
+                    continue;
+                }
+                let query = format!("HEADER Message-ID \"{clean}\"");
+                match with_imap_timeout("IMAP UID SEARCH moved Message-ID", async {
+                    session
+                        .uid_search(&query)
+                        .await
+                        .map_err(|e| map_imap_err("UID SEARCH moved Message-ID failed", e))
+                })
+                .await
+                {
+                    Ok(found) => {
+                        if let Some(&new_uid) = found.iter().max() {
+                            resolved.insert(msg_id.clone(), new_uid);
+                        }
+                    }
+                    Err(e) if e.is_transient_network() => break,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    logout_with_timeout(&mut session).await;
+    move_res.map(|()| resolved)
 }
 
 pub async fn imap_delete_permanently(
@@ -1781,5 +1843,72 @@ mod tests {
         }
         assert!(store.list_pending_imap_ops(&acct.id).unwrap().is_empty());
         srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn p0_append_dedup_aborts_on_network_drop_instead_of_reusing_desynced_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let append_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let append_seen_srv = append_seen.clone();
+        let srv = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let (rd, mut wr) = sock.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                let mut parts = line.trim().splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = wr
+                            .write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes())
+                            .await;
+                    }
+                    "EXAMINE" => {
+                        // Drop TCP socket abruptly during EXAMINE!
+                        drop(wr);
+                        break;
+                    }
+                    "APPEND" => {
+                        append_seen_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    _ => {
+                        let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, _) = login_and_prepare_session(c, "u", "p", false).await.unwrap();
+        let err = imap_append_message_dedup_on_session(
+            &mut s,
+            "Sent",
+            "<mid@example.com>",
+            b"From: a@example.com\r\n\r\nhi\r\n",
+            true,
+        )
+        .await
+        .expect_err("network drop during EXAMINE must abort immediately");
+        assert!(err.is_transient_network(), "expected transient network error, got: {err:?}");
+        assert!(!append_seen.load(std::sync::atomic::Ordering::SeqCst));
+        srv.abort();
     }
 }

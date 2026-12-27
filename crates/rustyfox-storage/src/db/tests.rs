@@ -2590,8 +2590,10 @@ use crate::EmlStore;
             })
             .unwrap();
 
-        // Pre-claim error (e.g. missing account or EmlStore failure) transitions scheduled -> failed.
-        assert!(store.mark_outbox_failed("ob_sched", "account not found").unwrap());
+        // Pre-claim error (e.g. missing account or EmlStore failure) uses mark_scheduled_outbox_failed;
+        // mark_outbox_failed only targets already-claimed `sending` rows so concurrent sends are never clobbered.
+        assert!(!store.mark_outbox_failed("ob_sched", "should not match scheduled").unwrap());
+        assert!(store.mark_scheduled_outbox_failed("ob_sched", "account not found").unwrap());
         let row = store.get_outbox_message("ob_sched").unwrap().unwrap();
         assert_eq!(row.status, OutboxStatus::Failed);
         assert_eq!(row.last_error, "account not found");

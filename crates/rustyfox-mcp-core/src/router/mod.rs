@@ -216,13 +216,22 @@ async fn dispatch_mailbox_change_to_peer(
 
     let ctx_pol = ctx.clone();
     let aid = evt.account_id.clone();
-    let allowed = tokio::task::spawn_blocking(move || {
+    let is_http = ctx.transport_name == "http";
+    let (http_enabled, allowed) = tokio::task::spawn_blocking(move || {
         let policy = ctx_pol.load_policy();
-        policy.permissions.allow_read && policy.is_account_allowed(&aid)
+        let http_ok = !is_http || policy.server.http_enabled;
+        (
+            http_ok,
+            http_ok && policy.permissions.allow_read && policy.is_account_allowed(&aid),
+        )
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or((false, false));
 
+    if !http_enabled {
+        // Stop pushing SSE notifications immediately when HTTP server is disabled by policy.
+        return false;
+    }
     if !allowed {
         return true;
     }

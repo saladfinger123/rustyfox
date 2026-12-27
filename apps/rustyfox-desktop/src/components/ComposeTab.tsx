@@ -298,6 +298,7 @@ export function ComposeTab({
   const failedOutboxIdRef = useRef<string | null>(null);
   const staleFailedOutboxIdRef = useRef<string | null>(null);
   const saveInFlightRef = useRef<Promise<string | null> | null>(null);
+  const sendInFlightRef = useRef(false);
   const sentFlagRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -607,12 +608,17 @@ export function ComposeTab({
         const now = new Date();
         const pad = (n: number) => String(n).padStart(2, "0");
         setLastAutoSavedAt(`${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`);
-        dataRef.current = { ...dataRef.current, draftId: saved.id, attachments: cleanAttachments };
+        const isUnchangedSinceSave = editSeqRef.current === capturedSeq;
+        dataRef.current = {
+          ...dataRef.current,
+          draftId: saved.id,
+          ...(isUnchangedSinceSave ? { attachments: cleanAttachments } : {}),
+        };
         onChangeRef.current((prev) => ({
           ...prev,
           draftId: saved.id,
-          attachments: cleanAttachments,
-          dirty: editSeqRef.current === capturedSeq ? false : prev.dirty,
+          attachments: isUnchangedSinceSave ? cleanAttachments : prev.attachments,
+          dirty: isUnchangedSinceSave ? false : prev.dirty,
         }));
         if (cleanAttachments.length > 0) {
           await syncStagedAttachments(saved.id);
@@ -825,6 +831,7 @@ export function ComposeTab({
       }
       scheduledOutboxIdRef.current = null;
       clearUndoTimers();
+      sendInFlightRef.current = false;
       setSending(false);
       if (evt.status === "sent" || evt.status === "sent_copy_saved") {
         sentFlagRef.current = true;
@@ -892,6 +899,7 @@ export function ComposeTab({
       const cancelled = await api.cancelScheduledSend(oid);
       if (cancelled) {
         scheduledOutboxIdRef.current = null;
+        sendInFlightRef.current = false;
         clearUndoTimers();
         toast.info(t("compose.sendCancelled"));
       } else {
@@ -903,6 +911,7 @@ export function ComposeTab({
   }, [clearUndoTimers, t]);
 
   const executeSendNow = useCallback(async () => {
+    if (sendInFlightRef.current || sentFlagRef.current) return;
     clearUndoTimers();
     if (saveInFlightRef.current) {
       await saveInFlightRef.current.catch(() => null);
@@ -915,6 +924,7 @@ export function ComposeTab({
     const validated = validateRecipientsForSend(snap);
     if (!validated) return;
 
+    sendInFlightRef.current = true;
     setSending(true);
     setSendError(null);
     setSendErrorUnknown(false);
@@ -951,17 +961,26 @@ export function ComposeTab({
           : t("compose.sendFailed", { err: errText }),
       );
     } finally {
+      sendInFlightRef.current = false;
       setSending(false);
     }
   }, [buildSendPayload, clearUndoTimers, flushPendingRecipients, validateRecipientsForSend, onSent, sendableAccounts, tabId, t]);
 
   const flushScheduledSendNow = useCallback(async () => {
+    if (sendInFlightRef.current) return;
     if (scheduledOutboxIdRef.current) {
       const oid = scheduledOutboxIdRef.current;
+      sendInFlightRef.current = true;
       setSending(true);
       try {
-        await api.flushScheduledOutbox(oid);
+        const flushed = await api.flushScheduledOutbox(oid);
+        if (flushed === 0) {
+          // Already claimed by timer or cancelled — avoid leaving the compose tab locked.
+          sendInFlightRef.current = false;
+          setSending(false);
+        }
       } catch (err) {
+        sendInFlightRef.current = false;
         setSending(false);
         const { isUnknown, message: errText } = parseOutboxError(String(err));
         setSendErrorUnknown(isUnknown);
@@ -978,11 +997,13 @@ export function ComposeTab({
   }, [executeSendNow, t]);
 
   const retryFailedSend = useCallback(async () => {
+    if (sendInFlightRef.current) return;
     const failedId = failedOutboxIdRef.current;
     if (!failedId) {
       await executeSendNow();
       return;
     }
+    sendInFlightRef.current = true;
     setSending(true);
     setSendError(null);
     setSendErrorUnknown(false);
@@ -1019,12 +1040,13 @@ export function ComposeTab({
           : t("compose.sendFailed", { err: errText }),
       );
     } finally {
+      sendInFlightRef.current = false;
       setSending(false);
     }
   }, [executeSendNow, onSent, tabId, t]);
 
   const handleSend = useCallback((skipMissingAttachCheck = false) => {
-    if (sending || undoCountdown !== null) return;
+    if (sendInFlightRef.current || sentFlagRef.current || sending || undoCountdown !== null || scheduledOutboxIdRef.current !== null) return;
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
       toast.error(t("compose.noValidImap"));
@@ -1046,6 +1068,7 @@ export function ComposeTab({
       void executeSendNow();
       return;
     }
+    sendInFlightRef.current = true;
     setSending(true);
     setSendError(null);
     setSendErrorUnknown(false);
@@ -1065,6 +1088,7 @@ export function ComposeTab({
           undoSendSecs,
         );
         scheduledOutboxIdRef.current = scheduled.outbox_id;
+        sendInFlightRef.current = false;
         setSending(false);
         setUndoCountdown(undoSendSecs);
         let remaining = undoSendSecs;
@@ -1090,6 +1114,7 @@ export function ComposeTab({
           },
         );
       } catch (err) {
+        sendInFlightRef.current = false;
         setSending(false);
         const errText = String(err);
         setSendError(errText);

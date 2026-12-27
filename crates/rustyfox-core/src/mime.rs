@@ -344,7 +344,8 @@ pub fn sanitize_windows_filename(name: &str) -> String {
         Some(idx) => &bounded[..idx],
         None => bounded,
     };
-    let stem_upper = stem.to_uppercase();
+    // Windows treats trailing spaces before the first dot (e.g. `CON .txt`) as the reserved device name.
+    let stem_upper = stem.trim_end_matches(' ').to_uppercase();
     if RESERVED_WIN_NAMES.contains(&stem_upper.as_str()) {
         format!("_{bounded}")
     } else {
