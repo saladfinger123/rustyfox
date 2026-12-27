@@ -102,6 +102,38 @@ impl StorageStore {
         Ok(fallback.is_some())
     }
 
+    pub fn find_visible_participants_by_rfc_message_id(
+        &self,
+        account_id: &str,
+        rfc_message_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let clean = rfc_message_id.trim();
+        if clean.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT from_addr, to_addrs, cc_addrs FROM messages
+             WHERE account_id = ?1 AND rfc_message_id = ?2
+             LIMIT 1",
+        )?;
+        let row: Option<(String, String, String)> = stmt
+            .query_row(params![account_id, clean], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((from_addr, to_addrs, cc_addrs)) = row else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for field in [from_addr, to_addrs, cc_addrs] {
+            for part in field.split([',', ';']) {
+                let p = part.trim();
+                if !p.is_empty() {
+                    out.push(p.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn clear_message_index(&self) -> Result<(), StorageError> {
         self.conn.execute_batch(
             "DELETE FROM attachments;

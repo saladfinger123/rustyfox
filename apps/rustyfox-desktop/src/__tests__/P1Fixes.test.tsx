@@ -210,6 +210,7 @@ describe("P1 Frontend Fixes", () => {
       reply_to: null,
       one_click_unsubscribe_url: null,
       auth_info: null,
+      warnings: [],
     });
 
     const { rerender } = render(

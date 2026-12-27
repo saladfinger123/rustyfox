@@ -52,3 +52,7 @@ conn.close()
     "[permissions]\nallow_read = true\nallow_draft = true\nallow_send = true\n[limits]\nmax_sends_per_hour = 10\n",
     encoding="utf-8",
 )
+(data_dir / "policy_ask.toml").write_text(
+    "[permissions]\nallow_read = true\nallow_draft = true\nallow_send = \"ask\"\n",
+    encoding="utf-8",
+)

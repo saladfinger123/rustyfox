@@ -54,8 +54,15 @@ import type {
   ResolvedLanguage,
   ResolvedTheme,
   ThreadItem,
+  TnefAttachmentInfo,
+  TnefListing,
 } from "../types";
-import { buildReplySubject, extractHttpsHost, formatSize } from "../utils/mail";
+import {
+  buildReplySubject,
+  detectLinkDomainMismatch,
+  extractHttpsHost,
+  formatSize,
+} from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ConfirmDialog } from "./ConfirmDialog";
 import {
@@ -544,23 +551,35 @@ function filterVisibleAttachments(attachments: AttachmentMeta[], htmlBody: strin
   });
 }
 
+function isTnefAttachmentMeta(att: AttachmentMeta): boolean {
+  const ct = (att.content_type || "").split(";")[0].trim().toLowerCase();
+  if (ct === "application/ms-tnef" || ct === "application/vnd.ms-tnef") {
+    return true;
+  }
+  return (att.filename || "").trim().toLowerCase() === "winmail.dat";
+}
+
 interface AttachmentStripProps {
   messageId: string;
   attachments: AttachmentMeta[];
   htmlBody?: string | null;
   strokeW: number;
-  onPreview: (messageId: string, att: AttachmentMeta) => void;
+  onPreview: (messageId: string, att: AttachmentMeta, tnefInner?: TnefAttachmentInfo) => void;
 }
 
 function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview }: AttachmentStripProps) {
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [singleRowLimit, setSingleRowLimit] = useState<number | null>(null);
+  const [tnefState, setTnefState] = useState<
+    Record<number, { open: boolean; loading: boolean; listing?: TnefListing; error?: string }>
+  >({});
   const containerRef = useRef<HTMLDivElement | null>(null);
   const clickTimerRef = useRef<number | null>(null);
   useEffect(() => {
     setExpanded(false);
     setSingleRowLimit(null);
+    setTnefState({});
   }, [messageId]);
   useEffect(() => {
     return () => {
@@ -638,112 +657,284 @@ function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onPreview 
     }
   };
 
+  const handleToggleTnef = (att: AttachmentMeta) => {
+    const idx = att.part_index;
+    const cur = tnefState[idx];
+    if (cur?.open) {
+      setTnefState((prev) => ({ ...prev, [idx]: { ...prev[idx], open: false } }));
+      return;
+    }
+    if (cur?.listing) {
+      setTnefState((prev) => ({ ...prev, [idx]: { ...prev[idx], open: true } }));
+      return;
+    }
+    setTnefState((prev) => ({ ...prev, [idx]: { open: true, loading: true } }));
+    void api
+      .listTnefAttachments(messageId, idx)
+      .then((listing) => {
+        setTnefState((prev) => ({ ...prev, [idx]: { open: true, loading: false, listing } }));
+      })
+      .catch((err) => {
+        setTnefState((prev) => ({
+          ...prev,
+          [idx]: { open: true, loading: false, error: String(err) },
+        }));
+      });
+  };
+
+  const handleSaveTnefAs = async (att: AttachmentMeta, inner: TnefAttachmentInfo) => {
+    try {
+      const dest = await api.pickSaveAttachmentPath(inner.filename);
+      if (!dest) return;
+      const saved = await api.extractTnefAttachmentToPath(messageId, att.part_index, inner.index, dest);
+      toast.success(t("preview.savedTo", { path: saved }));
+    } catch (err) {
+      toast.error(t("reading.saveAttachFailed", { err: String(err) }));
+    }
+  };
+
+  const handleOpenTnefSystem = (att: AttachmentMeta, inner: TnefAttachmentInfo) => {
+    void api
+      .openTnefAttachmentWithSystemApp(messageId, att.part_index, inner.index)
+      .catch((err) => toast.error(t("reading.openAttachmentFailed", { err: String(err) })));
+  };
+
+  const openTnefEntries = visibleAttachments.filter(
+    (att) => isTnefAttachmentMeta(att) && tnefState[att.part_index]?.open,
+  );
+
   return (
-    <div
-      ref={containerRef}
-      className={`rf-attachments${!expanded && hiddenCount > 0 ? " rf-attachments-collapsed" : ""}`}
-    >
-      {displayedAttachments.map((att) => (
-        <div key={att.id} className="rf-attach-chip-group">
+    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+      <div
+        ref={containerRef}
+        className={`rf-attachments${!expanded && hiddenCount > 0 ? " rf-attachments-collapsed" : ""}`}
+      >
+        {displayedAttachments.map((att) => {
+          const isTnef = isTnefAttachmentMeta(att);
+          const tState = tnefState[att.part_index];
+          return (
+            <div key={att.id} className="rf-attach-chip-group">
+              <button
+                type="button"
+                className="rf-attach-chip-main"
+                onClick={() => {
+                  if (isTnef) {
+                    handleToggleTnef(att);
+                    return;
+                  }
+                  if (clickTimerRef.current !== null) {
+                    window.clearTimeout(clickTimerRef.current);
+                  }
+                  clickTimerRef.current = window.setTimeout(() => {
+                    clickTimerRef.current = null;
+                    onPreview(messageId, att);
+                  }, 220);
+                }}
+                onDoubleClick={(e) => {
+                  if (isTnef) return;
+                  e.preventDefault();
+                  if (clickTimerRef.current !== null) {
+                    window.clearTimeout(clickTimerRef.current);
+                    clickTimerRef.current = null;
+                  }
+                  handleOpenSystemApp(att);
+                }}
+                title={
+                  att.is_cached === false
+                    ? `${t("reading.uncachedAttachmentTip")} · ${t("reading.openAttachmentSystemTip")}`
+                    : t("reading.openAttachmentSystemTip")
+                }
+              >
+                <Paperclip size={12} strokeWidth={strokeW} />
+                {att.is_cached === false && (
+                  <span title={t("reading.uncachedAttachmentTip")} style={{ display: "inline-flex", color: "var(--ink-tertiary)", flexShrink: 0 }}>
+                    <Cloud size={11} />
+                  </span>
+                )}
+                <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {att.filename}
+                </span>
+                <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+                  {formatSize(att.size_bytes)}
+                </span>
+              </button>
+              {isTnef ? (
+                <button
+                  type="button"
+                  className="rf-attach-chip-act"
+                  style={{ width: "auto", padding: "0 6px", fontSize: 11 }}
+                  onClick={() => handleToggleTnef(att)}
+                  title={tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
+                >
+                  {tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="rf-attach-chip-act"
+                  onClick={() => onPreview(messageId, att)}
+                  title={t("attach.previewBtn")}
+                  aria-label={t("reading.previewAria", { filename: att.filename })}
+                >
+                  <Eye size={11} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="rf-attach-chip-act"
+                onClick={() => {
+                  void api
+                    .extractAttachment(messageId, att.part_index, att.filename)
+                    .then((dest) => toast.success(t("reading.downloadedTo", { path: dest })))
+                    .catch((err) => toast.error(t("reading.downloadFailed", { err: String(err) })));
+                }}
+                title={t("reading.quickDownloadTip")}
+                aria-label={t("reading.downloadAria", { filename: att.filename })}
+              >
+                <Download size={11} />
+              </button>
+              <button
+                type="button"
+                className="rf-attach-chip-act"
+                onClick={() => void handleSaveAs(att)}
+                title={t("preview.saveAsEllipsis")}
+                aria-label={t("reading.saveAsAria", { filename: att.filename })}
+              >
+                <FileDown size={11} />
+              </button>
+            </div>
+          );
+        })}
+        {hiddenCount > 0 && (
           <button
             type="button"
-            className="rf-attach-chip-main"
-            onClick={() => {
-              if (clickTimerRef.current !== null) {
-                window.clearTimeout(clickTimerRef.current);
-              }
-              clickTimerRef.current = window.setTimeout(() => {
-                clickTimerRef.current = null;
-                onPreview(messageId, att);
-              }, 220);
+            className="rf-btn-secondary"
+            style={{ height: 26, fontSize: 11.5 }}
+            onClick={() => setExpanded(true)}
+          >
+            <span>{t("reading.showMoreAttach", { count: hiddenCount })}</span>
+          </button>
+        )}
+        {expanded && visibleAttachments.length > effectiveThreshold && (
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            style={{ height: 26, fontSize: 11.5 }}
+            onClick={() => setExpanded(false)}
+          >
+            <span>{t("reading.collapseAttach")}</span>
+          </button>
+        )}
+        {visibleAttachments.length > 1 && (
+          <button type="button" className="rf-btn-secondary" style={{ height: 26, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
+            <FolderDown size={12} />
+            <span>{t("reading.saveAllBtn", { count: visibleAttachments.length })}</span>
+          </button>
+        )}
+      </div>
+      {openTnefEntries.map((att) => {
+        const st = tnefState[att.part_index];
+        if (!st) return null;
+        return (
+          <div
+            key={`tnef_${att.id}`}
+            style={{
+              borderLeft: "2px solid var(--edge)",
+              paddingLeft: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
             }}
-            onDoubleClick={(e) => {
-              e.preventDefault();
-              if (clickTimerRef.current !== null) {
-                window.clearTimeout(clickTimerRef.current);
-                clickTimerRef.current = null;
-              }
-              handleOpenSystemApp(att);
-            }}
-            title={
-              att.is_cached === false
-                ? `${t("reading.uncachedAttachmentTip")} · ${t("reading.openAttachmentSystemTip")}`
-                : t("reading.openAttachmentSystemTip")
-            }
           >
-            <Paperclip size={12} strokeWidth={strokeW} />
-            {att.is_cached === false && (
-              <span title={t("reading.uncachedAttachmentTip")} style={{ display: "inline-flex", color: "var(--ink-tertiary)", flexShrink: 0 }}>
-                <Cloud size={11} />
-              </span>
-            )}
-            <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {att.filename}
-            </span>
-            <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
-              {formatSize(att.size_bytes)}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="rf-attach-chip-act"
-            onClick={() => onPreview(messageId, att)}
-            title={t("attach.previewBtn")}
-            aria-label={t("reading.previewAria", { filename: att.filename })}
-          >
-            <Eye size={11} />
-          </button>
-          <button
-            type="button"
-            className="rf-attach-chip-act"
-            onClick={() => {
-              void api
-                .extractAttachment(messageId, att.part_index, att.filename)
-                .then((dest) => toast.success(t("reading.downloadedTo", { path: dest })))
-                .catch((err) => toast.error(t("reading.downloadFailed", { err: String(err) })));
-            }}
-            title={t("reading.quickDownloadTip")}
-            aria-label={t("reading.downloadAria", { filename: att.filename })}
-          >
-            <Download size={11} />
-          </button>
-          <button
-            type="button"
-            className="rf-attach-chip-act"
-            onClick={() => void handleSaveAs(att)}
-            title={t("preview.saveAsEllipsis")}
-            aria-label={t("reading.saveAsAria", { filename: att.filename })}
-          >
-            <FileDown size={11} />
-          </button>
-        </div>
-      ))}
-      {hiddenCount > 0 && (
-        <button
-          type="button"
-          className="rf-btn-secondary"
-          style={{ height: 26, fontSize: 11.5 }}
-          onClick={() => setExpanded(true)}
-        >
-          <span>{t("reading.showMoreAttach", { count: hiddenCount })}</span>
-        </button>
-      )}
-      {expanded && visibleAttachments.length > effectiveThreshold && (
-        <button
-          type="button"
-          className="rf-btn-secondary"
-          style={{ height: 26, fontSize: 11.5 }}
-          onClick={() => setExpanded(false)}
-        >
-          <span>{t("reading.collapseAttach")}</span>
-        </button>
-      )}
-      {visibleAttachments.length > 1 && (
-        <button type="button" className="rf-btn-secondary" style={{ height: 26, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
-          <FolderDown size={12} />
-          <span>{t("reading.saveAllBtn", { count: visibleAttachments.length })}</span>
-        </button>
-      )}
+            {st.loading ? (
+              <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                {t("reading.tnefLoading")}
+              </div>
+            ) : st.error ? (
+              <div style={{ fontSize: 11.5, color: "var(--status-danger)" }}>
+                {t("reading.tnefLoadFailed", { err: st.error })}
+              </div>
+            ) : st.listing ? (
+              <>
+                {st.listing.files.length > 0 ? (
+                  <div className="rf-attachments">
+                    {st.listing.files.map((inner) => (
+                      <div key={`tnef_${att.part_index}_${inner.index}`} className="rf-attach-chip-group">
+                        <button
+                          type="button"
+                          className="rf-attach-chip-main"
+                          onClick={() => onPreview(messageId, att, inner)}
+                          onDoubleClick={(e) => {
+                            e.preventDefault();
+                            handleOpenTnefSystem(att, inner);
+                          }}
+                          title={t("reading.openAttachmentSystemTip")}
+                        >
+                          <Paperclip size={11} strokeWidth={strokeW} />
+                          <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {inner.filename}
+                          </span>
+                          <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
+                            {formatSize(inner.size_bytes)}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          className="rf-attach-chip-act"
+                          onClick={() => onPreview(messageId, att, inner)}
+                          title={t("attach.previewBtn")}
+                          aria-label={t("reading.previewAria", { filename: inner.filename })}
+                        >
+                          <Eye size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="rf-attach-chip-act"
+                          onClick={() => {
+                            void api
+                              .extractTnefAttachment(messageId, att.part_index, inner.index)
+                              .then((dest) => toast.success(t("reading.downloadedTo", { path: dest })))
+                              .catch((err) => toast.error(t("reading.downloadFailed", { err: String(err) })));
+                          }}
+                          title={t("reading.quickDownloadTip")}
+                          aria-label={t("reading.downloadAria", { filename: inner.filename })}
+                        >
+                          <Download size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="rf-attach-chip-act"
+                          onClick={() => void handleSaveTnefAs(att, inner)}
+                          title={t("preview.saveAsEllipsis")}
+                          aria-label={t("reading.saveAsAria", { filename: inner.filename })}
+                        >
+                          <FileDown size={11} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                    {t("reading.tnefEmpty")}
+                  </div>
+                )}
+                {st.listing.partial_warning && (
+                  <div style={{ fontSize: 11.5, color: "var(--status-warn)" }}>
+                    {t("reading.tnefPartialWarn")}
+                  </div>
+                )}
+                {st.listing.unexpandable_items.length > 0 && (
+                  <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                    {t("reading.tnefUnexpandable", {
+                      items: st.listing.unexpandable_items.join(", "),
+                    })}
+                  </div>
+                )}
+              </>
+            ) : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -777,7 +968,7 @@ interface StackedThreadCardProps {
   onSelectFolder?: (accountId: string, folderId: string) => void;
   onViewSourceItem?: (item: ThreadItem) => void;
   onExportEml: (messageId: string, subject: string) => void;
-  onPreviewAttachment: (messageId: string, att: AttachmentMeta) => void;
+  onPreviewAttachment: (messageId: string, att: AttachmentMeta, tnefInner?: TnefAttachmentInfo) => void;
   onBindIframeEvents: (iframe: HTMLIFrameElement | null, autoResize: boolean) => void;
 }
 
@@ -1071,7 +1262,21 @@ export function ReadingPane({
   const allowRemoteForMsg = Boolean(detail && allowRemoteForMsgId === detail.header.id);
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
   const [loadingRemote, setLoadingRemote] = useState(false);
-  const [previewTarget, setPreviewTarget] = useState<{ messageId: string; att: AttachmentMeta } | null>(null);
+  const [previewTarget, setPreviewTarget] = useState<{
+    messageId: string;
+    partIndex: number;
+    filename: string;
+    tnefIndex: number | null;
+  } | null>(null);
+  const [hoveredLink, setHoveredLink] = useState<{
+    href: string;
+    mismatch: { displayedHost: string; actualHost: string } | null;
+  } | null>(null);
+  const [linkMismatchConfirm, setLinkMismatchConfirm] = useState<{
+    displayedHost: string;
+    actualHost: string;
+    href: string;
+  } | null>(null);
   const [localHydratingId, setLocalHydratingId] = useState<string | null>(null);
   const [localHydrationErrors, setLocalHydrationErrors] = useState<Record<string, string>>({});
   const [unsubConfirm, setUnsubConfirm] = useState<{ messageId: string; domain: string } | null>(null);
@@ -1761,7 +1966,17 @@ export function ReadingPane({
             toast.error(tRef.current("reading.blockedProtocol", { protocol: parsed.protocol }));
             return;
           }
-          void api.openExternalUrl(parsed.toString()).catch((err) => {
+          const finalHref = parsed.toString();
+          const mismatch = detectLinkDomainMismatch(anchor.textContent ?? "", finalHref);
+          if (mismatch) {
+            setLinkMismatchConfirm({
+              displayedHost: mismatch.displayedHost,
+              actualHost: mismatch.actualHost,
+              href: finalHref,
+            });
+            return;
+          }
+          void api.openExternalUrl(finalHref).catch((err) => {
             toast.error(tRef.current("reading.blockedLink", { err: String(err) }));
           });
         } catch {
@@ -1773,6 +1988,30 @@ export function ReadingPane({
       cleanups.push(() => {
         doc.removeEventListener("click", handleAnchorEvent, true);
         doc.removeEventListener("auxclick", handleAnchorEvent, true);
+      });
+
+      const handleAnchorHover = (evt: MouseEvent) => {
+        const target = evt.target as HTMLElement | null;
+        const anchor = target?.closest("a[href], area[href]") as HTMLAnchorElement | HTMLAreaElement | null;
+        if (!anchor) {
+          setHoveredLink(null);
+          return;
+        }
+        const rawHref = (anchor.getAttribute("href") ?? anchor.href ?? "").trim();
+        if (!rawHref || rawHref.startsWith("#")) {
+          setHoveredLink(null);
+          return;
+        }
+        const mismatch = detectLinkDomainMismatch(anchor.textContent ?? "", rawHref);
+        setHoveredLink({ href: rawHref, mismatch });
+      };
+      const handleAnchorLeave = () => setHoveredLink(null);
+      doc.addEventListener("mouseover", handleAnchorHover, true);
+      doc.addEventListener("mouseleave", handleAnchorLeave);
+      cleanups.push(() => {
+        doc.removeEventListener("mouseover", handleAnchorHover, true);
+        doc.removeEventListener("mouseleave", handleAnchorLeave);
+        setHoveredLink(null);
       });
 
       const handleIframeMouseDown = () => {
@@ -2176,6 +2415,7 @@ export function ReadingPane({
     reply_to: item.header.id === detail.header.id ? detail.reply_to : null,
     one_click_unsubscribe_url: item.header.id === detail.header.id ? detail.one_click_unsubscribe_url : null,
     auth_info: item.header.id === detail.header.id ? detail.auth_info : null,
+    warnings: item.header.id === detail.header.id ? detail.warnings : [],
   });
 
   const unsubscribeDomain = detail.one_click_unsubscribe_url
@@ -2725,6 +2965,7 @@ export function ReadingPane({
             <MessageHeaderMeta
               header={detail.header}
               replyTo={detail.reply_to}
+              warnings={detail.warnings}
               variant="main"
               expanded={headerExpanded}
               onToggleExpanded={toggleHeaderExpanded}
@@ -2749,7 +2990,14 @@ export function ReadingPane({
               attachments={detail.attachments}
               htmlBody={detail.sanitized_html}
               strokeW={strokeW}
-              onPreview={(mid, att) => setPreviewTarget({ messageId: mid, att })}
+              onPreview={(mid, att, inner) =>
+                setPreviewTarget({
+                  messageId: mid,
+                  partIndex: att.part_index,
+                  filename: inner ? inner.filename : att.filename,
+                  tnefIndex: inner ? inner.index : null,
+                })
+              }
             />
           </>
         )}
@@ -3098,13 +3346,20 @@ export function ReadingPane({
                   : undefined
               }
               onExportEml={(mid, subj) => void handleExportEml(mid, subj)}
-              onPreviewAttachment={(mid, att) => setPreviewTarget({ messageId: mid, att })}
+              onPreviewAttachment={(mid, att, inner) =>
+                setPreviewTarget({
+                  messageId: mid,
+                  partIndex: att.part_index,
+                  filename: inner ? inner.filename : att.filename,
+                  tnefIndex: inner ? inner.index : null,
+                })
+              }
               onBindIframeEvents={bindIframeEvents}
             />
           ))}
         </div>
       ) : (
-        <div className="rf-reading-body">
+        <div className="rf-reading-body" style={{ position: "relative" }}>
           <iframe
             ref={iframeRef}
             className={`rf-iframe-paper${effectiveDarkPaper ? " dark-paper" : ""}`}
@@ -3114,6 +3369,35 @@ export function ReadingPane({
             srcDoc={srcDoc}
             onLoad={() => bindIframeEvents(iframeRef.current, false)}
           />
+          {hoveredLink && (
+            <div
+              role="status"
+              className="mono"
+              style={{
+                position: "absolute",
+                left: 0,
+                right: 0,
+                bottom: 0,
+                padding: "3px 10px",
+                fontSize: 11,
+                lineHeight: 1.4,
+                background: "var(--surface-1)",
+                borderTop: "1px solid var(--edge)",
+                color: hoveredLink.mismatch ? "var(--status-danger)" : "var(--ink-secondary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                pointerEvents: "none",
+              }}
+            >
+              {hoveredLink.mismatch
+                ? t("reading.linkHoverMismatch", {
+                    href: hoveredLink.href,
+                    displayed: hoveredLink.mismatch.displayedHost,
+                  })
+                : hoveredLink.href}
+            </div>
+          )}
         </div>
       )}
 
@@ -3184,8 +3468,9 @@ export function ReadingPane({
       <AttachmentPreviewModal
         open={previewTarget !== null}
         messageId={previewTarget?.messageId ?? null}
-        partIndex={previewTarget?.att.part_index ?? null}
-        filename={previewTarget?.att.filename ?? ""}
+        partIndex={previewTarget?.partIndex ?? null}
+        tnefIndex={previewTarget?.tnefIndex ?? null}
+        filename={previewTarget?.filename ?? ""}
         onClose={() => setPreviewTarget(null)}
       />
 
@@ -3193,6 +3478,32 @@ export function ReadingPane({
         menu={subjectMenu}
         header={detail.header}
         onDismiss={() => setSubjectMenu(null)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(linkMismatchConfirm)}
+        title={t("reading.linkMismatchTitle")}
+        description={
+          linkMismatchConfirm
+            ? t("reading.linkMismatchDesc", {
+                displayed: linkMismatchConfirm.displayedHost,
+                actual: linkMismatchConfirm.actualHost,
+                href: linkMismatchConfirm.href,
+              })
+            : ""
+        }
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("reading.linkMismatchOpenBtn")}
+        confirmDanger
+        onCancel={() => setLinkMismatchConfirm(null)}
+        onConfirm={() => {
+          if (!linkMismatchConfirm) return;
+          const targetHref = linkMismatchConfirm.href;
+          setLinkMismatchConfirm(null);
+          void api.openExternalUrl(targetHref).catch((err) => {
+            toast.error(t("reading.blockedLink", { err: String(err) }));
+          });
+        }}
       />
 
       <ConfirmDialog

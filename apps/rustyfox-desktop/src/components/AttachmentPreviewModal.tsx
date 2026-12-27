@@ -12,6 +12,7 @@ interface AttachmentPreviewModalProps {
   open: boolean;
   messageId: string | null;
   partIndex: number | null;
+  tnefIndex?: number | null;
   filename: string;
   onClose: () => void;
 }
@@ -20,6 +21,7 @@ export function AttachmentPreviewModal({
   open,
   messageId,
   partIndex,
+  tnefIndex = null,
   filename,
   onClose,
 }: AttachmentPreviewModalProps) {
@@ -88,8 +90,11 @@ export function AttachmentPreviewModal({
       objectUrlRef.current = null;
     }
 
-    void api
-      .readAttachmentPreview(messageId, partIndex)
+    void (
+      tnefIndex !== null
+        ? api.readTnefAttachmentPreview(messageId, partIndex, tnefIndex)
+        : api.readAttachmentPreview(messageId, partIndex)
+    )
       .then((res) => {
         if (cancelled) {
           if (res.data_uri?.startsWith("blob:")) {
@@ -112,7 +117,7 @@ export function AttachmentPreviewModal({
     return () => {
       cancelled = true;
     };
-  }, [open, messageId, partIndex]);
+  }, [open, messageId, partIndex, tnefIndex]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -177,7 +182,10 @@ export function AttachmentPreviewModal({
     try {
       const dest = await api.pickSaveAttachmentPath(payload?.filename || displayFilename);
       if (!dest) return;
-      const saved = await api.extractAttachmentToPath(messageId, partIndex, dest);
+      const saved =
+        tnefIndex !== null
+          ? await api.extractTnefAttachmentToPath(messageId, partIndex, tnefIndex, dest)
+          : await api.extractAttachmentToPath(messageId, partIndex, dest);
       toast.success(t("preview.savedTo", { path: saved }));
     } catch (err) {
       toast.error(t("preview.saveFailed", { err: String(err) }));
@@ -187,7 +195,11 @@ export function AttachmentPreviewModal({
   const handleOpenSystem = async () => {
     if (!messageId || partIndex === null) return;
     try {
-      await api.openAttachmentWithSystemApp(messageId, partIndex, payload?.filename || displayFilename);
+      if (tnefIndex !== null) {
+        await api.openTnefAttachmentWithSystemApp(messageId, partIndex, tnefIndex);
+      } else {
+        await api.openAttachmentWithSystemApp(messageId, partIndex, payload?.filename || displayFilename);
+      }
     } catch (err) {
       toast.error(t("reading.openAttachmentFailed", { err: String(err) }));
     }

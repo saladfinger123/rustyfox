@@ -104,6 +104,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::cancel_scheduled_send_ui,
             commands::compose_sync::cancel_all_scheduled_outbox_ui,
             commands::compose_sync::flush_scheduled_outbox_ui,
+            commands::compose_sync::check_outgoing_recipients,
             commands::compose_sync::list_outbox_messages,
             commands::compose_sync::retry_outbox_message,
             commands::compose_sync::discard_outbox_message,
@@ -124,6 +125,12 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::attachments::open_attachment_with_system_app,
             commands::attachments::read_attachment_preview,
             commands::attachments::read_attachment_binary,
+            commands::attachments::list_tnef_attachments,
+            commands::attachments::extract_tnef_attachment_to_downloads,
+            commands::attachments::extract_tnef_attachment_to_path,
+            commands::attachments::open_tnef_attachment_with_system_app,
+            commands::attachments::read_tnef_attachment_preview,
+            commands::attachments::read_tnef_attachment_binary,
             commands::messages::fetch_remote_images,
             commands::messages::list_trusted_remote_senders,
             commands::messages::trust_remote_sender,
@@ -142,6 +149,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::org_mcp::export_contacts_vcf,
             commands::org_mcp::get_mcp_settings,
             commands::org_mcp::save_mcp_policy_ui,
+            commands::org_mcp::list_mcp_approvals,
+            commands::org_mcp::resolve_mcp_approval,
             commands::org_mcp::list_mcp_audit_log,
             commands::org_mcp::open_external_url,
             commands::org_mcp::open_data_dir,
@@ -260,6 +269,7 @@ pub fn run() {
 
             let db_pool = StoragePool::for_data_dir(&data_dir);
             let mcp_event_bus = McpEventBus::default();
+            let mcp_approval_broker = rustyfox_mcp_core::McpApprovalBroker::new();
             let sync_locks = std::sync::Arc::new(Mutex::new(HashMap::new()));
             let global_storage_lock = std::sync::Arc::new(tokio::sync::RwLock::new(()));
             let initial_statuses = if demo_mode {
@@ -285,6 +295,7 @@ pub fn run() {
                 mcp_endpoint: Mutex::new(initial_bind.clone()),
                 mcp_running: Mutex::new(false),
                 mcp_event_bus: mcp_event_bus.clone(),
+                mcp_approval_broker: mcp_approval_broker.clone(),
                 idle_handles: Mutex::new(HashMap::new()),
                 desktop_notifications: AtomicBool::new(true),
                 locale_is_zh: AtomicBool::new(true),
@@ -528,13 +539,66 @@ pub fn run() {
                 }
             }
 
+            // Wire approval broker listener to emit Tauri events and passive tray notification
+            // (never steals focus when minimized to tray).
+            let approval_app = app.handle().clone();
+            mcp_approval_broker.set_listener(std::sync::Arc::new(move |evt| {
+                use rustyfox_mcp_core::ApprovalBrokerEvent;
+                use tauri_plugin_notification::NotificationExt;
+                match evt {
+                    ApprovalBrokerEvent::Requested(payload) => {
+                        let _ = approval_app.emit("mcp-approval-requested", payload.as_ref());
+                        let st = approval_app.state::<AppState>();
+                        let notify_allowed = st
+                            .desktop_notifications
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let win_hidden_or_min = approval_app
+                            .get_webview_window("main")
+                            .map(|w| {
+                                !w.is_visible().unwrap_or(true)
+                                    || w.is_minimized().unwrap_or(false)
+                            })
+                            .unwrap_or(true);
+                        if notify_allowed && win_hidden_or_min {
+                            let is_zh = st.is_zh();
+                            let title = if is_zh {
+                                "MCP 操作等待审批"
+                            } else {
+                                "MCP Action Awaiting Approval"
+                            };
+                            let body = if is_zh {
+                                format!(
+                                    "工具 {} 请求确认：{}（点击 RustyFox 查看详情）",
+                                    payload.tool_name, payload.subject
+                                )
+                            } else {
+                                format!(
+                                    "Tool {} needs confirmation: {} (open RustyFox to review)",
+                                    payload.tool_name, payload.subject
+                                )
+                            };
+                            let _ = approval_app
+                                .notification()
+                                .builder()
+                                .title(title)
+                                .body(&body)
+                                .show();
+                        }
+                    }
+                    ApprovalBrokerEvent::Resolved { request_id } => {
+                        let _ = approval_app.emit("mcp-approval-resolved", &request_id);
+                    }
+                }
+            }));
+
             // Spawn embedded localhost Streamable HTTP MCP server sharing the desktop SQLite pool & event bus
             let app_handle = app.handle().clone();
             let ctx = McpContext::new(data_dir, policy_path, "http")
                 .with_pool(db_pool)
                 .with_event_bus(mcp_event_bus)
                 .with_sync_locks(sync_locks)
-                .with_global_storage_lock(global_storage_lock);
+                .with_global_storage_lock(global_storage_lock)
+                .with_approval_broker(mcp_approval_broker);
             tauri::async_runtime::spawn(async move {
                 match spawn_embedded_http_server(ctx, &initial_bind, bearer_token).await {
                     Ok(handle) => {

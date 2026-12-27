@@ -382,22 +382,22 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_with::<DeleteMessageInput, DeleteMessageOutput>(
             "delete_message",
-            "Move message to Trash, or permanently delete only when permanent=true and allow_permanent_delete=true.",
+            "Move message to Trash, or permanently delete only when permanent=true and allow_permanent_delete is enabled (ask or true).",
             delete_ann,
         ),
         tool_with::<SendEmailInput, SendEmailResultOutput>(
             "send_email",
-            "Send an email via SMTP (requires allow_send=true and honors rolling hourly rate limit).",
+            "Send an email via SMTP (requires allow_send=\"ask\" or true, and honors rolling hourly rate limit).",
             external_send.clone(),
         ),
         tool_with::<ReplyEmailInput, SendEmailResultOutput>(
             "reply_email",
-            "Reply to an existing message via SMTP (requires allow_send=true).",
+            "Reply to an existing message via SMTP (requires allow_send=\"ask\" or true).",
             external_send.clone(),
         ),
         tool_with::<ForwardEmailInput, SendEmailResultOutput>(
             "forward_email",
-            "Forward an existing message via SMTP (requires allow_send=true).",
+            "Forward an existing message via SMTP (requires allow_send=\"ask\" or true).",
             external_send,
         ),
         tool_with::<SyncNowInput, SyncSummary>(

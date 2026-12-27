@@ -493,19 +493,25 @@ fn is_send_tool(req: &Value) -> bool {
     )
 }
 
-fn proxy_timeout_for_request(req: &Value) -> Duration {
+fn proxy_timeout_for_request(req: &Value, approval_timeout_secs: u32) -> Duration {
+    let approval_wait = u64::from(approval_timeout_secs.clamp(15, 300));
     if is_send_tool(req) {
-        return Duration::from_secs(95);
+        return Duration::from_secs(approval_wait + 95);
     }
-    if req.get("method").and_then(Value::as_str) == Some("tools/call")
-        && matches!(
-            req.get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(Value::as_str),
-            Some("sync_now")
-        )
-    {
-        return Duration::from_secs(120);
+    if req.get("method").and_then(Value::as_str) == Some("tools/call") {
+        match req
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str)
+        {
+            Some("delete_message" | "move_message") => {
+                return Duration::from_secs(approval_wait + 35);
+            }
+            Some("sync_now") => {
+                return Duration::from_secs(120);
+            }
+            _ => {}
+        }
     }
     Duration::from_secs(30)
 }
@@ -537,12 +543,13 @@ async fn process_stdio_line(
         return handle_jsonrpc_line(ctx, trimmed).await;
     }
 
+    let approval_timeout_secs = ctx.load_policy().limits.approval_timeout_secs;
     match forward_to_desktop_http(
         desktop_addr,
         bearer_token,
         session.session_id.as_deref(),
         trimmed,
-        proxy_timeout_for_request(&req),
+        proxy_timeout_for_request(&req, approval_timeout_secs),
     )
     .await
     {
@@ -975,7 +982,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let policy_path = dir.join("mcp_policy.toml");
         let mut policy = McpPolicy::default();
-        policy.permissions.allow_send = true;
+        policy.permissions.allow_send = rustyfox_mcp_core::WritePermission::Allow;
         save_policy(&policy_path, &policy).unwrap();
 
         let ctx = McpContext::new(dir.clone(), policy_path, "stdio")
@@ -1023,15 +1030,23 @@ mod tests {
         assert!(store.list_mcp_audit_log(10).unwrap().is_empty());
 
         assert_eq!(
-            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"send_email"}})),
-            Duration::from_secs(95)
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"send_email"}}), 55),
+            Duration::from_secs(150)
         );
         assert_eq!(
-            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"sync_now"}})),
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"delete_message"}}), 55),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"move_message"}}), 120),
+            Duration::from_secs(155)
+        );
+        assert_eq!(
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"sync_now"}}), 55),
             Duration::from_secs(120)
         );
         assert_eq!(
-            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"list_messages"}})),
+            proxy_timeout_for_request(&json!({"method":"tools/call","params":{"name":"list_messages"}}), 55),
             Duration::from_secs(30)
         );
 

@@ -519,6 +519,25 @@ pub(crate) async fn save_mcp_policy_ui(state: State<'_, AppState>, policy: McpPo
 }
 
 #[tauri::command]
+pub(crate) async fn list_mcp_approvals(
+    state: State<'_, AppState>,
+) -> Result<Vec<rustyfox_mcp_core::ApprovalRequestPayload>, String> {
+    Ok(state.mcp_approval_broker.list_pending())
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_mcp_approval(
+    state: State<'_, AppState>,
+    request_id: String,
+    content_hash: String,
+    approved: bool,
+) -> Result<(), String> {
+    state
+        .mcp_approval_broker
+        .resolve(&request_id, &content_hash, approved)
+}
+
+#[tauri::command]
 pub(crate) async fn list_mcp_audit_log(
     state: State<'_, AppState>,
     limit: Option<usize>,

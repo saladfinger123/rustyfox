@@ -68,6 +68,7 @@ describe("Phase 5 secondary tabs", () => {
           max_sends_per_hour: 20,
           max_attachment_read_mb: 10,
           max_recipients_per_send: 20,
+          approval_timeout_secs: 55,
           allowed_accounts: [],
           allowed_recipient_domains: [],
         },
@@ -99,14 +100,15 @@ describe("Phase 5 secondary tabs", () => {
     expect(domainsInput.value).toBe("company.com,");
     fireEvent.change(domainsInput, { target: { value: "company.com, partner.cn" } });
 
-    const permDeleteCheck = screen.getByLabelText(/允许永久删除邮件/) as HTMLInputElement;
-    fireEvent.click(permDeleteCheck);
+    const permDeleteGroup = screen.getByRole("radiogroup", { name: /允许永久删除邮件/ });
+    const askRadio = permDeleteGroup.querySelector('button[role="radio"]:nth-child(2)') as HTMLButtonElement;
+    fireEvent.click(askRadio);
 
     fireEvent.click(screen.getByRole("button", { name: "保存安全策略" }));
 
     await waitFor(() => expect(savedPolicies.length).toBe(1));
     const saved = savedPolicies[0] as McpSettingsSnapshot["policy"];
-    expect(saved.permissions.allow_permanent_delete).toBe(true);
+    expect(saved.permissions.allow_permanent_delete).toBe("ask");
     expect(saved.limits.allowed_recipient_domains).toEqual(["company.com", "partner.cn"]);
   });
 
@@ -573,6 +575,7 @@ describe("Phase 5 secondary tabs", () => {
           max_sends_per_hour: 20,
           max_attachment_read_mb: 10,
           max_recipients_per_send: 20,
+          approval_timeout_secs: 55,
           allowed_accounts: [],
           allowed_recipient_domains: [],
         },

@@ -5,6 +5,10 @@
       "digest": "a5097218c6348c362fa0bcb0b8f2a380814aba64a5746eec3b47ac6c3c613c5b",
       "wild": []
     },
+    "mcp-policy-ask-standalone": {
+      "digest": "2ad39d800e81a3e949b57ee0757615cdf191233d5821e54363d98a5694beb86f",
+      "wild": []
+    },
     "mcp-policy-blocks-send": {
       "digest": "363d19b0e72968988ffbad79fcad97b9adcfc641200973fe1e4ae881148df77e",
       "wild": []

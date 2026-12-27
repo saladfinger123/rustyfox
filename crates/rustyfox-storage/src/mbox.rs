@@ -977,6 +977,9 @@ pub fn rebuild_index(
     for acct_id in &seen_accounts {
         let _ = store.rethread_account(acct_id)?;
     }
+    for acct in store.list_accounts()? {
+        store.clear_account_folder_sync_snapshots(&acct.id)?;
+    }
 
     store.refresh_folder_unread_counts()?;
     Ok(stats)

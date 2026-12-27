@@ -29,6 +29,7 @@ use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    approval::McpApprovalBroker,
     events::{MailboxChangeEvent, McpEventBus},
     policy::{McpPolicy, load_or_default_policy},
 };
@@ -57,6 +58,8 @@ pub struct McpContext {
     pub event_bus: McpEventBus,
     pub sync_locks: SyncLockMap,
     pub global_storage_lock: Arc<tokio::sync::RwLock<()>>,
+    /// Present only when hosted inside the running desktop application (never in standalone stdio).
+    pub approval_broker: Option<McpApprovalBroker>,
 }
 
 impl McpContext {
@@ -75,7 +78,13 @@ impl McpContext {
             event_bus: McpEventBus::default(),
             sync_locks: Arc::new(Mutex::new(HashMap::new())),
             global_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
+            approval_broker: None,
         }
+    }
+
+    pub fn with_approval_broker(mut self, broker: McpApprovalBroker) -> Self {
+        self.approval_broker = Some(broker);
+        self
     }
 
     pub fn with_pool(mut self, db_pool: StoragePool) -> Self {
@@ -298,11 +307,11 @@ impl ServerHandler for RustyFoxMcpServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let name = request.name.as_ref();
-        let result_val = dispatch_tool_call_inner(&self.ctx, name, &args, true)
+        let result_val = dispatch_tool_call_inner(&self.ctx, name, &args, true, Some(context.ct))
             .await
             .map_err(map_legacy_err)?;
 
@@ -531,7 +540,7 @@ async fn dispatch_tool_call(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    dispatch_tool_call_inner(ctx, &name, &args, include_structured).await
+    dispatch_tool_call_inner(ctx, &name, &args, include_structured, None).await
 }
 
 async fn dispatch_tool_call_inner(
@@ -539,10 +548,18 @@ async fn dispatch_tool_call_inner(
     name: &str,
     args: &Value,
     include_structured: bool,
+    cancel: Option<CancellationToken>,
 ) -> Result<Value, (i32, String)> {
     match name {
         "send_email" | "reply_email" | "forward_email" => {
-            return tools_async::handle_send_family(ctx, name, args, include_structured).await;
+            return tools_async::handle_send_family(ctx, name, args, include_structured, cancel)
+                .await;
+        }
+        "delete_message" => {
+            return tools_async::handle_delete_message(ctx, args, include_structured, cancel).await;
+        }
+        "move_message" => {
+            return tools_async::handle_move_message(ctx, args, include_structured, cancel).await;
         }
         "sync_now" => {
             return tools_async::handle_sync_now(ctx, args, include_structured).await;

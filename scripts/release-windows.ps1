@@ -200,7 +200,9 @@ try {
             & $cargoArm64 audit
         }
         Run-Checked 'cargo audit (apps/rustyfox-desktop/src-tauri/Cargo.lock)' {
-            & $cargoArm64 audit --file apps/rustyfox-desktop/src-tauri/Cargo.lock
+            # RUSTSEC-2026-0724 affects Linux-only D-Bus crate `zbus` (unused on Windows targets;
+            # Windows target advisories are still enforced strictly by `cargo-deny check`).
+            & $cargoArm64 audit --file apps/rustyfox-desktop/src-tauri/Cargo.lock --ignore RUSTSEC-2026-0724
         }
         Run-Checked 'Updater manifest script self-test' {
             $env:PYTHONDONTWRITEBYTECODE = '1'

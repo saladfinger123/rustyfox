@@ -9,12 +9,12 @@ use uuid::Uuid;
 use super::{
     McpContext,
     schema::{
-        ArchiveMessageInput, ArchiveMessageOutput, CreateDraftInput, DeleteMessageInput,
-        DeleteMessageOutput, DraftOutput, ExtractAttachmentInput, ExtractAttachmentOutput,
-        GetMessageInput, GetThreadInput, GetThreadOutput, ListAccountsOutput, ListFiltersOutput,
-        ListFoldersInput, ListFoldersOutput, ListLabelsOutput, ManageLabelsInput,
-        ManageLabelsOutput, MoveMessageInput, MoveMessageOutput, SearchMessagesInput,
-        SearchMessagesOutput, SetMessageFlagsInput, SetMessageFlagsOutput, UpdateDraftInput,
+        ArchiveMessageInput, ArchiveMessageOutput, CreateDraftInput, DraftOutput,
+        ExtractAttachmentInput, ExtractAttachmentOutput, GetMessageInput, GetThreadInput,
+        GetThreadOutput, ListAccountsOutput, ListFiltersOutput, ListFoldersInput,
+        ListFoldersOutput, ListLabelsOutput, ManageLabelsInput, ManageLabelsOutput,
+        SearchMessagesInput, SearchMessagesOutput, SetMessageFlagsInput, SetMessageFlagsOutput,
+        UpdateDraftInput,
     },
 };
 
@@ -118,10 +118,28 @@ pub(super) fn dispatch_sync_tool(
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
             };
             super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", &mid)?;
-            Ok(ok(to_tool_payload(super::authz::frame_untrusted_message(
-                &detail,
-                include_html,
-            ))?))
+            let mut framed = super::authz::frame_untrusted_message(&detail, include_html);
+            let known_contacts: Vec<String> = store
+                .list_contacts(None, None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.email)
+                .collect();
+            let own_accounts: Vec<String> = store
+                .list_accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.email)
+                .collect();
+            framed.warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
+                detail.header.from_name.as_deref(),
+                &detail.header.from_addr,
+                None,
+                detail.header.sender_auth,
+                &known_contacts,
+                &own_accounts,
+            );
+            Ok(ok(to_tool_payload(framed)?))
         }
         "get_thread" => {
             if !policy.permissions.allow_read {
@@ -395,89 +413,6 @@ pub(super) fn dispatch_sync_tool(
                 message_id: input.message_id,
             })?))
         }
-        "move_message" => {
-            if !policy.permissions.allow_move_archive_label {
-                super::audit(&store, ctx, name, None, args, false, "denied", "allow_move_archive_label=false")?;
-                return Ok(super::tool_err("Policy denied: enable allow_move_archive_label in RustyFox Settings"));
-            }
-            let input: MoveMessageInput = match serde_json::from_value(args.clone()) {
-                Ok(v) => v,
-                Err(e) => return Err((-32602, format!("invalid move_message params: {e}"))),
-            };
-            let detail = match super::authz::authorize_message(&store, &policy, &input.message_id) {
-                Ok(d) => d,
-                Err(super::authz::AuthzError::NotFound(msg)) => {
-                    super::audit(&store, ctx, name, None, args, true, "not_found", &input.message_id)?;
-                    return Ok(super::tool_err(msg));
-                }
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
-                    return Ok(super::tool_err(message));
-                }
-                Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
-            };
-            let target_folder = match super::authz::authorize_folder(&store, &policy, &input.target_folder_id) {
-                Ok(f) => f,
-                Err(super::authz::AuthzError::NotFound(msg)) => {
-                    super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "not_found", &input.target_folder_id)?;
-                    return Ok(super::tool_err(msg));
-                }
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "target folder account not allowed")?;
-                    return Ok(super::tool_err(message));
-                }
-                Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
-            };
-            if target_folder.account_id != detail.header.account_id {
-                super::audit(&store, ctx, name, Some(&detail.header.account_id), args, false, "denied", "cross-account move denied")?;
-                return Ok(super::tool_err("Policy denied: target folder belongs to a different account"));
-            }
-            if target_folder.role == FolderRole::Trash && !policy.permissions.allow_delete {
-                super::audit(&store, ctx, name, Some(&detail.header.account_id), args, false, "denied", "allow_delete=false for trash move")?;
-                return Ok(super::tool_err("Policy denied: moving to Trash requires allow_delete=true in RustyFox Settings"));
-            }
-            let src_folder = store
-                .get_folder(&detail.header.folder_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
-            let tx_res = (|| -> Result<(bool, Option<rustyfox_storage::PendingEmlMove>), String> {
-                let (moved, mv_plan) = store
-                    .move_message_db_only(&input.message_id, &input.target_folder_id, true)
-                    .map_err(|e| e.to_string())?;
-                if moved {
-                    super::authz::enqueue_imap_writeback_if_online(
-                        &store,
-                        &detail.header.account_id,
-                        &input.message_id,
-                        "move",
-                        src_folder.as_ref(),
-                        Some(&target_folder),
-                        detail.header.imap_uid,
-                        "{}",
-                    )?;
-                }
-                Ok((moved, mv_plan))
-            })();
-            let moved = match tx_res {
-                Ok((m, mv_plan)) => {
-                    store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
-                    if let Some(mv) = mv_plan {
-                        store.apply_pending_eml_moves(&[mv]);
-                    }
-                    m
-                }
-                Err(e) => {
-                    let _ = store.rollback_tx();
-                    return Err((-32000, e));
-                }
-            };
-            super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "ok", &input.target_folder_id)?;
-            Ok(ok(to_tool_payload(MoveMessageOutput {
-                moved,
-                message_id: input.message_id,
-                target_folder_id: input.target_folder_id,
-            })?))
-        }
         "archive_message" => {
             if !policy.permissions.allow_move_archive_label {
                 super::audit(&store, ctx, name, None, args, false, "denied", "allow_move_archive_label=false")?;
@@ -627,126 +562,6 @@ pub(super) fn dispatch_sync_tool(
                 action,
                 label: input.label,
             })?))
-        }
-        "delete_message" => {
-            let (mid, permanent) = match serde_json::from_value::<DeleteMessageInput>(args.clone()) {
-                Ok(v) => (v.message_id, v.permanent),
-                Err(_) => (
-                    args.get("message_id").and_then(Value::as_str).unwrap_or("").to_string(),
-                    args.get("permanent").and_then(Value::as_bool).unwrap_or(false),
-                ),
-            };
-            if !policy.permissions.allow_delete {
-                super::audit(&store, ctx, name, None, args, false, "denied", "allow_delete=false")?;
-                return Ok(super::tool_err("Policy denied: enable allow_delete in RustyFox Settings"));
-            }
-            if permanent && !policy.permissions.allow_permanent_delete {
-                super::audit(&store, ctx, name, None, args, false, "denied", "allow_permanent_delete=false")?;
-                return Ok(super::tool_err("Policy denied: permanent delete requires allow_permanent_delete=true"));
-            }
-            let detail = match super::authz::authorize_message(&store, &policy, &mid) {
-                Ok(d) => d,
-                Err(super::authz::AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
-                    return Ok(super::tool_err(message));
-                }
-                Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
-            };
-            let src_folder = store
-                .get_folder(&detail.header.folder_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            if permanent {
-                store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
-                let tx_res = (|| -> Result<Option<(String, String)>, String> {
-                    let del = store
-                        .delete_message_db_only(&mid)
-                        .map_err(|e| e.to_string())?;
-                    if del.is_some() {
-                        super::authz::enqueue_imap_writeback_if_online(
-                            &store,
-                            &detail.header.account_id,
-                            &mid,
-                            "delete_permanent",
-                            src_folder.as_ref(),
-                            None,
-                            detail.header.imap_uid,
-                            "{}",
-                        )?;
-                    }
-                    Ok(del)
-                })();
-                match tx_res {
-                    Ok(del) => {
-                        store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
-                        if let Some((folder_id, eml_rel)) = del {
-                            if !eml_rel.is_empty() {
-                                let _ = eml_store.delete_eml(&eml_rel);
-                            }
-                            let _ = store.refresh_folder_unread_count(&folder_id);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = store.rollback_tx();
-                        return Err((-32000, e));
-                    }
-                }
-                super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "deleted_permanent", &mid)?;
-                Ok(ok(to_tool_payload(DeleteMessageOutput {
-                    deleted: true,
-                    permanent: true,
-                    message_id: Some(mid),
-                    trash_folder_id: None,
-                })?))
-            } else {
-                let trash = match store
-                    .find_folder_by_role(&detail.header.account_id, FolderRole::Trash)
-                    .map_err(|e| (-32000, e.to_string()))?
-                {
-                    Some(f) => f,
-                    None => store
-                        .get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)
-                        .map_err(|e| (-32000, e.to_string()))?,
-                };
-                store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
-                let tx_res = (|| -> Result<Option<rustyfox_storage::PendingEmlMove>, String> {
-                    let (moved, mv_plan) = store
-                        .move_message_db_only(&mid, &trash.id, true)
-                        .map_err(|e| e.to_string())?;
-                    if moved {
-                        super::authz::enqueue_imap_writeback_if_online(
-                            &store,
-                            &detail.header.account_id,
-                            &mid,
-                            "move",
-                            src_folder.as_ref(),
-                            Some(&trash),
-                            detail.header.imap_uid,
-                            "{}",
-                        )?;
-                    }
-                    Ok(mv_plan)
-                })();
-                match tx_res {
-                    Ok(mv_plan) => {
-                        store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
-                        if let Some(mv) = mv_plan {
-                            store.apply_pending_eml_moves(&[mv]);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = store.rollback_tx();
-                        return Err((-32000, e));
-                    }
-                }
-                super::audit(&store, ctx, name, Some(&detail.header.account_id), args, true, "moved_to_trash", &mid)?;
-                Ok(ok(to_tool_payload(DeleteMessageOutput {
-                    deleted: true,
-                    permanent: false,
-                    message_id: None,
-                    trash_folder_id: Some(trash.id),
-                })?))
-            }
         }
         unknown => Err((-32601, format!("Unknown tool: {unknown}"))),
     }

@@ -77,6 +77,7 @@ function makeDetail(msg: MessageHeader): RenderedMessage {
     reply_to: null,
     one_click_unsubscribe_url: null,
     auth_info: null,
+    warnings: [],
   };
 }
 

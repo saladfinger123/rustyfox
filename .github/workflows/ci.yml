@@ -114,7 +114,8 @@ jobs:
         run: |
           cargo audit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo audit --file apps/rustyfox-desktop/src-tauri/Cargo.lock
+          # RUSTSEC-2026-0724 affects Linux-only D-Bus crate `zbus` (not compiled on Windows targets).
+          cargo audit --file apps/rustyfox-desktop/src-tauri/Cargo.lock --ignore RUSTSEC-2026-0724
 
       - name: cargo-machete (unused dependencies)
         shell: pwsh

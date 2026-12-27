@@ -64,6 +64,7 @@ import {
   type FolderNameModalState,
   type LabelRenameModalState,
 } from "./components/WorkspaceModals";
+import { McpApprovalModal } from "./components/McpApprovalModal";
 import { useMailbox } from "./hooks/useMailbox";
 import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
@@ -323,6 +324,64 @@ export function App() {
   >(null);
   const [pendingImapOps, setPendingImapOps] = useState<PendingImapOp[]>([]);
   const [failedOutbox, setFailedOutbox] = useState<OutboxMessage[]>([]);
+  const [mcpApprovals, setMcpApprovals] = useState<import("./types").ApprovalRequestPayload[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    const refreshApprovals = () => {
+      void api
+        .listMcpApprovals()
+        .then((list) => {
+          if (active && Array.isArray(list)) setMcpApprovals(list);
+        })
+        .catch(() => {});
+    };
+    refreshApprovals();
+    let unsubReq: (() => void) | null = null;
+    let unsubRes: (() => void) | null = null;
+    void api
+      .subscribeMcpApprovalRequested((payload) => {
+        if (!active) return;
+        setMcpApprovals((prev) =>
+          prev.some((p) => p.request_id === payload.request_id) ? prev : [...prev, payload],
+        );
+      })
+      .then((fn) => {
+        unsubReq = fn;
+      })
+      .catch(() => {});
+    void api
+      .subscribeMcpApprovalResolved((requestId) => {
+        if (!active) return;
+        setMcpApprovals((prev) => prev.filter((p) => p.request_id !== requestId));
+      })
+      .then((fn) => {
+        unsubRes = fn;
+      })
+      .catch(() => {});
+    const onFocus = () => refreshApprovals();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      active = false;
+      unsubReq?.();
+      unsubRes?.();
+      window.removeEventListener("focus", onFocus);
+    };
+  }, []);
+
+  const handleResolveMcpApproval = useCallback(
+    async (requestId: string, contentHash: string, approved: boolean) => {
+      try {
+        await api.resolveMcpApproval(requestId, contentHash, approved);
+        setMcpApprovals((prev) => prev.filter((p) => p.request_id !== requestId));
+      } catch (err) {
+        toast.error(translate(lang, "mcp.approvalResolveFailed", { err: String(err) }));
+        const fresh = await api.listMcpApprovals().catch(() => [] as import("./types").ApprovalRequestPayload[]);
+        setMcpApprovals(Array.isArray(fresh) ? fresh : []);
+      }
+    },
+    [lang],
+  );
 
   const refreshUnsyncedOps = useCallback(async () => {
     try {
@@ -2728,6 +2787,10 @@ export function App() {
               setUnsubConfirmBusy(false);
             });
         }}
+      />
+      <McpApprovalModal
+        requests={mcpApprovals}
+        onResolve={handleResolveMcpApproval}
       />
       </div>
     </I18nProvider>

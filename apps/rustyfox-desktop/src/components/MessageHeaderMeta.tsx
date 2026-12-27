@@ -13,7 +13,7 @@ import {
 import { toast } from "sonner";
 import { api } from "../api";
 import { localizeFolderName, useI18n } from "../i18n";
-import type { Account, Contact, Folder, MessageHeader } from "../types";
+import type { Account, Contact, Folder, MessageHeader, MessageWarning } from "../types";
 import {
   dedupeAddresses,
   formatAddressFull,
@@ -240,6 +240,7 @@ function AddressLink({
 export interface MessageHeaderMetaProps {
   header: MessageHeader;
   replyTo?: string | null;
+  warnings?: MessageWarning[];
   variant?: "main" | "compact";
   expanded: boolean;
   onToggleExpanded: () => void;
@@ -260,6 +261,7 @@ export interface MessageHeaderMetaProps {
 export function MessageHeaderMeta({
   header,
   replyTo = null,
+  warnings,
   variant = "main",
   expanded,
   onToggleExpanded,
@@ -336,18 +338,38 @@ export function MessageHeaderMeta({
   );
 
   const replyToMismatch = useMemo(() => {
+    if (warnings?.some((w) => w.kind === "reply_to_mismatch")) return true;
     if (replyToAddrs.length === 0) return false;
     const fromLower = fromAddr.valid ? fromAddr.address.toLowerCase() : "";
     return replyToAddrs.some(
       (a) => a.valid && a.address.toLowerCase() !== fromLower,
     );
-  }, [replyToAddrs, fromAddr]);
+  }, [warnings, replyToAddrs, fromAddr]);
 
   const displayNameSpoof = useMemo(() => {
+    if (warnings?.some((w) => w.kind === "display_name_spoof")) return true;
     if (!fromAddr.valid || !fromAddr.name) return false;
     if (!fromAddr.name.includes("@")) return false;
     return fromAddr.name.trim().toLowerCase() !== fromAddr.address.toLowerCase();
-  }, [fromAddr]);
+  }, [warnings, fromAddr]);
+
+  const securityLineText = useMemo(() => {
+    if (!warnings || warnings.length === 0) return null;
+    const parts: string[] = [];
+    for (const w of warnings) {
+      if (w.kind === "auth_failed") {
+        parts.push(t("reading.warnAuthFailed"));
+      } else if (w.kind === "lookalike_sender_domain") {
+        parts.push(
+          t("reading.warnLookalikeDomain", {
+            domain: w.subject_value,
+            ref: w.reference_value ?? "",
+          }),
+        );
+      }
+    }
+    return parts.length > 0 ? parts.join(" · ") : null;
+  }, [warnings, t]);
 
   const matchedFolder = useMemo(
     () => folders.find((f) => f.id === header.folder_id) ?? null,
@@ -619,6 +641,23 @@ export function MessageHeaderMeta({
 
   return (
     <div className={`rf-hdr-meta${isCompact ? " compact" : ""}`}>
+      {securityLineText && (
+        <div
+          role="status"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            fontSize: 11.5,
+            lineHeight: 1.4,
+            color: "var(--status-danger)",
+            marginBottom: 4,
+          }}
+        >
+          <AlertTriangle size={12} strokeWidth={strokeW} style={{ flexShrink: 0 }} />
+          <span>{securityLineText}</span>
+        </div>
+      )}
       {!expanded ? (
         <div
           className="rf-hdr-summary"

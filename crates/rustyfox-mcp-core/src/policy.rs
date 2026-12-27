@@ -1,7 +1,96 @@
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
+
+pub const DEFAULT_APPROVAL_TIMEOUT_SECS: u32 = 55;
+pub const MIN_APPROVAL_TIMEOUT_SECS: u32 = 15;
+pub const MAX_APPROVAL_TIMEOUT_SECS: u32 = 300;
+
+/// Tri-state permission for high-risk MCP write switches (`allow_send`, `allow_delete`,
+/// `allow_permanent_delete`).
+///
+/// Serializes strictly as TOML/JSON `false` (`Deny`), `"ask"` (`Ask`), or `true` (`Allow`).
+/// Any unknown string or type fails deserialization so callers fall back to `McpPolicy::fail_closed()`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WritePermission {
+    #[default]
+    Deny,
+    Ask,
+    Allow,
+}
+
+#[derive(Serialize, Deserialize, specta::Type)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum WritePermissionTs {
+    Bool(bool),
+    Ask(WritePermissionAskTag),
+}
+
+#[derive(Serialize, Deserialize, specta::Type)]
+#[allow(dead_code)]
+enum WritePermissionAskTag {
+    #[serde(rename = "ask")]
+    Ask,
+}
+
+impl WritePermission {
+    pub const fn is_denied(self) -> bool {
+        matches!(self, Self::Deny)
+    }
+
+    pub const fn is_ask(self) -> bool {
+        matches!(self, Self::Ask)
+    }
+
+    pub const fn is_allowed(self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !self.is_denied()
+    }
+}
+
+impl From<bool> for WritePermission {
+    fn from(v: bool) -> Self {
+        if v { Self::Allow } else { Self::Deny }
+    }
+}
+
+impl Serialize for WritePermission {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Deny => serializer.serialize_bool(false),
+            Self::Ask => serializer.serialize_str("ask"),
+            Self::Allow => serializer.serialize_bool(true),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WritePermission {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WritePermissionVisitor;
+        impl<'de> de::Visitor<'de> for WritePermissionVisitor {
+            type Value = WritePermission;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("false, true, or \"ask\"")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(WritePermission::from(v))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v == "ask" {
+                    Ok(WritePermission::Ask)
+                } else {
+                    Err(E::invalid_value(de::Unexpected::Str(v), &self))
+                }
+            }
+        }
+        deserializer.deserialize_any(WritePermissionVisitor)
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum PolicyError {
@@ -43,9 +132,12 @@ pub struct McpPermissions {
     pub allow_attachment_write: bool,
     pub allow_mark_read_flag: bool,
     pub allow_move_archive_label: bool,
-    pub allow_delete: bool,
-    pub allow_permanent_delete: bool,
-    pub allow_send: bool,
+    #[specta(type = WritePermissionTs)]
+    pub allow_delete: WritePermission,
+    #[specta(type = WritePermissionTs)]
+    pub allow_permanent_delete: WritePermission,
+    #[specta(type = WritePermissionTs)]
+    pub allow_send: WritePermission,
 }
 
 impl Default for McpPermissions {
@@ -56,9 +148,9 @@ impl Default for McpPermissions {
             allow_attachment_write: false,
             allow_mark_read_flag: false,
             allow_move_archive_label: false,
-            allow_delete: false,
-            allow_permanent_delete: false,
-            allow_send: false,
+            allow_delete: WritePermission::Deny,
+            allow_permanent_delete: WritePermission::Deny,
+            allow_send: WritePermission::Deny,
         }
     }
 }
@@ -69,6 +161,8 @@ pub struct McpLimits {
     pub max_sends_per_hour: u32,
     pub max_attachment_read_mb: u32,
     pub max_recipients_per_send: u32,
+    /// Timeout (in seconds) for interactive `ask` desktop approval prompts (valid range: 15..=300).
+    pub approval_timeout_secs: u32,
     /// Empty = all configured accounts allowed.
     pub allowed_accounts: Vec<String>,
     /// Empty = any recipient domain allowed when sending via MCP.
@@ -81,6 +175,7 @@ impl Default for McpLimits {
             max_sends_per_hour: 20,
             max_attachment_read_mb: 10,
             max_recipients_per_send: 20,
+            approval_timeout_secs: DEFAULT_APPROVAL_TIMEOUT_SECS,
             allowed_accounts: Vec::new(),
             allowed_recipient_domains: Vec::new(),
         }
@@ -109,9 +204,9 @@ impl McpPolicy {
                 allow_attachment_write: false,
                 allow_mark_read_flag: false,
                 allow_move_archive_label: false,
-                allow_delete: false,
-                allow_permanent_delete: false,
-                allow_send: false,
+                allow_delete: WritePermission::Deny,
+                allow_permanent_delete: WritePermission::Deny,
+                allow_send: WritePermission::Deny,
             },
             limits: McpLimits::default(),
         }
@@ -129,9 +224,9 @@ impl McpPolicy {
     pub fn mode_badge(&self) -> &'static str {
         if self.permissions.allow_draft
             || self.permissions.allow_attachment_write
-            || self.permissions.allow_send
-            || self.permissions.allow_delete
-            || self.permissions.allow_permanent_delete
+            || self.permissions.allow_send.is_enabled()
+            || self.permissions.allow_delete.is_enabled()
+            || self.permissions.allow_permanent_delete.is_enabled()
             || self.permissions.allow_move_archive_label
             || self.permissions.allow_mark_read_flag
         {
@@ -162,6 +257,13 @@ impl McpPolicy {
         }
         if self.limits.max_recipients_per_send == 0 || self.limits.max_recipients_per_send > 100 {
             return Err("max_recipients_per_send must be between 1 and 100".to_string());
+        }
+        if self.limits.approval_timeout_secs < MIN_APPROVAL_TIMEOUT_SECS
+            || self.limits.approval_timeout_secs > MAX_APPROVAL_TIMEOUT_SECS
+        {
+            return Err(format!(
+                "approval_timeout_secs must be between {MIN_APPROVAL_TIMEOUT_SECS} and {MAX_APPROVAL_TIMEOUT_SECS}"
+            ));
         }
         for raw in &self.limits.allowed_recipient_domains {
             let d = raw.trim();
@@ -289,28 +391,68 @@ mod tests {
         assert!(!p.permissions.allow_attachment_write);
         assert!(!p.permissions.allow_mark_read_flag);
         assert!(!p.permissions.allow_move_archive_label);
-        assert!(!p.permissions.allow_delete);
-        assert!(!p.permissions.allow_permanent_delete);
-        assert!(!p.permissions.allow_send);
+        assert!(p.permissions.allow_delete.is_denied());
+        assert!(p.permissions.allow_permanent_delete.is_denied());
+        assert!(p.permissions.allow_send.is_denied());
+        assert_eq!(p.limits.approval_timeout_secs, DEFAULT_APPROVAL_TIMEOUT_SECS);
         assert_eq!(p.mode_badge(), "RO");
         assert!(p.validate().is_ok());
     }
 
     #[test]
     fn mode_badge_flips_to_rw_for_each_individual_write_switch() {
-        let switches: [fn(&mut McpPermissions); 7] = [
+        let switches: [fn(&mut McpPermissions); 10] = [
             |perm| perm.allow_draft = true,
             |perm| perm.allow_attachment_write = true,
             |perm| perm.allow_mark_read_flag = true,
             |perm| perm.allow_move_archive_label = true,
-            |perm| perm.allow_delete = true,
-            |perm| perm.allow_permanent_delete = true,
-            |perm| perm.allow_send = true,
+            |perm| perm.allow_delete = WritePermission::Allow,
+            |perm| perm.allow_delete = WritePermission::Ask,
+            |perm| perm.allow_permanent_delete = WritePermission::Allow,
+            |perm| perm.allow_permanent_delete = WritePermission::Ask,
+            |perm| perm.allow_send = WritePermission::Allow,
+            |perm| perm.allow_send = WritePermission::Ask,
         ];
         for enable in switches {
             let mut p = McpPolicy::default();
             enable(&mut p.permissions);
             assert_eq!(p.mode_badge(), "RW");
+        }
+    }
+
+    #[test]
+    fn parses_write_permission_tri_state_and_rejects_unknown_values_and_bad_timeouts() {
+        let parsed: McpPolicy = toml::from_str(
+            "[permissions]\nallow_send = \"ask\"\nallow_delete = true\nallow_permanent_delete = false\n[limits]\napproval_timeout_secs = 120\n",
+        )
+        .expect("valid tri-state toml");
+        assert_eq!(parsed.permissions.allow_send, WritePermission::Ask);
+        assert_eq!(parsed.permissions.allow_delete, WritePermission::Allow);
+        assert_eq!(parsed.permissions.allow_permanent_delete, WritePermission::Deny);
+        assert_eq!(parsed.limits.approval_timeout_secs, 120);
+        assert!(parsed.validate().is_ok());
+
+        let roundtrip = toml::to_string_pretty(&parsed).unwrap();
+        assert!(roundtrip.contains("allow_send = \"ask\""));
+        assert!(roundtrip.contains("allow_delete = true"));
+        assert!(roundtrip.contains("allow_permanent_delete = false"));
+        assert_eq!(toml::from_str::<McpPolicy>(&roundtrip).unwrap(), parsed);
+
+        // Unknown string MUST fail parse (so callers fail closed)
+        for bad in [
+            "[permissions]\nallow_send = \"yes\"\n",
+            "[permissions]\nallow_send = \"ASK\"\n",
+            "[permissions]\nallow_delete = \"maybe\"\n",
+            "[permissions]\nallow_permanent_delete = 1\n",
+        ] {
+            assert!(toml::from_str::<McpPolicy>(bad).is_err(), "expected parse failure for {bad}");
+        }
+
+        // Timeout boundaries: 14 fail, 15 ok, 300 ok, 301 fail
+        for (secs, ok) in [(0, false), (14, false), (15, true), (55, true), (300, true), (301, false)] {
+            let mut pol = McpPolicy::default();
+            pol.limits.approval_timeout_secs = secs;
+            assert_eq!(pol.validate().is_ok(), ok, "timeout {secs}");
         }
     }
 

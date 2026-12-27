@@ -69,6 +69,7 @@ export const commands = {
 	cancelScheduledSendUi: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_scheduled_send_ui", { outboxId }, options),
 	cancelAllScheduledOutboxUi: (options?: InvokeOptions) => __TAURI_INVOKE<number>("cancel_all_scheduled_outbox_ui", undefined, options),
 	flushScheduledOutboxUi: (outboxId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("flush_scheduled_outbox_ui", { outboxId }, options),
+	checkOutgoingRecipients: (accountId: string, toAddrs: string[], ccAddrs: string[], bccAddrs: string[], inReplyTo: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OutgoingWarning_Serialize[]>("check_outgoing_recipients", { accountId, toAddrs, ccAddrs, bccAddrs, inReplyTo }, options),
 	listOutboxMessages: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OutboxMessage_Serialize[]>("list_outbox_messages", { accountId }, options),
 	retryOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("retry_outbox_message", { outboxId }, options),
 	discardOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("discard_outbox_message", { outboxId }, options),
@@ -89,6 +90,12 @@ export const commands = {
 	openAttachmentWithSystemApp: (messageId: string, partIndex: number, filename: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_attachment_with_system_app", { messageId, partIndex, filename }, options),
 	readAttachmentPreview: (messageId: string, partIndex: number, binaryTransfer: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentPreviewPayload_Serialize>("read_attachment_preview", { messageId, partIndex, binaryTransfer }, options),
 	readAttachmentBinary: (messageId: string, partIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("read_attachment_binary", { messageId, partIndex }, options),
+	listTnefAttachments: (messageId: string, partIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<TnefListing>("list_tnef_attachments", { messageId, partIndex }, options),
+	extractTnefAttachmentToDownloads: (messageId: string, partIndex: number, tnefIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_tnef_attachment_to_downloads", { messageId, partIndex, tnefIndex }, options),
+	extractTnefAttachmentToPath: (messageId: string, partIndex: number, tnefIndex: number, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_tnef_attachment_to_path", { messageId, partIndex, tnefIndex, destPath }, options),
+	openTnefAttachmentWithSystemApp: (messageId: string, partIndex: number, tnefIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_tnef_attachment_with_system_app", { messageId, partIndex, tnefIndex }, options),
+	readTnefAttachmentPreview: (messageId: string, partIndex: number, tnefIndex: number, binaryTransfer: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentPreviewPayload_Serialize>("read_tnef_attachment_preview", { messageId, partIndex, tnefIndex, binaryTransfer }, options),
+	readTnefAttachmentBinary: (messageId: string, partIndex: number, tnefIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("read_tnef_attachment_binary", { messageId, partIndex, tnefIndex }, options),
 	fetchRemoteImages: (urls: string[], options?: InvokeOptions) => __TAURI_INVOKE<{ [key in string]: string }>("fetch_remote_images", { urls }, options),
 	listTrustedRemoteSenders: (options?: InvokeOptions) => __TAURI_INVOKE<string[]>("list_trusted_remote_senders", undefined, options),
 	trustRemoteSender: (senderAddr: string, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("trust_remote_sender", { senderAddr }, options),
@@ -107,6 +114,8 @@ export const commands = {
 	exportContactsVcf: (destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("export_contacts_vcf", { destPath }, options),
 	getMcpSettings: (options?: InvokeOptions) => __TAURI_INVOKE<McpSettingsSnapshot_Serialize>("get_mcp_settings", undefined, options),
 	saveMcpPolicyUi: (policy: McpPolicy_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<McpPolicy_Serialize>("save_mcp_policy_ui", { policy }, options),
+	listMcpApprovals: (options?: InvokeOptions) => __TAURI_INVOKE<ApprovalRequestPayload_Serialize[]>("list_mcp_approvals", undefined, options),
+	resolveMcpApproval: (requestId: string, contentHash: string, approved: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("resolve_mcp_approval", { requestId, contentHash, approved }, options),
 	listMcpAuditLog: (limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AuditLogEntry_Serialize[]>("list_mcp_audit_log", { limit }, options),
 	openExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_external_url", { url }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
@@ -256,6 +265,58 @@ export type AddImapAccountInput_Serialize = {
 	send_imap_id: boolean | null,
 	auto_append_sent: boolean | null,
 	sync_policy: AccountSyncPolicy_Serialize | null,
+};
+
+export type ApprovalKind = "send_email" | "delete_message" | "delete_message_permanently";
+
+export type ApprovalRequestPayload = ApprovalRequestPayload_Serialize | ApprovalRequestPayload_Deserialize;
+
+export type ApprovalRequestPayload_Deserialize = {
+	request_id: string,
+	kind: ApprovalKind,
+	tool_name: string,
+	content_hash: string,
+	account_id: string,
+	account_email: string,
+	created_at_ms: number,
+	expires_at_ms: number,
+	timeout_secs: number,
+	from_addr?: string | null,
+	to_addrs: string[],
+	cc_addrs: string[],
+	bcc_addrs: string[],
+	subject: string,
+	text_body?: string | null,
+	html_body?: string | null,
+	attachments: string[],
+	outgoing_warnings: OutgoingWarning_Deserialize[],
+	message_id?: string | null,
+	folder_name?: string | null,
+	permanent: boolean,
+};
+
+export type ApprovalRequestPayload_Serialize = {
+	request_id: string,
+	kind: ApprovalKind,
+	tool_name: string,
+	content_hash: string,
+	account_id: string,
+	account_email: string,
+	created_at_ms: number,
+	expires_at_ms: number,
+	timeout_secs: number,
+	from_addr: string | null,
+	to_addrs: string[],
+	cc_addrs: string[],
+	bcc_addrs: string[],
+	subject: string,
+	text_body: string | null,
+	html_body: string | null,
+	attachments: string[],
+	outgoing_warnings: OutgoingWarning_Serialize[],
+	message_id: string | null,
+	folder_name: string | null,
+	permanent: boolean,
 };
 
 export type AttachmentCenterItem = AttachmentCenterItem_Serialize | AttachmentCenterItem_Deserialize;
@@ -802,6 +863,8 @@ export type McpLimits_Deserialize = {
 	max_sends_per_hour?: number,
 	max_attachment_read_mb?: number,
 	max_recipients_per_send?: number,
+	/**  Timeout (in seconds) for interactive `ask` desktop approval prompts (valid range: 15..=300). */
+	approval_timeout_secs?: number,
 	/**  Empty = all configured accounts allowed. */
 	allowed_accounts?: string[],
 	/**  Empty = any recipient domain allowed when sending via MCP. */
@@ -812,6 +875,8 @@ export type McpLimits_Serialize = {
 	max_sends_per_hour: number,
 	max_attachment_read_mb: number,
 	max_recipients_per_send: number,
+	/**  Timeout (in seconds) for interactive `ask` desktop approval prompts (valid range: 15..=300). */
+	approval_timeout_secs: number,
 	/**  Empty = all configured accounts allowed. */
 	allowed_accounts: string[],
 	/**  Empty = any recipient domain allowed when sending via MCP. */
@@ -834,9 +899,9 @@ export type McpPermissions_Deserialize = {
 	allow_attachment_write?: boolean,
 	allow_mark_read_flag?: boolean,
 	allow_move_archive_label?: boolean,
-	allow_delete?: boolean,
-	allow_permanent_delete?: boolean,
-	allow_send?: boolean,
+	allow_delete?: WritePermissionTs,
+	allow_permanent_delete?: WritePermissionTs,
+	allow_send?: WritePermissionTs,
 };
 
 /**
@@ -849,9 +914,9 @@ export type McpPermissions_Serialize = {
 	allow_attachment_write: boolean,
 	allow_mark_read_flag: boolean,
 	allow_move_archive_label: boolean,
-	allow_delete: boolean,
-	allow_permanent_delete: boolean,
-	allow_send: boolean,
+	allow_delete: WritePermissionTs,
+	allow_permanent_delete: WritePermissionTs,
+	allow_send: WritePermissionTs,
 };
 
 export type McpPolicy = McpPolicy_Serialize | McpPolicy_Deserialize;
@@ -986,6 +1051,24 @@ export type MessageListPage_Serialize = {
 
 export type MessageSyncState = "headers_only" | "body_only" | "full";
 
+export type MessageWarning = MessageWarning_Serialize | MessageWarning_Deserialize;
+
+export type MessageWarningKind = "auth_failed" | "lookalike_sender_domain" | "display_name_spoof" | "reply_to_mismatch";
+
+export type MessageWarning_Deserialize = {
+	kind: MessageWarningKind,
+	severity: WarningSeverity,
+	subject_value: string,
+	reference_value?: string | null,
+};
+
+export type MessageWarning_Serialize = {
+	kind: MessageWarningKind,
+	severity: WarningSeverity,
+	subject_value: string,
+	reference_value: string | null,
+};
+
 export type OutboxMessage = OutboxMessage_Serialize | OutboxMessage_Deserialize;
 
 export type OutboxMessage_Deserialize = {
@@ -1035,6 +1118,26 @@ export type OutboxMessage_Serialize = {
 };
 
 export type OutboxStatus = "scheduled" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
+
+export type OutgoingWarning = OutgoingWarning_Serialize | OutgoingWarning_Deserialize;
+
+export type OutgoingWarningKind = "lookalike_recipient" | "multiple_external_domains";
+
+export type OutgoingWarning_Deserialize = {
+	kind: OutgoingWarningKind,
+	severity: WarningSeverity,
+	affected_addresses: string[],
+	reference_value?: string | null,
+	external_domain_count?: number | null,
+};
+
+export type OutgoingWarning_Serialize = {
+	kind: OutgoingWarningKind,
+	severity: WarningSeverity,
+	affected_addresses: string[],
+	reference_value: string | null,
+	external_domain_count: number | null,
+};
 
 export type PendingImapOp = PendingImapOp_Serialize | PendingImapOp_Deserialize;
 
@@ -1093,6 +1196,7 @@ export type RenderedMessage_Deserialize = {
 	reply_to?: string | null,
 	one_click_unsubscribe_url?: string | null,
 	auth_info?: DetectedAuthInfo_Deserialize | null,
+	warnings: MessageWarning_Deserialize[],
 };
 
 export type RenderedMessage_Serialize = {
@@ -1105,6 +1209,7 @@ export type RenderedMessage_Serialize = {
 	reply_to: string | null,
 	one_click_unsubscribe_url: string | null,
 	auth_info: DetectedAuthInfo_Serialize | null,
+	warnings: MessageWarning_Serialize[],
 };
 
 export type RestoreFolderItem = {
@@ -1349,6 +1454,21 @@ export type ThreadSummary_Serialize = {
 
 export type TlsMode = "implicit_tls" | "start_tls";
 
+/**  Metadata for a single file extracted from a TNEF container (safe for IPC). */
+export type TnefAttachmentInfo = {
+	index: number,
+	filename: string,
+	content_type: string,
+	size_bytes: number,
+};
+
+/**  Summary returned to UI when expanding a `winmail.dat` container. */
+export type TnefListing = {
+	files: TnefAttachmentInfo[],
+	unexpandable_items: string[],
+	partial_warning: boolean,
+};
+
 export type UnsubscribeInfo = {
 	url: string,
 	domain: string,
@@ -1413,6 +1533,12 @@ export type VcardImportResult = {
 	imported: number,
 	updated: number,
 };
+
+export type WarningSeverity = "info" | "warn" | "danger";
+
+export type WritePermissionAskTag = "ask";
+
+export type WritePermissionTs = boolean | WritePermissionAskTag;
 
 /* Tauri Specta runtime */
 type EventEmit<T> = [T] extends [null] ? () => Promise<void> : (payload: T) => Promise<void>;

@@ -1,0 +1,1 @@
+{"id":1,"jsonrpc":"2.0","result":{"content":[{"text":"approval_unavailable: This action requires interactive desktop approval, but RustyFox desktop is not running. Use create_draft instead.","type":"text"}],"isError":true}}

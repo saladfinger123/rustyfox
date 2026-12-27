@@ -6,6 +6,7 @@ import type {
   Account,
   AccountConnectionStatus,
   AccountSyncPolicy,
+  ApprovalRequestPayload,
   AttachmentCenterPage,
   AttachmentKindFilter,
   AttachmentPreviewPayload,
@@ -37,6 +38,7 @@ import type {
   MessageListPage,
   OutboxMessage,
   OutboxSendEvent,
+  OutgoingWarning,
   PendingImapOp,
   ProviderPreset,
   RenderedMessage,
@@ -45,6 +47,7 @@ import type {
   Signature,
   SyncSummary,
   ThreadItem,
+  TnefListing,
   UpdateCheckResult,
 } from "./types";
 
@@ -534,6 +537,32 @@ export const api = {
     return (await getPreviewApi()).flushScheduledOutbox(outboxId ?? null);
   },
 
+  async checkOutgoingRecipients(
+    accountId: string,
+    toAddrs: string[],
+    ccAddrs: string[],
+    bccAddrs: string[],
+    inReplyTo?: string | null,
+  ): Promise<OutgoingWarning[]> {
+    if (isTauriRuntime()) {
+      const res = await commands.checkOutgoingRecipients(
+        accountId,
+        toAddrs,
+        ccAddrs,
+        bccAddrs,
+        inReplyTo ?? null,
+      );
+      return Array.isArray(res) ? res : [];
+    }
+    return (await getPreviewApi()).checkOutgoingRecipients(
+      accountId,
+      toAddrs,
+      ccAddrs,
+      bccAddrs,
+      inReplyTo ?? null,
+    );
+  },
+
   async listOutboxMessages(accountId?: string | null): Promise<OutboxMessage[]> {
     if (isTauriRuntime()) return commands.listOutboxMessages(accountId ?? null);
     return (await getPreviewApi()).listOutboxMessages(accountId ?? null);
@@ -624,6 +653,71 @@ export const api = {
     return (await getPreviewApi()).readAttachmentPreview(messageId, partIndex);
   },
 
+  async listTnefAttachments(messageId: string, partIndex: number): Promise<TnefListing> {
+    if (isTauriRuntime()) return commands.listTnefAttachments(messageId, partIndex);
+    return (await getPreviewApi()).listTnefAttachments(messageId, partIndex);
+  },
+
+  async extractTnefAttachment(
+    messageId: string,
+    partIndex: number,
+    tnefIndex: number,
+  ): Promise<string> {
+    if (isTauriRuntime()) return commands.extractTnefAttachmentToDownloads(messageId, partIndex, tnefIndex);
+    return (await getPreviewApi()).extractTnefAttachment(messageId, partIndex, tnefIndex);
+  },
+
+  async extractTnefAttachmentToPath(
+    messageId: string,
+    partIndex: number,
+    tnefIndex: number,
+    destPath: string,
+  ): Promise<string> {
+    if (isTauriRuntime()) {
+      return commands.extractTnefAttachmentToPath(messageId, partIndex, tnefIndex, destPath);
+    }
+    return (await getPreviewApi()).extractTnefAttachmentToPath(messageId, partIndex, tnefIndex, destPath);
+  },
+
+  async openTnefAttachmentWithSystemApp(
+    messageId: string,
+    partIndex: number,
+    tnefIndex: number,
+  ): Promise<string> {
+    if (isTauriRuntime()) return commands.openTnefAttachmentWithSystemApp(messageId, partIndex, tnefIndex);
+    return (await getPreviewApi()).openTnefAttachmentWithSystemApp(messageId, partIndex, tnefIndex);
+  },
+
+  async readTnefAttachmentPreview(
+    messageId: string,
+    partIndex: number,
+    tnefIndex: number,
+  ): Promise<AttachmentPreviewPayload> {
+    if (isTauriRuntime()) {
+      const payload = (await commands.readTnefAttachmentPreview(
+        messageId,
+        partIndex,
+        tnefIndex,
+        true,
+      )) as AttachmentPreviewPayload;
+      if ((payload.kind === "image" || payload.kind === "pdf") && !payload.data_uri) {
+        const rawBytes = (await commands.readTnefAttachmentBinary(
+          messageId,
+          partIndex,
+          tnefIndex,
+        )) as ArrayBuffer;
+        const mime =
+          payload.kind === "pdf"
+            ? "application/pdf"
+            : payload.content_type || "application/octet-stream";
+        const blobUrl = URL.createObjectURL(new Blob([rawBytes], { type: mime }));
+        return { ...payload, data_uri: blobUrl };
+      }
+      return payload;
+    }
+    return (await getPreviewApi()).readTnefAttachmentPreview(messageId, partIndex, tnefIndex);
+  },
+
   async exportMessageEml(messageId: string, destPath: string): Promise<string> {
     if (isTauriRuntime()) return commands.exportMessageEml(messageId, destPath);
     return (await getPreviewApi()).exportMessageEml(messageId, destPath);
@@ -690,6 +784,43 @@ export const api = {
   async listMcpAuditLog(limit = 50): Promise<AuditLogEntry[]> {
     if (isTauriRuntime()) return commands.listMcpAuditLog(limit);
     return (await getPreviewApi()).listMcpAuditLog(limit);
+  },
+
+  async listMcpApprovals(): Promise<ApprovalRequestPayload[]> {
+    if (isTauriRuntime()) return commands.listMcpApprovals();
+    return (await getPreviewApi()).listMcpApprovals();
+  },
+
+  async resolveMcpApproval(
+    requestId: string,
+    contentHash: string,
+    approved: boolean,
+  ): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.resolveMcpApproval(requestId, contentHash, approved);
+      return;
+    }
+    await (await getPreviewApi()).resolveMcpApproval(requestId, contentHash, approved);
+  },
+
+  async subscribeMcpApprovalRequested(
+    handler: (payload: ApprovalRequestPayload) => void,
+  ): Promise<() => void> {
+    if (isTauriRuntime()) {
+      return listen<ApprovalRequestPayload>("mcp-approval-requested", (ev) =>
+        handler(ev.payload),
+      );
+    }
+    return () => {};
+  },
+
+  async subscribeMcpApprovalResolved(
+    handler: (requestId: string) => void,
+  ): Promise<() => void> {
+    if (isTauriRuntime()) {
+      return listen<string>("mcp-approval-resolved", (ev) => handler(ev.payload));
+    }
+    return () => {};
   },
 
   async openExternalUrl(url: string): Promise<void> {

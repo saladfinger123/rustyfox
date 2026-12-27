@@ -9,6 +9,10 @@ use rustyfox_core::{
     eml::extract_attachment_bytes,
     mime::{decode_bytes_with_charset, sanitize_windows_filename},
     model::{AccountKind, AttachmentMeta},
+    tnef::{
+        TnefExtractedFile, TnefListing, extract_tnef_file_by_index, has_tnef_signature,
+        is_tnef_attachment, list_tnef_attachments as parse_tnef_listing,
+    },
 };
 use rustyfox_proto::sync::fetch_imap_attachment_section;
 use rustyfox_storage::{SecretStore, WindowsCredentialStore, eml_store::safe_id_dir_segment};
@@ -868,4 +872,182 @@ pub(crate) async fn read_attachment_binary(
         resolve_attachment_bytes(&state, &message_id, part_index).await?;
     validate_binary_attachment_preview_with_locale(&filename, &content_type, bytes.len(), is_zh)?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+async fn resolve_tnef_inner_file(
+    state: &AppState,
+    message_id: &str,
+    part_index: usize,
+    tnef_index: usize,
+) -> Result<TnefExtractedFile, String> {
+    let is_zh = state.is_zh();
+    let (filename, content_type, bytes) =
+        resolve_attachment_bytes(state, message_id, part_index).await?;
+    tokio::task::spawn_blocking(move || {
+        if !is_tnef_attachment(&filename, &content_type) || !has_tnef_signature(&bytes) {
+            return Err(if is_zh {
+                "该附件不是有效的 winmail.dat (TNEF) 容器".to_string()
+            } else {
+                "Attachment is not a valid winmail.dat (TNEF) container".to_string()
+            });
+        }
+        extract_tnef_file_by_index(&bytes, tnef_index)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| {
+                if is_zh {
+                    format!("未在 winmail.dat 中找到第 {} 个文件", tnef_index + 1)
+                } else {
+                    format!("Inner TNEF file #{} not found", tnef_index + 1)
+                }
+            })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn list_tnef_attachments(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+) -> Result<TnefListing, String> {
+    let is_zh = state.is_zh();
+    let (filename, content_type, bytes) =
+        resolve_attachment_bytes(&state, &message_id, part_index).await?;
+    tokio::task::spawn_blocking(move || {
+        if !is_tnef_attachment(&filename, &content_type) || !has_tnef_signature(&bytes) {
+            return Err(if is_zh {
+                "该附件不是有效的 winmail.dat (TNEF) 容器".to_string()
+            } else {
+                "Attachment is not a valid winmail.dat (TNEF) container".to_string()
+            });
+        }
+        parse_tnef_listing(&bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn extract_tnef_attachment_to_downloads(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    tnef_index: usize,
+) -> Result<String, String> {
+    let data_dir = state.data_dir.clone();
+    let inner = resolve_tnef_inner_file(&state, &message_id, part_index, tnef_index).await?;
+    tokio::task::spawn_blocking(move || {
+        let downloads = std::env::var("USERPROFILE")
+            .map(|u| PathBuf::from(u).join("Downloads"))
+            .unwrap_or_else(|_| data_dir.join("Downloads"));
+        let dest = write_attachment_safely(&downloads, &inner.info.filename, &inner.bytes)?;
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn extract_tnef_attachment_to_path(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    tnef_index: usize,
+    dest_path: String,
+) -> Result<String, String> {
+    let approved_dest = state.take_approved_write_path(&dest_path)?;
+    let inner = resolve_tnef_inner_file(&state, &message_id, part_index, tnef_index).await?;
+    tokio::task::spawn_blocking(move || {
+        let saved = write_bytes_with_motw(&approved_dest, &inner.bytes)?;
+        Ok(saved.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn open_tnef_attachment_with_system_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    tnef_index: usize,
+) -> Result<String, String> {
+    let is_zh = state.is_zh();
+    let inner = resolve_tnef_inner_file(&state, &message_id, part_index, tnef_index).await?;
+    let target_name = inner.info.filename;
+    if is_blocked_executable_attachment(&target_name) {
+        return Err(if is_zh {
+            format!(
+                "处于安全考虑，禁止直接双击运行可执行或脚本类附件（{target_name}），请使用「另存为…」保存后再手动检查"
+            )
+        } else {
+            format!(
+                "For security, executable or script attachments ({target_name}) cannot be opened directly; use Save As instead."
+            )
+        });
+    }
+    let safe_name = sanitize_windows_filename(&target_name);
+    let cache_dir = state
+        .data_dir
+        .join("AttachmentCache")
+        .join(safe_id_dir_segment(&message_id))
+        .join(format!("p{part_index}_t{tnef_index}"));
+    let dest_path = cache_dir.join(&safe_name);
+    let bytes = inner.bytes;
+    let written = tokio::task::spawn_blocking(move || write_bytes_with_motw(&dest_path, &bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    let written_str = written.to_string_lossy().to_string();
+    app.opener()
+        .open_path(&written_str, None::<&str>)
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                if is_zh {
+                    "无法调用系统默认应用打开附件"
+                } else {
+                    "Failed to open attachment with system default app"
+                }
+            )
+        })?;
+    Ok(written_str)
+}
+
+#[tauri::command]
+pub(crate) async fn read_tnef_attachment_preview(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    tnef_index: usize,
+    binary_transfer: Option<bool>,
+) -> Result<AttachmentPreviewPayload, String> {
+    let is_zh = state.is_zh();
+    let inner = resolve_tnef_inner_file(&state, &message_id, part_index, tnef_index).await?;
+    Ok(build_attachment_preview_with_locale(
+        inner.info.filename,
+        inner.info.content_type,
+        &inner.bytes,
+        binary_transfer.unwrap_or(false),
+        is_zh,
+    ))
+}
+
+#[tauri::command]
+pub(crate) async fn read_tnef_attachment_binary(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+    tnef_index: usize,
+) -> Result<tauri::ipc::Response, String> {
+    let is_zh = state.is_zh();
+    let inner = resolve_tnef_inner_file(&state, &message_id, part_index, tnef_index).await?;
+    validate_binary_attachment_preview_with_locale(
+        &inner.info.filename,
+        &inner.info.content_type,
+        inner.bytes.len(),
+        is_zh,
+    )?;
+    Ok(tauri::ipc::Response::new(inner.bytes))
 }

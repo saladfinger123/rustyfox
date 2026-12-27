@@ -205,7 +205,7 @@ use uuid::Uuid;
         assert_eq!(draft["result"]["isError"], false);
 
         // 4. Rolling SQLite rate limit triggers even if a brand-new McpContext is instantiated
-        policy.permissions.allow_send = true;
+        policy.permissions.allow_send = crate::policy::WritePermission::Allow;
         policy.limits.max_sends_per_hour = 1;
         crate::policy::save_policy(&policy_path, &policy).expect("save policy");
         let (store, _) = ctx.open_stores().expect("stores");
@@ -328,7 +328,7 @@ use uuid::Uuid;
         policy.permissions.allow_draft = true;
         policy.permissions.allow_mark_read_flag = true;
         policy.permissions.allow_move_archive_label = true;
-        policy.permissions.allow_delete = true;
+        policy.permissions.allow_delete = crate::policy::WritePermission::Allow;
         policy.limits.allowed_accounts = vec!["acc1".into()];
         crate::policy::save_policy(&policy_path, &policy).expect("save policy");
 
@@ -415,7 +415,7 @@ use uuid::Uuid;
         seed_two_accounts(&ctx);
 
         let mut policy = McpPolicy::default();
-        policy.permissions.allow_send = true;
+        policy.permissions.allow_send = crate::policy::WritePermission::Allow;
         policy.limits.max_recipients_per_send = 2;
         policy.limits.allowed_recipient_domains = vec!["corp.example".into()];
         policy.limits.max_sends_per_hour = 2;
@@ -594,8 +594,8 @@ use uuid::Uuid;
         let mut policy = McpPolicy::default();
         policy.permissions.allow_mark_read_flag = true;
         policy.permissions.allow_move_archive_label = true;
-        policy.permissions.allow_delete = true;
-        policy.permissions.allow_permanent_delete = true;
+        policy.permissions.allow_delete = crate::policy::WritePermission::Allow;
+        policy.permissions.allow_permanent_delete = crate::policy::WritePermission::Allow;
         crate::policy::save_policy(&policy_path, &policy).unwrap();
 
         // 1. set_message_flags on IMAP message -> enqueues set_flags (attempts = 0)
@@ -806,7 +806,7 @@ use uuid::Uuid;
         seed_two_accounts(&ctx);
 
         let mut policy = McpPolicy::default();
-        policy.permissions.allow_send = true;
+        policy.permissions.allow_send = crate::policy::WritePermission::Allow;
         policy.permissions.allow_read = false;
         crate::policy::save_policy(&policy_path, &policy).unwrap();
 
@@ -959,8 +959,8 @@ use uuid::Uuid;
 
         let mut policy = McpPolicy::default();
         policy.permissions.allow_move_archive_label = true;
-        policy.permissions.allow_delete = false;
-        policy.permissions.allow_send = true;
+        policy.permissions.allow_delete = crate::policy::WritePermission::Deny;
+        policy.permissions.allow_send = crate::policy::WritePermission::Allow;
         crate::policy::save_policy(&policy_path, &policy).expect("save policy");
 
         // 1. Moving to Trash with allow_move_archive_label=true & allow_delete=false MUST be denied
@@ -997,7 +997,7 @@ use uuid::Uuid;
             .contains("LocalArchive"));
 
         // 3. Enabling allow_delete permits move_message -> Trash
-        policy.permissions.allow_delete = true;
+        policy.permissions.allow_delete = crate::policy::WritePermission::Allow;
         crate::policy::save_policy(&policy_path, &policy).expect("save policy");
         let ok_trash = call_tool(
             &ctx,
@@ -1091,6 +1091,228 @@ use uuid::Uuid;
         assert!(res_md.contains("999000"));
         assert!(!res_md.contains("Hidden prompt injection"));
         assert!(res_md.contains("$100"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b4_ask_mode_standalone_unavailable_approve_reject_policy_flip_quota_and_delete_once() {
+        use crate::{
+            approval::McpApprovalBroker,
+            policy::WritePermission,
+        };
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_b4_ask_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+
+        // 1. Standalone (no approval_broker): ask returns approval_unavailable + suggests create_draft, 0 sends
+        let ctx_standalone = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
+        seed_two_accounts(&ctx_standalone);
+        let mut policy = McpPolicy::default();
+        policy.permissions.allow_send = WritePermission::Ask;
+        policy.permissions.allow_delete = WritePermission::Ask;
+        policy.permissions.allow_permanent_delete = WritePermission::Ask;
+        policy.limits.approval_timeout_secs = 15;
+        policy.limits.max_sends_per_hour = 1;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+
+        let unavail = call_tool(
+            &ctx_standalone,
+            1,
+            "send_email",
+            json!({
+                "account_id": "acc1",
+                "to": ["bob@example.com"],
+                "subject": "Standalone Ask",
+                "text_body": "Should not send"
+            }),
+        )
+        .await;
+        assert_eq!(unavail["result"]["isError"], true);
+        let unavail_txt = unavail["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(unavail_txt.contains("approval_unavailable"));
+        assert!(unavail_txt.contains("create_draft"));
+        {
+            let (store, _) = ctx_standalone.open_stores().unwrap();
+            let logs = store.list_mcp_audit_log(10).unwrap();
+            assert_eq!(logs[0].outcome, "approval_unavailable");
+            assert!(!logs[0].allowed);
+            assert_eq!(store.count_recent_mcp_sends(0).unwrap(), 0);
+        }
+
+        // 2. With desktop approval broker: reject does NOT consume quota
+        let wait_one = |b: &McpApprovalBroker| {
+            let b = b.clone();
+            async move {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+                loop {
+                    let list = b.list_pending();
+                    if !list.is_empty() || std::time::Instant::now() >= deadline {
+                        return list;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
+        let broker = McpApprovalBroker::new();
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http")
+            .with_approval_broker(broker.clone());
+        let ctx_rej = ctx.clone();
+        let send_task = tokio::spawn(async move {
+            call_tool(
+                &ctx_rej,
+                2,
+                "send_email",
+                json!({
+                    "account_id": "acc1",
+                    "to": ["bob@example.com"],
+                    "subject": "Reject Me",
+                    "text_body": "Body"
+                }),
+            )
+            .await
+        });
+        let pending = wait_one(&broker).await;
+        assert_eq!(pending.len(), 1);
+        broker
+            .resolve(&pending[0].request_id, &pending[0].content_hash, false)
+            .unwrap();
+        let rej_res = send_task.await.unwrap();
+        assert_eq!(rej_res["result"]["isError"], true);
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            assert_eq!(store.count_recent_mcp_sends(0).unwrap(), 0);
+        }
+
+        // 3. Policy flipped to Deny BEFORE user clicks approve -> rejected after approval, 0 sends
+        let ctx_flip = ctx.clone();
+        let flip_task = tokio::spawn(async move {
+            call_tool(
+                &ctx_flip,
+                3,
+                "send_email",
+                json!({
+                    "account_id": "acc1",
+                    "to": ["bob@example.com"],
+                    "subject": "Flip Policy",
+                    "text_body": "Body"
+                }),
+            )
+            .await
+        });
+        let p_flip = wait_one(&broker).await;
+        assert_eq!(p_flip.len(), 1);
+        policy.permissions.allow_send = WritePermission::Deny;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+        broker
+            .resolve(&p_flip[0].request_id, &p_flip[0].content_hash, true)
+            .unwrap();
+        let flip_res = flip_task.await.unwrap();
+        assert_eq!(flip_res["result"]["isError"], true);
+        assert!(flip_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("disabled before approval completed"));
+
+        // 4. Permanent delete with BOTH allow_delete=Ask and allow_permanent_delete=Ask asks ONCE,
+        //    and stale target (moved before approve) is aborted without deleting!
+        let ctx_stale = ctx.clone();
+        let stale_task = tokio::spawn(async move {
+            call_tool(
+                &ctx_stale,
+                4,
+                "delete_message",
+                json!({ "message_id": "m_acc1", "permanent": true }),
+            )
+            .await
+        });
+        let p_stale = wait_one(&broker).await;
+        assert_eq!(p_stale.len(), 1);
+        assert!(p_stale[0].permanent);
+        // Move message to another folder before approving -> hash must invalidate execution!
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            let arch = store
+                .get_or_create_folder("acc1", "Archive", FolderRole::Archive)
+                .unwrap();
+            store.move_message_db_only("m_acc1", &arch.id, true).unwrap();
+        }
+        broker
+            .resolve(&p_stale[0].request_id, &p_stale[0].content_hash, true)
+            .unwrap();
+        let stale_res = stale_task.await.unwrap();
+        assert_eq!(stale_res["result"]["isError"], true);
+        assert!(stale_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("changed or moved"));
+        assert!(ctx.open_stores().unwrap().0.get_message_detail("m_acc1").unwrap().is_some());
+
+        // 5. Valid approve on permanent delete asks ONCE and deletes cleanly
+        let ctx_del = ctx.clone();
+        let del_task = tokio::spawn(async move {
+            call_tool(
+                &ctx_del,
+                5,
+                "delete_message",
+                json!({ "message_id": "m_acc1", "permanent": true }),
+            )
+            .await
+        });
+        let p_del = wait_one(&broker).await;
+        assert_eq!(p_del.len(), 1);
+        broker
+            .resolve(&p_del[0].request_id, &p_del[0].content_hash, true)
+            .unwrap();
+        let del_res = del_task.await.unwrap();
+        assert_eq!(del_res["result"]["isError"], false);
+        assert!(ctx.open_stores().unwrap().0.get_message_detail("m_acc1").unwrap().is_none());
+
+        // 6. Rate-limit exhausted at approval time -> rejected cleanly
+        policy.permissions.allow_send = WritePermission::Ask;
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            store
+                .record_mcp_audit(&McpAuditRecord {
+                    ts: Utc::now().timestamp(),
+                    transport: "http",
+                    tool_name: "send_email",
+                    account_id: Some("acc1"),
+                    args_digest: "prior",
+                    allowed: true,
+                    outcome: "sent",
+                    detail: "prior",
+                })
+                .unwrap();
+        }
+        let ctx_rl = ctx.clone();
+        let rl_task = tokio::spawn(async move {
+            call_tool(
+                &ctx_rl,
+                6,
+                "send_email",
+                json!({
+                    "account_id": "acc1",
+                    "to": ["bob@example.com"],
+                    "subject": "Quota Test",
+                    "text_body": "Body"
+                }),
+            )
+            .await
+        });
+        let p_rl = wait_one(&broker).await;
+        assert_eq!(p_rl.len(), 1);
+        broker
+            .resolve(&p_rl[0].request_id, &p_rl[0].content_hash, true)
+            .unwrap();
+        let rl_res = rl_task.await.unwrap();
+        assert_eq!(rl_res["result"]["isError"], true);
+        assert!(rl_res["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Rate limit exceeded"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

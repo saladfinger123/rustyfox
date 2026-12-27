@@ -20,7 +20,7 @@ mod outbox;
 #[cfg(test)]
 mod tests;
 
-pub use accounts_folders::{FolderStats, RebuildMessageRow};
+pub use accounts_folders::{FolderStats, FolderSyncSnapshot, RebuildMessageRow};
 pub use drafts_imap::PendingImapOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
 pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};
@@ -40,7 +40,8 @@ const MIGRATION_0010: &str = include_str!("../../migrations/0010_attachments_is_
 const MIGRATION_0011: &str = include_str!("../../migrations/0011_outbox.sql");
 const MIGRATION_0012: &str = include_str!("../../migrations/0012_account_delimiter.sql");
 const MIGRATION_0013: &str = include_str!("../../migrations/0013_thread_rules_and_sender_auth.sql");
-const LATEST_SCHEMA_VERSION: i64 = 13;
+const MIGRATION_0014: &str = include_str!("../../migrations/0014_folder_sync_snapshot.sql");
+const LATEST_SCHEMA_VERSION: i64 = 14;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -242,6 +243,10 @@ impl StorageStore {
                 if cur < 13 {
                     conn.execute_batch(MIGRATION_0013)?;
                     conn.execute_batch("PRAGMA user_version = 13;")?;
+                }
+                if cur < 14 {
+                    conn.execute_batch(MIGRATION_0014)?;
+                    conn.execute_batch("PRAGMA user_version = 14;")?;
                 }
                 Ok(())
             })();

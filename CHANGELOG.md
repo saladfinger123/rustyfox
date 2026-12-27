@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.0] - 2026-12-27
+
+### Added
+- **IMAP `STATUS` Folder Skipping & `CONDSTORE` Incremental Flags (B1–B2)**:
+  - Added DDL-only SQLite migration `0014_folder_sync_snapshot.sql` (`status_messages`, `status_uidnext`, `status_unseen`, `highest_modseq`, `sync_complete`, `last_full_reconcile_at`, `sync_policy_fingerprint` on `folders`) and `FolderSyncSnapshot` helpers, with automatic snapshot invalidation on folder rename, Trash empty, UIDVALIDITY reset, and `rebuild-index`.
+  - Added pre-`SELECT` `STATUS` probing in `rustyfox-proto::sync` for non-INBOX folders during automatic background syncs (`SyncMode::Full`), skipping unchanged complete folders while keeping retention pruning active, enforcing a 6-hour full-reconcile backstop, disabling `STATUS` cleanly for the session on `BAD`, and never skipping on user-initiated `SyncMode::ManualFull`.
+  - Added RFC 7162 `CONDSTORE` incremental flag sync (`select_condstore`, `UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE <modseq>)`, `<last_uid+1>:*` new UID fetch, `UID SEARCH ALL` deletion reconciliation with non-empty-folder empty-set protection, modseq regression fallback, and pending writeback conflict guard).
+- **On-Demand `winmail.dat` (TNEF) Attachment Extraction (B5)**:
+  - Added pure-Rust bounded MS-OXTNEF parser (`rustyfox-core::tnef`) with strict pre-allocation caps (64 MiB max input, 256 max files, cumulative extracted bytes <= input size, 0 recursion depth), UTF-16LE / OEM codepage filename decoding, Windows filename sanitization & deduplication, checksum/truncation partial recovery, and unexpandable RTF/OLE/embedded-message notices without altering `.eml` SSOT or `AttachmentMeta.part_index`.
+  - Added desktop IPC commands (`list_tnef_attachments`, `extract_tnef_attachment_to_downloads`, `extract_tnef_attachment_to_path`, `open_tnef_attachment_with_system_app`, `read_tnef_attachment_preview`, `read_tnef_attachment_binary`) reusing `resolve_attachment_bytes`, MOTW writes, and `is_blocked_executable_attachment` (blocking disguised `.pdf.exe` inner files), plus on-demand expand/preview/save UI in `ReadingPane` & `AttachmentPreviewModal`.
+- **Incoming & Outgoing Security Warnings (B3)**:
+  - Added offline `rustyfox-core::sender_warnings` evaluating incoming messages for server DMARC failure, lookalike sender domains (1-edit Damerau-Levenshtein & homoglyph/Punycode against `contacts` + own accounts, excluding short labels and public mail providers), display-name email spoofing, and Reply-To mismatch, surfaced in `RenderedMessage.warnings` and MCP `get_message`.
+  - Added real destination URL hover strip and link-display-vs-`href` mismatch click confirmation dialog in `ReadingPane` without noisy top banners.
+  - Added `check_outgoing_recipients` IPC and pre-send confirmation dialog in `ComposeTab` flagging lookalike recipients and >= 5 mutually visible external recipients across >= 2 external domains in `To`/`Cc` (skipping public-only accounts and already-visible reply participants).
+- **Interactive MCP `ask` Approval & Tri-State Policy (B4)**:
+  - Upgraded `allow_send`, `allow_delete`, and `allow_permanent_delete` in `mcp_policy.toml` to tri-state `false` / `"ask"` / `true` (`WritePermission`; unknown values fail closed), added `limits.approval_timeout_secs` (`15..=300`, default `55`), and kept legacy `true` configs untouched while `McpTab` defaults new toggles from off to `"ask"` and requires secondary confirmation before switching to direct `true`.
+  - Added `McpApprovalBroker` with length-prefixed SHA-256 content/target hash binding, max 3 pending requests, duplicate-hash rejection, RAII drop-guard cancellation, post-approval policy/account/quota/target re-verification, zero DB/lock holding during approval waits, passive tray notification, and `McpApprovalModal` (plain-text BiDi/invisible-char sanitization, Reject default focus, Enter blocked on Allow, brief initial Allow disable, no "Always allow").
+  - Standalone/offline MCP returns `approval_unavailable` suggesting `create_draft` (never degrading to allow), recorded as a new 4th case in `specs/app-gates/mcp-policy`, and `rustyfox-mcp` proxy timeouts scale automatically with `approval_timeout_secs`.
+
+### Upgrade & Rollback Notes
+- Back up `rustyfox.db` and `mcp_policy.toml` before upgrading.
+- Schema v14 only adds nullable/defaulted columns to `folders`; existing `mcp_policy.toml` files remain valid without edits. If rolling back to `v0.2.x` after setting any switch to `"ask"`, change `"ask"` back to `false` or `true` first (older versions safely fail closed on `"ask"`).
+
 ## [0.2.2] - 2026-12-27
 
 ### Security & Consistency

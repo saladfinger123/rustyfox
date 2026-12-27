@@ -3,7 +3,8 @@ import { Check, Copy, Eye, EyeOff, RefreshCw, Shield } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { AuditLogEntry, McpPolicy, McpSettingsSnapshot } from "../types";
+import type { AuditLogEntry, McpPolicy, McpSettingsSnapshot, WritePermission } from "../types";
+import { ConfirmDialog } from "./ConfirmDialog";
 
 interface McpTabProps {
   onPolicySaved: () => void;
@@ -34,6 +35,11 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
   const [maxSendsDraft, setMaxSendsDraft] = useState("20");
   const [maxRecipientsDraft, setMaxRecipientsDraft] = useState("20");
   const [maxAttachMbDraft, setMaxAttachMbDraft] = useState("10");
+  const [approvalTimeoutDraft, setApprovalTimeoutDraft] = useState("55");
+  const [pendingDirectAllow, setPendingDirectAllow] = useState<{
+    field: "allow_delete" | "allow_permanent_delete" | "allow_send";
+    label: string;
+  } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
   const syncDraftsFromPolicy = useCallback((p: McpPolicy) => {
@@ -42,6 +48,7 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
     setMaxSendsDraft(String(p.limits.max_sends_per_hour));
     setMaxRecipientsDraft(String(p.limits.max_recipients_per_send));
     setMaxAttachMbDraft(String(p.limits.max_attachment_read_mb));
+    setApprovalTimeoutDraft(String(p.limits.approval_timeout_secs ?? 55));
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -104,17 +111,116 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
       max_sends_per_hour: clampInt(maxSendsDraft, base.limits.max_sends_per_hour, 1, 500),
       max_recipients_per_send: clampInt(maxRecipientsDraft, base.limits.max_recipients_per_send, 1, 100),
       max_attachment_read_mb: clampInt(maxAttachMbDraft, base.limits.max_attachment_read_mb, 1, 100),
+      approval_timeout_secs: clampInt(
+        approvalTimeoutDraft,
+        base.limits.approval_timeout_secs ?? 55,
+        15,
+        300,
+      ),
       allowed_accounts: splitList(accountsDraft),
       allowed_recipient_domains: splitList(domainsDraft),
     },
   });
 
-  const updatePerm = (field: keyof McpPolicy["permissions"], value: boolean) => {
+  type BoolPermField =
+    | "allow_read"
+    | "allow_draft"
+    | "allow_attachment_write"
+    | "allow_mark_read_flag"
+    | "allow_move_archive_label";
+  type TriPermField = "allow_delete" | "allow_permanent_delete" | "allow_send";
+
+  const updatePerm = (field: BoolPermField, value: boolean) => {
     if (!policy) return;
     setPolicy({
       ...policy,
       permissions: { ...policy.permissions, [field]: value },
     });
+  };
+
+  const requestTriPerm = (field: TriPermField, nextValue: WritePermission, label: string) => {
+    if (!policy) return;
+    if (policy.permissions[field] === nextValue) return;
+    if (nextValue === true) {
+      // Decision 2: switching to direct `true` requires an explicit secondary confirmation.
+      setPendingDirectAllow({ field, label });
+      return;
+    }
+    setPolicy({
+      ...policy,
+      permissions: { ...policy.permissions, [field]: nextValue },
+    });
+  };
+
+  const renderTriPermRow = (
+    field: TriPermField,
+    label: string,
+    title: string,
+    dangerTone: boolean,
+    withTopDivider = false,
+  ) => {
+    if (!policy) return null;
+    const cur = policy.permissions[field] as WritePermission;
+    const activeColor =
+      cur === false
+        ? "var(--ink-primary)"
+        : cur === true && dangerTone
+          ? "var(--status-danger)"
+          : "var(--status-warn)";
+    const modes: Array<{ value: WritePermission; text: string }> = [
+      { value: false, text: t("mcp.permModeOff") },
+      { value: "ask", text: t("mcp.permModeAsk") },
+      { value: true, text: t("mcp.permModeAllow") },
+    ];
+    return (
+      <div
+        className="rf-toggle-row"
+        title={title}
+        style={{
+          ...(withTopDivider
+            ? {
+                borderTop: "1px solid color-mix(in oklch, var(--status-warn) 35%, var(--edge))",
+                marginTop: 4,
+                paddingTop: 10,
+              }
+            : {}),
+          gap: 10,
+        }}
+      >
+        <span
+          style={{ color: activeColor, flex: 1, cursor: "pointer" }}
+          onClick={() => {
+            // Clicking label when off defaults to `ask` (Decision 2).
+            if (cur === false) requestTriPerm(field, "ask", label);
+            else requestTriPerm(field, false, label);
+          }}
+        >
+          {label}
+        </span>
+        <div
+          role="radiogroup"
+          aria-label={label}
+          style={{ display: "inline-flex", gap: 3, flexShrink: 0 }}
+        >
+          {modes.map((m) => {
+            const selected = cur === m.value;
+            return (
+              <button
+                key={String(m.value)}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                className={`rf-chip${selected ? " active" : ""}`}
+                style={{ fontSize: 11, height: 24, padding: "0 7px" }}
+                onClick={() => requestTriPerm(field, m.value, label)}
+              >
+                {m.text}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
   };
 
   const handleSave = async () => {
@@ -318,48 +424,9 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_move_archive_label", e.target.checked)}
                   />
                 </label>
-                <div
-                  className="rf-toggle-row"
-                  style={{
-                    borderTop: "1px solid color-mix(in oklch, var(--status-warn) 35%, var(--edge))",
-                    marginTop: 4,
-                    paddingTop: 10,
-                  }}
-                >
-                  <label
-                    title="permissions.allow_delete"
-                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flex: 1, cursor: "pointer" }}
-                  >
-                    <span style={{ color: policy.permissions.allow_delete ? "var(--status-warn)" : "var(--ink-primary)" }}>
-                      {t("mcp.permAllowDelete")}
-                    </span>
-                    <input
-                      type="checkbox"
-                      checked={policy.permissions.allow_delete}
-                      onChange={(e) => updatePerm("allow_delete", e.target.checked)}
-                    />
-                  </label>
-                </div>
-                <label className="rf-toggle-row" title="permissions.allow_permanent_delete">
-                  <span style={{ color: policy.permissions.allow_permanent_delete ? "var(--status-danger)" : "var(--ink-primary)" }}>
-                    {t("mcp.permAllowPermDelete")}
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={policy.permissions.allow_permanent_delete}
-                    onChange={(e) => updatePerm("allow_permanent_delete", e.target.checked)}
-                  />
-                </label>
-                <label className="rf-toggle-row" title="permissions.allow_send">
-                  <span style={{ color: policy.permissions.allow_send ? "var(--status-warn)" : "var(--ink-primary)" }}>
-                    {t("mcp.permAllowSend")}
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={policy.permissions.allow_send}
-                    onChange={(e) => updatePerm("allow_send", e.target.checked)}
-                  />
-                </label>
+                {renderTriPermRow("allow_delete", t("mcp.permAllowDelete"), "permissions.allow_delete", false, true)}
+                {renderTriPermRow("allow_permanent_delete", t("mcp.permAllowPermDelete"), "permissions.allow_permanent_delete", true)}
+                {renderTriPermRow("allow_send", t("mcp.permAllowSend"), "permissions.allow_send", true)}
                 <label className="rf-toggle-row" title="limits.max_sends_per_hour (SQLite rolling 1h window)">
                   <span>{t("mcp.limitMaxSendsHour")}</span>
                   <input
@@ -423,6 +490,30 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
                       setMaxAttachMbDraft(String(nextVal));
                       setPolicy((prev) =>
                         prev ? { ...prev, limits: { ...prev.limits, max_attachment_read_mb: nextVal } } : prev,
+                      );
+                    }}
+                  />
+                </label>
+                <label className="rf-toggle-row" title="limits.approval_timeout_secs (15..=300)">
+                  <span>{t("mcp.limitApprovalTimeoutSecs")}</span>
+                  <input
+                    type="number"
+                    min={15}
+                    max={300}
+                    className="rf-input tabular mono"
+                    style={{ width: 88, height: 26 }}
+                    value={approvalTimeoutDraft}
+                    onChange={(e) => setApprovalTimeoutDraft(e.target.value)}
+                    onBlur={() => {
+                      const nextVal = clampInt(
+                        approvalTimeoutDraft,
+                        policy.limits.approval_timeout_secs ?? 55,
+                        15,
+                        300,
+                      );
+                      setApprovalTimeoutDraft(String(nextVal));
+                      setPolicy((prev) =>
+                        prev ? { ...prev, limits: { ...prev.limits, approval_timeout_secs: nextVal } } : prev,
                       );
                     }}
                   />
@@ -520,6 +611,30 @@ export function McpTab({ onPolicySaved }: McpTabProps) {
           </div>
         ) : null}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDirectAllow)}
+        title={t("mcp.confirmDirectAllowTitle")}
+        description={
+          pendingDirectAllow
+            ? t("mcp.confirmDirectAllowDesc", { perm: pendingDirectAllow.label })
+            : ""
+        }
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("mcp.confirmDirectAllowBtn")}
+        confirmDanger
+        onCancel={() => setPendingDirectAllow(null)}
+        onConfirm={() => {
+          if (!pendingDirectAllow) return;
+          const field = pendingDirectAllow.field;
+          setPendingDirectAllow(null);
+          setPolicy((prev) =>
+            prev
+              ? { ...prev, permissions: { ...prev.permissions, [field]: true } }
+              : prev,
+          );
+        }}
+      />
     </div>
   );
 }

@@ -2745,7 +2745,7 @@ use crate::EmlStore;
 
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 13);
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
         // Upgrade transaction itself must NOT rewrite thread_id.
         assert_eq!(store.get_message_detail("m1").unwrap().unwrap().header.thread_id, "thr_legacy");
         assert_eq!(store.get_message_detail("m2").unwrap().unwrap().header.thread_id, "thr_legacy");
@@ -2973,4 +2973,66 @@ use crate::EmlStore;
             }
             proptest::prop_assert_eq!(run_order(&forward), run_order(&scrambled));
         }
+    }
+
+    #[test]
+    fn folder_sync_snapshot_persists_and_clears_on_lifecycle_events() {
+        let dir = std::env::temp_dir().join(format!("rf_snap_life_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account::new_local_archive("acc_snap", "Snap");
+        store.upsert_account(&acct).unwrap();
+        let fld = store
+            .get_or_create_folder("acc_snap", "Projects", FolderRole::Custom)
+            .unwrap();
+        let trash = store
+            .get_or_create_folder("acc_snap", "Trash", FolderRole::Trash)
+            .unwrap();
+
+        let snap = FolderSyncSnapshot {
+            status_messages: Some(12),
+            status_uidnext: Some(45),
+            status_unseen: Some(3),
+            highest_modseq: Some(9001),
+            sync_complete: true,
+            last_full_reconcile_at: 1_797_000_000,
+            sync_policy_fingerprint: "fp_v1".into(),
+        };
+        store.save_folder_sync_snapshot(&fld.id, &snap).unwrap();
+        assert_eq!(store.get_folder_sync_snapshot(&fld.id).unwrap(), snap);
+
+        // rename_folder clears snapshot
+        store.rename_folder(&fld.id, "Projects2", "Projects2").unwrap();
+        assert_eq!(
+            store.get_folder_sync_snapshot(&fld.id).unwrap(),
+            FolderSyncSnapshot::default()
+        );
+
+        // clear_folder_imap_uids clears snapshot
+        store.save_folder_sync_snapshot(&fld.id, &snap).unwrap();
+        store.clear_folder_imap_uids(&fld.id, Some(99)).unwrap();
+        assert_eq!(
+            store.get_folder_sync_snapshot(&fld.id).unwrap(),
+            FolderSyncSnapshot::default()
+        );
+
+        // empty_trash_folder_db_only clears snapshot
+        store.save_folder_sync_snapshot(&trash.id, &snap).unwrap();
+        store.empty_trash_folder_db_only(&trash.id).unwrap();
+        assert_eq!(
+            store.get_folder_sync_snapshot(&trash.id).unwrap(),
+            FolderSyncSnapshot::default()
+        );
+
+        // rebuild_index clears snapshots
+        store.save_folder_sync_snapshot(&fld.id, &snap).unwrap();
+        crate::mbox::rebuild_index(&store, &eml_store, 100).unwrap();
+        assert_eq!(
+            store.get_folder_sync_snapshot(&fld.id).unwrap(),
+            FolderSyncSnapshot::default()
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }

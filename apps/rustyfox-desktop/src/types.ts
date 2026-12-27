@@ -3,6 +3,8 @@ import type {
   AccountConnectionStatus_Serialize,
   AccountKind,
   AccountSyncPolicy_Serialize,
+  ApprovalKind,
+  ApprovalRequestPayload_Serialize,
   AttachmentCenterItem_Serialize,
   AttachmentCenterPage_Serialize,
   AttachmentMeta_Serialize,
@@ -37,8 +39,12 @@ import type {
   MessageHeader_Serialize,
   MessageListPage_Serialize,
   MessageSyncState,
+  MessageWarning,
+  MessageWarningKind,
   OutboxMessage_Serialize,
   OutboxStatus,
+  OutgoingWarning,
+  OutgoingWarningKind,
   PendingImapOp_Serialize,
   ProviderPreset,
   RenderedMessage_Serialize,
@@ -53,12 +59,16 @@ import type {
   ThreadItem_Serialize,
   ThreadSummary_Serialize,
   TlsMode,
+  TnefAttachmentInfo,
+  TnefListing,
   UpdateCheckResult_Serialize,
+  WarningSeverity,
 } from "./bindings";
 
 export type {
   Account,
   AccountKind,
+  ApprovalKind,
   BulkQueryActionResult,
   Contact,
   ContactSuggestion,
@@ -77,7 +87,11 @@ export type {
   LabelWithCounts,
   MailtoPayload,
   MessageSyncState,
+  MessageWarning,
+  MessageWarningKind,
   OutboxStatus,
+  OutgoingWarning,
+  OutgoingWarningKind,
   ProviderPreset,
   RetentionPolicy,
   ScheduledSendOutput,
@@ -86,6 +100,9 @@ export type {
   SyncDownloadScope,
   SyncTimeWindow,
   TlsMode,
+  TnefAttachmentInfo,
+  TnefListing,
+  WarningSeverity,
 };
 
 export type AccountConnectionStatus = AccountConnectionStatus_Serialize;
@@ -105,6 +122,8 @@ export type DraftAttachmentView = DraftAttachmentView_Serialize;
 export type FilterCondition = FilterCondition_Serialize;
 export type FilterRule = FilterRule_Serialize;
 export type Folder = Folder_Serialize;
+export type WritePermission = boolean | "ask";
+export type ApprovalRequestPayload = ApprovalRequestPayload_Serialize;
 export type McpPolicy = McpPolicy_Serialize;
 export type McpSettingsSnapshot = McpSettingsSnapshot_Serialize;
 export type MessageHeader = MessageHeader_Serialize;

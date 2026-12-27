@@ -508,6 +508,27 @@ fn build_rendered_message_sync(
             .collect()
     };
 
+    let known_contacts: Vec<String> = store
+        .list_contacts(None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.email)
+        .collect();
+    let own_accounts: Vec<String> = store
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.email)
+        .collect();
+    let warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
+        detail.header.from_name.as_deref(),
+        &detail.header.from_addr,
+        reply_to.as_deref(),
+        detail.header.sender_auth,
+        &known_contacts,
+        &own_accounts,
+    );
+
     Ok(Some(RenderedMessage {
         header: detail.header,
         text_body: detail.text_body,
@@ -518,6 +539,7 @@ fn build_rendered_message_sync(
         reply_to,
         one_click_unsubscribe_url,
         auth_info,
+        warnings,
     }))
 }
 

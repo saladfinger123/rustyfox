@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_email","arguments":{"account_id":"acc1","to":["bob@163.com"],"subject":"需审批邮件","text_body":"独立模式不应发出"}}}

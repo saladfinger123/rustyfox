@@ -1,4 +1,10 @@
+use std::time::Duration;
+
 use chrono::Utc;
+use rustyfox_core::{
+    model::FolderRole,
+    sender_warnings::evaluate_outgoing_warnings,
+};
 use rustyfox_proto::{
     imap::imap_append_message_dedup,
     outbox::{
@@ -11,14 +17,127 @@ use rustyfox_proto::{
 };
 use rustyfox_storage::{McpAuditRecord, SendSlotReservation, eml_store::hex_sha256};
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
-use crate::events::MailboxChangeEvent;
+use crate::{
+    approval::{
+        ApprovalDecision, ApprovalKind, ApprovalRequestPayload, compute_delete_approval_hash,
+        compute_send_approval_hash,
+    },
+    events::MailboxChangeEvent,
+};
 
 use super::{
     McpContext,
     authz::AuthzError,
-    schema::{ForwardEmailInput, ReplyEmailInput, SendEmailInput, SendEmailResultOutput, SyncNowInput},
+    schema::{
+        DeleteMessageInput, DeleteMessageOutput, ForwardEmailInput, MoveMessageInput,
+        MoveMessageOutput, ReplyEmailInput, SendEmailInput, SendEmailResultOutput, SyncNowInput,
+    },
 };
+
+fn to_tool_payload<T: serde::Serialize>(val: T) -> Result<Value, (i32, String)> {
+    serde_json::to_value(val).map_err(|e| (-32000, format!("JSON serialization error: {e}")))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_approval_or_audit(
+    ctx: &McpContext,
+    tool_name: &str,
+    account_id: Option<&str>,
+    args: &Value,
+    payload: ApprovalRequestPayload,
+    timeout_secs: u32,
+    cancel: Option<CancellationToken>,
+    suggest_create_draft: bool,
+) -> Result<Result<(), Value>, (i32, String)> {
+    let Some(ref broker) = ctx.approval_broker else {
+        let ctx_a = ctx.clone();
+        let tool_a = tool_name.to_string();
+        let aid_a = account_id.map(ToString::to_string);
+        let args_a = args.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), (i32, String)> {
+            let (store, _) = ctx_a.open_stores().map_err(|e| (-32000, e))?;
+            super::audit(
+                &store,
+                &ctx_a,
+                &tool_a,
+                aid_a.as_deref(),
+                &args_a,
+                false,
+                "approval_unavailable",
+                "desktop_not_running",
+            )
+        })
+        .await
+        .map_err(|e| (-32000, e.to_string()))??;
+
+        let msg = if suggest_create_draft {
+            "approval_unavailable: This action requires interactive desktop approval, but RustyFox desktop is not running. Use create_draft instead."
+        } else {
+            "approval_unavailable: This action requires interactive desktop approval, but RustyFox desktop is not running."
+        };
+        return Ok(Err(super::tool_err(msg)));
+    };
+
+    let decision = broker
+        .submit_and_wait(payload, Duration::from_secs(u64::from(timeout_secs)), cancel)
+        .await;
+    if decision == ApprovalDecision::Approved {
+        return Ok(Ok(()));
+    }
+
+    let (outcome, detail, user_msg) = match decision {
+        ApprovalDecision::Rejected => (
+            "approval_rejected",
+            "rejected_by_user",
+            "Approval denied: the user rejected this action in RustyFox.",
+        ),
+        ApprovalDecision::TimedOut => (
+            "approval_timed_out",
+            "approval_timeout",
+            "Approval timed out before confirmation in RustyFox.",
+        ),
+        ApprovalDecision::Cancelled => (
+            "approval_cancelled",
+            "request_cancelled",
+            "Approval request was cancelled.",
+        ),
+        ApprovalDecision::QueueFull => (
+            "approval_queue_full",
+            "max_pending_approvals",
+            "Too many pending approval requests (max 3). Wait for the user to respond and retry.",
+        ),
+        ApprovalDecision::DuplicatePending => (
+            "approval_duplicate",
+            "duplicate_pending_hash",
+            "An identical approval request is already awaiting user confirmation.",
+        ),
+        ApprovalDecision::Approved => unreachable!(),
+    };
+
+    let ctx_a = ctx.clone();
+    let tool_a = tool_name.to_string();
+    let aid_a = account_id.map(ToString::to_string);
+    let args_a = args.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), (i32, String)> {
+        let (store, _) = ctx_a.open_stores().map_err(|e| (-32000, e))?;
+        super::audit(
+            &store,
+            &ctx_a,
+            &tool_a,
+            aid_a.as_deref(),
+            &args_a,
+            false,
+            outcome,
+            detail,
+        )
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    Ok(Err(super::tool_err(user_msg)))
+}
 
 pub(super) async fn handle_sync_now(
     ctx: &McpContext,
@@ -127,6 +246,15 @@ pub(super) async fn handle_sync_now(
     Ok(val)
 }
 
+struct ValidatedSend {
+    acct: rustyfox_core::model::Account,
+    outgoing: OutgoingEmail,
+    content_hash: String,
+    approval_payload: ApprovalRequestPayload,
+    needs_approval: bool,
+    approval_timeout_secs: u32,
+}
+
 struct PreparedSend {
     acct: rustyfox_core::model::Account,
     prepared: PreparedOutboxSend,
@@ -139,268 +267,454 @@ pub(super) async fn handle_send_family(
     tool_name: &str,
     args: &Value,
     include_structured: bool,
+    cancel: Option<CancellationToken>,
 ) -> Result<Value, (i32, String)> {
-    // Phase A (atomic SQLite quota reservation + MIME build inside spawn_blocking)
-    let ctx_a = ctx.clone();
-    let tool_a = tool_name.to_string();
-    let args_a = args.clone();
-    let prep = tokio::task::spawn_blocking(move || -> Result<Result<PreparedSend, Value>, (i32, String)> {
-        let policy = ctx_a.load_policy();
-        let (store, eml_store) = ctx_a.open_stores().map_err(|e| (-32000, e))?;
-        if !policy.permissions.allow_send {
-            super::audit(&store, &ctx_a, &tool_a, None, &args_a, false, "denied", "allow_send=false")?;
-            return Ok(Err(super::tool_err(
-                "Policy denied: allow_send is false. Use create_draft instead, or enable allow_send in RustyFox Settings.",
-            )));
-        }
-
-        let (account_id, to, cc, subject, text_body, html_body, in_reply_to, references) = match tool_a.as_str() {
-            "send_email" => {
-                let input: SendEmailInput = match serde_json::from_value(args_a.clone()) {
-                    Ok(v) => v,
-                    Err(e) => return Err((-32602, format!("invalid send_email params: {e}"))),
-                };
-                if let Err(msg) = super::authz::authorize_account(&policy, &input.account_id) {
-                    super::audit(&store, &ctx_a, &tool_a, Some(&input.account_id), &args_a, false, "denied", "account not allowed")?;
-                    return Ok(Err(super::tool_err(msg)));
-                }
-                (
-                    input.account_id,
-                    input.to,
-                    input.cc,
-                    input.subject,
-                    input.text_body,
-                    input.html_body,
-                    None,
-                    Vec::new(),
-                )
+    // Phase A1: validate policy, account, recipients, MIME, outgoing warnings & canonical hash
+    // without reserving send quota or holding a DB connection across approval wait.
+    let ctx_a1 = ctx.clone();
+    let tool_a1 = tool_name.to_string();
+    let args_a1 = args.clone();
+    let validated_res = tokio::task::spawn_blocking(
+        move || -> Result<Result<ValidatedSend, Value>, (i32, String)> {
+            let policy = ctx_a1.load_policy();
+            let (store, _) = ctx_a1.open_stores().map_err(|e| (-32000, e))?;
+            if policy.permissions.allow_send.is_denied() {
+                super::audit(&store, &ctx_a1, &tool_a1, None, &args_a1, false, "denied", "allow_send=false")?;
+                return Ok(Err(super::tool_err(
+                    "Policy denied: allow_send is false. Use create_draft instead, or enable allow_send in RustyFox Settings.",
+                )));
             }
-            "reply_email" => {
-                if !policy.permissions.allow_read {
-                    super::audit(&store, &ctx_a, &tool_a, None, &args_a, false, "denied", "allow_read=false")?;
-                    return Ok(Err(super::tool_err(
-                        "Policy denied: allow_read is false; enable allow_read before replying to existing messages.",
-                    )));
-                }
-                let input: ReplyEmailInput = match serde_json::from_value(args_a.clone()) {
-                    Ok(v) => v,
-                    Err(e) => return Err((-32602, format!("invalid reply_email params: {e}"))),
-                };
-                let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
-                    Ok(d) => d,
-                    Err(AuthzError::NotFound(_)) => {
-                        return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
+
+            let (account_id, to, cc, subject, text_body, html_body, in_reply_to, references) = match tool_a1.as_str() {
+                "send_email" => {
+                    let input: SendEmailInput = match serde_json::from_value(args_a1.clone()) {
+                        Ok(v) => v,
+                        Err(e) => return Err((-32602, format!("invalid send_email params: {e}"))),
+                    };
+                    if let Err(msg) = super::authz::authorize_account(&policy, &input.account_id) {
+                        super::audit(&store, &ctx_a1, &tool_a1, Some(&input.account_id), &args_a1, false, "denied", "account not allowed")?;
+                        return Ok(Err(super::tool_err(msg)));
                     }
-                    Err(AuthzError::Denied { account_id, message }) => {
-                        super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "account not allowed")?;
-                        return Ok(Err(super::tool_err(message)));
-                    }
-                    Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
-                };
-                let clean_orig_subj: String = orig
-                    .header
-                    .subject
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                let subj = if clean_orig_subj.to_lowercase().starts_with("re:")
-                    || clean_orig_subj.starts_with("回复:")
-                    || clean_orig_subj.starts_with("回复：")
-                {
-                    clean_orig_subj
-                } else {
-                    format!("Re: {clean_orig_subj}")
-                };
-                let mut refs = orig.header.references.clone();
-                if let Some(ref rfc_id) = orig.header.rfc_message_id
-                    && !refs.contains(rfc_id)
-                {
-                    refs.push(rfc_id.clone());
+                    (
+                        input.account_id,
+                        input.to,
+                        input.cc,
+                        input.subject,
+                        input.text_body,
+                        input.html_body,
+                        None,
+                        Vec::new(),
+                    )
                 }
-                (
-                    orig.header.account_id,
-                    vec![orig.header.from_addr],
-                    vec![],
-                    subj,
-                    input.text_body,
-                    input.html_body,
-                    orig.header.rfc_message_id,
-                    refs,
-                )
+                "reply_email" => {
+                    if !policy.permissions.allow_read {
+                        super::audit(&store, &ctx_a1, &tool_a1, None, &args_a1, false, "denied", "allow_read=false")?;
+                        return Ok(Err(super::tool_err(
+                            "Policy denied: allow_read is false; enable allow_read before replying to existing messages.",
+                        )));
+                    }
+                    let input: ReplyEmailInput = match serde_json::from_value(args_a1.clone()) {
+                        Ok(v) => v,
+                        Err(e) => return Err((-32602, format!("invalid reply_email params: {e}"))),
+                    };
+                    let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
+                        Ok(d) => d,
+                        Err(AuthzError::NotFound(_)) => {
+                            return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
+                        }
+                        Err(AuthzError::Denied { account_id, message }) => {
+                            super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
+                            return Ok(Err(super::tool_err(message)));
+                        }
+                        Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+                    };
+                    let clean_orig_subj: String = orig
+                        .header
+                        .subject
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    let subj = if clean_orig_subj.to_lowercase().starts_with("re:")
+                        || clean_orig_subj.starts_with("回复:")
+                        || clean_orig_subj.starts_with("回复：")
+                    {
+                        clean_orig_subj
+                    } else {
+                        format!("Re: {clean_orig_subj}")
+                    };
+                    let mut refs = orig.header.references.clone();
+                    if let Some(ref rfc_id) = orig.header.rfc_message_id
+                        && !refs.contains(rfc_id)
+                    {
+                        refs.push(rfc_id.clone());
+                    }
+                    (
+                        orig.header.account_id,
+                        vec![orig.header.from_addr],
+                        vec![],
+                        subj,
+                        input.text_body,
+                        input.html_body,
+                        orig.header.rfc_message_id,
+                        refs,
+                    )
+                }
+                _ => {
+                    if !policy.permissions.allow_read {
+                        super::audit(&store, &ctx_a1, &tool_a1, None, &args_a1, false, "denied", "allow_read=false")?;
+                        return Ok(Err(super::tool_err(
+                            "Policy denied: allow_read is false; enable allow_read before forwarding existing messages.",
+                        )));
+                    }
+                    let input: ForwardEmailInput = match serde_json::from_value(args_a1.clone()) {
+                        Ok(v) => v,
+                        Err(e) => return Err((-32602, format!("invalid forward_email params: {e}"))),
+                    };
+                    let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
+                        Ok(d) => d,
+                        Err(AuthzError::NotFound(_)) => {
+                            return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
+                        }
+                        Err(AuthzError::Denied { account_id, message }) => {
+                            super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
+                            return Ok(Err(super::tool_err(message)));
+                        }
+                        Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+                    };
+                    let clean_orig_subj: String = orig
+                        .header
+                        .subject
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect();
+                    let note = input.note.unwrap_or_default();
+                    let displayed_orig = rustyfox_core::display::display_text(&orig);
+                    let body = format!(
+                        "{note}\n\n------------------ Original ------------------\nFrom: {}\nSubject: {}\n\n{}",
+                        orig.header.from_addr, clean_orig_subj, displayed_orig.text
+                    );
+                    (
+                        orig.header.account_id,
+                        input.to,
+                        vec![],
+                        format!("Fwd: {clean_orig_subj}"),
+                        body,
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
+            };
+
+            if to.is_empty() {
+                super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "empty_recipients")?;
+                return Ok(Err(super::tool_err("At least one recipient in `to` is required")));
             }
-            _ => {
-                if !policy.permissions.allow_read {
-                    super::audit(&store, &ctx_a, &tool_a, None, &args_a, false, "denied", "allow_read=false")?;
-                    return Ok(Err(super::tool_err(
-                        "Policy denied: allow_read is false; enable allow_read before forwarding existing messages.",
-                    )));
-                }
-                let input: ForwardEmailInput = match serde_json::from_value(args_a.clone()) {
-                    Ok(v) => v,
-                    Err(e) => return Err((-32602, format!("invalid forward_email params: {e}"))),
-                };
-                let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
-                    Ok(d) => d,
-                    Err(AuthzError::NotFound(_)) => {
-                        return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
-                    }
-                    Err(AuthzError::Denied { account_id, message }) => {
-                        super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "account not allowed")?;
-                        return Ok(Err(super::tool_err(message)));
-                    }
-                    Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
-                };
-                let clean_orig_subj: String = orig
-                    .header
-                    .subject
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                let note = input.note.unwrap_or_default();
-                let displayed_orig = rustyfox_core::display::display_text(&orig);
-                let body = format!(
-                    "{note}\n\n------------------ Original ------------------\nFrom: {}\nSubject: {}\n\n{}",
-                    orig.header.from_addr, clean_orig_subj, displayed_orig.text
-                );
-                (
-                    orig.header.account_id,
-                    input.to,
-                    vec![],
-                    format!("Fwd: {clean_orig_subj}"),
-                    body,
-                    None,
-                    None,
-                    Vec::new(),
-                )
+
+            let total_recipients = to.len().saturating_add(cc.len());
+            if total_recipients > policy.limits.max_recipients_per_send as usize {
+                super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "max_recipients_per_send")?;
+                return Ok(Err(super::tool_err(format!(
+                    "Recipient count ({total_recipients}) exceeds max_recipients_per_send ({})",
+                    policy.limits.max_recipients_per_send
+                ))));
             }
-        };
 
-        if to.is_empty() {
-            super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "empty_recipients")?;
-            return Ok(Err(super::tool_err("At least one recipient in `to` is required")));
-        }
+            for addr in to.iter().chain(cc.iter()) {
+                match policy.is_recipient_domain_allowed(addr) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "recipient_domain_not_allowed")?;
+                        return Ok(Err(super::tool_err(format!(
+                            "Policy denied: recipient domain is not in allowed_recipient_domains ({addr})"
+                        ))));
+                    }
+                    Err(reason) => {
+                        super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "invalid_recipient")?;
+                        return Ok(Err(super::tool_err(reason)));
+                    }
+                }
+            }
 
-        let total_recipients = to.len().saturating_add(cc.len());
-        if total_recipients > policy.limits.max_recipients_per_send as usize {
-            super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "max_recipients_per_send")?;
-            return Ok(Err(super::tool_err(format!(
-                "Recipient count ({total_recipients}) exceeds max_recipients_per_send ({})",
-                policy.limits.max_recipients_per_send
-            ))));
-        }
+            let Some(acct) = store
+                .get_account(&account_id)
+                .map_err(|e| (-32000, e.to_string()))?
+            else {
+                return Ok(Err(super::tool_err(format!("Account not found: {account_id}"))));
+            };
+            if acct.kind == rustyfox_core::model::AccountKind::LocalArchive {
+                super::audit(&store, &ctx_a1, &tool_a1, Some(&acct.id), &args_a1, false, "denied", "local_archive_cannot_send")?;
+                return Ok(Err(super::tool_err("Cannot send email from a LocalArchive (offline) account")));
+            }
 
-        for addr in to.iter().chain(cc.iter()) {
-            match policy.is_recipient_domain_allowed(addr) {
-                Ok(true) => {}
-                Ok(false) => {
-                    super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "recipient_domain_not_allowed")?;
+            let from_header = rustyfox_proto::smtp::format_from_header(&acct.display_name, &acct.email);
+            let outgoing = OutgoingEmail {
+                from: from_header.clone(),
+                to: to.clone(),
+                cc: cc.clone(),
+                subject: subject.clone(),
+                text_body: text_body.clone(),
+                html_body: html_body.clone(),
+                in_reply_to: in_reply_to.clone(),
+                references: references.clone(),
+                ..OutgoingEmail::default()
+            };
+            let built_mime = match build_mime_message(&outgoing) {
+                Ok(msg) => msg,
+                Err(e) => {
+                    super::audit(&store, &ctx_a1, &tool_a1, Some(&acct.id), &args_a1, false, "mime_error", &e.to_string())?;
+                    return Ok(Err(super::tool_err(format!("Invalid email payload: {e}"))));
+                }
+            };
+            for env_rcpt in built_mime.envelope().to() {
+                if !policy.is_domain_allowed(env_rcpt.domain()) {
+                    super::audit(&store, &ctx_a1, &tool_a1, Some(&acct.id), &args_a1, false, "denied", "recipient_domain_not_allowed")?;
                     return Ok(Err(super::tool_err(format!(
-                        "Policy denied: recipient domain is not in allowed_recipient_domains ({addr})"
+                        "Policy denied: recipient domain is not in allowed_recipient_domains ({})",
+                        env_rcpt
                     ))));
                 }
-                Err(reason) => {
-                    super::audit(&store, &ctx_a, &tool_a, Some(&account_id), &args_a, false, "denied", "invalid_recipient")?;
-                    return Ok(Err(super::tool_err(reason)));
+            }
+
+            let known_contacts: Vec<String> = store
+                .list_contacts(None, None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| c.email)
+                .collect();
+            let own_accounts: Vec<String> = store
+                .list_accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.email)
+                .collect();
+            let orig_visible = match in_reply_to.as_deref() {
+                Some(mid) => store
+                    .find_visible_participants_by_rfc_message_id(&acct.id, mid)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            let outgoing_warnings = evaluate_outgoing_warnings(
+                &outgoing.to,
+                &outgoing.cc,
+                &outgoing.bcc,
+                &known_contacts,
+                &own_accounts,
+                &orig_visible,
+            );
+
+            let att_hash_refs: Vec<(&str, &[u8])> = outgoing
+                .attachments
+                .iter()
+                .map(|a| (a.filename.as_str(), a.bytes.as_slice()))
+                .collect();
+            let content_hash = compute_send_approval_hash(
+                &acct.id,
+                &outgoing.from,
+                &outgoing.to,
+                &outgoing.cc,
+                &outgoing.bcc,
+                &outgoing.subject,
+                &outgoing.text_body,
+                outgoing.html_body.as_deref(),
+                outgoing.in_reply_to.as_deref(),
+                &outgoing.references,
+                &att_hash_refs,
+            );
+            let att_labels: Vec<String> = outgoing
+                .attachments
+                .iter()
+                .map(|a| format!("{} ({} B)", a.filename, a.bytes.len()))
+                .collect();
+            let approval_payload = ApprovalRequestPayload {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                kind: ApprovalKind::SendEmail,
+                tool_name: tool_a1.clone(),
+                content_hash: content_hash.clone(),
+                account_id: acct.id.clone(),
+                account_email: acct.email.clone(),
+                created_at_ms: 0,
+                expires_at_ms: 0,
+                timeout_secs: policy.limits.approval_timeout_secs,
+                from_addr: Some(from_header),
+                to_addrs: outgoing.to.clone(),
+                cc_addrs: outgoing.cc.clone(),
+                bcc_addrs: outgoing.bcc.clone(),
+                subject: outgoing.subject.clone(),
+                text_body: Some(outgoing.text_body.clone()),
+                html_body: outgoing.html_body.clone(),
+                attachments: att_labels,
+                outgoing_warnings,
+                message_id: None,
+                folder_name: None,
+                permanent: false,
+            };
+
+            Ok(Ok(ValidatedSend {
+                acct,
+                outgoing,
+                content_hash,
+                approval_payload,
+                needs_approval: policy.permissions.allow_send.is_ask(),
+                approval_timeout_secs: policy.limits.approval_timeout_secs,
+            }))
+        },
+    )
+    .await
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    let validated = match validated_res {
+        Ok(v) => v,
+        Err(err_val) => return Ok(err_val),
+    };
+
+    // Optional interactive desktop approval wait (zero DB connections / locks held).
+    if validated.needs_approval
+        && let Err(err_val) = await_approval_or_audit(
+            ctx,
+            tool_name,
+            Some(&validated.acct.id),
+            args,
+            validated.approval_payload,
+            validated.approval_timeout_secs,
+            cancel,
+            true,
+        )
+        .await?
+    {
+        return Ok(err_val);
+    }
+
+    // Phase A2: re-check live policy/account/limits/hash after approval, reserve rolling quota,
+    // enqueue to persistent outbox, and claim `sending`.
+    let ctx_a2 = ctx.clone();
+    let tool_a2 = tool_name.to_string();
+    let args_a2 = args.clone();
+    let needs_recheck = validated.needs_approval;
+    let expected_hash = validated.content_hash;
+    let outgoing = validated.outgoing;
+    let acct_id = validated.acct.id;
+    let prep = tokio::task::spawn_blocking(
+        move || -> Result<Result<PreparedSend, Value>, (i32, String)> {
+            let policy = ctx_a2.load_policy();
+            let (store, eml_store) = ctx_a2.open_stores().map_err(|e| (-32000, e))?;
+
+            if needs_recheck {
+                if policy.permissions.allow_send.is_denied() {
+                    super::audit(&store, &ctx_a2, &tool_a2, Some(&acct_id), &args_a2, false, "denied", "policy_changed_during_approval")?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: allow_send was disabled before approval completed.",
+                    )));
+                }
+                if let Err(msg) = super::authz::authorize_account(&policy, &acct_id) {
+                    super::audit(&store, &ctx_a2, &tool_a2, Some(&acct_id), &args_a2, false, "denied", "account_disallowed_during_approval")?;
+                    return Ok(Err(super::tool_err(msg)));
+                }
+                let total_rcpts = outgoing.to.len().saturating_add(outgoing.cc.len()).saturating_add(outgoing.bcc.len());
+                if total_rcpts > policy.limits.max_recipients_per_send as usize {
+                    super::audit(&store, &ctx_a2, &tool_a2, Some(&acct_id), &args_a2, false, "denied", "max_recipients_changed")?;
+                    return Ok(Err(super::tool_err("Recipient count exceeds updated max_recipients_per_send")));
+                }
+                for addr in outgoing.to.iter().chain(outgoing.cc.iter()).chain(outgoing.bcc.iter()) {
+                    if !matches!(policy.is_recipient_domain_allowed(addr), Ok(true)) {
+                        super::audit(&store, &ctx_a2, &tool_a2, Some(&acct_id), &args_a2, false, "denied", "domain_disallowed_during_approval")?;
+                        return Ok(Err(super::tool_err(format!(
+                            "Policy denied: recipient domain is no longer allowed ({addr})"
+                        ))));
+                    }
+                }
+                let att_refs: Vec<(&str, &[u8])> = outgoing
+                    .attachments
+                    .iter()
+                    .map(|a| (a.filename.as_str(), a.bytes.as_slice()))
+                    .collect();
+                let recomputed = compute_send_approval_hash(
+                    &acct_id,
+                    &outgoing.from,
+                    &outgoing.to,
+                    &outgoing.cc,
+                    &outgoing.bcc,
+                    &outgoing.subject,
+                    &outgoing.text_body,
+                    outgoing.html_body.as_deref(),
+                    outgoing.in_reply_to.as_deref(),
+                    &outgoing.references,
+                    &att_refs,
+                );
+                if recomputed != expected_hash {
+                    super::audit(&store, &ctx_a2, &tool_a2, Some(&acct_id), &args_a2, false, "denied", "approval_hash_mismatch")?;
+                    return Ok(Err(super::tool_err("Approval hash verification failed")));
                 }
             }
-        }
 
-        let Some(acct) = store
-            .get_account(&account_id)
-            .map_err(|e| (-32000, e.to_string()))?
-        else {
-            return Ok(Err(super::tool_err(format!("Account not found: {account_id}"))));
-        };
-        if acct.kind == rustyfox_core::model::AccountKind::LocalArchive {
-            super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "denied", "local_archive_cannot_send")?;
-            return Ok(Err(super::tool_err("Cannot send email from a LocalArchive (offline) account")));
-        }
-
-        let from_header = rustyfox_proto::smtp::format_from_header(&acct.display_name, &acct.email);
-        let outgoing = OutgoingEmail {
-            from: from_header,
-            to,
-            cc,
-            subject,
-            text_body,
-            html_body,
-            in_reply_to,
-            references,
-            ..OutgoingEmail::default()
-        };
-        let built_mime = match build_mime_message(&outgoing) {
-            Ok(msg) => msg,
-            Err(e) => {
-                super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "mime_error", &e.to_string())?;
-                return Ok(Err(super::tool_err(format!("Invalid email payload: {e}"))));
+            let Some(acct) = store
+                .get_account(&acct_id)
+                .map_err(|e| (-32000, e.to_string()))?
+            else {
+                return Ok(Err(super::tool_err(format!("Account not found: {acct_id}"))));
+            };
+            if acct.kind == rustyfox_core::model::AccountKind::LocalArchive {
+                super::audit(&store, &ctx_a2, &tool_a2, Some(&acct.id), &args_a2, false, "denied", "local_archive_cannot_send")?;
+                return Ok(Err(super::tool_err("Cannot send email from a LocalArchive (offline) account")));
             }
-        };
-        for env_rcpt in built_mime.envelope().to() {
-            if !policy.is_domain_allowed(env_rcpt.domain()) {
-                super::audit(&store, &ctx_a, &tool_a, Some(&acct.id), &args_a, false, "denied", "recipient_domain_not_allowed")?;
-                return Ok(Err(super::tool_err(format!(
-                    "Policy denied: recipient domain is not in allowed_recipient_domains ({})",
-                    env_rcpt
-                ))));
-            }
-        }
 
-        let args_digest = hex_sha256(args_a.to_string().as_bytes());
-        let now_ts = Utc::now().timestamp();
-        let reservation = store
-            .reserve_mcp_send_slot(
-                now_ts - 3600,
-                policy.limits.max_sends_per_hour,
-                &McpAuditRecord {
-                    ts: now_ts,
-                    transport: &ctx_a.transport_name,
-                    tool_name: &tool_a,
-                    account_id: Some(&acct.id),
-                    args_digest: &args_digest[..16],
-                    allowed: true,
-                    outcome: "pending",
-                    detail: "sending",
-                },
-            )
-            .map_err(|e| (-32000, format!("Audit quota reservation failed: {e}")))?;
+            let args_digest = hex_sha256(args_a2.to_string().as_bytes());
+            let now_ts = Utc::now().timestamp();
+            let reservation = store
+                .reserve_mcp_send_slot(
+                    now_ts - 3600,
+                    policy.limits.max_sends_per_hour,
+                    &McpAuditRecord {
+                        ts: now_ts,
+                        transport: &ctx_a2.transport_name,
+                        tool_name: &tool_a2,
+                        account_id: Some(&acct.id),
+                        args_digest: &args_digest[..16],
+                        allowed: true,
+                        outcome: "pending",
+                        detail: "sending",
+                    },
+                )
+                .map_err(|e| (-32000, format!("Audit quota reservation failed: {e}")))?;
 
-        let audit_id = match reservation {
-            SendSlotReservation::Reserved { audit_id } => audit_id,
-            SendSlotReservation::RateLimited { recent_sends } => {
-                return Ok(Err(super::tool_err(format!(
-                    "Rate limit exceeded: {recent_sends}/{} sends in the past hour",
-                    policy.limits.max_sends_per_hour
-                ))));
-            }
-        };
-
-        let outbox = match enqueue_outgoing_to_outbox(&store, &eml_store, &acct, outgoing, None, 0, false) {
-            Ok(row) => row,
-            Err(e) => {
-                let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &e.to_string());
-                return Ok(Err(super::tool_err(format!("Outbox prepare failed: {e}"))));
-            }
-        };
-        let prepared = match prepare_outbox_send(&store, &eml_store, &outbox.id) {
-            Ok(p) => p,
-            Err(e) => {
-                let err_msg = e.to_string();
-                if !matches!(e, OutboxError::NotScheduled(_)) {
-                    let _ = store.mark_scheduled_outbox_failed(&outbox.id, &err_msg);
+            let audit_id = match reservation {
+                SendSlotReservation::Reserved { audit_id } => audit_id,
+                SendSlotReservation::RateLimited { recent_sends } => {
+                    return Ok(Err(super::tool_err(format!(
+                        "Rate limit exceeded: {recent_sends}/{} sends in the past hour",
+                        policy.limits.max_sends_per_hour
+                    ))));
                 }
-                let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &err_msg);
-                return Ok(Err(super::tool_err(format!("Outbox claim failed: {err_msg}"))));
-            }
-        };
+            };
 
-        let secret = ctx_a.secret_for_account(&acct.id);
-        Ok(Ok(PreparedSend {
-            acct,
-            prepared,
-            audit_id,
-            secret,
-        }))
-    })
+            let outbox = match enqueue_outgoing_to_outbox(&store, &eml_store, &acct, outgoing, None, 0, false) {
+                Ok(row) => row,
+                Err(e) => {
+                    let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &e.to_string());
+                    return Ok(Err(super::tool_err(format!("Outbox prepare failed: {e}"))));
+                }
+            };
+            let prepared = match prepare_outbox_send(&store, &eml_store, &outbox.id) {
+                Ok(p) => p,
+                Err(e) => {
+                    let err_msg = e.to_string();
+                    if !matches!(e, OutboxError::NotScheduled(_)) {
+                        let _ = store.mark_scheduled_outbox_failed(&outbox.id, &err_msg);
+                    }
+                    let _ = store.update_mcp_audit_outcome(audit_id, false, "outbox_error", &err_msg);
+                    return Ok(Err(super::tool_err(format!("Outbox claim failed: {err_msg}"))));
+                }
+            };
+
+            let secret = ctx_a2.secret_for_account(&acct.id);
+            Ok(Ok(PreparedSend {
+                acct,
+                prepared,
+                audit_id,
+                secret,
+            }))
+        },
+    )
     .await
     .map_err(|e| (-32000, e.to_string()))??;
 
@@ -520,6 +834,510 @@ pub(super) async fn handle_send_family(
     }
 
     Ok(ok_val)
+}
+
+pub(super) async fn handle_delete_message(
+    ctx: &McpContext,
+    args: &Value,
+    include_structured: bool,
+    cancel: Option<CancellationToken>,
+) -> Result<Value, (i32, String)> {
+    let (mid, permanent) = match serde_json::from_value::<DeleteMessageInput>(args.clone()) {
+        Ok(v) => (v.message_id, v.permanent),
+        Err(_) => (
+            args.get("message_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            args.get("permanent").and_then(Value::as_bool).unwrap_or(false),
+        ),
+    };
+
+    struct DeletePlan {
+        account_id: String,
+        delete_hash: String,
+        needs_approval: bool,
+        approval_timeout_secs: u32,
+        approval_payload: ApprovalRequestPayload,
+    }
+
+    let ctx_1 = ctx.clone();
+    let args_1 = args.clone();
+    let mid_1 = mid.clone();
+    let plan_res = tokio::task::spawn_blocking(move || -> Result<Result<DeletePlan, Value>, (i32, String)> {
+        let policy = ctx_1.load_policy();
+        let (store, _) = ctx_1.open_stores().map_err(|e| (-32000, e))?;
+        if policy.permissions.allow_delete.is_denied() {
+            super::audit(&store, &ctx_1, "delete_message", None, &args_1, false, "denied", "allow_delete=false")?;
+            return Ok(Err(super::tool_err("Policy denied: enable allow_delete in RustyFox Settings")));
+        }
+        if permanent && policy.permissions.allow_permanent_delete.is_denied() {
+            super::audit(&store, &ctx_1, "delete_message", None, &args_1, false, "denied", "allow_permanent_delete=false")?;
+            return Ok(Err(super::tool_err("Policy denied: permanent delete requires allow_permanent_delete=true")));
+        }
+        let detail = match super::authz::authorize_message(&store, &policy, &mid_1) {
+            Ok(d) => d,
+            Err(AuthzError::NotFound(msg)) => return Ok(Err(super::tool_err(msg))),
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_1, "delete_message", Some(&account_id), &args_1, false, "denied", "account not allowed")?;
+                return Ok(Err(super::tool_err(message)));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        let acct_email = store
+            .get_account(&detail.header.account_id)
+            .ok()
+            .flatten()
+            .map(|a| a.email)
+            .unwrap_or_default();
+        let folder_name = store
+            .get_folder(&detail.header.folder_id)
+            .ok()
+            .flatten()
+            .map(|f| f.display_name)
+            .unwrap_or_else(|| detail.header.folder_id.clone());
+        let delete_hash = compute_delete_approval_hash(
+            &mid_1,
+            &detail.header.content_sha256,
+            &detail.header.folder_id,
+            permanent,
+        );
+        let needs_approval = policy.permissions.allow_delete.is_ask()
+            || (permanent && policy.permissions.allow_permanent_delete.is_ask());
+        let approval_payload = ApprovalRequestPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            kind: if permanent {
+                ApprovalKind::DeleteMessagePermanently
+            } else {
+                ApprovalKind::DeleteMessage
+            },
+            tool_name: "delete_message".to_string(),
+            content_hash: delete_hash.clone(),
+            account_id: detail.header.account_id.clone(),
+            account_email: acct_email,
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            timeout_secs: policy.limits.approval_timeout_secs,
+            from_addr: Some(detail.header.from_addr.clone()),
+            to_addrs: vec![detail.header.to_addrs.clone()],
+            cc_addrs: if detail.header.cc_addrs.trim().is_empty() {
+                vec![]
+            } else {
+                vec![detail.header.cc_addrs.clone()]
+            },
+            bcc_addrs: vec![],
+            subject: detail.header.subject.clone(),
+            text_body: Some(detail.header.snippet.clone()),
+            html_body: None,
+            attachments: detail.attachments.iter().map(|a| a.filename.clone()).collect(),
+            outgoing_warnings: vec![],
+            message_id: Some(mid_1),
+            folder_name: Some(folder_name),
+            permanent,
+        };
+        Ok(Ok(DeletePlan {
+            account_id: detail.header.account_id,
+            delete_hash,
+            needs_approval,
+            approval_timeout_secs: policy.limits.approval_timeout_secs,
+            approval_payload,
+        }))
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    let plan = match plan_res {
+        Ok(p) => p,
+        Err(err_val) => return Ok(err_val),
+    };
+
+    if plan.needs_approval
+        && let Err(err_val) = await_approval_or_audit(
+            ctx,
+            "delete_message",
+            Some(&plan.account_id),
+            args,
+            plan.approval_payload,
+            plan.approval_timeout_secs,
+            cancel,
+            false,
+        )
+        .await?
+    {
+        return Ok(err_val);
+    }
+
+    let ctx_2 = ctx.clone();
+    let args_2 = args.clone();
+    let expected_hash = plan.delete_hash;
+    let recheck = plan.needs_approval;
+    tokio::task::spawn_blocking(move || -> Result<Value, (i32, String)> {
+        let policy = ctx_2.load_policy();
+        let (store, eml_store) = ctx_2.open_stores().map_err(|e| (-32000, e))?;
+        if recheck
+            && (policy.permissions.allow_delete.is_denied()
+                || (permanent && policy.permissions.allow_permanent_delete.is_denied()))
+        {
+            super::audit(&store, &ctx_2, "delete_message", Some(&plan.account_id), &args_2, false, "denied", "policy_changed_during_approval")?;
+            return Ok(super::tool_err("Policy denied: delete permission was disabled before approval completed."));
+        }
+        let detail = match super::authz::authorize_message(&store, &policy, &mid) {
+            Ok(d) => d,
+            Err(AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_2, "delete_message", Some(&account_id), &args_2, false, "denied", "account not allowed")?;
+                return Ok(super::tool_err(message));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        if recheck {
+            let current_hash = compute_delete_approval_hash(
+                &mid,
+                &detail.header.content_sha256,
+                &detail.header.folder_id,
+                permanent,
+            );
+            if current_hash != expected_hash {
+                super::audit(&store, &ctx_2, "delete_message", Some(&detail.header.account_id), &args_2, false, "stale_target", "message_changed_during_approval")?;
+                return Ok(super::tool_err("Approval invalidated: message changed or moved before execution."));
+            }
+        }
+        let src_folder = store
+            .get_folder(&detail.header.folder_id)
+            .map_err(|e| (-32000, e.to_string()))?;
+        let ok = |val: Value| super::tool_ok(val, include_structured);
+        if permanent {
+            store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+            let tx_res = (|| -> Result<Option<(String, String)>, String> {
+                let del = store
+                    .delete_message_db_only(&mid)
+                    .map_err(|e| e.to_string())?;
+                if del.is_some() {
+                    super::authz::enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        &mid,
+                        "delete_permanent",
+                        src_folder.as_ref(),
+                        None,
+                        detail.header.imap_uid,
+                        "{}",
+                    )?;
+                }
+                Ok(del)
+            })();
+            match tx_res {
+                Ok(del) => {
+                    store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                    if let Some((folder_id, eml_rel)) = del {
+                        if !eml_rel.is_empty() {
+                            let _ = eml_store.delete_eml(&eml_rel);
+                        }
+                        let _ = store.refresh_folder_unread_count(&folder_id);
+                    }
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err((-32000, e));
+                }
+            }
+            super::audit(&store, &ctx_2, "delete_message", Some(&detail.header.account_id), &args_2, true, "deleted_permanent", &mid)?;
+            Ok(ok(to_tool_payload(DeleteMessageOutput {
+                deleted: true,
+                permanent: true,
+                message_id: Some(mid),
+                trash_folder_id: None,
+            })?))
+        } else {
+            let trash = match store
+                .find_folder_by_role(&detail.header.account_id, FolderRole::Trash)
+                .map_err(|e| (-32000, e.to_string()))?
+            {
+                Some(f) => f,
+                None => store
+                    .get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)
+                    .map_err(|e| (-32000, e.to_string()))?,
+            };
+            store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+            let tx_res = (|| -> Result<Option<rustyfox_storage::PendingEmlMove>, String> {
+                let (moved, mv_plan) = store
+                    .move_message_db_only(&mid, &trash.id, true)
+                    .map_err(|e| e.to_string())?;
+                if moved {
+                    super::authz::enqueue_imap_writeback_if_online(
+                        &store,
+                        &detail.header.account_id,
+                        &mid,
+                        "move",
+                        src_folder.as_ref(),
+                        Some(&trash),
+                        detail.header.imap_uid,
+                        "{}",
+                    )?;
+                }
+                Ok(mv_plan)
+            })();
+            match tx_res {
+                Ok(mv_plan) => {
+                    store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                    if let Some(mv) = mv_plan {
+                        store.apply_pending_eml_moves(&[mv]);
+                    }
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err((-32000, e));
+                }
+            }
+            super::audit(&store, &ctx_2, "delete_message", Some(&detail.header.account_id), &args_2, true, "moved_to_trash", &mid)?;
+            Ok(ok(to_tool_payload(DeleteMessageOutput {
+                deleted: true,
+                permanent: false,
+                message_id: None,
+                trash_folder_id: Some(trash.id),
+            })?))
+        }
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))?
+}
+
+pub(super) async fn handle_move_message(
+    ctx: &McpContext,
+    args: &Value,
+    include_structured: bool,
+    cancel: Option<CancellationToken>,
+) -> Result<Value, (i32, String)> {
+    let input: MoveMessageInput = match serde_json::from_value(args.clone()) {
+        Ok(v) => v,
+        Err(e) => return Err((-32602, format!("invalid move_message params: {e}"))),
+    };
+
+    struct MovePlan {
+        account_id: String,
+        target_is_trash: bool,
+        delete_hash: Option<String>,
+        needs_approval: bool,
+        approval_timeout_secs: u32,
+        approval_payload: Option<ApprovalRequestPayload>,
+    }
+
+    let ctx_1 = ctx.clone();
+    let args_1 = args.clone();
+    let input_1 = MoveMessageInput {
+        message_id: input.message_id.clone(),
+        target_folder_id: input.target_folder_id.clone(),
+    };
+    let plan_res = tokio::task::spawn_blocking(move || -> Result<Result<MovePlan, Value>, (i32, String)> {
+        let policy = ctx_1.load_policy();
+        let (store, _) = ctx_1.open_stores().map_err(|e| (-32000, e))?;
+        if !policy.permissions.allow_move_archive_label {
+            super::audit(&store, &ctx_1, "move_message", None, &args_1, false, "denied", "allow_move_archive_label=false")?;
+            return Ok(Err(super::tool_err("Policy denied: enable allow_move_archive_label in RustyFox Settings")));
+        }
+        let detail = match super::authz::authorize_message(&store, &policy, &input_1.message_id) {
+            Ok(d) => d,
+            Err(AuthzError::NotFound(msg)) => {
+                super::audit(&store, &ctx_1, "move_message", None, &args_1, true, "not_found", &input_1.message_id)?;
+                return Ok(Err(super::tool_err(msg)));
+            }
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_1, "move_message", Some(&account_id), &args_1, false, "denied", "account not allowed")?;
+                return Ok(Err(super::tool_err(message)));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        let target_folder = match super::authz::authorize_folder(&store, &policy, &input_1.target_folder_id) {
+            Ok(f) => f,
+            Err(AuthzError::NotFound(msg)) => {
+                super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, true, "not_found", &input_1.target_folder_id)?;
+                return Ok(Err(super::tool_err(msg)));
+            }
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_1, "move_message", Some(&account_id), &args_1, false, "denied", "target folder account not allowed")?;
+                return Ok(Err(super::tool_err(message)));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        if target_folder.account_id != detail.header.account_id {
+            super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, false, "denied", "cross-account move denied")?;
+            return Ok(Err(super::tool_err("Policy denied: target folder belongs to a different account")));
+        }
+        let target_is_trash = target_folder.role == FolderRole::Trash;
+        if target_is_trash && policy.permissions.allow_delete.is_denied() {
+            super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, false, "denied", "allow_delete=false for trash move")?;
+            return Ok(Err(super::tool_err("Policy denied: moving to Trash requires allow_delete=true in RustyFox Settings")));
+        }
+        let needs_approval = target_is_trash && policy.permissions.allow_delete.is_ask();
+        let (delete_hash, approval_payload) = if needs_approval {
+            let hash = compute_delete_approval_hash(
+                &input_1.message_id,
+                &detail.header.content_sha256,
+                &detail.header.folder_id,
+                false,
+            );
+            let acct_email = store
+                .get_account(&detail.header.account_id)
+                .ok()
+                .flatten()
+                .map(|a| a.email)
+                .unwrap_or_default();
+            let folder_name = store
+                .get_folder(&detail.header.folder_id)
+                .ok()
+                .flatten()
+                .map(|f| f.display_name)
+                .unwrap_or_else(|| detail.header.folder_id.clone());
+            let payload = ApprovalRequestPayload {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                kind: ApprovalKind::DeleteMessage,
+                tool_name: "move_message".to_string(),
+                content_hash: hash.clone(),
+                account_id: detail.header.account_id.clone(),
+                account_email: acct_email,
+                created_at_ms: 0,
+                expires_at_ms: 0,
+                timeout_secs: policy.limits.approval_timeout_secs,
+                from_addr: Some(detail.header.from_addr.clone()),
+                to_addrs: vec![detail.header.to_addrs.clone()],
+                cc_addrs: vec![],
+                bcc_addrs: vec![],
+                subject: detail.header.subject.clone(),
+                text_body: Some(detail.header.snippet.clone()),
+                html_body: None,
+                attachments: detail.attachments.iter().map(|a| a.filename.clone()).collect(),
+                outgoing_warnings: vec![],
+                message_id: Some(input_1.message_id),
+                folder_name: Some(folder_name),
+                permanent: false,
+            };
+            (Some(hash), Some(payload))
+        } else {
+            (None, None)
+        };
+        Ok(Ok(MovePlan {
+            account_id: detail.header.account_id,
+            target_is_trash,
+            delete_hash,
+            needs_approval,
+            approval_timeout_secs: policy.limits.approval_timeout_secs,
+            approval_payload,
+        }))
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    let plan = match plan_res {
+        Ok(p) => p,
+        Err(err_val) => return Ok(err_val),
+    };
+
+    if plan.needs_approval
+        && let Some(payload) = plan.approval_payload
+        && let Err(err_val) = await_approval_or_audit(
+            ctx,
+            "move_message",
+            Some(&plan.account_id),
+            args,
+            payload,
+            plan.approval_timeout_secs,
+            cancel,
+            false,
+        )
+        .await?
+    {
+        return Ok(err_val);
+    }
+
+    let ctx_2 = ctx.clone();
+    let args_2 = args.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value, (i32, String)> {
+        let policy = ctx_2.load_policy();
+        let (store, _) = ctx_2.open_stores().map_err(|e| (-32000, e))?;
+        if plan.needs_approval
+            && (!policy.permissions.allow_move_archive_label
+                || (plan.target_is_trash && policy.permissions.allow_delete.is_denied()))
+        {
+            super::audit(&store, &ctx_2, "move_message", Some(&plan.account_id), &args_2, false, "denied", "policy_changed_during_approval")?;
+            return Ok(super::tool_err("Policy denied: permissions changed before approval completed."));
+        }
+        let detail = match super::authz::authorize_message(&store, &policy, &input.message_id) {
+            Ok(d) => d,
+            Err(AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_2, "move_message", Some(&account_id), &args_2, false, "denied", "account not allowed")?;
+                return Ok(super::tool_err(message));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        let target_folder = match super::authz::authorize_folder(&store, &policy, &input.target_folder_id) {
+            Ok(f) => f,
+            Err(AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_2, "move_message", Some(&account_id), &args_2, false, "denied", "target folder account not allowed")?;
+                return Ok(super::tool_err(message));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        if let Some(ref expected) = plan.delete_hash {
+            let cur_hash = compute_delete_approval_hash(
+                &input.message_id,
+                &detail.header.content_sha256,
+                &detail.header.folder_id,
+                false,
+            );
+            if &cur_hash != expected {
+                super::audit(&store, &ctx_2, "move_message", Some(&detail.header.account_id), &args_2, false, "stale_target", "message_changed_during_approval")?;
+                return Ok(super::tool_err("Approval invalidated: message changed or moved before execution."));
+            }
+        }
+        let src_folder = store
+            .get_folder(&detail.header.folder_id)
+            .map_err(|e| (-32000, e.to_string()))?;
+        store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
+        let tx_res = (|| -> Result<(bool, Option<rustyfox_storage::PendingEmlMove>), String> {
+            let (moved, mv_plan) = store
+                .move_message_db_only(&input.message_id, &input.target_folder_id, true)
+                .map_err(|e| e.to_string())?;
+            if moved {
+                super::authz::enqueue_imap_writeback_if_online(
+                    &store,
+                    &detail.header.account_id,
+                    &input.message_id,
+                    "move",
+                    src_folder.as_ref(),
+                    Some(&target_folder),
+                    detail.header.imap_uid,
+                    "{}",
+                )?;
+            }
+            Ok((moved, mv_plan))
+        })();
+        let moved = match tx_res {
+            Ok((m, mv_plan)) => {
+                store.commit_tx().map_err(|e| (-32000, e.to_string()))?;
+                if let Some(mv) = mv_plan {
+                    store.apply_pending_eml_moves(&[mv]);
+                }
+                m
+            }
+            Err(e) => {
+                let _ = store.rollback_tx();
+                return Err((-32000, e));
+            }
+        };
+        super::audit(&store, &ctx_2, "move_message", Some(&detail.header.account_id), &args_2, true, "ok", &input.target_folder_id)?;
+        Ok(super::tool_ok(
+            to_tool_payload(MoveMessageOutput {
+                moved,
+                message_id: input.message_id,
+                target_folder_id: input.target_folder_id,
+            })?,
+            include_structured,
+        ))
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))?
 }
 
 type PhaseCOutcome = Result<(Value, String, bool), Value>;

@@ -123,6 +123,7 @@ let previewPolicy: McpPolicy = {
     max_sends_per_hour: 20,
     max_attachment_read_mb: 10,
     max_recipients_per_send: 20,
+    approval_timeout_secs: 55,
     allowed_accounts: [],
     allowed_recipient_domains: [],
   },
@@ -324,8 +325,8 @@ let previewContacts: Contact[] = [
 
 const previewDetails: Record<
   string,
-  Omit<RenderedMessage, "one_click_unsubscribe_url" | "auth_info"> &
-    Partial<Pick<RenderedMessage, "one_click_unsubscribe_url" | "auth_info">>
+  Omit<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings"> &
+    Partial<Pick<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings">>
 > = {
   demo_m1: {
     header: {
@@ -704,9 +705,9 @@ function computePreviewMcpMode(): "OFF" | "RO" | "RW" {
     p.allow_attachment_write ||
     p.allow_mark_read_flag ||
     p.allow_move_archive_label ||
-    p.allow_delete ||
-    p.allow_permanent_delete ||
-    p.allow_send
+    p.allow_delete !== false ||
+    p.allow_permanent_delete !== false ||
+    p.allow_send !== false
     ? "RW"
     : "RO";
 }
@@ -917,6 +918,7 @@ export const previewApi = {
       ...item,
       one_click_unsubscribe_url: item.one_click_unsubscribe_url ?? null,
       auth_info: item.auth_info ?? null,
+      warnings: item.warnings ?? [],
       header: {
         ...item.header,
         sync_state: nextState,
@@ -1234,6 +1236,7 @@ export const previewApi = {
       thread,
       one_click_unsubscribe_url: item.one_click_unsubscribe_url ?? null,
       auth_info: item.auth_info ?? null,
+      warnings: item.warnings ?? [],
     };
   },
 
@@ -1376,6 +1379,16 @@ export const previewApi = {
 
   async discardPendingImapOps(_opIds: number[]): Promise<number> {
     return 0;
+  },
+
+  async checkOutgoingRecipients(
+    _accountId: string,
+    _toAddrs: string[],
+    _ccAddrs: string[],
+    _bccAddrs: string[],
+    _inReplyTo?: string | null,
+  ) {
+    return [];
   },
 
   async getDiagnosticsSummary(): Promise<string> {
@@ -1896,6 +1909,58 @@ export const previewApi = {
     };
   },
 
+  async listTnefAttachments(_messageId: string, _partIndex: number) {
+    return {
+      files: [
+        {
+          index: 0,
+          filename: "2026_Budget_Summary.txt",
+          content_type: "text/plain",
+          size_bytes: 256,
+        },
+      ],
+      unexpandable_items: [],
+      partial_warning: false,
+    };
+  },
+
+  async extractTnefAttachment(_messageId: string, _partIndex: number, tnefIndex: number): Promise<string> {
+    return `C:\\Users\\demo\\Downloads\\tnef_file_${tnefIndex}.bin`;
+  },
+
+  async extractTnefAttachmentToPath(
+    _messageId: string,
+    _partIndex: number,
+    _tnefIndex: number,
+    destPath: string,
+  ): Promise<string> {
+    return destPath;
+  },
+
+  async openTnefAttachmentWithSystemApp(
+    messageId: string,
+    partIndex: number,
+    tnefIndex: number,
+  ): Promise<string> {
+    return `%LOCALAPPDATA%\\RustyFox\\AttachmentCache\\${messageId}\\p${partIndex}_t${tnefIndex}\\item.txt`;
+  },
+
+  async readTnefAttachmentPreview(
+    _messageId: string,
+    _partIndex: number,
+    tnefIndex: number,
+  ): Promise<AttachmentPreviewPayload> {
+    return {
+      filename: `tnef_item_${tnefIndex}.txt`,
+      content_type: "text/plain",
+      size_bytes: 128,
+      kind: "text",
+      data_uri: null,
+      text_content: "TNEF inner attachment preview content.",
+      message: null,
+    };
+  },
+
   async exportMessageEml(messageId: string, destPath: string): Promise<string> {
     return destPath;
   },
@@ -1965,8 +2030,15 @@ export const previewApi = {
   },
 
   async listMcpAuditLog(limit = 50): Promise<AuditLogEntry[]> {
+    void limit;
     return previewAudits;
   },
+
+  async listMcpApprovals() {
+    return [];
+  },
+
+  async resolveMcpApproval(_requestId: string, _contentHash: string, _approved: boolean): Promise<void> {},
 
   async openExternalUrl(url: string): Promise<void> {
   },

@@ -27,6 +27,7 @@
   "recorded": [
     "mcp-read-and-draft",
     "mcp-policy-blocks-send",
-    "mcp-policy-allows-send"
+    "mcp-policy-allows-send",
+    "mcp-policy-ask-standalone"
   ]
 }

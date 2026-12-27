@@ -44,6 +44,7 @@ import type {
   ComposeAutoSaveSecs,
   ComposeData,
   OutboxSendEvent,
+  OutgoingWarning,
   Signature,
   UndoSendSecs,
 } from "../types";
@@ -269,6 +270,10 @@ export function ComposeTab({
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [confirmMissingAttachOpen, setConfirmMissingAttachOpen] = useState(false);
+  const [outgoingWarnDialog, setOutgoingWarnDialog] = useState<{
+    warnings: OutgoingWarning[];
+    checkError: string | null;
+  } | null>(null);
   const [attachmentHintDismissed, setAttachmentHintDismissed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
@@ -1045,7 +1050,7 @@ export function ComposeTab({
     }
   }, [executeSendNow, onSent, tabId, t]);
 
-  const handleSend = useCallback((skipMissingAttachCheck = false) => {
+  const handleSend = useCallback((skipMissingAttachCheck = false, skipOutgoingWarnCheck = false) => {
     if (sendInFlightRef.current || sentFlagRef.current || sending || undoCountdown !== null || scheduledOutboxIdRef.current !== null) return;
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
@@ -1064,21 +1069,49 @@ export function ComposeTab({
       setConfirmMissingAttachOpen(true);
       return;
     }
-    if (undoSendSecs <= 0) {
-      void executeSendNow();
-      return;
-    }
+
     sendInFlightRef.current = true;
     setSending(true);
     setSendError(null);
     setSendErrorUnknown(false);
-    const staleFailedId = staleFailedOutboxIdRef.current ?? failedOutboxIdRef.current;
-    if (staleFailedId) {
-      failedOutboxIdRef.current = null;
-      staleFailedOutboxIdRef.current = null;
-      void api.discardOutboxMessage(staleFailedId).catch(() => {});
-    }
+
     void (async () => {
+      if (!skipOutgoingWarnCheck) {
+        try {
+          const warnings = await api.checkOutgoingRecipients(
+            snap.accountId,
+            validated.toList,
+            validated.ccList,
+            validated.bccList,
+            snap.inReplyTo ?? null,
+          );
+          if (warnings.length > 0) {
+            sendInFlightRef.current = false;
+            setSending(false);
+            setOutgoingWarnDialog({ warnings, checkError: null });
+            return;
+          }
+        } catch (err) {
+          sendInFlightRef.current = false;
+          setSending(false);
+          setOutgoingWarnDialog({ warnings: [], checkError: String(err) });
+          return;
+        }
+      }
+
+      if (undoSendSecs <= 0) {
+        sendInFlightRef.current = false;
+        setSending(false);
+        void executeSendNow();
+        return;
+      }
+
+      const staleFailedId = staleFailedOutboxIdRef.current ?? failedOutboxIdRef.current;
+      if (staleFailedId) {
+        failedOutboxIdRef.current = null;
+        staleFailedOutboxIdRef.current = null;
+        void api.discardOutboxMessage(staleFailedId).catch(() => {});
+      }
       try {
         if (saveInFlightRef.current) {
           await saveInFlightRef.current.catch(() => null);
@@ -1948,6 +1981,38 @@ export function ComposeTab({
         onConfirm={() => {
           setConfirmMissingAttachOpen(false);
           handleSend(true);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(outgoingWarnDialog)}
+        title={t("compose.outgoingWarnTitle")}
+        description={
+          outgoingWarnDialog
+            ? outgoingWarnDialog.checkError
+              ? t("compose.outgoingWarnCheckFailed", { err: outgoingWarnDialog.checkError })
+              : outgoingWarnDialog.warnings
+                  .map((w) =>
+                    w.kind === "lookalike_recipient"
+                      ? t("compose.outgoingWarnLookalike", {
+                          addr: w.affected_addresses.join(", "),
+                          ref: w.reference_value ?? "",
+                        })
+                      : t("compose.outgoingWarnMultiExternal", {
+                          count: w.affected_addresses.length,
+                          domains: w.external_domain_count ?? 2,
+                        }),
+                  )
+                  .join("\n")
+            : ""
+        }
+        cancelLabel={t("compose.outgoingWarnCancelBtn")}
+        confirmLabel={t("compose.outgoingWarnSendAnywayBtn")}
+        confirmDanger
+        onCancel={() => setOutgoingWarnDialog(null)}
+        onConfirm={() => {
+          setOutgoingWarnDialog(null);
+          handleSend(true, true);
         }}
       />
     </div>

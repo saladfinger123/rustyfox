@@ -10,7 +10,7 @@ use rustyfox_core::{
     model::{AccountSyncPolicy, AttachmentMeta, Label, MessageHeader, ThreadSummary},
     otp::DetectedAuthInfo,
 };
-use rustyfox_mcp_core::{McpEventBus, McpPolicy, http::validate_bearer_token};
+use rustyfox_mcp_core::{McpApprovalBroker, McpEventBus, McpPolicy, http::validate_bearer_token};
 use rustyfox_proto::sync::SyncMode;
 use rustyfox_storage::{PooledStorage, SecretStore, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
@@ -110,6 +110,7 @@ pub(crate) struct AppState {
     pub(crate) mcp_endpoint: Mutex<String>,
     pub(crate) mcp_running: Mutex<bool>,
     pub(crate) mcp_event_bus: McpEventBus,
+    pub(crate) mcp_approval_broker: McpApprovalBroker,
     pub(crate) idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     pub(crate) desktop_notifications: AtomicBool,
     pub(crate) locale_is_zh: AtomicBool,
@@ -588,6 +589,7 @@ pub(crate) struct RenderedMessage {
     pub(crate) reply_to: Option<String>,
     pub(crate) one_click_unsubscribe_url: Option<String>,
     pub(crate) auth_info: Option<DetectedAuthInfo>,
+    pub(crate) warnings: Vec<rustyfox_core::sender_warnings::MessageWarning>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

@@ -226,6 +226,7 @@ describe("Batch 3 (D5 TitleBar/StatusBar MCP, D6 Header/Attachments, D7 List-fir
           max_sends_per_hour: 20,
           max_attachment_read_mb: 10,
           max_recipients_per_send: 20,
+          approval_timeout_secs: 55,
           allowed_accounts: [],
           allowed_recipient_domains: [],
         },

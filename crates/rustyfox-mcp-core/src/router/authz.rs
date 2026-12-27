@@ -7,6 +7,7 @@ use rustyfox_core::{
     display::{BodySource, display_text},
     html::sanitize_email_html,
     model::{AccountKind, AttachmentMeta, Folder, MessageDetail, MessageHeader, MessageSyncState},
+    sender_warnings::MessageWarning,
 };
 use rustyfox_storage::StorageStore;
 use serde::Serialize;
@@ -36,6 +37,8 @@ pub struct UntrustedMessageOutput {
     pub alternative_text: Option<String>,
     pub sanitized_html: Option<String>,
     pub attachments: Vec<AttachmentMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<MessageWarning>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,5 +254,6 @@ pub(super) fn frame_untrusted_message(
         alternative_text: framed_alt,
         sanitized_html,
         attachments: visible_attachments,
+        warnings: Vec::new(),
     }
 }

@@ -6,6 +6,17 @@ use super::{
     StorageError, StorageStore, kind_to_str, role_to_str, row_to_account, str_to_role, tls_to_str,
 };
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FolderSyncSnapshot {
+    pub status_messages: Option<u32>,
+    pub status_uidnext: Option<u32>,
+    pub status_unseen: Option<u32>,
+    pub highest_modseq: Option<u64>,
+    pub sync_complete: bool,
+    pub last_full_reconcile_at: i64,
+    pub sync_policy_fingerprint: String,
+}
+
 pub struct RebuildMessageRow {
     pub id: String,
     pub account_id: String,
@@ -383,7 +394,12 @@ impl StorageStore {
         let db_res = (|| -> Result<(), StorageError> {
             for (fid, old_imap, new_imap, _, new_disp) in &rename_targets {
                 self.conn.execute(
-                    "UPDATE folders SET imap_name = ?1, display_name = ?2 WHERE id = ?3",
+                    "UPDATE folders
+                     SET imap_name = ?1, display_name = ?2,
+                         status_messages = NULL, status_uidnext = NULL, status_unseen = NULL,
+                         highest_modseq = NULL, sync_complete = 0, last_full_reconcile_at = 0,
+                         sync_policy_fingerprint = ''
+                     WHERE id = ?3",
                     params![new_imap, new_disp, fid],
                 )?;
                 self.conn.execute(
@@ -544,6 +560,7 @@ impl StorageStore {
         )?;
         self.conn
             .execute("DELETE FROM messages WHERE folder_id = ?1", params![folder_id])?;
+        self.clear_folder_sync_snapshot(folder_id)?;
         let deleted_count = rows.len();
         let uids: Vec<u32> = rows.iter().filter_map(|(uid, _)| *uid).collect();
         let rels: Vec<String> = rows
@@ -807,7 +824,12 @@ impl StorageStore {
             params![folder_id],
         )?;
         self.conn.execute(
-            "UPDATE folders SET uid_validity = ?1, last_uid = 0 WHERE id = ?2",
+            "UPDATE folders
+             SET uid_validity = ?1, last_uid = 0,
+                 status_messages = NULL, status_uidnext = NULL, status_unseen = NULL,
+                 highest_modseq = NULL, sync_complete = 0, last_full_reconcile_at = 0,
+                 sync_policy_fingerprint = ''
+             WHERE id = ?2",
             params![new_uid_validity, folder_id],
         )?;
         Ok(cleared)
@@ -948,6 +970,97 @@ impl StorageStore {
         self.conn.execute(
             "UPDATE folders SET sync_initialized = 1 WHERE id = ?1",
             params![folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_folder_sync_snapshot(&self, folder_id: &str) -> Result<FolderSyncSnapshot, StorageError> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT status_messages, status_uidnext, status_unseen, highest_modseq,
+                        sync_complete, last_full_reconcile_at, sync_policy_fingerprint
+                 FROM folders WHERE id = ?1",
+            )?
+            .query_row(params![folder_id], |r| {
+                let status_messages: Option<i64> = r.get(0)?;
+                let status_uidnext: Option<i64> = r.get(1)?;
+                let status_unseen: Option<i64> = r.get(2)?;
+                let highest_modseq: Option<i64> = r.get(3)?;
+                let sync_complete: i64 = r.get(4)?;
+                let last_full_reconcile_at: i64 = r.get(5)?;
+                let sync_policy_fingerprint: String = r.get(6)?;
+                Ok(FolderSyncSnapshot {
+                    status_messages: status_messages.and_then(|v| u32::try_from(v).ok()),
+                    status_uidnext: status_uidnext.and_then(|v| u32::try_from(v).ok()),
+                    status_unseen: status_unseen.and_then(|v| u32::try_from(v).ok()),
+                    highest_modseq: highest_modseq.and_then(|v| u64::try_from(v).ok()),
+                    sync_complete: sync_complete != 0,
+                    last_full_reconcile_at,
+                    sync_policy_fingerprint,
+                })
+            })
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn save_folder_sync_snapshot(
+        &self,
+        folder_id: &str,
+        snap: &FolderSyncSnapshot,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE folders
+             SET status_messages = ?1,
+                 status_uidnext = ?2,
+                 status_unseen = ?3,
+                 highest_modseq = ?4,
+                 sync_complete = ?5,
+                 last_full_reconcile_at = ?6,
+                 sync_policy_fingerprint = ?7
+             WHERE id = ?8",
+            params![
+                snap.status_messages.map(i64::from),
+                snap.status_uidnext.map(i64::from),
+                snap.status_unseen.map(i64::from),
+                snap.highest_modseq.and_then(|v| i64::try_from(v).ok()),
+                i32::from(snap.sync_complete),
+                snap.last_full_reconcile_at,
+                snap.sync_policy_fingerprint,
+                folder_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_folder_sync_snapshot(&self, folder_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE folders
+             SET status_messages = NULL,
+                 status_uidnext = NULL,
+                 status_unseen = NULL,
+                 highest_modseq = NULL,
+                 sync_complete = 0,
+                 last_full_reconcile_at = 0,
+                 sync_policy_fingerprint = ''
+             WHERE id = ?1",
+            params![folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_account_folder_sync_snapshots(&self, account_id: &str) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE folders
+             SET status_messages = NULL,
+                 status_uidnext = NULL,
+                 status_unseen = NULL,
+                 highest_modseq = NULL,
+                 sync_complete = 0,
+                 last_full_reconcile_at = 0,
+                 sync_policy_fingerprint = ''
+             WHERE account_id = ?1",
+            params![account_id],
         )?;
         Ok(())
     }

@@ -28,8 +28,8 @@
 4. **Dual-Mode MCP Security & Concurrency**:
    - Desktop app embeds localhost-only Streamable HTTP (`127.0.0.1:47291/mcp` + `/health`) protected by constant-time Bearer token auth (`WindowsCredentialStore` key `mcp:bearer_token`). Reject any non-loopback bind address.
    - `rustyfox-mcp.exe` (`stdio`) probes `127.0.0.1:47291/health` first and proxies to the running desktop app; only falls back to direct SQLite WAL mode when desktop is not running (or `RUSTYFOX_MCP_STANDALONE=1`).
-   - All write switches in `mcp_policy.toml` default to `false`.
-   - **Never expose any MCP tool that edits `mcp_policy.toml`**. Policy changes happen only in desktop UI or by editing the file directly.
+   - All write switches in `mcp_policy.toml` default to `false`. High-risk switches (`allow_send`, `allow_delete`, `allow_permanent_delete`) accept tri-state `false` / `"ask"` / `true` (unknown strings fail closed); `limits.approval_timeout_secs` defaults to `55` (`15..=300`, out-of-range fails closed). `"ask"` requires interactive desktop approval with SHA-256 content/target hash binding and returns `approval_unavailable` (never degrading to allow) when desktop is not running or in standalone mode.
+   - **Never expose any MCP tool that edits `mcp_policy.toml` or approves requests**. Policy changes happen only in desktop UI or by editing the file directly; approvals happen only via desktop UI IPC.
    - `max_sends_per_hour` is enforced by rolling 1-hour aggregation over SQLite `mcp_audit_log` (never process-local in-memory counters).
 
 5. **Anti-AI-Slop Desktop UI (`docs/DESIGN.md`)**:

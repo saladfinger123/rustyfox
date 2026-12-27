@@ -391,6 +391,7 @@ use crate::{
             mcp_endpoint: Mutex::new(String::new()),
             mcp_running: Mutex::new(false),
             mcp_event_bus: rustyfox_mcp_core::McpEventBus::default(),
+            mcp_approval_broker: rustyfox_mcp_core::McpApprovalBroker::new(),
             idle_handles: Mutex::new(HashMap::new()),
             desktop_notifications: AtomicBool::new(false),
             locale_is_zh: AtomicBool::new(true),

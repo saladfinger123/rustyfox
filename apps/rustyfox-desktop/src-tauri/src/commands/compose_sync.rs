@@ -931,6 +931,49 @@ pub(crate) async fn flush_scheduled_outbox_ui(
 }
 
 #[tauri::command]
+pub(crate) async fn check_outgoing_recipients(
+    state: State<'_, AppState>,
+    account_id: String,
+    to_addrs: Vec<String>,
+    cc_addrs: Vec<String>,
+    bcc_addrs: Vec<String>,
+    in_reply_to: Option<String>,
+) -> Result<Vec<rustyfox_core::sender_warnings::OutgoingWarning>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let known_contacts: Vec<String> = store
+            .list_contacts(None, None)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|c| c.email)
+            .collect();
+        let own_accounts: Vec<String> = store
+            .list_accounts()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|a| a.email)
+            .collect();
+        let original_visible = match in_reply_to.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(mid) => store
+                .find_visible_participants_by_rfc_message_id(&account_id, mid)
+                .map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        Ok(rustyfox_core::sender_warnings::evaluate_outgoing_warnings(
+            &to_addrs,
+            &cc_addrs,
+            &bcc_addrs,
+            &known_contacts,
+            &own_accounts,
+            &original_visible,
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn list_outbox_messages(
     state: State<'_, AppState>,
     account_id: Option<String>,
@@ -1071,7 +1114,7 @@ pub(crate) async fn sync_account_ui(
             &acct_for_sync,
             &pw_for_sync,
             max_per_folder,
-            SyncMode::Full,
+            SyncMode::ManualFull,
             Some(&on_progress),
         ))
         .map_err(|e| e.to_string())

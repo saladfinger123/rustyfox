@@ -340,3 +340,64 @@ export function extractHttpsHost(rawUrl: string): string {
     return "";
   }
 }
+
+const TWO_LEVEL_PUBLIC_SUFFIXES = new Set([
+  "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
+  "com.hk", "com.tw", "com.sg", "com.au", "co.jp", "ne.jp", "or.jp", "co.kr", "com.br",
+  "com.mx", "com.sa", "co.in", "com.tr", "co.za", "co.nz",
+]);
+
+function registrableDomainClient(host: string): string {
+  const labels = host.trim().replace(/\.+$/, "").toLowerCase().split(".").filter(Boolean);
+  if (labels.length <= 2) return labels.join(".");
+  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+  if (TWO_LEVEL_PUBLIC_SUFFIXES.has(lastTwo) && labels.length >= 3) {
+    return `${labels[labels.length - 3]}.${lastTwo}`;
+  }
+  return lastTwo;
+}
+
+/**
+ * Returns `{ displayedHost, actualHost }` when anchor visible text explicitly
+ * displays a URL or domain name pointing to a different registrable domain than `href`.
+ */
+export function detectLinkDomainMismatch(
+  linkText: string,
+  href: string,
+): { displayedHost: string; actualHost: string } | null {
+  const trimmed = linkText.trim().replace(/^[<[\]("']+|[>[\])"']+$/g, "");
+  if (!trimmed || trimmed.length > 256 || /\s/.test(trimmed)) return null;
+
+  let withoutScheme: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    withoutScheme = trimmed.replace(/^https?:\/\//i, "");
+  } else if (/^www\./i.test(trimmed)) {
+    withoutScheme = trimmed;
+  } else {
+    if (trimmed.includes("@")) return null;
+    const hostPart = trimmed.split(/[/?#]/)[0] ?? "";
+    const labels = hostPart.split(".");
+    if (labels.length < 2) return null;
+    const tld = labels[labels.length - 1] ?? "";
+    if (!/^[a-z]{2,10}$/i.test(tld)) return null;
+    if (!labels.every((l) => /^[a-z0-9-]+$/i.test(l))) return null;
+    withoutScheme = trimmed;
+  }
+
+  const authority = withoutScheme.split(/[/?#]/)[0] ?? "";
+  if (authority.includes("@")) return null;
+  const displayedHost = authority.split(":")[0].replace(/\.+$/, "").toLowerCase();
+  if (!displayedHost || !displayedHost.includes(".")) return null;
+
+  let actualHost = "";
+  try {
+    const parsed = new URL(href);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    actualHost = parsed.hostname.replace(/\.+$/, "").toLowerCase();
+  } catch {
+    return null;
+  }
+  if (!actualHost || displayedHost === actualHost) return null;
+  if (registrableDomainClient(displayedHost) === registrableDomainClient(actualHost)) return null;
+  return { displayedHost, actualHost };
+}

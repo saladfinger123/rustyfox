@@ -15,7 +15,7 @@ use rustyfox_core::{
         MessageDetail, MessageSyncState, RetentionPolicy, SyncDownloadScope, SyncTimeWindow,
     },
 };
-use rustyfox_storage::{EmlStore, StorageStore, eml_store::hex_sha256};
+use rustyfox_storage::{EmlStore, FolderSyncSnapshot, StorageStore, eml_store::hex_sha256};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
@@ -34,11 +34,61 @@ use crate::{
 };
 
 const SYNC_BATCH_SIZE: usize = 16;
+const FULL_RECONCILE_INTERVAL_SECS: i64 = 6 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncMode {
     Full,
+    ManualFull,
     IncrementalInbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreSyncStatus {
+    exists: u32,
+    uid_next: u32,
+    uid_validity: u32,
+    unseen: u32,
+    highest_modseq: Option<u64>,
+}
+
+fn server_supports_condstore(caps: &[String]) -> bool {
+    caps.iter()
+        .any(|c| c.eq_ignore_ascii_case("CONDSTORE") || c.eq_ignore_ascii_case("QRESYNC"))
+}
+
+fn compute_sync_policy_fingerprint(policy: &AccountSyncPolicy, max_per_folder: usize) -> String {
+    format!(
+        "{:?}|{}|{:?}|{}|{}|{}",
+        policy.time_window,
+        policy.since_date.as_deref().unwrap_or(""),
+        policy.download_scope,
+        policy.max_auto_download_mb,
+        policy.download_inline_images_kb,
+        max_per_folder
+    )
+}
+
+fn pre_sync_status_matches_snapshot(
+    folder: &Folder,
+    snap: &FolderSyncSnapshot,
+    st: &PreSyncStatus,
+    condstore_supported: bool,
+) -> bool {
+    if folder.uid_validity != Some(st.uid_validity) {
+        return false;
+    }
+    if snap.status_messages != Some(st.exists)
+        || snap.status_uidnext != Some(st.uid_next)
+        || snap.status_unseen != Some(st.unseen)
+    {
+        return false;
+    }
+    if condstore_supported {
+        matches!((snap.highest_modseq, st.highest_modseq), (Some(a), Some(b)) if a > 0 && a == b)
+    } else {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
@@ -711,7 +761,7 @@ where
                 };
                 vec![inbox]
             }
-            SyncMode::Full => {
+            SyncMode::Full | SyncMode::ManualFull => {
                 emit_progress(
                     on_progress,
                     SyncProgressEvent {
@@ -775,6 +825,7 @@ where
 
     let now_ts = Utc::now().timestamp();
     let cutoff_ts = compute_window_cutoff(policy.time_window, policy.since_date.as_deref(), now_ts);
+    let policy_fp = compute_sync_policy_fingerprint(policy, max_per_folder);
 
     let mut summary = SyncSummary {
         account_id: account.id.clone(),
@@ -792,9 +843,99 @@ where
         .collect();
     let folder_total = active_folders.len();
 
+    // B1: Before the first SELECT, probe non-INBOX folders with STATUS during automatic Full sync.
+    // Unchanged complete folders within the 6-hour full-reconcile window skip SELECT & FETCH
+    // while still participating in local retention pruning.
+    let mut pre_status_by_folder: HashMap<String, PreSyncStatus> = HashMap::new();
+    let mut skip_folder_ids: HashSet<String> = HashSet::new();
+    if !explicit_targets && mode == SyncMode::Full {
+        let condstore_supported = server_supports_condstore(caps);
+        let status_items = if condstore_supported {
+            "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
+        } else {
+            "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN)"
+        };
+        let mut status_disabled = false;
+        for folder in &active_folders {
+            if status_disabled || folder.role == FolderRole::Inbox {
+                continue;
+            }
+            let status_res = with_imap_timeout("IMAP STATUS", async {
+                session
+                    .status(&folder.imap_name, status_items)
+                    .await
+                    .map_err(|e| map_imap_err(&format!("STATUS '{}' failed", folder.imap_name), e))
+            })
+            .await;
+            match status_res {
+                Ok(mbox) => {
+                    let has_required = mbox.uid_next.is_some()
+                        && mbox.uid_validity.is_some()
+                        && mbox.unseen.is_some()
+                        && (!condstore_supported || mbox.highest_modseq.is_some_and(|m| m > 0));
+                    if has_required {
+                        let st = PreSyncStatus {
+                            exists: mbox.exists,
+                            uid_next: mbox.uid_next.unwrap(),
+                            uid_validity: mbox.uid_validity.unwrap(),
+                            unseen: mbox.unseen.unwrap(),
+                            highest_modseq: mbox.highest_modseq.filter(|&m| m > 0),
+                        };
+                        pre_status_by_folder.insert(folder.id.clone(), st);
+                        let has_pending = pending_uids_by_folder
+                            .get(&folder.imap_name)
+                            .is_some_and(|s| !s.is_empty());
+                        if !has_pending
+                            && let Ok(snap) = store.get_folder_sync_snapshot(&folder.id)
+                            && snap.sync_complete
+                            && snap.sync_policy_fingerprint == policy_fp
+                            && now_ts.saturating_sub(snap.last_full_reconcile_at)
+                                <= FULL_RECONCILE_INTERVAL_SECS
+                            && pre_sync_status_matches_snapshot(
+                                folder,
+                                &snap,
+                                &st,
+                                condstore_supported,
+                            )
+                        {
+                            skip_folder_ids.insert(folder.id.clone());
+                        }
+                    }
+                }
+                Err(err) if err.is_transient_network() => {
+                    if reconnect_budget > 0 && let Some(recon) = reconnector.as_mut() {
+                        reconnect_budget -= 1;
+                        match recon.reconnect().await {
+                            Ok((new_sess, new_caps)) => {
+                                *session = new_sess;
+                                *caps = new_caps;
+                                status_disabled = true;
+                            }
+                            Err(re_err) => {
+                                return Err(re_err);
+                            }
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Err(_) => {
+                    // Server rejected STATUS (e.g. BAD/NO): disable STATUS optimization for this session.
+                    status_disabled = true;
+                }
+            }
+        }
+    }
+
     for (folder_pos, folder) in active_folders.into_iter().enumerate() {
+        if skip_folder_ids.contains(&folder.id) {
+            synced_folder_ids.push(folder.id.clone());
+            summary.folders_synced += 1;
+            continue;
+        }
         let folder_index = folder_pos + 1;
         let imap_name = folder.imap_name.clone();
+        let pre_status = pre_status_by_folder.get(&folder.id).copied();
         emit_progress(
             on_progress,
             SyncProgressEvent {
@@ -819,7 +960,10 @@ where
                 max_per_folder,
                 mode,
                 policy,
+                &policy_fp,
+                now_ts,
                 cutoff_ts,
+                pre_status,
                 &pending_uids_by_folder,
                 disable_bs,
                 folder_index,
@@ -949,7 +1093,10 @@ async fn sync_one_folder_with_policy<T>(
     max_per_folder: usize,
     mode: SyncMode,
     policy: &AccountSyncPolicy,
+    policy_fp: &str,
+    now_ts: i64,
     cutoff_ts: Option<i64>,
+    pre_status: Option<PreSyncStatus>,
     pending_uids_by_folder: &HashMap<String, HashSet<u32>>,
     disable_bodystructure: bool,
     folder_index: usize,
@@ -963,12 +1110,20 @@ where
     let mut folder = initial_folder.clone();
     let imap_name = folder.imap_name.clone();
     let display_name = folder.display_name.clone();
+    let condstore_supported = server_supports_condstore(caps);
 
     let mailbox = match with_imap_timeout("IMAP SELECT", async {
-        session
-            .select(&imap_name)
-            .await
-            .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
+        if condstore_supported {
+            session
+                .select_condstore(&imap_name)
+                .await
+                .map_err(|e| map_imap_err(&format!("SELECT CONDSTORE '{imap_name}' failed"), e))
+        } else {
+            session
+                .select(&imap_name)
+                .await
+                .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
+        }
     })
     .await
     {
@@ -1035,9 +1190,28 @@ where
         .map(|(id, uid, read, starred)| (uid, (id, read, starred)))
         .collect();
 
+    let prev_snap = store
+        .get_folder_sync_snapshot(&folder.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    let remote_modseq = mailbox.highest_modseq.filter(|&m| m > 0);
+    let can_use_condstore = !use_incremental_range
+        && mode == SyncMode::Full
+        && pre_reset_ids.is_none()
+        && cutoff_ts.is_none()
+        && condstore_supported
+        && prev_snap.sync_complete
+        && prev_snap.sync_policy_fingerprint == policy_fp
+        && folder.last_uid > 0
+        && now_ts.saturating_sub(prev_snap.last_full_reconcile_at) <= FULL_RECONCILE_INTERVAL_SECS
+        && prev_snap
+            .highest_modseq
+            .is_some_and(|stored| stored > 0 && remote_modseq.is_some_and(|rem| rem >= stored));
+
     let mut missing_uids: Vec<u32> = Vec::new();
     let mut remote_max_uid = folder.last_uid;
     let mut window_applied = false;
+    let mut skipped_pending_flag_uid = false;
+    let mut used_condstore_incremental = false;
 
     if use_incremental_range {
         if mailbox.exists > 0 {
@@ -1077,6 +1251,155 @@ where
                 let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
                 if !is_pending && !local_by_uid.contains_key(&uid) {
                     missing_uids.push(uid);
+                }
+            }
+        }
+    } else if can_use_condstore && mailbox.exists > 0 {
+        used_condstore_incremental = true;
+        let stored_modseq = prev_snap.highest_modseq.expect("checked in can_use_condstore");
+        let rem_modseq = remote_modseq.expect("checked in can_use_condstore");
+        let pending_uids = pending_uids_by_folder.get(&imap_name);
+        let mut flag_updates: Vec<(String, bool, bool)> = Vec::new();
+
+        // B2 Step 1: Fetch only flags modified since `stored_modseq`.
+        if rem_modseq > stored_modseq {
+            let query = format!("(UID FLAGS) (CHANGEDSINCE {stored_modseq})");
+            let changed_fetches: Vec<_> = {
+                let stream = with_imap_timeout("IMAP UID FLAGS CHANGEDSINCE", async {
+                    session
+                        .uid_fetch("1:*", &query)
+                        .await
+                        .map_err(|e| {
+                            map_imap_err(
+                                &format!("UID FLAGS CHANGEDSINCE failed for '{imap_name}'"),
+                                e,
+                            )
+                        })
+                })
+                .await?;
+                collect_stream_with_idle_timeout(
+                    "IMAP UID FLAGS CHANGEDSINCE",
+                    stream,
+                    IMAP_STREAM_IDLE_TIMEOUT,
+                    IMAP_STREAM_MAX_TOTAL,
+                )
+                .await?
+            };
+
+            for item in changed_fetches {
+                let Some(uid) = item.uid else {
+                    continue;
+                };
+                remote_max_uid = remote_max_uid.max(uid);
+                let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
+                let (remote_read, remote_starred) = flags_to_bools(item.flags());
+                if let Some((msg_id, local_read, local_starred)) = local_by_uid.get(&uid) {
+                    if is_pending {
+                        skipped_pending_flag_uid = true;
+                    } else if *local_read != remote_read || *local_starred != remote_starred {
+                        flag_updates.push((msg_id.clone(), remote_read, remote_starred));
+                    }
+                }
+            }
+        }
+
+        // B2 Step 2: Fetch any newly arrived UIDs (`<last_uid+1>:*`).
+        let new_range = format!("{}:*", folder.last_uid.saturating_add(1));
+        let new_fetches: Vec<_> = {
+            let stream = with_imap_timeout("IMAP UID NEW CONDSTORE", async {
+                session
+                    .uid_fetch(&new_range, "(UID FLAGS)")
+                    .await
+                    .map_err(|e| {
+                        map_imap_err(
+                            &format!("UID FLAGS new-range fetch failed for '{imap_name}'"),
+                            e,
+                        )
+                    })
+            })
+            .await?;
+            collect_stream_with_idle_timeout(
+                "IMAP UID NEW CONDSTORE",
+                stream,
+                IMAP_STREAM_IDLE_TIMEOUT,
+                IMAP_STREAM_MAX_TOTAL,
+            )
+            .await?
+        };
+        for item in new_fetches {
+            let Some(uid) = item.uid else {
+                continue;
+            };
+            if uid <= folder.last_uid {
+                continue;
+            }
+            remote_max_uid = remote_max_uid.max(uid);
+            let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
+            if !is_pending && !local_by_uid.contains_key(&uid) {
+                missing_uids.push(uid);
+            }
+        }
+
+        // B2 Step 3: CONDSTORE does not report expunges; reconcile deletions via UID SEARCH ALL.
+        let expunged_ids: Vec<String> = if local_by_uid.is_empty() {
+            Vec::new()
+        } else {
+            let live_uids = with_imap_timeout("IMAP UID SEARCH ALL", async {
+                session
+                    .uid_search("ALL")
+                    .await
+                    .map_err(|e| {
+                        map_imap_err(&format!("UID SEARCH ALL failed for '{imap_name}'"), e)
+                    })
+            })
+            .await?;
+            if live_uids.is_empty() {
+                return Err(FolderStepError::Other(ImapError::Protocol(format!(
+                    "UID SEARCH ALL returned empty set for non-empty folder '{imap_name}' (exists={})",
+                    mailbox.exists
+                ))));
+            }
+            local_by_uid
+                .iter()
+                .filter(|(uid, _)| !live_uids.contains(uid))
+                .map(|(_, (id, _, _))| id.clone())
+                .collect()
+        };
+
+        if !flag_updates.is_empty() || !expunged_ids.is_empty() {
+            let mut emls_to_unlink: Vec<String> = Vec::new();
+            store
+                .begin_tx()
+                .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            let phase1_res = (|| -> Result<(), ImapError> {
+                for (id, r, s) in flag_updates {
+                    store
+                        .set_message_flags_quiet(&id, Some(r), Some(s))
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                }
+                for id in expunged_ids {
+                    if let Some((_, rel)) = store
+                        .delete_message_db_only(&id)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?
+                        && !rel.is_empty()
+                    {
+                        emls_to_unlink.push(rel);
+                    }
+                }
+                Ok(())
+            })();
+            match phase1_res {
+                Ok(()) => {
+                    store
+                        .commit_tx()
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    for rel in emls_to_unlink {
+                        let _ = eml_store.quarantine_eml(&rel);
+                    }
+                }
+                Err(e) => {
+                    let _ = store.rollback_tx();
+                    return Err(e.into());
                 }
             }
         }
@@ -1134,9 +1457,9 @@ where
                 let is_pending = pending_uids.is_some_and(|s| s.contains(&uid));
                 let (remote_read, remote_starred) = flags_to_bools(item.flags());
                 if let Some((msg_id, local_read, local_starred)) = local_by_uid.get(&uid) {
-                    if !is_pending
-                        && (*local_read != remote_read || *local_starred != remote_starred)
-                    {
+                    if is_pending {
+                        skipped_pending_flag_uid = true;
+                    } else if *local_read != remote_read || *local_starred != remote_starred {
                         flag_updates.push((msg_id.clone(), remote_read, remote_starred));
                     }
                 } else if !is_pending
@@ -1315,6 +1638,38 @@ where
     store
         .mark_folder_sync_initialized(&folder.id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
+
+    if matches!(mode, SyncMode::Full | SyncMode::ManualFull) {
+        let is_complete = !truncated_incremental
+            && !max_per_folder_truncated
+            && !had_partial_items
+            && !disable_bodystructure;
+        let can_advance_modseq = is_complete && !skipped_pending_flag_uid;
+        let next_modseq = if can_advance_modseq {
+            pre_status
+                .and_then(|s| s.highest_modseq)
+                .or(remote_modseq)
+        } else {
+            prev_snap.highest_modseq
+        };
+        let next_snap = FolderSyncSnapshot {
+            status_messages: pre_status.map(|s| s.exists),
+            status_uidnext: pre_status.map(|s| s.uid_next),
+            status_unseen: pre_status.map(|s| s.unseen),
+            highest_modseq: next_modseq,
+            sync_complete: is_complete,
+            last_full_reconcile_at: if !used_condstore_incremental && is_complete {
+                now_ts
+            } else {
+                prev_snap.last_full_reconcile_at
+            },
+            sync_policy_fingerprint: policy_fp.to_string(),
+        };
+        store
+            .save_folder_sync_snapshot(&folder.id, &next_snap)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    }
+
     if filter_writebacks_enqueued {
         let _ = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await;
     }
@@ -3546,9 +3901,18 @@ mod tests {
         mime_hdrs: HashMap<(String, u32, String), Vec<u8>>,
         sections: HashMap<(String, u32, String), Vec<u8>>,
         fail_fetch_folders: HashSet<String>,
+        fail_store_folders: HashSet<String>,
         return_empty_fetch_folders: HashSet<String>,
         selected_order: Vec<String>,
+        status_order: Vec<String>,
+        changed_since_queries: Vec<(String, u64)>,
         omit_uidnext: bool,
+        status_bad: bool,
+        status_omit_unseen: bool,
+        advertise_condstore: bool,
+        folder_modseq: HashMap<String, u64>,
+        msg_modseq: HashMap<(String, u32), u64>,
+        return_empty_search_folders: HashSet<String>,
     }
 
     async fn spawn_multi_folder_server(
@@ -3562,7 +3926,14 @@ mod tests {
                 tokio::spawn(async move {
                     let (rd, mut wr) = socket.into_split();
                     let mut reader = BufReader::new(rd);
-                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 IDLE] Mock Multi\r\n").await;
+                    let cap_line = if state.lock().unwrap().advertise_condstore {
+                        "IMAP4rev1 IDLE CONDSTORE"
+                    } else {
+                        "IMAP4rev1 IDLE"
+                    };
+                    let _ = wr
+                        .write_all(format!("* OK [CAPABILITY {cap_line}] Mock Multi\r\n").as_bytes())
+                        .await;
                     let mut selected: Option<String> = None;
                     let mut line = String::new();
                     loop {
@@ -3579,7 +3950,54 @@ mod tests {
                                 let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
                             }
                             "CAPABILITY" => {
-                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 IDLE\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                                let _ = wr.write_all(format!("* CAPABILITY {cap_line}\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                            }
+                            "STATUS" => {
+                                let (folder_arg, status_bad, omit_unseen, adv_cs, found) = {
+                                    let mut st = state.lock().unwrap();
+                                    let folder_part = if let Some(qrest) = rest.strip_prefix('"') {
+                                        qrest.split('"').next().unwrap_or("").to_string()
+                                    } else {
+                                        rest.split_whitespace().next().unwrap_or("").to_string()
+                                    };
+                                    st.status_order.push(folder_part.clone());
+                                    let found = st
+                                        .folders
+                                        .iter()
+                                        .find(|(n, _, _, _)| n == &folder_part)
+                                        .map(|(_, _, uv, msgs)| {
+                                            let max_uid = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
+                                            let unseen = msgs
+                                                .iter()
+                                                .filter(|m| !m.seen)
+                                                .count();
+                                            let modseq = st.folder_modseq.get(&folder_part).copied();
+                                            (*uv, msgs.len(), max_uid + 1, unseen, modseq)
+                                        });
+                                    (folder_part, st.status_bad, st.status_omit_unseen, st.advertise_condstore, found)
+                                };
+                                if status_bad {
+                                    let _ = wr.write_all(format!("{tag} BAD STATUS not supported\r\n").as_bytes()).await;
+                                } else if let Some((uv, exists, uidnext, unseen, modseq)) = found {
+                                    let mut items = vec![
+                                        format!("MESSAGES {exists}"),
+                                        format!("UIDNEXT {uidnext}"),
+                                        format!("UIDVALIDITY {uv}"),
+                                    ];
+                                    if !omit_unseen {
+                                        items.push(format!("UNSEEN {unseen}"));
+                                    }
+                                    if adv_cs && let Some(ms) = modseq {
+                                        items.push(format!("HIGHESTMODSEQ {ms}"));
+                                    }
+                                    let resp = format!(
+                                        "* STATUS \"{folder_arg}\" ({})\r\n{tag} OK STATUS\r\n",
+                                        items.join(" ")
+                                    );
+                                    let _ = wr.write_all(resp.as_bytes()).await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} NO missing\r\n").as_bytes()).await;
+                                }
                             }
                             "LIST" => {
                                 let folders = state.lock().unwrap().folders.clone();
@@ -3589,25 +4007,35 @@ mod tests {
                                 let _ = wr.write_all(format!("{tag} OK LIST\r\n").as_bytes()).await;
                             }
                             "SELECT" => {
-                                let folder_arg = rest.trim().trim_matches('"').to_string();
+                                let raw_arg = rest.trim();
+                                let folder_arg = if let Some(qrest) = raw_arg.strip_prefix('"') {
+                                    qrest.split('"').next().unwrap_or("").to_string()
+                                } else {
+                                    raw_arg.split_whitespace().next().unwrap_or("").to_string()
+                                };
                                 let found = {
                                     let mut st = state.lock().unwrap();
                                     st.selected_order.push(folder_arg.clone());
                                     let omit_un = st.omit_uidnext;
+                                    let modseq = st.folder_modseq.get(&folder_arg).copied();
                                     st.folders
                                         .iter()
                                         .find(|(n, _, _, _)| n == &folder_arg)
-                                        .map(|(_, _, uv, msgs)| (*uv, msgs.len(), omit_un, msgs.last().map(|m| m.uid).unwrap_or(0)))
+                                        .map(|(_, _, uv, msgs)| (*uv, msgs.len(), omit_un, msgs.iter().map(|m| m.uid).max().unwrap_or(0), modseq))
                                 };
-                                if let Some((uv, exists, omit_un, max_uid)) = found {
+                                if let Some((uv, exists, omit_un, max_uid, modseq)) = found {
                                     selected = Some(folder_arg);
                                     let uidnext_line = if omit_un {
                                         String::new()
                                     } else {
                                         format!("* OK [UIDNEXT {}] ok\r\n", max_uid + 1)
                                     };
+                                    let modseq_line = match modseq {
+                                        Some(ms) => format!("* OK [HIGHESTMODSEQ {ms}] ok\r\n"),
+                                        None => String::new(),
+                                    };
                                     let resp = format!(
-                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {uv}] ok\r\n{uidnext_line}{tag} OK [READ-WRITE] SELECT\r\n"
+                                        "* {exists} EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {uv}] ok\r\n{uidnext_line}{modseq_line}{tag} OK [READ-WRITE] SELECT\r\n"
                                     );
                                     let _ = wr.write_all(resp.as_bytes()).await;
                                 } else {
@@ -3621,7 +4049,7 @@ mod tests {
                                 let uid_set = rparts.next().unwrap_or("");
                                 let items = rparts.next().unwrap_or("");
                                 let items_upper = items.to_ascii_uppercase();
-                                let (msgs, bad_bs, mime_hdrs, sections, fail_fetch, empty_fetch) = {
+                                let (msgs, bad_bs, mime_hdrs, sections, fail_fetch, fail_store, empty_fetch, empty_search, msg_modseq) = {
                                     let st = state.lock().unwrap();
                                     let msgs = st
                                         .folders
@@ -3635,12 +4063,19 @@ mod tests {
                                         st.mime_hdrs.clone(),
                                         st.sections.clone(),
                                         st.fail_fetch_folders.contains(&cur_folder),
+                                        st.fail_store_folders.contains(&cur_folder),
                                         st.return_empty_fetch_folders.contains(&cur_folder),
+                                        st.return_empty_search_folders.contains(&cur_folder),
+                                        st.msg_modseq.clone(),
                                     )
                                 };
                                 if sub == "SEARCH" {
-                                    let ids: Vec<String> = msgs.iter().map(|m| m.uid.to_string()).collect();
-                                    let _ = wr.write_all(format!("* SEARCH {}\r\n{tag} OK SEARCH\r\n", ids.join(" ")).as_bytes()).await;
+                                    if empty_search {
+                                        let _ = wr.write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes()).await;
+                                    } else {
+                                        let ids: Vec<String> = msgs.iter().map(|m| m.uid.to_string()).collect();
+                                        let _ = wr.write_all(format!("* SEARCH {}\r\n{tag} OK SEARCH\r\n", ids.join(" ")).as_bytes()).await;
+                                    }
                                 } else if sub == "FETCH" {
                                     if fail_fetch {
                                         let _ = wr.write_all(format!("{tag} NO fetch failed\r\n").as_bytes()).await;
@@ -3649,6 +4084,23 @@ mod tests {
                                     if empty_fetch && !items_upper.contains("BODY") {
                                         let _ = wr.write_all(format!("{tag} OK empty glitch\r\n").as_bytes()).await;
                                         continue;
+                                    }
+                                    let changed_since: Option<u64> = items_upper
+                                        .find("CHANGEDSINCE ")
+                                        .and_then(|pos| {
+                                            let after = &items_upper[pos + "CHANGEDSINCE ".len()..];
+                                            let digits: String = after
+                                                .chars()
+                                                .take_while(|c| c.is_ascii_digit())
+                                                .collect();
+                                            digits.parse::<u64>().ok()
+                                        });
+                                    if let Some(cs) = changed_since {
+                                        state
+                                            .lock()
+                                            .unwrap()
+                                            .changed_since_queries
+                                            .push((cur_folder.clone(), cs));
                                     }
                                     let allowed = parse_uid_set_for_mock(uid_set, &msgs);
                                     let want_bs = items_upper.contains("BODYSTRUCTURE");
@@ -3670,6 +4122,12 @@ mod tests {
                                         }
                                     }
                                     for (seq_idx, m) in msgs.iter().enumerate() {
+                                        if let Some(cs) = changed_since {
+                                            let m_ms = msg_modseq.get(&(cur_folder.clone(), m.uid)).copied().unwrap_or(0);
+                                            if m_ms <= cs {
+                                                continue;
+                                            }
+                                        }
                                         if !allowed.contains(&m.uid) { continue; }
                                         let flag_str = match (m.seen, m.flagged) {
                                             (true, true) => "\\Seen \\Flagged",
@@ -3724,6 +4182,8 @@ mod tests {
                                         }
                                     }
                                     let _ = wr.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                                } else if sub == "STORE" && fail_store {
+                                    let _ = wr.write_all(format!("{tag} NO store rejected\r\n").as_bytes()).await;
                                 } else {
                                     let _ = wr.write_all(format!("{tag} OK UID\r\n").as_bytes()).await;
                                 }
@@ -4341,5 +4801,447 @@ mod tests {
         assert!(unchanged.header.eml_rel_path.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b1_status_skips_20_unchanged_folders_handles_mutations_truncation_missing_and_bad() {
+        let mut folders = vec![(
+            "INBOX".to_string(),
+            String::new(),
+            100u32,
+            vec![MockMsg {
+                uid: 1,
+                seen: false,
+                flagged: false,
+                raw: b"From: a@t.com\r\nSubject: Inbox 1\r\nMessage-ID: <in1@t.com>\r\nDate: Mon, 01 Dec 2026 10:00:00 +0000\r\n\r\nHi\r\n".to_vec(),
+            }],
+        )];
+        for i in 1..=20 {
+            folders.push((
+                format!("Folder_{i:02}"),
+                String::new(),
+                200 + i,
+                vec![MockMsg {
+                    uid: 10,
+                    seen: true,
+                    flagged: false,
+                    raw: format!(
+                        "From: a@t.com\r\nSubject: F{i}\r\nMessage-ID: <f{i}_10@t.com>\r\nDate: Mon, 01 Dec 2026 10:00:00 +0000\r\n\r\nBody {i}\r\n"
+                    )
+                    .into_bytes(),
+                }],
+            ));
+        }
+
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders,
+            ..MultiFolderMockState::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+        let dir = std::env::temp_dir().join(format!("rustyfox_b1_status_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_b1".into(),
+            kind: AccountKind::Imap,
+            email: "u@t.com".into(),
+            display_name: "U".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "u@t.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let connect_session = |addr: std::net::SocketAddr| async move {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            login_and_prepare_session(c, "u@t.com", "pw", false).await.unwrap()
+        };
+
+        // Sync 1: initializes snapshots for all 21 folders
+        let (mut s1, caps1) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s1, &caps1, 200, SyncMode::Full)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().selected_order.len(), 21);
+
+        // Sync 2 (automatic Full, nothing changed): ONLY INBOX is SELECTed; all 20 non-INBOX folders skipped via STATUS!
+        state.lock().unwrap().selected_order.clear();
+        state.lock().unwrap().status_order.clear();
+        let (mut s2, caps2) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s2, &caps2, 200, SyncMode::Full)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().selected_order, vec!["INBOX".to_string()]);
+        assert_eq!(state.lock().unwrap().status_order.len(), 20);
+
+        // Sync 3: delete+add cancels MESSAGES count in Folder_05 (UID 10 -> UID 11) -> UIDNEXT changed -> MUST SELECT Folder_05!
+        {
+            let mut st = state.lock().unwrap();
+            st.selected_order.clear();
+            let f5 = st.folders.iter_mut().find(|(n, _, _, _)| n == "Folder_05").unwrap();
+            f5.3 = vec![MockMsg {
+                uid: 11,
+                seen: true,
+                flagged: false,
+                raw: b"From: a@t.com\r\nSubject: F5 replaced\r\nMessage-ID: <f5_11@t.com>\r\nDate: Mon, 02 Dec 2026 10:00:00 +0000\r\n\r\nNew\r\n".to_vec(),
+            }];
+        }
+        let (mut s3, caps3) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s3, &caps3, 200, SyncMode::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.lock().unwrap().selected_order,
+            vec!["INBOX".to_string(), "Folder_05".to_string()]
+        );
+
+        // Sync 4: ManualFull NEVER skips via STATUS
+        state.lock().unwrap().selected_order.clear();
+        let (mut s4, caps4) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s4, &caps4, 200, SyncMode::ManualFull)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().selected_order.len(), 21);
+
+        // Sync 5: STATUS missing UNSEEN -> falls back to SELECT for all folders
+        {
+            let mut st = state.lock().unwrap();
+            st.selected_order.clear();
+            st.status_omit_unseen = true;
+        }
+        let (mut s5, caps5) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s5, &caps5, 200, SyncMode::Full)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().selected_order.len(), 21);
+
+        // Sync 6: STATUS BAD -> disables STATUS for session and falls back cleanly without error
+        {
+            let mut st = state.lock().unwrap();
+            st.selected_order.clear();
+            st.status_omit_unseen = false;
+            st.status_bad = true;
+        }
+        let (mut s6, caps6) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s6, &caps6, 200, SyncMode::Full)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().selected_order.len(), 21);
+
+        // Sync 7: Truncated folder (`max_per_folder = 1` with 3 messages) MUST NOT mark sync_complete,
+        // so the next sync continues backfilling remaining messages.
+        {
+            let mut st = state.lock().unwrap();
+            st.status_bad = false;
+            st.selected_order.clear();
+            let f1 = st.folders.iter_mut().find(|(n, _, _, _)| n == "Folder_01").unwrap();
+            f1.3.push(MockMsg {
+                uid: 12,
+                seen: false,
+                flagged: false,
+                raw: b"From: a@t.com\r\nSubject: F1_12\r\nMessage-ID: <f1_12@t.com>\r\nDate: Tue, 02 Dec 2026 10:00:00 +0000\r\n\r\n12\r\n".to_vec(),
+            });
+            f1.3.push(MockMsg {
+                uid: 13,
+                seen: false,
+                flagged: false,
+                raw: b"From: a@t.com\r\nSubject: F1_13\r\nMessage-ID: <f1_13@t.com>\r\nDate: Wed, 03 Dec 2026 10:00:00 +0000\r\n\r\n13\r\n".to_vec(),
+            });
+        }
+        let (mut s7a, caps7a) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s7a, &caps7a, 1, SyncMode::Full)
+            .await
+            .unwrap();
+        let f1_id = store
+            .list_folders(&acct.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.imap_name == "Folder_01")
+            .unwrap()
+            .id;
+        assert!(!store.get_folder_sync_snapshot(&f1_id).unwrap().sync_complete);
+        assert_eq!(store.count_folder_messages(&f1_id).unwrap(), 2);
+
+        // Next sync with same STATUS still selects Folder_01 and downloads the remaining message!
+        state.lock().unwrap().selected_order.clear();
+        let (mut s7b, caps7b) = connect_session(addr).await;
+        sync_session_imap_with_mode(&store, &eml_store, &acct, &mut s7b, &caps7b, 1, SyncMode::Full)
+            .await
+            .unwrap();
+        assert!(state.lock().unwrap().selected_order.contains(&"Folder_01".to_string()));
+        assert_eq!(store.count_folder_messages(&f1_id).unwrap(), 3);
+        assert!(store.get_folder_sync_snapshot(&f1_id).unwrap().sync_complete);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b2_condstore_syncs_flags_new_msgs_and_deletions_matching_full_sync_and_handles_regression() {
+        let mut folder_modseq = HashMap::new();
+        folder_modseq.insert("INBOX".to_string(), 100u64);
+        let mut msg_modseq = HashMap::new();
+        msg_modseq.insert(("INBOX".to_string(), 1), 100u64);
+        msg_modseq.insert(("INBOX".to_string(), 2), 100u64);
+        msg_modseq.insert(("INBOX".to_string(), 3), 100u64);
+
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![(
+                "INBOX".to_string(),
+                String::new(),
+                77,
+                vec![
+                    MockMsg {
+                        uid: 1,
+                        seen: false,
+                        flagged: false,
+                        raw: b"From: a@t.com\r\nSubject: M1\r\nMessage-ID: <cs1@t.com>\r\nDate: Mon, 01 Dec 2026 09:00:00 +0000\r\n\r\n1\r\n".to_vec(),
+                    },
+                    MockMsg {
+                        uid: 2,
+                        seen: true,
+                        flagged: false,
+                        raw: b"From: a@t.com\r\nSubject: M2\r\nMessage-ID: <cs2@t.com>\r\nDate: Mon, 01 Dec 2026 10:00:00 +0000\r\n\r\n2\r\n".to_vec(),
+                    },
+                    MockMsg {
+                        uid: 3,
+                        seen: false,
+                        flagged: false,
+                        raw: b"From: a@t.com\r\nSubject: M3\r\nMessage-ID: <cs3@t.com>\r\nDate: Mon, 01 Dec 2026 11:00:00 +0000\r\n\r\n3\r\n".to_vec(),
+                    },
+                ],
+            )],
+            advertise_condstore: true,
+            folder_modseq,
+            msg_modseq,
+            ..MultiFolderMockState::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+
+        let make_env = |tag: &str| {
+            let dir = std::env::temp_dir().join(format!("rustyfox_b2_{tag}_{}", Uuid::new_v4().simple()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+            let eml_store = EmlStore::new(&dir).unwrap();
+            let acct = Account {
+                id: "acc_b2".into(),
+                kind: AccountKind::Imap,
+                email: "u@t.com".into(),
+                display_name: "U".into(),
+                imap_host: "127.0.0.1".into(),
+                imap_port: addr.port(),
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "u@t.com".into(),
+                send_imap_id: false,
+                auto_append_sent: false,
+            };
+            store.upsert_account(&acct).unwrap();
+            (dir, store, eml_store, acct)
+        };
+
+        let (dir_cs, store_cs, eml_cs, acct_cs) = make_env("cs");
+        let (dir_full, store_full, eml_full, acct_full) = make_env("full");
+
+        let connect = || async {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            login_and_prepare_session(c, "u@t.com", "pw", false).await.unwrap()
+        };
+
+        // Initial full sync on both stores
+        let (mut s1, caps1) = connect().await;
+        sync_session_imap_with_mode(&store_cs, &eml_cs, &acct_cs, &mut s1, &caps1, 200, SyncMode::Full).await.unwrap();
+        let (mut s2, caps2) = connect().await;
+        sync_session_imap_with_mode(&store_full, &eml_full, &acct_full, &mut s2, &caps2, 200, SyncMode::ManualFull).await.unwrap();
+
+        // Apply mutations on server:
+        // - UID 1 becomes \Seen \Flagged (modseq 105)
+        // - UID 2 is expunged
+        // - UID 4 arrives unread (modseq 106)
+        {
+            let mut st = state.lock().unwrap();
+            st.changed_since_queries.clear();
+            let inbox = st.folders.iter_mut().find(|(n, _, _, _)| n == "INBOX").unwrap();
+            inbox.3.retain(|m| m.uid != 2);
+            let m1 = inbox.3.iter_mut().find(|m| m.uid == 1).unwrap();
+            m1.seen = true;
+            m1.flagged = true;
+            inbox.3.push(MockMsg {
+                uid: 4,
+                seen: false,
+                flagged: false,
+                raw: b"From: a@t.com\r\nSubject: M4\r\nMessage-ID: <cs4@t.com>\r\nDate: Mon, 01 Dec 2026 12:00:00 +0000\r\n\r\n4\r\n".to_vec(),
+            });
+            st.folder_modseq.insert("INBOX".into(), 106);
+            st.msg_modseq.insert(("INBOX".into(), 1), 105);
+            st.msg_modseq.insert(("INBOX".into(), 4), 106);
+        }
+
+        // Sync store_cs via CONDSTORE incremental path; sync store_full via ManualFull path
+        let (mut s3, caps3) = connect().await;
+        sync_session_imap_with_mode(&store_cs, &eml_cs, &acct_cs, &mut s3, &caps3, 200, SyncMode::Full).await.unwrap();
+        assert_eq!(
+            state.lock().unwrap().changed_since_queries,
+            vec![("INBOX".to_string(), 100u64)]
+        );
+
+        let (mut s4, caps4) = connect().await;
+        sync_session_imap_with_mode(&store_full, &eml_full, &acct_full, &mut s4, &caps4, 200, SyncMode::ManualFull).await.unwrap();
+
+        let state_snapshot = |store: &StorageStore| -> Vec<(Option<u32>, bool, bool)> {
+            let mut v: Vec<_> = store
+                .search_messages("", 100)
+                .unwrap()
+                .into_iter()
+                .map(|m| (m.imap_uid, m.is_read, m.is_starred))
+                .collect();
+            v.sort_by_key(|t| t.0);
+            v
+        };
+        let expected = vec![(Some(1), true, true), (Some(3), false, false), (Some(4), false, false)];
+        assert_eq!(state_snapshot(&store_cs), expected);
+        assert_eq!(state_snapshot(&store_cs), state_snapshot(&store_full));
+
+        // Modseq regression (server drops from 106 -> 50) must fall back to full path without issuing CHANGEDSINCE
+        {
+            let mut st = state.lock().unwrap();
+            st.changed_since_queries.clear();
+            st.folder_modseq.insert("INBOX".into(), 50);
+            let inbox = st.folders.iter_mut().find(|(n, _, _, _)| n == "INBOX").unwrap();
+            inbox.3.iter_mut().find(|m| m.uid == 3).unwrap().seen = true;
+        }
+        let (mut s5, caps5) = connect().await;
+        sync_session_imap_with_mode(&store_cs, &eml_cs, &acct_cs, &mut s5, &caps5, 200, SyncMode::Full).await.unwrap();
+        assert!(state.lock().unwrap().changed_since_queries.is_empty());
+        assert_eq!(
+            state_snapshot(&store_cs),
+            vec![(Some(1), true, true), (Some(3), true, false), (Some(4), false, false)]
+        );
+
+        // Non-empty folder returning empty UID SEARCH ALL under CONDSTORE must NOT wipe local messages
+        {
+            let mut st = state.lock().unwrap();
+            st.return_empty_search_folders.insert("INBOX".into());
+            st.folder_modseq.insert("INBOX".into(), 60);
+        }
+        let (mut s6, caps6) = connect().await;
+        let _ = sync_session_imap_with_mode(&store_cs, &eml_cs, &acct_cs, &mut s6, &caps6, 200, SyncMode::Full).await;
+        assert_eq!(
+            state_snapshot(&store_cs),
+            vec![(Some(1), true, true), (Some(3), true, false), (Some(4), false, false)]
+        );
+
+        // Pending writeback on UID 3 prevents modseq advance and preserves local unread state
+        let inbox_id = store_cs
+            .list_folders(&acct_cs.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.imap_name == "INBOX")
+            .unwrap()
+            .id;
+        let before_modseq = store_cs.get_folder_sync_snapshot(&inbox_id).unwrap().highest_modseq;
+        let pending_op_id = store_cs
+            .enqueue_imap_op(&acct_cs.id, "set_flags", "INBOX", None, 3, r#"{"is_read":false}"#, "")
+            .unwrap();
+        {
+            let mut st = state.lock().unwrap();
+            st.return_empty_search_folders.remove("INBOX");
+            st.fail_store_folders.insert("INBOX".into());
+            st.folder_modseq.insert("INBOX".into(), 70);
+            st.msg_modseq.insert(("INBOX".into(), 3), 70);
+            st.folders[0].3.iter_mut().find(|m| m.uid == 3).unwrap().flagged = true;
+        }
+        let (mut s7, caps7) = connect().await;
+        sync_session_imap_with_mode(&store_cs, &eml_cs, &acct_cs, &mut s7, &caps7, 200, SyncMode::Full).await.unwrap();
+        assert_eq!(
+            store_cs.get_folder_sync_snapshot(&inbox_id).unwrap().highest_modseq,
+            before_modseq,
+            "modseq must not advance when a UID flag update was skipped due to pending writeback"
+        );
+        let m3_after = store_cs
+            .search_messages("M3", 10)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(!m3_after.is_starred, "skipped UID 3 must not overwrite local flags");
+
+        // Clear pending op and run 5 randomized server-mutation rounds comparing CONDSTORE vs Full sync
+        state.lock().unwrap().fail_store_folders.remove("INBOX");
+        store_cs.delete_pending_imap_op(pending_op_id).unwrap();
+        let mut rng: u64 = 0x5EED_C0AD_5702_E123;
+        let mut next_uid: u32 = 5;
+        let mut cur_modseq: u64 = 70;
+        for round in 0..5u64 {
+            {
+                let mut st_guard = state.lock().unwrap();
+                let st = &mut *st_guard;
+                let msgs = &mut st.folders[0].3;
+                let msg_modseq = &mut st.msg_modseq;
+                for _step in 0..3 {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    match (rng >> 32) % 3 {
+                        0 => {
+                            // Add new message
+                            cur_modseq += 1;
+                            let u = next_uid;
+                            next_uid += 1;
+                            msgs.push(MockMsg {
+                                uid: u,
+                                seen: (rng & 1) == 1,
+                                flagged: (rng & 2) == 2,
+                                raw: format!(
+                                    "From: r@t.com\r\nSubject: R{round}_{u}\r\nMessage-ID: <r{round}_{u}@t.com>\r\nDate: Tue, 02 Dec 2026 12:00:00 +0000\r\n\r\nbody {u}\r\n"
+                                )
+                                .into_bytes(),
+                            });
+                            msg_modseq.insert(("INBOX".into(), u), cur_modseq);
+                        }
+                        1 if !msgs.is_empty() => {
+                            // Toggle flags on an existing message
+                            cur_modseq += 1;
+                            let idx = ((rng >> 16) as usize) % msgs.len();
+                            msgs[idx].seen = !msgs[idx].seen;
+                            if (rng & 4) != 0 {
+                                msgs[idx].flagged = !msgs[idx].flagged;
+                            }
+                            let u = msgs[idx].uid;
+                            msg_modseq.insert(("INBOX".into(), u), cur_modseq);
+                        }
+                        2 if msgs.len() > 1 => {
+                            // Expunge one message
+                            cur_modseq += 1;
+                            let idx = ((rng >> 16) as usize) % msgs.len();
+                            let removed = msgs.remove(idx);
+                            msg_modseq.remove(&("INBOX".into(), removed.uid));
+                        }
+                        _ => {}
+                    }
+                }
+                st.folder_modseq.insert("INBOX".into(), cur_modseq);
+            }
+            let (mut sc, capsc) = connect().await;
+            sync_session_imap_with_mode(&store_cs, &eml_cs, &acct_cs, &mut sc, &capsc, 200, SyncMode::Full).await.unwrap();
+            let (mut sf, capsf) = connect().await;
+            sync_session_imap_with_mode(&store_full, &eml_full, &acct_full, &mut sf, &capsf, 200, SyncMode::ManualFull).await.unwrap();
+            assert_eq!(
+                state_snapshot(&store_cs),
+                state_snapshot(&store_full),
+                "CONDSTORE state diverged from Full sync at round {round}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_cs);
+        let _ = std::fs::remove_dir_all(&dir_full);
     }
 }
