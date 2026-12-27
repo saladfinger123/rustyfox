@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.1] - 2026-12-27
+
+### Security & UI Fixes
+- **MCP Approval Modal & Stacked Dialog Hardening**:
+  - Restored opaque modal panel styling (`.rf-modal-box.rf-approval-modal`) in `McpApprovalModal` so approval dialogs are fully legible in both Light and Dark themes.
+  - Added offline `DOMParser` HTML preview extraction in `McpApprovalModal`: displays extracted HTML text and all `<a href>` link targets, provides a collapsible raw HTML source viewer, and raises an explicit mismatch alert whenever `html_body` diverges from `text_body`.
+  - Expanded invisible/BiDi character sanitization to cover Unicode `Default_Ignorable_Code_Point` ranges (`U+00AD`, `U+2028..U+202E`, `U+3164`, `U+E0000..U+E0FFF` Tag characters, etc.), added a brief initial Reject guard (`rejectDelayMs`) and focus restoration on close, and blocked background shortcuts when `[role="alertdialog"][aria-modal="true"]` is open.
+  - Unified window-level `Escape` / `Tab` handling into a stacked `useModalKeyTrap` hook shared by `ConfirmDialog` and `McpApprovalModal` so stacked dialogs always route keyboard input to the topmost modal, and fixed `ConfirmDialog` initial focus timing on animated mount plus `initialFocus="cancel"` for the missing-attachment prompt.
+- **Incoming/Outgoing Security Coverage & TNEF Reliability**:
+  - Extended B3 incoming warnings (`reply_to` and `warnings`) and the shared hover URL strip to conversation/thread view, while keeping unloaded history items lazy (no extra `.eml` disk reads on open) and blocking reply if an unloaded thread card fails to hydrate.
+  - Wired `checkOutgoingRecipients` and `Reply-To` mismatch confirmation into Quick Reply (showing the actual `Reply-To` address in the placeholder when it differs from `From`).
+  - Scoped `winmail.dat` (TNEF) async expansion state by `messageId:partIndex` with stale-response cancellation, added 220ms click debounce on inner files so double-click opens with the system app, and added `aria-expanded`.
+  - Added unsaved-changes tracking, indicator badge, tab dirty dot, and close/refresh confirmation in `McpTab`, plus roving-tabindex arrow navigation on tri-state permission controls and out-of-range timeout clamp hints.
+- **Responsive Layout, Dark Mode, IME & Polish**:
+  - Fixed bottom reading layout iframe overflow (`height: 0; min-height: 0`) so Quick Reply remains clickable at `960x600` and `1280x640`; scoped narrow-window `.rf-search-bar` hiding strictly to `.rf-titlebar` so Settings and Contacts search inputs remain visible at `<=1120px`.
+  - Fixed duplicate search icon specificity on wide windows, `FiltersAndLabelsTab` `Account Scope` select overflow at `960px`, attachment chip clipping, squished tab icons, compose field baseline alignment, dark-mode HTML table borders, full-width bracket termination in plain-text URL linkification, spaced link-text domain mismatch detection, IME `Escape` / `Ctrl+Enter` guards, and `undoSendSecs = 0` send-lock race.
+  - Removed 8 radial star-burst particle dots on high-frequency starring (retaining the icon spring bounce).
+
+### Maintenance & Hardening
+- Hardened parallel-range updater downloads by requiring `tauri-plugin-updater >= 2.14` and calling `update.verify(&bytes)` before accepting pre-downloaded bytes (falling back cleanly to official single-stream download on verification failure).
+- Removed unused `detect_link_domain_mismatch` in `rustyfox-core`, unified two-level public suffix resolution across `rustyfox-core`, `rustyfox-proto::autoconfig`, and TypeScript via `tauri-specta` exported `TWO_LEVEL_PUBLIC_SUFFIXES`.
+- Removed unused `dev-mcp-bridge` optional feature, unused motion helpers (`viewTransition.ts`, `motion/index.ts`, `cancelElementAnimations`), dead `.rf-mcp-pill`/`.rf-mcp-port` CSS, and single-impl `SecretStore` trait boilerplate.
+- Split `rustyfox-proto::sync` into `sync/{mod,store,hydrate,attachment,tests}.rs`, extracted `utils/emailHtml.ts`, `AttachmentStrip.tsx`, and `StackedThreadCard.tsx` from `ReadingPane.tsx`, and bridged 51 strictly symmetric `api.ts` methods with compile-time signature verification.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added
