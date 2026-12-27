@@ -74,11 +74,28 @@ async function getPreviewApi(): Promise<PreviewApi> {
   return previewApiPromise;
 }
 
+type CommandsMap = typeof commands;
+type SymmetricCommandKey = {
+  [K in keyof CommandsMap & keyof PreviewApi]: CommandsMap[K] extends (...args: infer A) => Promise<infer R>
+    ? PreviewApi[K] extends (...args: A) => Promise<R>
+      ? K
+      : never
+    : never;
+}[keyof CommandsMap & keyof PreviewApi];
+
+function bridge<K extends SymmetricCommandKey>(key: K): CommandsMap[K] {
+  return ((...args: Parameters<CommandsMap[K]>) => {
+    if (isTauriRuntime()) {
+      return (commands[key] as (...a: unknown[]) => unknown)(...args);
+    }
+    return getPreviewApi().then((preview) =>
+      (preview[key] as (...a: unknown[]) => unknown)(...args),
+    );
+  }) as CommandsMap[K];
+}
+
 export const api = {
-  async getShellStatus(): Promise<ShellStatus> {
-    if (isTauriRuntime()) return commands.getShellStatus();
-    return (await getPreviewApi()).getShellStatus();
-  },
+  getShellStatus: bridge("getShellStatus"),
 
   async setWindowTheme(isDark: boolean): Promise<void> {
     if (isTauriRuntime()) {
@@ -92,30 +109,15 @@ export const api = {
     }
   },
 
-  async listPresets(): Promise<ProviderPreset[]> {
-    if (isTauriRuntime()) return commands.listPresets();
-    return (await getPreviewApi()).listPresets();
-  },
+  listPresets: bridge("listPresets"),
 
-  async lookupPreset(email: string): Promise<ProviderPreset | null> {
-    if (isTauriRuntime()) return commands.lookupPreset(email);
-    return (await getPreviewApi()).lookupPreset(email);
-  },
+  lookupPreset: bridge("lookupPreset"),
 
-  async discoverMailConfig(email: string): Promise<DiscoveredMailConfig> {
-    if (isTauriRuntime()) return commands.discoverMailConfig(email);
-    return (await getPreviewApi()).discoverMailConfig(email);
-  },
+  discoverMailConfig: bridge("discoverMailConfig"),
 
-  async listAccounts(): Promise<Account[]> {
-    if (isTauriRuntime()) return commands.listAccounts();
-    return (await getPreviewApi()).listAccounts();
-  },
+  listAccounts: bridge("listAccounts"),
 
-  async listAccountStatuses(): Promise<AccountConnectionStatus[]> {
-    if (isTauriRuntime()) return commands.listAccountStatuses();
-    return (await getPreviewApi()).listAccountStatuses();
-  },
+  listAccountStatuses: bridge("listAccountStatuses"),
 
   async testImapConnection(input: {
     account_id?: string | null;
@@ -170,10 +172,7 @@ export const api = {
     return (await getPreviewApi()).updateImapAccount(input);
   },
 
-  async getAccountSyncPolicy(accountId: string): Promise<AccountSyncPolicy> {
-    if (isTauriRuntime()) return commands.getAccountSyncPolicy(accountId);
-    return (await getPreviewApi()).getAccountSyncPolicy(accountId);
-  },
+  getAccountSyncPolicy: bridge("getAccountSyncPolicy"),
 
   async saveAccountSyncPolicy(policy: AccountSyncPolicy): Promise<AccountSyncPolicy> {
     if (isTauriRuntime()) return commands.saveAccountSyncPolicy(policy);
@@ -185,40 +184,22 @@ export const api = {
     return (await getPreviewApi()).deleteAccount(accountId, deleteLocalEmls);
   },
 
-  async listFolders(accountId: string): Promise<Folder[]> {
-    if (isTauriRuntime()) return commands.listFolders(accountId);
-    return (await getPreviewApi()).listFolders(accountId);
-  },
+  listFolders: bridge("listFolders"),
 
   async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {
     if (isTauriRuntime()) return commands.createFolder(accountId, name, parentFolderId ?? null);
     return (await getPreviewApi()).createFolder(accountId, name, parentFolderId);
   },
 
-  async renameFolder(folderId: string, newName: string): Promise<Folder> {
-    if (isTauriRuntime()) return commands.renameFolder(folderId, newName);
-    return (await getPreviewApi()).renameFolder(folderId, newName);
-  },
+  renameFolder: bridge("renameFolder"),
 
-  async deleteFolder(folderId: string): Promise<number> {
-    if (isTauriRuntime()) return commands.deleteFolder(folderId);
-    return (await getPreviewApi()).deleteFolder(folderId);
-  },
+  deleteFolder: bridge("deleteFolder"),
 
-  async markFolderAllRead(folderId: string): Promise<number> {
-    if (isTauriRuntime()) return commands.markFolderAllRead(folderId);
-    return (await getPreviewApi()).markFolderAllRead(folderId);
-  },
+  markFolderAllRead: bridge("markFolderAllRead"),
 
-  async emptyTrashFolder(folderId: string): Promise<number> {
-    if (isTauriRuntime()) return commands.emptyTrashFolder(folderId);
-    return (await getPreviewApi()).emptyTrashFolder(folderId);
-  },
+  emptyTrashFolder: bridge("emptyTrashFolder"),
 
-  async getFolderStats(folderId: string): Promise<FolderStats> {
-    if (isTauriRuntime()) return commands.getFolderStats(folderId);
-    return (await getPreviewApi()).getFolderStats(folderId);
-  },
+  getFolderStats: bridge("getFolderStats"),
 
   async openFolderDir(folderId: string): Promise<void> {
     if (isTauriRuntime()) {
@@ -285,20 +266,11 @@ export const api = {
     return (await getPreviewApi()).listAttachmentsCenter(params);
   },
 
-  async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
-    if (isTauriRuntime()) return commands.getMessageDetail(messageId);
-    return (await getPreviewApi()).getMessageDetail(messageId);
-  },
+  getMessageDetail: bridge("getMessageDetail"),
 
-  async hydrateMessageContent(messageId: string, downloadFull: boolean): Promise<RenderedMessage> {
-    if (isTauriRuntime()) return commands.hydrateMessageContent(messageId, downloadFull);
-    return (await getPreviewApi()).hydrateMessageContent(messageId, downloadFull);
-  },
+  hydrateMessageContent: bridge("hydrateMessageContent"),
 
-  async getThreadItemBody(messageId: string): Promise<ThreadItem | null> {
-    if (isTauriRuntime()) return commands.getThreadItemBody(messageId);
-    return (await getPreviewApi()).getThreadItemBody(messageId);
-  },
+  getThreadItemBody: bridge("getThreadItemBody"),
 
   async setMessageFlags(messageIds: string[], isRead?: boolean, isStarred?: boolean): Promise<number> {
     if (isTauriRuntime()) return commands.setMessageFlags(messageIds, isRead ?? null, isStarred ?? null);
@@ -313,23 +285,11 @@ export const api = {
     return (await getPreviewApi()).moveMessagesToRole(messageIds, targetRole);
   },
 
-  async moveMessagesToFolder(
-    messageIds: string[],
-    targetFolderId: string,
-  ): Promise<{ message_id: string; folder_id: string }[]> {
-    if (isTauriRuntime()) return commands.moveMessagesToFolder(messageIds, targetFolderId);
-    return (await getPreviewApi()).moveMessagesToFolder(messageIds, targetFolderId);
-  },
+  moveMessagesToFolder: bridge("moveMessagesToFolder"),
 
-  async restoreMessagesToFolders(items: { message_id: string; folder_id: string }[]): Promise<number> {
-    if (isTauriRuntime()) return commands.restoreMessagesToFolders(items);
-    return (await getPreviewApi()).restoreMessagesToFolders(items);
-  },
+  restoreMessagesToFolders: bridge("restoreMessagesToFolders"),
 
-  async deleteMessagesPermanently(messageIds: string[]): Promise<number> {
-    if (isTauriRuntime()) return commands.deleteMessagesPermanently(messageIds);
-    return (await getPreviewApi()).deleteMessagesPermanently(messageIds);
-  },
+  deleteMessagesPermanently: bridge("deleteMessagesPermanently"),
 
   async bulkActionByQuery(params: {
     query: string;
@@ -354,35 +314,20 @@ export const api = {
     return (await getPreviewApi()).bulkActionByQuery(params);
   },
 
-  async listLabels(): Promise<LabelWithCounts[]> {
-    if (isTauriRuntime()) return commands.listLabels();
-    return (await getPreviewApi()).listLabels();
-  },
+  listLabels: bridge("listLabels"),
 
-  async upsertLabel(id: string | null, name: string, color: string): Promise<Label> {
-    if (isTauriRuntime()) return commands.upsertLabel(id, name, color);
-    return (await getPreviewApi()).upsertLabel(id, name, color);
-  },
+  upsertLabel: bridge("upsertLabel"),
 
-  async deleteLabel(labelId: string): Promise<boolean> {
-    if (isTauriRuntime()) return commands.deleteLabel(labelId);
-    return (await getPreviewApi()).deleteLabel(labelId);
-  },
+  deleteLabel: bridge("deleteLabel"),
 
   async getLabelsForMessages(messageIds: string[]): Promise<Record<string, Label[]>> {
     if (isTauriRuntime()) return commands.getLabelsForMessages(messageIds);
     return (await getPreviewApi()).getLabelsForMessages(messageIds);
   },
 
-  async setMessagesLabel(messageIds: string[], labelName: string, attach: boolean): Promise<number> {
-    if (isTauriRuntime()) return commands.setMessagesLabel(messageIds, labelName, attach);
-    return (await getPreviewApi()).setMessagesLabel(messageIds, labelName, attach);
-  },
+  setMessagesLabel: bridge("setMessagesLabel"),
 
-  async listFilters(): Promise<FilterRule[]> {
-    if (isTauriRuntime()) return commands.listFilters();
-    return (await getPreviewApi()).listFilters();
-  },
+  listFilters: bridge("listFilters"),
 
   async upsertFilter(input: {
     id?: string | null;
@@ -399,10 +344,7 @@ export const api = {
     return (await getPreviewApi()).upsertFilter(input);
   },
 
-  async deleteFilter(filterId: string): Promise<boolean> {
-    if (isTauriRuntime()) return commands.deleteFilter(filterId);
-    return (await getPreviewApi()).deleteFilter(filterId);
-  },
+  deleteFilter: bridge("deleteFilter"),
 
   async reorderFilters(orderedIds: string[]): Promise<void> {
     if (isTauriRuntime()) {
@@ -412,34 +354,18 @@ export const api = {
     await (await getPreviewApi()).reorderFilters(orderedIds);
   },
 
-  async runFiltersOnFolder(
-    folderId: string,
-    filterIds: string[] | null,
-    dryRun: boolean,
-  ): Promise<FilterRunReport> {
-    if (isTauriRuntime()) return commands.runFiltersOnFolder(folderId, filterIds, dryRun);
-    return (await getPreviewApi()).runFiltersOnFolder(folderId, filterIds, dryRun);
-  },
+  runFiltersOnFolder: bridge("runFiltersOnFolder"),
 
   async listDrafts(accountId?: string | null): Promise<Draft[]> {
     if (isTauriRuntime()) return commands.listDrafts(accountId ?? null);
     return (await getPreviewApi()).listDrafts(accountId);
   },
 
-  async getDraft(draftId: string): Promise<Draft | null> {
-    if (isTauriRuntime()) return commands.getDraft(draftId);
-    return (await getPreviewApi()).getDraft(draftId);
-  },
+  getDraft: bridge("getDraft"),
 
-  async deleteDraft(draftId: string): Promise<boolean> {
-    if (isTauriRuntime()) return commands.deleteDraft(draftId);
-    return (await getPreviewApi()).deleteDraft(draftId);
-  },
+  deleteDraft: bridge("deleteDraft"),
 
-  async listDraftAttachments(draftId: string): Promise<DraftAttachmentView[]> {
-    if (isTauriRuntime()) return commands.listDraftAttachments(draftId);
-    return (await getPreviewApi()).listDraftAttachments(draftId);
-  },
+  listDraftAttachments: bridge("listDraftAttachments"),
 
   async saveDraft(input: {
     id?: string | null;
@@ -575,10 +501,7 @@ export const api = {
     return (await getPreviewApi()).retryOutboxMessage(outboxId);
   },
 
-  async discardOutboxMessage(outboxId: string): Promise<boolean> {
-    if (isTauriRuntime()) return commands.discardOutboxMessage(outboxId);
-    return (await getPreviewApi()).discardOutboxMessage(outboxId);
-  },
+  discardOutboxMessage: bridge("discardOutboxMessage"),
 
   async subscribeOutboxSendResult(handler: (evt: OutboxSendEvent) => void): Promise<() => void> {
     if (isTauriRuntime()) {
@@ -622,15 +545,9 @@ export const api = {
     return (await getPreviewApi()).extractAttachment(messageId, partIndex, filename);
   },
 
-  async extractAttachmentToPath(messageId: string, partIndex: number, destPath: string): Promise<string> {
-    if (isTauriRuntime()) return commands.extractAttachmentToPath(messageId, partIndex, destPath);
-    return (await getPreviewApi()).extractAttachmentToPath(messageId, partIndex, destPath);
-  },
+  extractAttachmentToPath: bridge("extractAttachmentToPath"),
 
-  async extractAllAttachmentsToDir(messageId: string, destDir: string): Promise<string[]> {
-    if (isTauriRuntime()) return commands.extractAllAttachmentsToDir(messageId, destDir);
-    return (await getPreviewApi()).extractAllAttachmentsToDir(messageId, destDir);
-  },
+  extractAllAttachmentsToDir: bridge("extractAllAttachmentsToDir"),
 
   async readAttachmentPreview(messageId: string, partIndex: number): Promise<AttachmentPreviewPayload> {
     if (isTauriRuntime()) {
@@ -653,10 +570,7 @@ export const api = {
     return (await getPreviewApi()).readAttachmentPreview(messageId, partIndex);
   },
 
-  async listTnefAttachments(messageId: string, partIndex: number): Promise<TnefListing> {
-    if (isTauriRuntime()) return commands.listTnefAttachments(messageId, partIndex);
-    return (await getPreviewApi()).listTnefAttachments(messageId, partIndex);
-  },
+  listTnefAttachments: bridge("listTnefAttachments"),
 
   async extractTnefAttachment(
     messageId: string,
@@ -679,14 +593,7 @@ export const api = {
     return (await getPreviewApi()).extractTnefAttachmentToPath(messageId, partIndex, tnefIndex, destPath);
   },
 
-  async openTnefAttachmentWithSystemApp(
-    messageId: string,
-    partIndex: number,
-    tnefIndex: number,
-  ): Promise<string> {
-    if (isTauriRuntime()) return commands.openTnefAttachmentWithSystemApp(messageId, partIndex, tnefIndex);
-    return (await getPreviewApi()).openTnefAttachmentWithSystemApp(messageId, partIndex, tnefIndex);
-  },
+  openTnefAttachmentWithSystemApp: bridge("openTnefAttachmentWithSystemApp"),
 
   async readTnefAttachmentPreview(
     messageId: string,
@@ -718,10 +625,7 @@ export const api = {
     return (await getPreviewApi()).readTnefAttachmentPreview(messageId, partIndex, tnefIndex);
   },
 
-  async exportMessageEml(messageId: string, destPath: string): Promise<string> {
-    if (isTauriRuntime()) return commands.exportMessageEml(messageId, destPath);
-    return (await getPreviewApi()).exportMessageEml(messageId, destPath);
-  },
+  exportMessageEml: bridge("exportMessageEml"),
 
   async pickSaveAttachmentPath(defaultName: string): Promise<string | null> {
     if (isTauriRuntime()) return commands.pickDialogPath("save-attachment", null, defaultName);
@@ -743,20 +647,11 @@ export const api = {
     return (await getPreviewApi()).fetchRemoteImages(urls);
   },
 
-  async listTrustedRemoteSenders(): Promise<string[]> {
-    if (isTauriRuntime()) return commands.listTrustedRemoteSenders();
-    return (await getPreviewApi()).listTrustedRemoteSenders();
-  },
+  listTrustedRemoteSenders: bridge("listTrustedRemoteSenders"),
 
-  async trustRemoteSender(senderAddr: string): Promise<string[]> {
-    if (isTauriRuntime()) return commands.trustRemoteSender(senderAddr);
-    return (await getPreviewApi()).trustRemoteSender(senderAddr);
-  },
+  trustRemoteSender: bridge("trustRemoteSender"),
 
-  async untrustRemoteSender(senderAddr: string): Promise<string[]> {
-    if (isTauriRuntime()) return commands.untrustRemoteSender(senderAddr);
-    return (await getPreviewApi()).untrustRemoteSender(senderAddr);
-  },
+  untrustRemoteSender: bridge("untrustRemoteSender"),
 
   async listAccountSignatures(): Promise<Record<string, string>> {
     if (isTauriRuntime()) return commands.listAccountSignatures();
@@ -771,10 +666,7 @@ export const api = {
     await (await getPreviewApi()).setAccountSignature(accountId, signatureText);
   },
 
-  async getMcpSettings(): Promise<McpSettingsSnapshot> {
-    if (isTauriRuntime()) return commands.getMcpSettings();
-    return (await getPreviewApi()).getMcpSettings();
-  },
+  getMcpSettings: bridge("getMcpSettings"),
 
   async saveMcpPolicy(policy: McpPolicy): Promise<McpPolicy> {
     if (isTauriRuntime()) return commands.saveMcpPolicyUi(policy);
@@ -786,10 +678,7 @@ export const api = {
     return (await getPreviewApi()).listMcpAuditLog(limit);
   },
 
-  async listMcpApprovals(): Promise<ApprovalRequestPayload[]> {
-    if (isTauriRuntime()) return commands.listMcpApprovals();
-    return (await getPreviewApi()).listMcpApprovals();
-  },
+  listMcpApprovals: bridge("listMcpApprovals"),
 
   async resolveMcpApproval(
     requestId: string,
@@ -845,10 +734,7 @@ export const api = {
     return (await getPreviewApi()).getMessageRawSource(messageId);
   },
 
-  async listSignatures(): Promise<Signature[]> {
-    if (isTauriRuntime()) return commands.listSignatures();
-    return (await getPreviewApi()).listSignatures();
-  },
+  listSignatures: bridge("listSignatures"),
 
   async upsertSignature(input: {
     id?: string | null;
@@ -863,10 +749,7 @@ export const api = {
     return (await getPreviewApi()).upsertSignature(input);
   },
 
-  async deleteSignature(signatureId: string): Promise<boolean> {
-    if (isTauriRuntime()) return commands.deleteSignature(signatureId);
-    return (await getPreviewApi()).deleteSignature(signatureId);
-  },
+  deleteSignature: bridge("deleteSignature"),
 
   async setDefaultSignature(
     accountId: string | null,
@@ -896,25 +779,16 @@ export const api = {
     return (await getPreviewApi()).upsertContact(input);
   },
 
-  async deleteContact(contactId: string): Promise<boolean> {
-    if (isTauriRuntime()) return commands.deleteContact(contactId);
-    return (await getPreviewApi()).deleteContact(contactId);
-  },
+  deleteContact: bridge("deleteContact"),
 
   async suggestContacts(query: string, limit = 8): Promise<ContactSuggestion[]> {
     if (isTauriRuntime()) return commands.suggestContacts(query, limit);
     return (await getPreviewApi()).suggestContacts(query, limit);
   },
 
-  async importContactsVcf(sourcePath: string): Promise<{ imported: number; updated: number }> {
-    if (isTauriRuntime()) return commands.importContactsVcf(sourcePath);
-    return (await getPreviewApi()).importContactsVcf(sourcePath);
-  },
+  importContactsVcf: bridge("importContactsVcf"),
 
-  async exportContactsVcf(destPath: string): Promise<number> {
-    if (isTauriRuntime()) return commands.exportContactsVcf(destPath);
-    return (await getPreviewApi()).exportContactsVcf(destPath);
-  },
+  exportContactsVcf: bridge("exportContactsVcf"),
 
   async pickPath(kind: "mbox-file" | "folder" | "save-mbox" | "vcf-file" | "save-vcf"): Promise<string | null> {
     if (isTauriRuntime()) return commands.pickDialogPath(kind, null, null);
@@ -979,10 +853,7 @@ export const api = {
     return null;
   },
 
-  async checkForUpdate(): Promise<UpdateCheckResult> {
-    if (isTauriRuntime()) return commands.checkForUpdate();
-    return (await getPreviewApi()).checkForUpdate();
-  },
+  checkForUpdate: bridge("checkForUpdate"),
 
   async installPendingUpdate(): Promise<void> {
     if (isTauriRuntime()) {
@@ -995,24 +866,11 @@ export const api = {
     return (await getPreviewApi()).syncFolderOlder(accountId, folderId, limit ?? null);
   },
 
-  async openAttachmentWithSystemApp(
-    messageId: string,
-    partIndex: number,
-    filename: string,
-  ): Promise<string> {
-    if (isTauriRuntime()) return commands.openAttachmentWithSystemApp(messageId, partIndex, filename);
-    return (await getPreviewApi()).openAttachmentWithSystemApp(messageId, partIndex, filename);
-  },
+  openAttachmentWithSystemApp: bridge("openAttachmentWithSystemApp"),
 
-  async getMessageUnsubscribeInfo(messageId: string): Promise<{ url: string; domain: string } | null> {
-    if (isTauriRuntime()) return commands.getMessageUnsubscribeInfo(messageId);
-    return (await getPreviewApi()).getMessageUnsubscribeInfo(messageId);
-  },
+  getMessageUnsubscribeInfo: bridge("getMessageUnsubscribeInfo"),
 
-  async unsubscribeOneClick(messageId: string): Promise<{ status: number; domain: string }> {
-    if (isTauriRuntime()) return commands.unsubscribeOneClick(messageId);
-    return (await getPreviewApi()).unsubscribeOneClick(messageId);
-  },
+  unsubscribeOneClick: bridge("unsubscribeOneClick"),
 
   async listPendingImapOps(accountId?: string | null): Promise<PendingImapOp[]> {
     if (isTauriRuntime()) return commands.listPendingImapOps(accountId ?? null);
@@ -1024,13 +882,7 @@ export const api = {
     return (await getPreviewApi()).retryPendingImapOps(opIds ?? null, accountId ?? null);
   },
 
-  async discardPendingImapOps(opIds: number[]): Promise<number> {
-    if (isTauriRuntime()) return commands.discardPendingImapOps(opIds);
-    return (await getPreviewApi()).discardPendingImapOps(opIds);
-  },
+  discardPendingImapOps: bridge("discardPendingImapOps"),
 
-  async getDiagnosticsSummary(): Promise<string> {
-    if (isTauriRuntime()) return commands.getDiagnosticsSummary();
-    return (await getPreviewApi()).getDiagnosticsSummary();
-  },
+  getDiagnosticsSummary: bridge("getDiagnosticsSummary"),
 };

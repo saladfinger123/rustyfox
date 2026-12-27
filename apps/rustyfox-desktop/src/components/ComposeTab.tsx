@@ -55,7 +55,7 @@ import {
   resolveDefaultSignature,
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { adaptHtmlForDarkPaper } from "./ReadingPane";
+import { adaptHtmlForDarkPaper } from "../utils/emailHtml";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
 import {
   detectMissingAttachmentHint,
