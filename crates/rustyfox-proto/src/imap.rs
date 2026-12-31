@@ -6,7 +6,7 @@ use async_imap::{
 };
 use rustls::pki_types::ServerName;
 use rustyfox_core::{
-    mime::{decode_mutf7_folder, infer_folder_role},
+    mime::{decode_mutf7_folder, infer_folder_role_detailed},
     model::{Account, FolderRole, TlsMode},
 };
 use rustyfox_storage::StorageStore;
@@ -197,6 +197,8 @@ pub struct DiscoveredFolder {
     pub imap_name: String,
     pub display_name: String,
     pub role: FolderRole,
+    pub from_special_use: bool,
+    pub is_all_mail: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,6 +207,97 @@ pub struct ImapProbeReport {
     pub id_handshake_sent: bool,
     pub folders: Vec<DiscoveredFolder>,
     pub idle_supported: bool,
+    pub delimiter: Option<String>,
+    pub namespace_prefix: Option<String>,
+}
+
+pub(crate) fn is_non_selectable_mailbox_attr(attr: &str) -> bool {
+    let lower = attr.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "\\noselect" | "noselect" | "\\nonexistent" | "nonexistent"
+    )
+}
+
+/// Infer an IMAP personal namespace prefix (such as `"INBOX."` on Cyrus/Courier servers)
+/// from the selectable folder list and hierarchy delimiter when `NAMESPACE` is unavailable.
+pub(crate) fn infer_namespace_prefix_from_folders(
+    folders: &[DiscoveredFolder],
+    delimiter: Option<&str>,
+) -> Option<String> {
+    let delim = delimiter.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut non_inbox = folders
+        .iter()
+        .filter(|f| !f.imap_name.eq_ignore_ascii_case("INBOX"))
+        .peekable();
+    non_inbox.peek()?;
+    let expected_lower = format!("inbox{delim}");
+    let mut detected: Option<String> = None;
+    for f in non_inbox {
+        let lower = f.imap_name.to_ascii_lowercase();
+        if !lower.starts_with(&expected_lower) {
+            return None;
+        }
+        if detected.is_none() {
+            detected = Some(f.imap_name[..expected_lower.len()].to_string());
+        }
+    }
+    detected
+}
+
+/// Parse raw IMAP `LIST` responses into deduplicated, selectable `DiscoveredFolder`s,
+/// filtering `\Noselect` and `\NonExistent`, extracting the server hierarchy delimiter,
+/// inferring `INBOX<delim>` namespace prefix, and mapping `\All` to `FolderRole::Archive`
+/// only when the server does not advertise an explicit `\Archive` folder.
+pub(crate) fn parse_imap_list_names(
+    raw_folders: Vec<async_imap::types::Name>,
+) -> (Vec<DiscoveredFolder>, Option<String>, Option<String>) {
+    let mut detected_delimiter: Option<String> = None;
+    let mut selectable: Vec<(String, String, Vec<String>)> = Vec::with_capacity(raw_folders.len());
+    let mut seen_imap: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for mbox in raw_folders {
+        if detected_delimiter.is_none()
+            && let Some(d) = mbox.delimiter()
+            && !d.trim().is_empty()
+        {
+            detected_delimiter = Some(d.to_string());
+        }
+        let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
+        if attr_strs.iter().any(|a| is_non_selectable_mailbox_attr(a)) {
+            continue;
+        }
+        let imap_name = mbox.name().to_string();
+        if !seen_imap.insert(imap_name.clone()) {
+            continue;
+        }
+        let display_name = decode_mutf7_folder(&imap_name);
+        selectable.push((imap_name, display_name, attr_strs));
+    }
+
+    let has_explicit_archive = selectable.iter().any(|(_, _, attrs)| {
+        attrs
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case("\\archive"))
+    });
+    let allow_all_as_archive = !has_explicit_archive;
+
+    let mut folders = Vec::with_capacity(selectable.len());
+    for (imap_name, display_name, attr_strs) in selectable {
+        let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
+        let inferred = infer_folder_role_detailed(&display_name, &attr_refs, allow_all_as_archive);
+        folders.push(DiscoveredFolder {
+            imap_name,
+            display_name,
+            role: inferred.role,
+            from_special_use: inferred.from_special_use,
+            is_all_mail: inferred.is_all_mail,
+        });
+    }
+
+    let namespace_prefix =
+        infer_namespace_prefix_from_folders(&folders, detected_delimiter.as_deref());
+    (folders, detected_delimiter, namespace_prefix)
 }
 
 async fn read_bounded_plaintext_line<S>(
@@ -489,19 +582,7 @@ where
         .await?
     };
 
-    let mut folders = Vec::with_capacity(raw_folders.len());
-    for name in raw_folders {
-        let imap_name = name.name().to_string();
-        let display_name = decode_mutf7_folder(&imap_name);
-        let attr_strs = name_attributes_to_rfc_strings(name.attributes());
-        let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
-        let role = infer_folder_role(&display_name, &attr_refs);
-        folders.push(DiscoveredFolder {
-            imap_name,
-            display_name,
-            role,
-        });
-    }
+    let (folders, delimiter, namespace_prefix) = parse_imap_list_names(raw_folders);
 
     logout_with_timeout(&mut session).await;
 
@@ -510,6 +591,8 @@ where
         id_handshake_sent,
         folders,
         idle_supported,
+        delimiter,
+        namespace_prefix,
     })
 }
 
@@ -1630,6 +1713,112 @@ mod tests {
         assert!(!log3.contains("UID COPY"));
     }
 
+    #[tokio::test]
+    async fn a1_probe_filters_noselect_nonexistent_returns_delimiter_and_handles_gmail_and_inbox_prefix() {
+        // Custom mock server returning configurable LIST lines.
+        async fn spawn_list_server(list_lines: &'static str) -> std::net::SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            tokio::spawn(async move {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let (rd, mut wr) = socket.into_split();
+                let mut reader = BufReader::new(rd);
+                let _ = wr
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] Mock Ready\r\n")
+                    .await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let mut parts = line.trim().splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "LOGIN" => {
+                            let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                        }
+                        "CAPABILITY" => {
+                            let _ = wr
+                                .write_all(format!("* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n{tag} OK\r\n").as_bytes())
+                                .await;
+                        }
+                        "LIST" => {
+                            let _ = wr
+                                .write_all(format!("{list_lines}{tag} OK LIST\r\n").as_bytes())
+                                .await;
+                        }
+                        "LOGOUT" => {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await;
+                            break;
+                        }
+                        _ => {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            });
+            addr
+        }
+
+        // 1. Gmail-style LIST: \Noselect container + \NonExistent ghost + \All without \Archive.
+        let gmail_addr = spawn_list_server(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+             * LIST (\\HasChildren \\Noselect) \"/\" \"[Gmail]\"\r\n\
+             * LIST (\\NonExistent) \"/\" \"[Gmail]/OldGhost\"\r\n\
+             * LIST (\\HasNoChildren \\All) \"/\" \"[Gmail]/All Mail\"\r\n\
+             * LIST (\\HasNoChildren \\Sent) \"/\" \"[Gmail]/Sent Mail\"\r\n\
+             * LIST (\\HasNoChildren \\Drafts) \"/\" \"[Gmail]/Drafts\"\r\n\
+             * LIST (\\HasNoChildren \\Trash) \"/\" \"[Gmail]/Trash\"\r\n\
+             * LIST (\\HasNoChildren \\Junk) \"/\" \"[Gmail]/Spam\"\r\n",
+        )
+        .await;
+        let client = Client::new(TcpStream::connect(gmail_addr).await.unwrap());
+        let report = run_probe_on_client(client, "u@gmail.com", "p", false).await.unwrap();
+        assert_eq!(report.delimiter.as_deref(), Some("/"));
+        assert_eq!(report.namespace_prefix, None);
+        assert!(
+            !report.folders.iter().any(|f| f.imap_name == "[Gmail]" || f.imap_name == "[Gmail]/OldGhost"),
+            "\\Noselect and \\NonExistent must be filtered out"
+        );
+        let all_mail = report.folders.iter().find(|f| f.imap_name == "[Gmail]/All Mail").unwrap();
+        assert_eq!(all_mail.role, FolderRole::Archive);
+        assert!(all_mail.is_all_mail);
+
+        // 2. Server with BOTH \Archive and \All -> \All must NOT become Archive.
+        let both_addr = spawn_list_server(
+            "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n\
+             * LIST (\\HasNoChildren \\Archive) \"/\" \"Archive\"\r\n\
+             * LIST (\\HasNoChildren \\All) \"/\" \"All Mail\"\r\n",
+        )
+        .await;
+        let client2 = Client::new(TcpStream::connect(both_addr).await.unwrap());
+        let rep2 = run_probe_on_client(client2, "u@example.com", "p", false).await.unwrap();
+        assert_eq!(
+            rep2.folders.iter().find(|f| f.imap_name == "Archive").unwrap().role,
+            FolderRole::Archive
+        );
+        let all2 = rep2.folders.iter().find(|f| f.imap_name == "All Mail").unwrap();
+        assert_eq!(all2.role, FolderRole::Custom);
+        assert!(all2.is_all_mail);
+
+        // 3. INBOX. dot-delimited namespace server (Cyrus/Courier style).
+        let dot_addr = spawn_list_server(
+            "* LIST (\\HasChildren) \".\" \"INBOX\"\r\n\
+             * LIST (\\HasNoChildren \\Sent) \".\" \"INBOX.Sent\"\r\n\
+             * LIST (\\HasNoChildren \\Drafts) \".\" \"INBOX.Drafts\"\r\n\
+             * LIST (\\HasNoChildren \\Trash) \".\" \"INBOX.Trash\"\r\n",
+        )
+        .await;
+        let client3 = Client::new(TcpStream::connect(dot_addr).await.unwrap());
+        let rep3 = run_probe_on_client(client3, "u@example.com", "p", false).await.unwrap();
+        assert_eq!(rep3.delimiter.as_deref(), Some("."));
+        assert_eq!(rep3.namespace_prefix.as_deref(), Some("INBOX."));
+    }
+
     #[test]
     fn builds_windows_native_rustls_client_config() {
         let cfg = build_client_config().expect("windows native rustls root store");
@@ -1638,6 +1827,7 @@ mod tests {
 
     #[test]
     fn exact_capability_and_rfc6154_special_use_matching() {
+        use rustyfox_core::mime::infer_folder_role;
         let caps = vec!["IMAP4rev1".to_string(), "IDLE".to_string(), "UIDPLUS".to_string(), "X-MOVE".to_string()];
         assert!(has_cap(&caps, "IDLE"));
         assert!(!has_cap(&caps, "ID"), "IDLE/UIDPLUS must not falsely match ID");

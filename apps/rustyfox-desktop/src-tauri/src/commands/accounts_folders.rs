@@ -11,6 +11,7 @@ use rustyfox_proto::{
         DiscoveredMailConfig, DiscoverySource, apply_provider_heuristics,
         discover_mail_config as run_mail_discovery, extract_email_domain,
     },
+    idle::is_auth_error_msg,
     imap::{
         imap_create_folder, imap_delete_folder, imap_delete_permanently,
         imap_move_messages_and_resolve_uids,
@@ -25,7 +26,7 @@ use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
 use crate::state::{
-    AddImapAccountInput, AppState, ImapConnectionTestResult, RestoreFolderItem,
+    AddImapAccountInput, AppState, ImapConnectionTestResult, ProbeCacheKey, RestoreFolderItem,
     TestImapConnectionInput, UpdateImapAccountInput,
 };
 
@@ -336,6 +337,7 @@ pub(crate) async fn test_imap_connection(
                 )
             }
         })?;
+    state.cache_imap_probe(ProbeCacheKey::from_account(&temp_acct, &password), report.clone());
     let sample_folders = report
         .folders
         .iter()
@@ -482,6 +484,53 @@ pub(crate) async fn add_imap_account(
         )
         .to_string();
     let has_password = !password.is_empty();
+
+    let probe_report = if has_password && !state.demo_mode {
+        let probe_key = ProbeCacheKey::from_account(&account, &password);
+        if let Some(cached) = state.take_fresh_imap_probe(&probe_key) {
+            Some(cached)
+        } else {
+            let requires_oauth = preset.is_some_and(|p| p.requires_oauth)
+                || account.imap_host.eq_ignore_ascii_case("outlook.office365.com");
+            let oauth_reason = state.tr(
+                "当前版本不支持 Microsoft 登录（OAuth2），Outlook.com / Hotmail 通常无法添加。",
+                "Microsoft sign-in (OAuth2) is not supported in this version. Outlook.com / Hotmail accounts usually cannot be added.",
+            );
+            match probe_imap_tls(&account, &password).await {
+                Ok(rep) => Some(rep),
+                Err(err) => {
+                    let err_str = err.to_string();
+                    if !err.is_transient_network() && is_auth_error_msg(&err_str) {
+                        return Err(if requires_oauth {
+                            format!("{oauth_reason} ({err_str})")
+                        } else {
+                            format!(
+                                "{}: {err_str}",
+                                state.tr("IMAP 认证失败", "IMAP authentication failed")
+                            )
+                        });
+                    }
+                    eprintln!(
+                        "[accounts] initial IMAP LIST unavailable for {} ({}); creating INBOX only for later sync",
+                        account.email, err_str
+                    );
+                    None
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let initial_folders: Option<Vec<(String, String, FolderRole)>> = probe_report.as_ref().map(|r| {
+        r.folders
+            .iter()
+            .map(|f| (f.imap_name.clone(), f.display_name.clone(), f.role))
+            .collect()
+    });
+    let initial_delimiter = probe_report.as_ref().and_then(|r| r.delimiter.clone());
+    let initial_ns_prefix = probe_report.as_ref().and_then(|r| r.namespace_prefix.clone());
+
     let acct_for_blocking = account.clone();
     let sync_policy_opt = input.sync_policy;
     let saved_policy = tokio::task::spawn_blocking(move || -> Result<AccountSyncPolicy, String> {
@@ -497,30 +546,14 @@ pub(crate) async fn add_imap_account(
         } else {
             AccountSyncPolicy::default_for_account(&acct_for_blocking.id)
         };
-        let default_folders = if is_zh {
-            [
-                ("INBOX", "收件箱", FolderRole::Inbox),
-                ("Sent", "已发送", FolderRole::Sent),
-                ("Drafts", "草稿箱", FolderRole::Drafts),
-                ("Archive", "归档", FolderRole::Archive),
-                ("Trash", "已删除", FolderRole::Trash),
-            ]
-        } else {
-            [
-                ("INBOX", "INBOX", FolderRole::Inbox),
-                ("Sent", "Sent", FolderRole::Sent),
-                ("Drafts", "Drafts", FolderRole::Drafts),
-                ("Archive", "Archive", FolderRole::Archive),
-                ("Trash", "Trash", FolderRole::Trash),
-            ]
-        };
-        for (imap_name, display_name, role) in default_folders {
-            let mut fld = store
-                .get_or_create_folder(&acct_for_blocking.id, imap_name, role)
-                .map_err(|e| e.to_string())?;
-            fld.display_name = display_name.to_string();
-            store.upsert_folder(&fld).map_err(|e| e.to_string())?;
-        }
+        store
+            .populate_initial_imap_folders(
+                &acct_for_blocking.id,
+                initial_folders.as_deref(),
+                initial_delimiter.as_deref(),
+                initial_ns_prefix.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
         if has_password {
             WindowsCredentialStore
                 .set(&format!("account:{}", acct_for_blocking.id), &password)

@@ -269,6 +269,90 @@ impl StorageStore {
         Ok(())
     }
 
+    pub fn get_account_imap_namespace_prefix(
+        &self,
+        account_id: &str,
+    ) -> Result<String, StorageError> {
+        let prefix: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT imap_namespace_prefix FROM accounts WHERE id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(prefix.map(|s| s.trim().to_string()).unwrap_or_default())
+    }
+
+    pub fn set_account_imap_namespace_prefix(
+        &self,
+        account_id: &str,
+        prefix: &str,
+    ) -> Result<(), StorageError> {
+        let trimmed = prefix.trim();
+        if trimmed.len() > 64 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE accounts SET imap_namespace_prefix = ?1 WHERE id = ?2",
+            params![trimmed, account_id],
+        )?;
+        Ok(())
+    }
+
+    /// Populate initial folders when first adding an IMAP account.
+    ///
+    /// When `server_folders` is `Some` (and non-empty), creates folders strictly from the
+    /// server's LIST result (names, roles, delimiter, and namespace prefix) without
+    /// pre-creating hardcoded Sent/Drafts/Archive/Trash shells.
+    /// When `server_folders` is `None` (offline or network error), creates only `INBOX` so the
+    /// next full sync fills in the server's real folder tree.
+    pub fn populate_initial_imap_folders(
+        &self,
+        account_id: &str,
+        server_folders: Option<&[(String, String, FolderRole)]>,
+        delimiter: Option<&str>,
+        namespace_prefix: Option<&str>,
+    ) -> Result<Vec<Folder>, StorageError> {
+        if let Some(delim) = delimiter
+            && !delim.trim().is_empty()
+        {
+            let _ = self.set_account_imap_delimiter(account_id, delim);
+        }
+        if let Some(prefix) = namespace_prefix {
+            let _ = self.set_account_imap_namespace_prefix(account_id, prefix);
+        }
+
+        let mut created = Vec::new();
+        let mut has_inbox = false;
+        if let Some(list) = server_folders
+            && !list.is_empty()
+        {
+            for (imap_name, display_name, role) in list {
+                let fld = self.get_or_create_folder_with_display(
+                    account_id,
+                    imap_name,
+                    display_name,
+                    *role,
+                )?;
+                if fld.role == FolderRole::Inbox || fld.imap_name.eq_ignore_ascii_case("INBOX") {
+                    has_inbox = true;
+                }
+                created.push(fld);
+            }
+        }
+        if !has_inbox {
+            let inbox = self.get_or_create_folder_with_display(
+                account_id,
+                "INBOX",
+                "INBOX",
+                FolderRole::Inbox,
+            )?;
+            created.insert(0, inbox);
+        }
+        Ok(created)
+    }
+
     pub fn rename_folder(
         &self,
         folder_id: &str,

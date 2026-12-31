@@ -7,13 +7,16 @@ use std::{
 
 use rustyfox_core::{
     filters::{FilterAction, FilterCondition, FilterMatchMode},
-    model::{AccountSyncPolicy, AttachmentMeta, Label, MessageHeader, ThreadSummary},
+    model::{Account, AccountSyncPolicy, AttachmentMeta, Label, MessageHeader, ThreadSummary, TlsMode},
     otp::DetectedAuthInfo,
     search::{SearchLocalCoverage, SearchMatchContext, SearchWarning},
 };
 use rustyfox_mcp_core::{McpApprovalBroker, McpEventBus, McpPolicy, http::validate_bearer_token};
-use rustyfox_proto::sync::{AccountDeleteGuard, SyncCancelReceiver, SyncCancelRegistry, SyncMode};
-use rustyfox_storage::{PooledStorage, StoragePool, WindowsCredentialStore};
+use rustyfox_proto::{
+    imap::ImapProbeReport,
+    sync::{AccountDeleteGuard, SyncCancelReceiver, SyncCancelRegistry, SyncMode},
+};
+use rustyfox_storage::{PooledStorage, StoragePool, WindowsCredentialStore, eml_store::hex_sha256};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use uuid::Uuid;
@@ -98,6 +101,37 @@ pub(crate) struct UnsubscribeResult {
     pub(crate) domain: String,
 }
 
+pub(crate) const IMAP_PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ProbeCacheKey {
+    pub(crate) imap_host: String,
+    pub(crate) imap_port: u16,
+    pub(crate) imap_tls: TlsMode,
+    pub(crate) username: String,
+    pub(crate) password_sha256: String,
+    pub(crate) send_imap_id: bool,
+}
+
+impl ProbeCacheKey {
+    pub(crate) fn from_account(account: &Account, password: &str) -> Self {
+        Self {
+            imap_host: account.imap_host.trim().to_ascii_lowercase(),
+            imap_port: account.imap_port,
+            imap_tls: account.imap_tls,
+            username: account.username.trim().to_ascii_lowercase(),
+            password_sha256: hex_sha256(password.as_bytes()),
+            send_imap_id: account.send_imap_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedImapProbe {
+    pub(crate) fetched_at: Instant,
+    pub(crate) report: ImapProbeReport,
+}
+
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
     pub(crate) data_dir_conflict: Option<DataDirConflictInfo>,
@@ -130,6 +164,7 @@ pub(crate) struct AppState {
     pub(crate) bg_sync_active: Mutex<HashSet<String>>,
     pub(crate) account_statuses: Mutex<HashMap<String, AccountStatusEntry>>,
     pub(crate) recent_otps: Mutex<VecDeque<RecentOtpEntry>>,
+    pub(crate) probe_cache: Mutex<HashMap<ProbeCacheKey, CachedImapProbe>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -160,6 +195,30 @@ impl AppState {
 
     pub(crate) fn open_store(&self) -> Result<PooledStorage, String> {
         self.db_pool.get().map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn cache_imap_probe(&self, key: ProbeCacheKey, report: ImapProbeReport) {
+        self.cache_imap_probe_at(key, report, Instant::now());
+    }
+
+    pub(crate) fn cache_imap_probe_at(
+        &self,
+        key: ProbeCacheKey,
+        report: ImapProbeReport,
+        fetched_at: Instant,
+    ) {
+        let mut guard = self.probe_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.fetched_at.elapsed() <= IMAP_PROBE_CACHE_TTL);
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(key, CachedImapProbe { fetched_at, report });
+    }
+
+    pub(crate) fn take_fresh_imap_probe(&self, key: &ProbeCacheKey) -> Option<ImapProbeReport> {
+        let mut guard = self.probe_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.fetched_at.elapsed() <= IMAP_PROBE_CACHE_TTL);
+        guard.remove(key).map(|entry| entry.report)
     }
 
     pub(crate) fn account_sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {

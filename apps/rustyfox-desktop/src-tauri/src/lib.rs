@@ -383,6 +383,7 @@ pub fn run() {
                 bg_sync_active: Mutex::new(HashSet::new()),
                 account_statuses: Mutex::new(initial_statuses),
                 recent_otps: Mutex::new(std::collections::VecDeque::new()),
+                probe_cache: Mutex::new(HashMap::new()),
             });
 
             let deep_link_handle = app.handle().clone();

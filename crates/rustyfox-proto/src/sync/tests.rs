@@ -2836,3 +2836,89 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn a1_offline_163_add_then_full_sync_aligns_single_folder_set() {
+        let now_rfc = Utc::now().to_rfc2822();
+        let inbox_raw = format!(
+            "From: peer@163.com\r\nTo: me@163.com\r\nMessage-ID: <a1-1@163.com>\r\nSubject: Hello 163\r\nDate: {now_rfc}\r\n\r\nBody\r\n"
+        );
+        let sent_raw = format!(
+            "From: me@163.com\r\nTo: peer@163.com\r\nMessage-ID: <a1-2@163.com>\r\nSubject: Sent 163\r\nDate: {now_rfc}\r\n\r\nSent\r\n"
+        );
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![
+                ("INBOX".into(), "\\HasNoChildren".into(), 101, vec![MockMsg { uid: 1, seen: false, flagged: false, raw: inbox_raw.into_bytes() }]),
+                ("&XfJT0ZAB-".into(), "\\HasNoChildren \\Sent".into(), 102, vec![MockMsg { uid: 1, seen: true, flagged: false, raw: sent_raw.into_bytes() }]),
+                ("&g0l6P3ux-".into(), "\\HasNoChildren \\Drafts".into(), 103, vec![]),
+                ("&XfJSIJZk-".into(), "\\HasNoChildren \\Trash".into(), 104, vec![]),
+                ("VirtualContainer".into(), "\\Noselect".into(), 105, vec![]),
+                ("VanishedGhost".into(), "\\NonExistent".into(), 106, vec![]),
+            ],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rf_a1_offline_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_163_off".into(),
+            kind: AccountKind::Imap,
+            email: "me@163.com".into(),
+            display_name: "163".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@163.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Simulate offline account add -> ONLY INBOX created.
+        store.populate_initial_imap_folders(&acct.id, None, None, None).unwrap();
+        let before = store.list_folders(&acct.id).unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].imap_name, "INBOX");
+
+        // Next full sync aligns with server LIST: strictly 1 set of 163 folders, filtering \Noselect & \NonExistent.
+        let mut client = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = client.read_response().await.unwrap();
+        let (mut session, mut caps) = login_and_prepare_session(client, "me@163.com", "pw", false).await.unwrap();
+        let policy = AccountSyncPolicy::default_for_account(&acct.id);
+        let mut never = SyncCancelReceiver::never();
+        let summary = sync_session_imap_with_target(
+            &store,
+            &eml_store,
+            &acct,
+            &mut session,
+            &mut caps,
+            200,
+            SyncMode::ManualFull,
+            &policy,
+            None,
+            None::<&mut NoReconnect>,
+            None,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = session.logout().await;
+        assert_eq!(summary.messages_fetched, 2);
+
+        let after = store.list_folders(&acct.id).unwrap();
+        assert_eq!(after.len(), 4, "expected strictly 4 selectable folders, got {after:?}");
+        assert_eq!(after.iter().filter(|f| f.role == FolderRole::Sent).count(), 1);
+        assert_eq!(after.iter().filter(|f| f.role == FolderRole::Drafts).count(), 1);
+        assert_eq!(after.iter().filter(|f| f.role == FolderRole::Trash).count(), 1);
+        assert!(after.iter().any(|f| f.imap_name == "&XfJT0ZAB-" && f.display_name == "已发送"));
+        assert!(!after.iter().any(|f| f.imap_name == "VirtualContainer" || f.imap_name == "VanishedGhost"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

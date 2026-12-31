@@ -472,36 +472,169 @@ pub fn encode_mutf7_folder(name: &str) -> String {
     out
 }
 
+/// Detailed result of inferring an IMAP folder's role from SPECIAL-USE attributes and name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InferredFolderRole {
+    pub role: FolderRole,
+    /// True when the role came directly from an RFC 6154 SPECIAL-USE attribute.
+    pub from_special_use: bool,
+    /// True when the folder represents an `\All` / "All Mail" container (e.g. `[Gmail]/All Mail`).
+    pub is_all_mail: bool,
+}
+
 /// Infer folder role from IMAP SPECIAL-USE attributes first, falling back to
 /// English & Chinese display-name aliases common on QQ/163/Gmail/Outlook.
-pub fn infer_folder_role(display_name: &str, special_use_attrs: &[&str]) -> FolderRole {
+///
+/// When `allow_all_as_archive` is `true` (i.e. the server does not advertise any `\Archive`
+/// folder), `\All` / "All Mail" maps to `FolderRole::Archive` with `is_all_mail = true`.
+/// When `allow_all_as_archive` is `false`, `\All` stays `FolderRole::Custom`.
+pub fn infer_folder_role_detailed(
+    display_name: &str,
+    special_use_attrs: &[&str],
+    allow_all_as_archive: bool,
+) -> InferredFolderRole {
+    let mut saw_all_attr = false;
     for attr in special_use_attrs {
         match attr.to_ascii_lowercase().as_str() {
-            "\\sent" => return FolderRole::Sent,
-            "\\drafts" => return FolderRole::Drafts,
-            "\\trash" => return FolderRole::Trash,
-            "\\junk" => return FolderRole::Junk,
-            "\\archive" => return FolderRole::Archive,
+            "\\sent" => {
+                return InferredFolderRole {
+                    role: FolderRole::Sent,
+                    from_special_use: true,
+                    is_all_mail: false,
+                };
+            }
+            "\\drafts" => {
+                return InferredFolderRole {
+                    role: FolderRole::Drafts,
+                    from_special_use: true,
+                    is_all_mail: false,
+                };
+            }
+            "\\trash" => {
+                return InferredFolderRole {
+                    role: FolderRole::Trash,
+                    from_special_use: true,
+                    is_all_mail: false,
+                };
+            }
+            "\\junk" => {
+                return InferredFolderRole {
+                    role: FolderRole::Junk,
+                    from_special_use: true,
+                    is_all_mail: false,
+                };
+            }
+            "\\archive" => {
+                return InferredFolderRole {
+                    role: FolderRole::Archive,
+                    from_special_use: true,
+                    is_all_mail: false,
+                };
+            }
+            "\\all" => {
+                saw_all_attr = true;
+            }
             _ => {}
         }
     }
+    if saw_all_attr {
+        return InferredFolderRole {
+            role: if allow_all_as_archive {
+                FolderRole::Archive
+            } else {
+                FolderRole::Custom
+            },
+            from_special_use: allow_all_as_archive,
+            is_all_mail: true,
+        };
+    }
+
     let leaf = display_name.rsplit(['/', '.']).next().unwrap_or(display_name);
     match leaf.to_ascii_lowercase().as_str() {
-        "inbox" | "收件箱" => FolderRole::Inbox,
-        "sent" | "sent messages" | "sent mail" | "已发送" | "已发邮件" => FolderRole::Sent,
-        "drafts" | "draft" | "草稿箱" | "草稿" => FolderRole::Drafts,
+        "inbox" | "收件箱" => InferredFolderRole {
+            role: FolderRole::Inbox,
+            from_special_use: false,
+            is_all_mail: false,
+        },
+        "sent" | "sent messages" | "sent mail" | "已发送" | "已发邮件" => InferredFolderRole {
+            role: FolderRole::Sent,
+            from_special_use: false,
+            is_all_mail: false,
+        },
+        "drafts" | "draft" | "草稿箱" | "草稿" => InferredFolderRole {
+            role: FolderRole::Drafts,
+            from_special_use: false,
+            is_all_mail: false,
+        },
         "trash" | "deleted" | "deleted messages" | "deleted items" | "已删除" | "废纸篓" => {
-            FolderRole::Trash
+            InferredFolderRole {
+                role: FolderRole::Trash,
+                from_special_use: false,
+                is_all_mail: false,
+            }
         }
-        "junk" | "spam" | "junk e-mail" | "垃圾邮件" => FolderRole::Junk,
-        "archive" | "all mail" | "归档" | "所有邮件" => FolderRole::Archive,
-        _ => FolderRole::Custom,
+        "junk" | "spam" | "junk e-mail" | "垃圾邮件" => InferredFolderRole {
+            role: FolderRole::Junk,
+            from_special_use: false,
+            is_all_mail: false,
+        },
+        "archive" | "归档" => InferredFolderRole {
+            role: FolderRole::Archive,
+            from_special_use: false,
+            is_all_mail: false,
+        },
+        "all mail" | "所有邮件" => InferredFolderRole {
+            role: if allow_all_as_archive {
+                FolderRole::Archive
+            } else {
+                FolderRole::Custom
+            },
+            from_special_use: false,
+            is_all_mail: true,
+        },
+        _ => InferredFolderRole {
+            role: FolderRole::Custom,
+            from_special_use: false,
+            is_all_mail: false,
+        },
     }
+}
+
+/// Infer folder role from IMAP SPECIAL-USE attributes first, falling back to
+/// English & Chinese display-name aliases common on QQ/163/Gmail/Outlook.
+pub fn infer_folder_role(display_name: &str, special_use_attrs: &[&str]) -> FolderRole {
+    infer_folder_role_detailed(display_name, special_use_attrs, true).role
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn infer_folder_role_handles_all_vs_archive_and_gmail() {
+        // Without explicit \Archive on server, \All maps to Archive with is_all_mail=true
+        let gmail_all = infer_folder_role_detailed("[Gmail]/All Mail", &["\\All"], true);
+        assert_eq!(gmail_all.role, FolderRole::Archive);
+        assert!(gmail_all.from_special_use);
+        assert!(gmail_all.is_all_mail);
+
+        // Localized Gmail \All (e.g. non-English name) also maps to Archive when no \Archive exists
+        let gmail_it = infer_folder_role_detailed("[Gmail]/Tutti i messaggi", &["\\All"], true);
+        assert_eq!(gmail_it.role, FolderRole::Archive);
+        assert!(gmail_it.from_special_use);
+        assert!(gmail_it.is_all_mail);
+
+        // When server HAS an explicit \Archive folder, \All stays Custom (never collides with Archive)
+        let all_with_archive = infer_folder_role_detailed("[Gmail]/All Mail", &["\\All"], false);
+        assert_eq!(all_with_archive.role, FolderRole::Custom);
+        assert!(!all_with_archive.from_special_use);
+        assert!(all_with_archive.is_all_mail);
+
+        let explicit_archive = infer_folder_role_detailed("Archive", &["\\Archive"], false);
+        assert_eq!(explicit_archive.role, FolderRole::Archive);
+        assert!(explicit_archive.from_special_use);
+        assert!(!explicit_archive.is_all_mail);
+    }
 
     #[test]
     fn encodes_and_decodes_mutf7_folders_roundtrip() {

@@ -9,7 +9,7 @@ use rustyfox_core::{
         strip_html_tags_for_text,
     },
     html::resolve_cid_images,
-    mime::{decode_bytes_with_charset, decode_mutf7_folder, infer_folder_role},
+    mime::decode_bytes_with_charset,
     model::{
         Account, AccountKind, AccountSyncPolicy, AttachmentMeta, Folder, FolderRole,
         MessageDetail, MessageSyncState, RetentionPolicy, SyncDownloadScope, SyncTimeWindow,
@@ -28,7 +28,7 @@ use crate::{
         IMAP_BODY_IDLE_TIMEOUT, IMAP_STREAM_IDLE_TIMEOUT, IMAP_STREAM_MAX_TOTAL, ImapError,
         collect_stream_with_idle_timeout_cancellable, connect_imap_tls,
         flush_pending_imap_ops_on_session_cancellable, format_uid_set, login_and_prepare_session,
-        logout_with_timeout, map_imap_err, name_attributes_to_rfc_strings, with_imap_timeout,
+        logout_with_timeout, map_imap_err, parse_imap_list_names, with_imap_timeout,
     },
 };
 
@@ -962,34 +962,25 @@ where
                     return Err(ImapError::Cancelled);
                 }
 
-                let mut resolved = Vec::with_capacity(raw_folders.len());
-                let mut detected_delimiter: Option<String> = None;
-                for mbox in raw_folders {
-                    if detected_delimiter.is_none()
-                        && let Some(d) = mbox.delimiter()
-                        && !d.trim().is_empty()
-                    {
-                        detected_delimiter = Some(d.to_string());
-                    }
-                    let imap_name = mbox.name().to_string();
-                    let display_name = decode_mutf7_folder(&imap_name);
-                    let attr_strs = name_attributes_to_rfc_strings(mbox.attributes());
-                    if attr_strs
-                        .iter()
-                        .any(|a| a.eq_ignore_ascii_case("\\noselect"))
-                    {
-                        continue;
-                    }
-                    let attr_refs: Vec<&str> = attr_strs.iter().map(String::as_str).collect();
-                    let role = infer_folder_role(&display_name, &attr_refs);
-
+                let (discovered_folders, detected_delimiter, detected_ns_prefix) =
+                    parse_imap_list_names(raw_folders);
+                let mut resolved = Vec::with_capacity(discovered_folders.len());
+                for item in &discovered_folders {
                     let folder = store
-                        .get_or_create_folder_with_display(&account.id, &imap_name, &display_name, role)
+                        .get_or_create_folder_with_display(
+                            &account.id,
+                            &item.imap_name,
+                            &item.display_name,
+                            item.role,
+                        )
                         .map_err(|e| ImapError::Protocol(e.to_string()))?;
                     resolved.push(folder);
                 }
                 if let Some(ref delim) = detected_delimiter {
                     let _ = store.set_account_imap_delimiter(&account.id, delim);
+                }
+                if let Some(ref ns_prefix) = detected_ns_prefix {
+                    let _ = store.set_account_imap_namespace_prefix(&account.id, ns_prefix);
                 }
                 resolved
             }

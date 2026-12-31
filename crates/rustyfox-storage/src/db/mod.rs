@@ -44,7 +44,8 @@ const MIGRATION_0014: &str = include_str!("../../migrations/0014_folder_sync_sna
 const MIGRATION_0015: &str = include_str!("../../migrations/0015_maintenance_tasks_fk_and_orphan_cleanup.sql");
 const MIGRATION_0016: &str = include_str!("../../migrations/0016_search_cc_codes_and_coverage.sql");
 const MIGRATION_0017: &str = include_str!("../../migrations/0017_saved_searches.sql");
-const LATEST_SCHEMA_VERSION: i64 = 17;
+const MIGRATION_0018: &str = include_str!("../../migrations/0018_folder_alignment.sql");
+const LATEST_SCHEMA_VERSION: i64 = 18;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -306,6 +307,10 @@ impl StorageStore {
                 if cur < 17 {
                     conn.execute_batch(MIGRATION_0017)?;
                     conn.execute_batch("PRAGMA user_version = 17;")?;
+                }
+                if cur < 18 {
+                    conn.execute_batch(MIGRATION_0018)?;
+                    conn.execute_batch("PRAGMA user_version = 18;")?;
                 }
                 Ok(())
             })();

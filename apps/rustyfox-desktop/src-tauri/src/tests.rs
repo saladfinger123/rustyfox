@@ -442,6 +442,7 @@ use crate::{
             bg_sync_active: Mutex::new(HashSet::new()),
             account_statuses: Mutex::new(HashMap::new()),
             recent_otps: Mutex::new(std::collections::VecDeque::new()),
+            probe_cache: Mutex::new(HashMap::new()),
         };
 
         // In-memory recent OTP cache: dedup, newest-first, capped at 3.
@@ -1077,6 +1078,7 @@ use crate::{
             bg_sync_active: Mutex::new(HashSet::new()),
             account_statuses: Mutex::new(HashMap::new()),
             recent_otps: Mutex::new(std::collections::VecDeque::new()),
+            probe_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1401,6 +1403,7 @@ use crate::{
             ("org_mcp::list_mcp_approvals", fut_size(|| crate::commands::org_mcp::list_mcp_approvals(val()))),
             ("org_mcp::resolve_mcp_approval", fut_size(|| crate::commands::org_mcp::resolve_mcp_approval(val(), val(), val(), val()))),
             ("org_mcp::list_mcp_audit_log", fut_size(|| crate::commands::org_mcp::list_mcp_audit_log(val(), val()))),
+            ("logging::get_diagnostics_summary", fut_size(|| crate::logging::get_diagnostics_summary(val()))),
             ("updater::check_for_update", fut_size(|| crate::commands::updater::check_for_update(val(), val()))),
             ("updater::install_pending_update", fut_size(|| crate::commands::updater::install_pending_update(val(), val()))),
         ];
@@ -1489,4 +1492,127 @@ use crate::{
             })
             .expect("spawn 1MB test thread");
         handle.join().expect("1MB stack thread must complete without overflow");
+    }
+
+    #[test]
+    fn a1_probe_cache_reuses_exact_fresh_match_and_rejects_stale_or_changed_credentials() {
+        use rustyfox_core::model::{Account, AccountKind, FolderRole, TlsMode};
+        use rustyfox_proto::imap::{DiscoveredFolder, ImapProbeReport};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("rf_probe_cache_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = make_test_app_state(&dir);
+
+        let acct = Account {
+            id: "acc_163".into(),
+            kind: AccountKind::Imap,
+            email: "user@163.com".into(),
+            display_name: "163".into(),
+            imap_host: "imap.163.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.163.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "user@163.com".into(),
+            send_imap_id: true,
+            auto_append_sent: true,
+        };
+        let report = ImapProbeReport {
+            capabilities: vec!["IMAP4rev1".into(), "ID".into()],
+            id_handshake_sent: true,
+            folders: vec![
+                DiscoveredFolder {
+                    imap_name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    role: FolderRole::Inbox,
+                    from_special_use: false,
+                    is_all_mail: false,
+                },
+                DiscoveredFolder {
+                    imap_name: "&XfJT0ZAB-".into(),
+                    display_name: "已发送".into(),
+                    role: FolderRole::Sent,
+                    from_special_use: true,
+                    is_all_mail: false,
+                },
+                DiscoveredFolder {
+                    imap_name: "&g0l6P3ux-".into(),
+                    display_name: "草稿箱".into(),
+                    role: FolderRole::Drafts,
+                    from_special_use: true,
+                    is_all_mail: false,
+                },
+                DiscoveredFolder {
+                    imap_name: "&XfJSIJZk-".into(),
+                    display_name: "已删除".into(),
+                    role: FolderRole::Trash,
+                    from_special_use: true,
+                    is_all_mail: false,
+                },
+            ],
+            idle_supported: true,
+            delimiter: Some("/".into()),
+            namespace_prefix: None,
+        };
+
+        let key = crate::state::ProbeCacheKey::from_account(&acct, "pw123");
+        state.cache_imap_probe(key.clone(), report.clone());
+
+        // Mismatched password must miss.
+        let wrong_pw = crate::state::ProbeCacheKey::from_account(&acct, "pw999");
+        assert!(state.take_fresh_imap_probe(&wrong_pw).is_none());
+
+        // Exact fresh match hits once and consumes entry.
+        let hit = state.take_fresh_imap_probe(&key).expect("fresh probe hit");
+        assert_eq!(hit.folders.len(), 4);
+        assert!(state.take_fresh_imap_probe(&key).is_none(), "single-use cache");
+
+        // Stale (>60s) entry must not be reused.
+        let stale_ts = Instant::now()
+            .checked_sub(crate::state::IMAP_PROBE_CACHE_TTL + Duration::from_secs(5))
+            .unwrap();
+        state.cache_imap_probe_at(key.clone(), report.clone(), stale_ts);
+        assert!(state.take_fresh_imap_probe(&key).is_none(), "expired probe must be rejected");
+
+        // Verify 163 first-add populates only server folders (no English Sent/Drafts/Archive/Trash shells).
+        let store = state.open_store().unwrap();
+        store.upsert_account(&acct).unwrap();
+        let folder_tuples: Vec<(String, String, FolderRole)> = hit
+            .folders
+            .iter()
+            .map(|f| (f.imap_name.clone(), f.display_name.clone(), f.role))
+            .collect();
+        store
+            .populate_initial_imap_folders(
+                &acct.id,
+                Some(&folder_tuples),
+                hit.delimiter.as_deref(),
+                hit.namespace_prefix.as_deref(),
+            )
+            .unwrap();
+        let listed = store.list_folders(&acct.id).unwrap();
+        assert_eq!(listed.len(), 4);
+        assert_eq!(listed.iter().filter(|f| f.role == FolderRole::Sent).count(), 1);
+        assert_eq!(listed.iter().filter(|f| f.role == FolderRole::Drafts).count(), 1);
+        assert_eq!(listed.iter().filter(|f| f.role == FolderRole::Trash).count(), 1);
+        assert_eq!(listed.iter().filter(|f| f.role == FolderRole::Archive).count(), 0);
+
+        // Verify offline add (report = None) creates ONLY INBOX.
+        let mut offline_acct = acct.clone();
+        offline_acct.id = "acc_offline".into();
+        offline_acct.email = "offline@163.com".into();
+        store.upsert_account(&offline_acct).unwrap();
+        store
+            .populate_initial_imap_folders(&offline_acct.id, None, None, None)
+            .unwrap();
+        let offline_folders = store.list_folders(&offline_acct.id).unwrap();
+        assert_eq!(offline_folders.len(), 1);
+        assert_eq!(offline_folders[0].imap_name, "INBOX");
+        assert_eq!(offline_folders[0].role, FolderRole::Inbox);
+
+        drop(store);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
