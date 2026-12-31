@@ -2703,6 +2703,13 @@ button.rf-label-pill {
   color: var(--ink-secondary);
 }
 
+.rf-divergence-headers-warn {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--status-warn);
+  margin-top: 2px;
+}
+
 .rf-divergence-options {
   display: flex;
   flex-direction: column;

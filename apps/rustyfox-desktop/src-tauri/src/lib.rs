@@ -171,6 +171,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::org_mcp::export_skill_to_dir,
             commands::org_mcp::open_external_url,
             commands::org_mcp::open_data_dir,
+            commands::org_mcp::open_quarantine_dir,
             logging::get_diagnostics_summary,
             commands::messages::build_reply_quote_ui,
             commands::updater::check_for_update,

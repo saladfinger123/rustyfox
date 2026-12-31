@@ -2763,6 +2763,7 @@ export const previewApi = {
         kind: mode === "vanished" ? "folder_vanished" : mode === "mass" ? "mass_disappeared" : "server_empty",
         local_synced_count: 42,
         missing_count: 42,
+        headers_only_count: 3,
         server_count: mode === "mass" ? 5 : 0,
         detected_at: now - 120,
         updated_at: now - 30,

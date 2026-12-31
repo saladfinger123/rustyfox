@@ -859,6 +859,12 @@ export const api = {
     }
   },
 
+  async openQuarantineDir(): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.openQuarantineDir();
+    }
+  },
+
   async getMessageRawSource(messageId: string): Promise<string> {
     if (isTauriRuntime()) {
       const rawBytes = (await commands.getMessageRawSource(messageId)) as ArrayBuffer;

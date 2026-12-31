@@ -29,7 +29,7 @@ export const commands = {
 	listFolderIdRedirects: (options?: InvokeOptions) => __TAURI_INVOKE<FolderIdRedirect[]>("list_folder_id_redirects", undefined, options),
 	getFolderRoleOverrides: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderRoleOverride[]>("get_folder_role_overrides", { accountId }, options),
 	setFolderRoleOverrides: (accountId: string, overrides: FolderRoleOverride[], options?: InvokeOptions) => __TAURI_INVOKE<FolderRoleOverride[]>("set_folder_role_overrides", { accountId, overrides }, options),
-	listFolderSyncDivergences: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FolderSyncDivergence[]>("list_folder_sync_divergences", { accountId }, options),
+	listFolderSyncDivergences: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FolderSyncDivergence_Serialize[]>("list_folder_sync_divergences", { accountId }, options),
 	previewDivergenceMerge: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<DivergenceMergePreview>("preview_divergence_merge", { folderId }, options),
 	resolveFolderSyncDivergence: (folderId: string, action: DivergenceResolutionAction, options?: InvokeOptions) => __TAURI_INVOKE<DivergenceResolutionReport_Serialize>("resolve_folder_sync_divergence", { folderId, action }, options),
 	createFolder: (accountId: string, name: string, parentFolderId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("create_folder", { accountId, name, parentFolderId }, options),
@@ -136,6 +136,7 @@ export const commands = {
 	exportSkillToDir: (destDir: string, force: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_skill_to_dir", { destDir, force }, options),
 	openExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_external_url", { url }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
+	openQuarantineDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_quarantine_dir", undefined, options),
 	getDiagnosticsSummary: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_diagnostics_summary", undefined, options),
 	buildReplyQuoteUi: (chineseLocale: boolean, from: string, dateDisplay: string, to: string, subject: string, originalHtml: string | null, originalText: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("build_reply_quote_ui", { chineseLocale, from, dateDisplay, to, subject, originalHtml, originalText }, options),
 	checkForUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateCheckResult_Serialize>("check_for_update", undefined, options),
@@ -851,7 +852,9 @@ export type FolderStats = {
 	storage_path: string,
 };
 
-export type FolderSyncDivergence = {
+export type FolderSyncDivergence = FolderSyncDivergence_Serialize | FolderSyncDivergence_Deserialize;
+
+export type FolderSyncDivergence_Deserialize = {
 	folder_id: string,
 	account_id: string,
 	folder_display_name: string,
@@ -859,6 +862,21 @@ export type FolderSyncDivergence = {
 	kind: DivergenceKind,
 	local_synced_count: number,
 	missing_count: number,
+	headers_only_count?: number,
+	server_count: number,
+	detected_at: number,
+	updated_at: number,
+};
+
+export type FolderSyncDivergence_Serialize = {
+	folder_id: string,
+	account_id: string,
+	folder_display_name: string,
+	folder_imap_name: string,
+	kind: DivergenceKind,
+	local_synced_count: number,
+	missing_count: number,
+	headers_only_count: number,
 	server_count: number,
 	detected_at: number,
 	updated_at: number,

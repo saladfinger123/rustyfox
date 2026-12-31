@@ -91,6 +91,17 @@ export function FolderDivergenceBanner({
             count: rep.processed_count,
             days: rep.quarantine_retention_days || QUARANTINE_RETENTION_DAYS,
           }),
+          {
+            duration: 10_000,
+            action: {
+              label: t("divergence.openQuarantineBtn"),
+              onClick: () => {
+                void api.openQuarantineDir().catch((err) => {
+                  toast.error(String(err));
+                });
+              },
+            },
+          },
         );
       } else if (action === "keep_local_archive") {
         toast.success(t("divergence.keepLocalDoneToast", { count: rep.processed_count }));
@@ -140,6 +151,11 @@ export function FolderDivergenceBanner({
         <div className="rf-divergence-copy">
           <div className="rf-divergence-title">{titleText}</div>
           <div className="rf-divergence-sub">{t("divergence.subtitle")}</div>
+          {(divergence.headers_only_count ?? 0) > 0 && (
+            <div className="rf-divergence-headers-warn" data-testid="divergence-headers-only-warn">
+              {t("divergence.headersOnlyNotice", { count: divergence.headers_only_count ?? 0 })}
+            </div>
+          )}
         </div>
       </div>
 

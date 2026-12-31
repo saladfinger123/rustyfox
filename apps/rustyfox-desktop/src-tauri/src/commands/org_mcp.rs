@@ -633,3 +633,15 @@ pub(crate) fn open_data_dir(app: tauri::AppHandle, state: State<'_, AppState>) -
         .open_path(state.data_dir.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| e.to_string())
 }
+
+#[tauri::command]
+pub(crate) fn open_quarantine_dir(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let qdir = state.data_dir.join("Quarantine");
+    std::fs::create_dir_all(&qdir).map_err(|e| e.to_string())?;
+    app.opener()
+        .open_path(qdir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| e.to_string())
+}

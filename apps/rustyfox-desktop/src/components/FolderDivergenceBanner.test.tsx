@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import { api } from "../api";
 import { I18nProvider } from "../i18n";
 import type { FolderSyncDivergence } from "../types";
@@ -13,6 +14,7 @@ const sampleDivergence: FolderSyncDivergence = {
   kind: "server_empty",
   local_synced_count: 42,
   missing_count: 42,
+  headers_only_count: 3,
   server_count: 0,
   detected_at: 1_775_000_000,
   updated_at: 1_775_000_120,
@@ -36,7 +38,10 @@ describe("FolderDivergenceBanner (B2)", () => {
 
     expect(screen.getByTestId("folder-divergence-banner")).toBeTruthy();
     expect(screen.getByText(/服务器上少了 42 封，本地仍保留/)).toBeTruthy();
+    expect(screen.getByText(/本机隔离文件夹/)).toBeTruthy();
     expect(screen.getByText(/30 天/)).toBeTruthy();
+    expect(screen.getByText(/手动取回 \.eml/)).toBeTruthy();
+    expect(screen.getByTestId("divergence-headers-only-warn").textContent).toContain("3");
     expect(screen.getByText(/只读本地存档/)).toBeTruthy();
 
     const acceptBtn = screen.getByRole("button", { name: "以线上为准" });
@@ -85,9 +90,10 @@ describe("FolderDivergenceBanner (B2)", () => {
     });
     expect(previewSpy).toHaveBeenCalledWith("fld_inbox_1");
     expect(resolveSpy).not.toHaveBeenCalled();
-    expect(screen.getByText(/39 封/)).toBeTruthy();
-    expect(screen.getByText(/17\.6 MB/)).toBeTruthy();
-    expect(screen.getByText(/3 封/)).toBeTruthy();
+    const confirmText = screen.getByTestId("divergence-merge-confirm").textContent ?? "";
+    expect(confirmText).toContain("39 封");
+    expect(confirmText).toContain("17.6 MB");
+    expect(confirmText).toContain("3 封");
 
     fireEvent.click(screen.getByRole("button", { name: "确认开始补传" }));
 
@@ -148,6 +154,9 @@ describe("FolderDivergenceBanner (B2)", () => {
     });
     const onResolved = vi.fn();
 
+    const toastSuccessSpy = vi.spyOn(toast, "success");
+    const openQuarantineSpy = vi.spyOn(api, "openQuarantineDir").mockResolvedValue(undefined);
+
     render(
       <I18nProvider locale="zh-CN">
         <FolderDivergenceBanner divergence={sampleDivergence} onResolved={onResolved} />
@@ -158,6 +167,13 @@ describe("FolderDivergenceBanner (B2)", () => {
     await waitFor(() => {
       expect(resolveSpy).toHaveBeenCalledWith("fld_inbox_1", "accept_server");
     });
+    // R8: Completion toast exposes "打开文件夹" action wired to api.openQuarantineDir
+    const acceptCall = toastSuccessSpy.mock.calls[0];
+    expect(String(acceptCall?.[0] ?? "")).toContain("隔离文件夹");
+    const actionObj = (acceptCall?.[1] as { action?: { label: string; onClick: () => void } } | undefined)?.action;
+    expect(actionObj?.label).toBe("打开文件夹");
+    actionObj?.onClick();
+    expect(openQuarantineSpy).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole("button", { name: "保留本地" }));
     await waitFor(() => {
@@ -189,6 +205,8 @@ describe("FolderDivergenceBanner (B2)", () => {
 
     expect(screen.getByText(/This folder is missing on the server/i)).toBeTruthy();
     expect(screen.getByText(/15 local message\(s\) are still kept/i)).toBeTruthy();
+    expect(screen.getByText(/local Quarantine folder/i)).toBeTruthy();
+    expect(screen.getByTestId("divergence-headers-only-warn").textContent).toMatch(/3 message\(s\) have headers only/i);
     expect(screen.getByRole("button", { name: "Use Server" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Keep Local" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Merge & Upload" })).toBeTruthy();
