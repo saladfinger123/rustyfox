@@ -811,4 +811,73 @@ impl StorageStore {
             }
         }
     }
+
+    /// Update a message's `imap_uid` after B3 merge upload or dedup match (clearing stale UID
+    /// to `NULL` if the new UID was not resolved, so subsequent syncs rebind cleanly by Message-ID).
+    pub fn mark_divergence_message_uploaded(
+        &self,
+        folder_id: &str,
+        message_id: &str,
+        new_uid: Option<u32>,
+    ) -> Result<usize, StorageError> {
+        self.begin_tx()?;
+        let res = (|| -> Result<usize, StorageError> {
+            let final_uid = if let Some(u) = new_uid {
+                let occupied: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 AND id != ?3 LIMIT 1",
+                        params![folder_id, u, message_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if occupied.is_none() { Some(u) } else { None }
+            } else {
+                None
+            };
+            self.conn.execute(
+                "UPDATE messages SET imap_uid = ?1 WHERE id = ?2 AND folder_id = ?3",
+                params![final_uid, message_id, folder_id],
+            )?;
+            let rem = self.remove_divergence_messages(folder_id, &[message_id.to_string()])?;
+            Ok(rem)
+        })();
+        match res {
+            Ok(rem) => {
+                self.commit_tx()?;
+                Ok(rem)
+            }
+            Err(e) => {
+                let _ = self.rollback_tx();
+                Err(e)
+            }
+        }
+    }
+
+    /// Detach un-uploadable `headers_only` messages from stale server UIDs after all uploadable
+    /// messages in a B3 merge have finished, keeping them intact locally and clearing the divergence.
+    pub fn finalize_divergence_merge_skipped_headers(
+        &self,
+        folder_id: &str,
+        skipped_ids: &[String],
+    ) -> Result<(), StorageError> {
+        self.begin_tx()?;
+        let res = (|| -> Result<(), StorageError> {
+            for mid in skipped_ids {
+                self.conn.execute(
+                    "UPDATE messages SET imap_uid = NULL WHERE id = ?1 AND folder_id = ?2",
+                    params![mid, folder_id],
+                )?;
+            }
+            self.clear_folder_sync_divergence(folder_id)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => self.commit_tx(),
+            Err(e) => {
+                let _ = self.rollback_tx();
+                Err(e)
+            }
+        }
+    }
 }

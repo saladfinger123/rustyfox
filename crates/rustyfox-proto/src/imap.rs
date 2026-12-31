@@ -7,9 +7,12 @@ use async_imap::{
 use rustls::pki_types::ServerName;
 use rustyfox_core::{
     mime::{decode_mutf7_folder, infer_folder_role_detailed},
-    model::{Account, FolderRole, TlsMode},
+    model::{
+        Account, DivergenceResolutionAction, DivergenceResolutionReport, FolderRole,
+        MessageSyncState, QUARANTINE_RETENTION_DAYS, TlsMode,
+    },
 };
-use rustyfox_storage::{RolledBackMoveOp, StorageStore};
+use rustyfox_storage::{EmlStore, RolledBackMoveOp, StorageStore};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -1092,6 +1095,64 @@ fn sanitize_imap_search_atom(raw: &str) -> String {
         .collect()
 }
 
+pub fn format_imap_internaldate(date_ts: i64) -> Option<String> {
+    use chrono::{Datelike, Timelike};
+    if date_ts <= 0 {
+        return None;
+    }
+    let dt = chrono::DateTime::<chrono::Utc>::from_timestamp(date_ts, 0)?;
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month = MONTHS.get(dt.month0() as usize)?;
+    Some(format!(
+        "\"{:2}-{}-{:04} {:02}:{:02}:{:02} +0000\"",
+        dt.day(),
+        month,
+        dt.year(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    ))
+}
+
+pub fn format_imap_append_flags(seen: bool, flagged: bool) -> Option<String> {
+    match (seen, flagged) {
+        (true, true) => Some("(\\Seen \\Flagged)".to_string()),
+        (true, false) => Some("(\\Seen)".to_string()),
+        (false, true) => Some("(\\Flagged)".to_string()),
+        (false, false) => None,
+    }
+}
+
+pub async fn imap_append_message_with_meta_on_session<T>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    raw_eml: &[u8],
+    seen: bool,
+    flagged: bool,
+    date_ts: i64,
+) -> Result<(), ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    let flags = format_imap_append_flags(seen, flagged);
+    let internaldate = format_imap_internaldate(date_ts);
+    let append_secs = ((raw_eml.len() as u64) / (64 * 1024)).clamp(60, 600);
+    with_imap_timeout_dur("IMAP APPEND", Duration::from_secs(append_secs), async {
+        session
+            .append(
+                folder_imap_name,
+                flags.as_deref(),
+                internaldate.as_deref(),
+                raw_eml,
+            )
+            .await
+            .map_err(|e| map_imap_err(&format!("APPEND '{folder_imap_name}' failed"), e))
+    })
+    .await
+}
+
 pub async fn imap_append_message_on_session<T>(
     session: &mut Session<T>,
     folder_imap_name: &str,
@@ -1101,13 +1162,316 @@ pub async fn imap_append_message_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let flags = if seen { Some("(\\Seen)") } else { None };
-    let append_secs = ((raw_eml.len() as u64) / (64 * 1024)).clamp(60, 600);
-    with_imap_timeout_dur("IMAP APPEND", Duration::from_secs(append_secs), async {
-        session
-            .append(folder_imap_name, flags, None, raw_eml)
+    imap_append_message_with_meta_on_session(session, folder_imap_name, raw_eml, seen, false, 0)
+        .await
+}
+
+/// B3: Resumable, deduplicated merge upload for a diverged folder on an open IMAP session.
+/// - Creates the folder on server first if it no longer exists (`folder_vanished`).
+/// - Deduplicates by `HEADER Message-ID` before each `APPEND` so retries/resumes never create duplicates.
+/// - Preserves original `INTERNALDATE` and `\Seen`/`\Flagged` flags.
+/// - Skips `headers_only` / missing-eml messages without deleting them locally.
+/// - Stops immediately on permanent server rejections (`OVERQUOTA`, `NOPERM`, `CANNOT`, `READ-ONLY`),
+///   network drop, or cancellation, reporting exact counts while leaving un-uploaded mail on disk.
+/// - NEVER issues any delete command (`STORE \Deleted`, `EXPUNGE`, `MOVE`, `DELETE`).
+pub async fn merge_upload_divergence_on_session<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    session: &mut Session<T>,
+    folder_id: &str,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<DivergenceResolutionReport, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    Box::pin(async move {
+        let Some(div) = store
+            .get_folder_sync_divergence(folder_id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?
+        else {
+            return Ok(DivergenceResolutionReport {
+                folder_id: folder_id.to_string(),
+                action: DivergenceResolutionAction::MergeUpload,
+                resolved: true,
+                processed_count: 0,
+                skipped_headers_only_count: 0,
+                deduplicated_count: 0,
+                remaining_count: 0,
+                quarantine_retention_days: QUARANTINE_RETENTION_DAYS,
+                archive_account_id: None,
+                archive_folder_id: None,
+                stopped_reason: None,
+            });
+        };
+
+        let target_imap = div.folder_imap_name.clone();
+        // Ensure target folder exists on server (creates vanished folder first).
+        let mut examined = match cancel
+            .run(with_imap_timeout("IMAP EXAMINE before merge upload", async {
+                session
+                    .examine(&target_imap)
+                    .await
+                    .map_err(|e| map_imap_err(&format!("EXAMINE '{target_imap}' failed"), e))
+            }))
             .await
-            .map_err(|e| map_imap_err(&format!("APPEND '{folder_imap_name}' failed"), e))
+        {
+            Ok(_) => true,
+            Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
+            Err(e) if e.is_transient_network() => return Err(e),
+            Err(_) => {
+                match cancel
+                    .run(imap_ensure_folder_on_session(session, &target_imap))
+                    .await
+                {
+                    Ok(_) => cancel
+                        .run(with_imap_timeout("IMAP EXAMINE created folder", async {
+                            session
+                                .examine(&target_imap)
+                                .await
+                                .map_err(|e| map_imap_err(&format!("EXAMINE '{target_imap}' failed"), e))
+                        }))
+                        .await
+                        .is_ok(),
+                    Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
+                    Err(ce) if ce.is_permanent_rejection() => {
+                        return Ok(DivergenceResolutionReport {
+                            folder_id: folder_id.to_string(),
+                            action: DivergenceResolutionAction::MergeUpload,
+                            resolved: false,
+                            processed_count: 0,
+                            skipped_headers_only_count: 0,
+                            deduplicated_count: 0,
+                            remaining_count: div.missing_count,
+                            quarantine_retention_days: QUARANTINE_RETENTION_DAYS,
+                            archive_account_id: None,
+                            archive_folder_id: None,
+                            stopped_reason: Some(ce.to_string()),
+                        });
+                    }
+                    Err(ce) => return Err(ce),
+                }
+            }
+        };
+
+        let candidates = store
+            .list_divergence_upload_candidates(folder_id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+
+        let mut uploaded_count = 0u32;
+        let mut deduplicated_count = 0u32;
+        let mut skipped_headers_only_count = 0u32;
+        let mut skipped_ids: Vec<String> = Vec::new();
+        let mut stopped_reason: Option<String> = None;
+
+        for cand in &candidates {
+            if cancel.is_cancelled() {
+                stopped_reason = Some("cancelled".to_string());
+                break;
+            }
+            if cand.sync_state == MessageSyncState::HeadersOnly || cand.eml_rel_path.trim().is_empty() {
+                skipped_headers_only_count += 1;
+                skipped_ids.push(cand.message_id.clone());
+                continue;
+            }
+            let raw_eml = match eml_store.read_eml(&cand.eml_rel_path) {
+                Ok(b) if !b.is_empty() => b,
+                _ => {
+                    skipped_headers_only_count += 1;
+                    skipped_ids.push(cand.message_id.clone());
+                    continue;
+                }
+            };
+
+            let clean_mid = cand
+                .rfc_message_id
+                .as_deref()
+                .map(sanitize_imap_search_atom)
+                .unwrap_or_default();
+
+            // 1. Deduplicate on server by HEADER Message-ID before APPEND.
+            if !clean_mid.is_empty() {
+                if !examined {
+                    match cancel
+                        .run(with_imap_timeout("IMAP EXAMINE dedup", async {
+                            session
+                                .examine(&target_imap)
+                                .await
+                                .map_err(|e| map_imap_err(&format!("EXAMINE '{target_imap}' failed"), e))
+                        }))
+                        .await
+                    {
+                        Ok(_) => examined = true,
+                        Err(ImapError::Cancelled) => {
+                            stopped_reason = Some("cancelled".to_string());
+                            break;
+                        }
+                        Err(e) if e.is_transient_network() => {
+                            stopped_reason = Some(e.to_string());
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if examined {
+                    let query = format!("HEADER Message-ID \"{clean_mid}\"");
+                    match cancel
+                        .run(with_imap_timeout("IMAP UID SEARCH merge dedup", async {
+                            session
+                                .uid_search(&query)
+                                .await
+                                .map_err(|e| map_imap_err("UID SEARCH merge dedup failed", e))
+                        }))
+                        .await
+                    {
+                        Ok(uids) if !uids.is_empty() => {
+                            let matched_uid = uids.iter().max().copied();
+                            let _ = store.mark_divergence_message_uploaded(
+                                folder_id,
+                                &cand.message_id,
+                                matched_uid,
+                            );
+                            deduplicated_count += 1;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(ImapError::Cancelled) => {
+                            stopped_reason = Some("cancelled".to_string());
+                            break;
+                        }
+                        Err(e) if e.is_transient_network() => {
+                            stopped_reason = Some(e.to_string());
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+            }
+
+            // 2. APPEND preserving original date & read/starred flags.
+            match cancel
+                .run(imap_append_message_with_meta_on_session(
+                    session,
+                    &target_imap,
+                    &raw_eml,
+                    cand.is_read,
+                    cand.is_starred,
+                    cand.date_ts,
+                ))
+                .await
+            {
+                Ok(()) => {
+                    // Best-effort resolve new server UID for the uploaded message.
+                    let mut resolved_uid: Option<u32> = None;
+                    if !clean_mid.is_empty() {
+                        let ex_ok = cancel
+                            .run(with_imap_timeout("IMAP EXAMINE post-append", async {
+                                session
+                                    .examine(&target_imap)
+                                    .await
+                                    .map_err(|e| map_imap_err("EXAMINE post-append failed", e))
+                            }))
+                            .await
+                            .is_ok();
+                        examined = ex_ok;
+                        if ex_ok {
+                            let query = format!("HEADER Message-ID \"{clean_mid}\"");
+                            if let Ok(uids) = cancel
+                                .run(with_imap_timeout("IMAP UID SEARCH post-append", async {
+                                    session
+                                        .uid_search(&query)
+                                        .await
+                                        .map_err(|e| map_imap_err("UID SEARCH post-append failed", e))
+                                }))
+                                .await
+                            {
+                                resolved_uid = uids.iter().max().copied();
+                            }
+                        }
+                    } else {
+                        examined = false;
+                    }
+                    let _ = store.mark_divergence_message_uploaded(
+                        folder_id,
+                        &cand.message_id,
+                        resolved_uid,
+                    );
+                    uploaded_count += 1;
+                }
+                Err(ImapError::Cancelled) => {
+                    stopped_reason = Some("cancelled".to_string());
+                    break;
+                }
+                Err(e) => {
+                    // Stop immediately on permanent rejection (OVERQUOTA/NOPERM/etc.) or network failure;
+                    // all un-uploaded messages remain safely on local disk for resume.
+                    stopped_reason = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+
+        if stopped_reason.is_none() {
+            let _ = store.finalize_divergence_merge_skipped_headers(folder_id, &skipped_ids);
+            Ok(DivergenceResolutionReport {
+                folder_id: folder_id.to_string(),
+                action: DivergenceResolutionAction::MergeUpload,
+                resolved: true,
+                processed_count: uploaded_count,
+                skipped_headers_only_count,
+                deduplicated_count,
+                remaining_count: 0,
+                quarantine_retention_days: QUARANTINE_RETENTION_DAYS,
+                archive_account_id: None,
+                archive_folder_id: None,
+                stopped_reason: None,
+            })
+        } else {
+            let remaining_total = store
+                .list_divergence_message_ids(folder_id)
+                .map(|s| s.len() as u32)
+                .unwrap_or(0);
+            Ok(DivergenceResolutionReport {
+                folder_id: folder_id.to_string(),
+                action: DivergenceResolutionAction::MergeUpload,
+                resolved: false,
+                processed_count: uploaded_count,
+                skipped_headers_only_count,
+                deduplicated_count,
+                remaining_count: remaining_total,
+                quarantine_retention_days: QUARANTINE_RETENTION_DAYS,
+                archive_account_id: None,
+                archive_folder_id: None,
+                stopped_reason,
+            })
+        }
+    })
+    .await
+}
+
+/// Connect over TLS and run B3 resumable merge upload for `folder_id`.
+pub async fn merge_upload_divergence_cancellable(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    folder_id: &str,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<DivergenceResolutionReport, ImapError> {
+    Box::pin(async move {
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, _) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let res =
+            merge_upload_divergence_on_session(store, eml_store, &mut session, folder_id, cancel)
+                .await;
+        logout_with_timeout(&mut session).await;
+        res
     })
     .await
 }

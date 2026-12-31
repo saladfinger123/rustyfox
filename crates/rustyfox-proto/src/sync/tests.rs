@@ -4250,3 +4250,328 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn b2_b3_three_resolutions_zero_server_deletes_and_resumable_dedup_merge_upload() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct MockUploadServer {
+            created_folders: Vec<String>,
+            appended_headers: Vec<String>,
+            appended_mids: Vec<String>,
+            forbidden_delete_cmds: Vec<String>,
+            folder_exists: bool,
+            fail_overquota_after: Option<usize>,
+        }
+        let srv_state = Arc::new(Mutex::new(MockUploadServer {
+            folder_exists: false, // vanished folder -> must CREATE before APPEND!
+            fail_overquota_after: Some(2), // reject 3rd APPEND with OVERQUOTA!
+            ..Default::default()
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = srv_state.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                let st = st_srv.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                        let trimmed = line.trim();
+                        let mut parts = trimmed.splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        let rest = parts.next().unwrap_or("");
+                        let upper_all = trimmed.to_ascii_uppercase();
+                        if cmd == "EXPUNGE"
+                            || cmd == "DELETE"
+                            || cmd == "MOVE"
+                            || (cmd == "STORE" && upper_all.contains("\\DELETED"))
+                            || (cmd == "UID"
+                                && (upper_all.contains("MOVE")
+                                    || upper_all.contains("EXPUNGE")
+                                    || (upper_all.contains("STORE") && upper_all.contains("\\DELETED"))))
+                        {
+                            st.lock().unwrap().forbidden_delete_cmds.push(trimmed.to_string());
+                        }
+                        match cmd.as_str() {
+                            "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "EXAMINE" | "SELECT" => {
+                                let exists = st.lock().unwrap().folder_exists;
+                                if exists {
+                                    let n = st.lock().unwrap().appended_mids.len();
+                                    let _ = wr.write_all(format!("* {n} EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK EXAMINE\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} NO Mailbox does not exist\r\n").as_bytes()).await;
+                                }
+                            }
+                            "CREATE" => {
+                                let fname = rest.trim().trim_matches('"').to_string();
+                                {
+                                    let mut guard = st.lock().unwrap();
+                                    guard.folder_exists = true;
+                                    guard.created_folders.push(fname);
+                                }
+                                let _ = wr.write_all(format!("{tag} OK CREATE\r\n").as_bytes()).await;
+                            }
+                            "UID" => {
+                                let upper = rest.to_ascii_uppercase();
+                                if upper.starts_with("SEARCH") {
+                                    // Match HEADER Message-ID "<...>"
+                                    let needle = rest
+                                        .split('"')
+                                        .nth(1)
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let uid_opt = {
+                                        let guard = st.lock().unwrap();
+                                        guard
+                                            .appended_mids
+                                            .iter()
+                                            .position(|m| m.eq_ignore_ascii_case(&needle))
+                                            .map(|i| i + 1)
+                                    };
+                                    if let Some(uid) = uid_opt {
+                                        let _ = wr.write_all(format!("* SEARCH {uid}\r\n{tag} OK SEARCH\r\n").as_bytes()).await;
+                                    } else {
+                                        let _ = wr.write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes()).await;
+                                    }
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                                }
+                            }
+                            "APPEND" => {
+                                // Parse `{len}` at end of command line.
+                                let len: usize = rest
+                                    .rsplit('{')
+                                    .next()
+                                    .and_then(|s| s.trim_end_matches('}').parse().ok())
+                                    .unwrap_or(0);
+                                let _ = wr.write_all(b"+ Ready for literal data\r\n").await;
+                                let mut body_buf = vec![0u8; len];
+                                if tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body_buf).await.is_err() {
+                                    break;
+                                }
+                                // Consume trailing CRLF after literal.
+                                let mut crlf = String::new();
+                                let _ = reader.read_line(&mut crlf).await;
+
+                                let reject = {
+                                    let guard = st.lock().unwrap();
+                                    guard
+                                        .fail_overquota_after
+                                        .is_some_and(|lim| guard.appended_mids.len() >= lim)
+                                };
+                                if reject {
+                                    let _ = wr.write_all(format!("{tag} NO [OVERQUOTA] Mailbox full\r\n").as_bytes()).await;
+                                } else {
+                                    let body_str = String::from_utf8_lossy(&body_buf);
+                                    let mid = body_str
+                                        .lines()
+                                        .find_map(|l| {
+                                            let lower = l.to_ascii_lowercase();
+                                            lower.strip_prefix("message-id:").map(|_| {
+                                                l.split_once(':').map(|x| x.1.trim().to_string()).unwrap_or_default()
+                                            })
+                                        })
+                                        .unwrap_or_default();
+                                    {
+                                        let mut guard = st.lock().unwrap();
+                                        guard.appended_headers.push(trimmed.to_string());
+                                        guard.appended_mids.push(mid);
+                                    }
+                                    let _ = wr.write_all(format!("{tag} OK APPEND completed\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                            _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_b2b3_e2e_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_b3".into(),
+            kind: AccountKind::Imap,
+            email: "u@b3.test".into(),
+            display_name: "B3".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "u@b3.test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Folder 1: AcceptServer (moves local-only missing messages into 30-day Quarantine; 0 server commands).
+        let f_acc = store.get_or_create_folder_with_display(&acct.id, "F_Accept", "F_Accept", FolderRole::Custom).unwrap();
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_acc.id, "F_Accept", "acc", 3, 1_700_000_000);
+        let acc_ids = store.list_folder_message_ids(&f_acc.id).unwrap();
+        store
+            .upsert_folder_sync_divergence(&acct.id, &f_acc.id, rustyfox_core::model::DivergenceKind::ServerEmpty, 3, 0, &acc_ids)
+            .unwrap();
+        let rep_acc = store.resolve_divergence_accept_server(&f_acc.id).unwrap();
+        assert!(rep_acc.resolved);
+        assert_eq!(rep_acc.processed_count, 3);
+        assert_eq!(rep_acc.quarantine_retention_days, 30);
+        assert!(store.list_folder_message_ids(&f_acc.id).unwrap().is_empty());
+        assert!(eml_store.quarantine_root().exists());
+        assert!(store.get_folder_sync_divergence(&f_acc.id).unwrap().is_none());
+
+        // Folder 2: KeepLocalArchive (moves missing messages to read-only LocalArchive; searchable & 0 server commands).
+        let f_keep = store.get_or_create_folder_with_display(&acct.id, "F_Keep", "F_Keep", FolderRole::Custom).unwrap();
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_keep.id, "F_Keep", "keep", 3, 1_700_000_100);
+        let keep_ids = store.list_folder_message_ids(&f_keep.id).unwrap();
+        store
+            .upsert_folder_sync_divergence(&acct.id, &f_keep.id, rustyfox_core::model::DivergenceKind::MassDisappeared, 3, 0, &keep_ids)
+            .unwrap();
+        let rep_keep = store.resolve_divergence_keep_local_archive(&f_keep.id, "本地保留存档").unwrap();
+        assert!(rep_keep.resolved);
+        assert_eq!(rep_keep.processed_count, 3);
+        let arch_acct_id = rep_keep.archive_account_id.clone().unwrap();
+        let arch_fld_id = rep_keep.archive_folder_id.clone().unwrap();
+        assert_eq!(store.get_account(&arch_acct_id).unwrap().unwrap().kind, AccountKind::LocalArchive);
+        assert_eq!(store.list_folder_message_ids(&arch_fld_id).unwrap().len(), 3);
+        assert!(store.list_folder_message_ids(&f_keep.id).unwrap().is_empty());
+        let (hits, total) = store.search_messages_page("keep_2", Some(&arch_acct_id), None, 10, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(hits[0].id, "keep_2");
+
+        // Folder 3: MergeUpload (vanished folder + 4 full messages + 1 headers_only message).
+        // Run 1: creates vanished folder, uploads 2 (with INTERNALDATE & \Seen/\Flagged), stops on OVERQUOTA at 3rd!
+        // Run 2 (after quota cleared & even simulating a crash where msg 2 stayed in divergence queue):
+        //        deduplicates msg 2 by Message-ID, uploads remaining 2, skips headers_only, 0 duplicates!
+        let f_merge = store.get_or_create_folder_with_display(&acct.id, "VanishedWork", "VanishedWork", FolderRole::Custom).unwrap();
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_merge.id, "VanishedWork", "mrg", 4, 1_700_000_200);
+        // Add 1 headers_only message (no .eml on disk).
+        store
+            .insert_message(&rustyfox_core::model::MessageDetail {
+                header: rustyfox_core::model::MessageHeader {
+                    id: "mrg_hdr_only".into(),
+                    account_id: acct.id.clone(),
+                    folder_id: f_merge.id.clone(),
+                    imap_uid: Some(5),
+                    rfc_message_id: Some("<mrg_hdr_only@b1.test>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_hdr".into(),
+                    subject: "Headers Only".into(),
+                    from_name: None,
+                    from_addr: "s@b1.test".into(),
+                    to_addrs: "u@b3.test".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_205,
+                    snippet: String::new(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 0,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                    sync_state: MessageSyncState::HeadersOnly,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                },
+                text_body: String::new(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+        let merge_ids = store.list_folder_message_ids(&f_merge.id).unwrap();
+        store
+            .upsert_folder_sync_divergence(&acct.id, &f_merge.id, rustyfox_core::model::DivergenceKind::FolderVanished, 5, 0, &merge_ids)
+            .unwrap();
+
+        // Check merge preview counts (4 uploadable + 1 headers_only).
+        let preview = store.preview_divergence_merge(&f_merge.id).unwrap();
+        assert_eq!(preview.total_missing_count, 5);
+        assert_eq!(preview.uploadable_count, 4);
+        assert_eq!(preview.headers_only_count, 1);
+        assert!(preview.uploadable_bytes > 0);
+
+        // Run 1: hits OVERQUOTA after 2 uploads!
+        let mut never = SyncCancelReceiver::never();
+        {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, _) = login_and_prepare_session(c, "u@b3.test", "pw", false).await.unwrap();
+            let rep1 = crate::imap::merge_upload_divergence_on_session(&store, &eml_store, &mut s, &f_merge.id, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+            assert!(!rep1.resolved, "must stop on OVERQUOTA");
+            assert_eq!(rep1.processed_count, 2);
+            assert_eq!(rep1.remaining_count, 3); // 2 full + 1 headers_only still queued
+            assert!(rep1.stopped_reason.as_deref().unwrap_or("").contains("OVERQUOTA"));
+        }
+
+        // Verify vanished folder was CREATEd first and APPEND preserved flags & INTERNALDATE!
+        {
+            let guard = srv_state.lock().unwrap();
+            assert_eq!(guard.created_folders, vec!["VanishedWork"]);
+            assert_eq!(guard.appended_mids.len(), 2);
+            assert!(guard.appended_headers[1].contains("\\Seen"), "mrg_2 is read: {}", guard.appended_headers[1]);
+            assert!(guard.appended_headers[0].contains("+0000\""), "must include RFC 3501 INTERNALDATE: {}", guard.appended_headers[0]);
+        }
+
+        // Simulate crash before removing `mrg_2` from queue by re-adding it, then clear OVERQUOTA and resume!
+        let mut resume_ids: Vec<String> = store.list_divergence_message_ids(&f_merge.id).unwrap().into_iter().collect();
+        resume_ids.push("mrg_2".into());
+        store
+            .upsert_folder_sync_divergence(&acct.id, &f_merge.id, rustyfox_core::model::DivergenceKind::FolderVanished, 5, 2, &resume_ids)
+            .unwrap();
+        srv_state.lock().unwrap().fail_overquota_after = None;
+
+        // Run 2 (resume): deduplicates mrg_2, uploads mrg_3 & mrg_4, skips mrg_hdr_only, resolves divergence!
+        {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, _) = login_and_prepare_session(c, "u@b3.test", "pw", false).await.unwrap();
+            let rep2 = crate::imap::merge_upload_divergence_on_session(&store, &eml_store, &mut s, &f_merge.id, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+            assert!(rep2.resolved);
+            assert_eq!(rep2.processed_count, 2);
+            assert_eq!(rep2.deduplicated_count, 1);
+            assert_eq!(rep2.skipped_headers_only_count, 1);
+            assert_eq!(rep2.remaining_count, 0);
+        }
+
+        // Server must have exactly 4 unique uploaded messages (ZERO duplicates!) and ZERO delete commands!
+        {
+            let guard = srv_state.lock().unwrap();
+            assert_eq!(guard.appended_mids.len(), 4, "must have zero duplicate APPENDs: {:?}", guard.appended_mids);
+            assert!(
+                guard.forbidden_delete_cmds.is_empty(),
+                "mock server must receive ZERO delete commands: {:?}",
+                guard.forbidden_delete_cmds
+            );
+        }
+        assert!(store.get_folder_sync_divergence(&f_merge.id).unwrap().is_none());
+        // headers_only message stays safely on local disk with imap_uid=NULL!
+        let hdr_after = store.get_message_detail("mrg_hdr_only").unwrap().unwrap();
+        assert_eq!(hdr_after.header.imap_uid, None);
+
+        srv.abort();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

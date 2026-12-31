@@ -58,6 +58,7 @@ mod future_size_tests {
             ("imap_delete_permanently", fut_size(|| imap::imap_delete_permanently(val(), val(), val(), val()))),
             ("imap_append_message", fut_size(|| imap::imap_append_message(val(), val(), val(), val(), val()))),
             ("imap_append_message_dedup", fut_size(|| imap::imap_append_message_dedup(val(), val(), val(), val(), val(), val()))),
+            ("merge_upload_divergence_cancellable", fut_size(|| imap::merge_upload_divergence_cancellable(val(), val(), val(), val(), val(), val()))),
             ("imap_create_folder", fut_size(|| imap::imap_create_folder(val(), val(), val()))),
             ("imap_rename_folder", fut_size(|| imap::imap_rename_folder(val(), val(), val(), val()))),
             ("imap_delete_folder", fut_size(|| imap::imap_delete_folder(val(), val(), val()))),
