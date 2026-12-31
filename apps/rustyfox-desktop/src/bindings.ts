@@ -29,6 +29,9 @@ export const commands = {
 	listFolderIdRedirects: (options?: InvokeOptions) => __TAURI_INVOKE<FolderIdRedirect[]>("list_folder_id_redirects", undefined, options),
 	getFolderRoleOverrides: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderRoleOverride[]>("get_folder_role_overrides", { accountId }, options),
 	setFolderRoleOverrides: (accountId: string, overrides: FolderRoleOverride[], options?: InvokeOptions) => __TAURI_INVOKE<FolderRoleOverride[]>("set_folder_role_overrides", { accountId, overrides }, options),
+	listFolderSyncDivergences: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<FolderSyncDivergence[]>("list_folder_sync_divergences", { accountId }, options),
+	previewDivergenceMerge: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<DivergenceMergePreview>("preview_divergence_merge", { folderId }, options),
+	resolveFolderSyncDivergence: (folderId: string, action: DivergenceResolutionAction, options?: InvokeOptions) => __TAURI_INVOKE<DivergenceResolutionReport_Serialize>("resolve_folder_sync_divergence", { folderId, action }, options),
 	createFolder: (accountId: string, name: string, parentFolderId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("create_folder", { accountId, name, parentFolderId }, options),
 	renameFolder: (folderId: string, newName: string, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("rename_folder", { folderId, newName }, options),
 	deleteFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("delete_folder", { folderId }, options),
@@ -580,6 +583,48 @@ export type DiscoveredMailConfig_Serialize = {
 
 export type DiscoverySource = "preset" | "autoconfig_domain" | "ispdb" | "dns_srv" | "dns_mx" | "host_probe";
 
+export type DivergenceKind = "server_empty" | "mass_disappeared" | "folder_vanished";
+
+export type DivergenceMergePreview = {
+	folder_id: string,
+	total_missing_count: number,
+	uploadable_count: number,
+	uploadable_bytes: number,
+	headers_only_count: number,
+};
+
+export type DivergenceResolutionAction = "accept_server" | "keep_local_archive" | "merge_upload";
+
+export type DivergenceResolutionReport = DivergenceResolutionReport_Serialize | DivergenceResolutionReport_Deserialize;
+
+export type DivergenceResolutionReport_Deserialize = {
+	folder_id: string,
+	action: DivergenceResolutionAction,
+	resolved: boolean,
+	processed_count: number,
+	skipped_headers_only_count: number,
+	deduplicated_count: number,
+	remaining_count: number,
+	quarantine_retention_days: number,
+	archive_account_id?: string | null,
+	archive_folder_id?: string | null,
+	stopped_reason?: string | null,
+};
+
+export type DivergenceResolutionReport_Serialize = {
+	folder_id: string,
+	action: DivergenceResolutionAction,
+	resolved: boolean,
+	processed_count: number,
+	skipped_headers_only_count: number,
+	deduplicated_count: number,
+	remaining_count: number,
+	quarantine_retention_days: number,
+	archive_account_id: string | null,
+	archive_folder_id: string | null,
+	stopped_reason: string | null,
+};
+
 export type Draft = Draft_Serialize | Draft_Deserialize;
 
 export type DraftAttachmentInput = DraftAttachmentInput_Serialize | DraftAttachmentInput_Deserialize;
@@ -804,6 +849,19 @@ export type FolderStats = {
 	total_size_bytes: number,
 	disk_size_bytes: number,
 	storage_path: string,
+};
+
+export type FolderSyncDivergence = {
+	folder_id: string,
+	account_id: string,
+	folder_display_name: string,
+	folder_imap_name: string,
+	kind: DivergenceKind,
+	local_synced_count: number,
+	missing_count: number,
+	server_count: number,
+	detected_at: number,
+	updated_at: number,
 };
 
 export type Folder_Deserialize = {
@@ -1705,6 +1763,7 @@ export type SyncSummary_Deserialize = {
 	rolled_back_moves?: RolledBackMoveOp[],
 	merged_ghost_folders?: number,
 	reset_role_overrides?: ResetRoleOverride[],
+	diverged_folder_ids?: string[],
 };
 
 export type SyncSummary_Serialize = {
@@ -1717,6 +1776,7 @@ export type SyncSummary_Serialize = {
 	rolled_back_moves: RolledBackMoveOp[],
 	merged_ghost_folders: number,
 	reset_role_overrides: ResetRoleOverride[],
+	diverged_folder_ids: string[],
 };
 
 export type SyncTimeWindow = "all" | "days7" | "days30" | "days90" | "days180" | "days365" | "since_date" | "new_only";

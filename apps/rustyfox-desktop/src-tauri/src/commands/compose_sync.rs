@@ -1257,6 +1257,13 @@ pub(crate) async fn sync_account_ui(
             &summary.reset_role_overrides,
         );
     }
+    let _ = app.emit(
+        "folder-divergence-changed",
+        serde_json::json!({
+            "account_id": account.id,
+            "diverged_folder_ids": summary.diverged_folder_ids,
+        }),
+    );
     if !summary.newly_fetched_inbox_ids.is_empty() {
         crate::tray_idle::notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
     }

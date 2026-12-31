@@ -38,6 +38,7 @@ import type {
   DragMessagesPayload,
   Folder,
   FolderSortMode,
+  FolderSyncDivergence,
   LabelWithCounts,
   PinnedSidebarItem,
   ResolvedLanguage,
@@ -101,6 +102,7 @@ interface SidebarProps {
   accountStatuses?: Record<string, AccountConnectionStatus>;
   syncingAccounts?: Record<string, boolean>;
   foldersByAccount: Record<string, Folder[]>;
+  divergencesByFolder?: Record<string, FolderSyncDivergence>;
   hiddenFolderIds?: Record<string, string[]>;
   draftCountsByAccount?: Record<string, number>;
   folderSortMode?: FolderSortMode;
@@ -462,6 +464,7 @@ export function Sidebar({
   accountStatuses = {},
   syncingAccounts = {},
   foldersByAccount,
+  divergencesByFolder = {},
   hiddenFolderIds = {},
   draftCountsByAccount = {},
   folderSortMode = "default",
@@ -1131,7 +1134,8 @@ export function Sidebar({
                       .filter(Boolean)
                       .join(" ");
 
-                    const rowTitle =
+                    const divergence = divergencesByFolder[fld.id];
+                    const baseRowTitle =
                       fld.role === "drafts"
                         ? t("sidebar.draftCountTitle", {
                             account: acct.display_name,
@@ -1141,6 +1145,9 @@ export function Sidebar({
                         : displayCount > 0
                           ? `${acct.display_name} / ${leafLabel} (${displayCount})`
                           : `${acct.display_name} / ${leafLabel}`;
+                    const rowTitle = divergence
+                      ? `${baseRowTitle} · ${t("divergence.sidebarTooltip", { count: divergence.missing_count })}`
+                      : baseRowTitle;
                     const dragProps = {
                       draggable: Boolean(onReorderAccountFolders && !railCollapsed && !draggingPayload),
                       onDragStart: (e: React.DragEvent<HTMLElement>) => {
@@ -1258,6 +1265,14 @@ export function Sidebar({
                             <span className="rf-nav-left">
                               {roleIcon(fld.role, strokeW)}
                               <span className="rf-nav-label">{leafLabel}</span>
+                              {divergence && (
+                                <span
+                                  className="rf-divergence-dot"
+                                  data-testid={`folder-divergence-dot-${fld.id}`}
+                                  title={t("divergence.sidebarTooltip", { count: divergence.missing_count })}
+                                  aria-label={t("divergence.sidebarTooltip", { count: divergence.missing_count })}
+                                />
+                              )}
                             </span>
                             {displayCount > 0 && (
                               <span className="rf-badge-count">
@@ -1287,13 +1302,29 @@ export function Sidebar({
                         <span className="rf-nav-left">
                           {roleIcon(fld.role, strokeW)}
                           {!railCollapsed && <span className="rf-nav-label">{leafLabel}</span>}
+                          {!railCollapsed && divergence && (
+                            <span
+                              className="rf-divergence-dot"
+                              data-testid={`folder-divergence-dot-${fld.id}`}
+                              title={t("divergence.sidebarTooltip", { count: divergence.missing_count })}
+                              aria-label={t("divergence.sidebarTooltip", { count: divergence.missing_count })}
+                            />
+                          )}
                         </span>
                         {!railCollapsed && displayCount > 0 && (
                           <span className="rf-badge-count">
                             <RollingNumber value={displayCount} />
                           </span>
                         )}
-                        {railCollapsed && displayCount > 0 && <span className="rf-collapsed-dot" />}
+                        {railCollapsed && divergence ? (
+                          <span
+                            className="rf-collapsed-dot rf-collapsed-dot-warn"
+                            data-testid={`folder-divergence-dot-${fld.id}`}
+                            title={t("divergence.sidebarTooltip", { count: divergence.missing_count })}
+                          />
+                        ) : (
+                          railCollapsed && displayCount > 0 && <span className="rf-collapsed-dot" />
+                        )}
                       </button>
                     );
                   })}

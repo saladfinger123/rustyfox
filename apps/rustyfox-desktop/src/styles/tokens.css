@@ -2657,6 +2657,133 @@ button.rf-label-pill {
   min-width: 0;
 }
 
+.rf-divergence-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 6px 10px 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--edge-strong);
+  border-left: 3px solid var(--status-warn);
+  border-radius: 6px;
+  background: var(--surface-1);
+  color: var(--ink-primary);
+  flex-shrink: 0;
+}
+
+.rf-divergence-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.rf-divergence-icon {
+  color: var(--status-warn);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.rf-divergence-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rf-divergence-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ink-primary);
+}
+
+.rf-divergence-sub {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-secondary);
+}
+
+.rf-divergence-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rf-divergence-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rf-divergence-btn {
+  min-width: 96px;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.rf-divergence-opt-desc {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink-secondary);
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.rf-divergence-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--edge);
+}
+
+.rf-divergence-confirm-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.rf-divergence-confirm-note {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--ink-secondary);
+}
+
+.rf-divergence-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.rf-divergence-stopped {
+  padding-top: 6px;
+  border-top: 1px solid var(--edge);
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--status-warn);
+}
+
+.rf-divergence-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-warn);
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.rf-collapsed-dot-warn {
+  background: var(--status-warn);
+}
+
 .rf-cmdk-warning-bar {
   display: flex;
   align-items: center;

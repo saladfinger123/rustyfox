@@ -17,6 +17,9 @@ import type {
   Contact,
   ContactSuggestion,
   DiscoveredMailConfig,
+  DivergenceMergePreview,
+  DivergenceResolutionAction,
+  DivergenceResolutionReport,
   Draft,
   DraftAttachmentView,
   FilterAction,
@@ -27,6 +30,7 @@ import type {
   Folder,
   FolderRoleOverride,
   FolderStats,
+  FolderSyncDivergence,
   ImapConnectionTestResult,
   ImportStats,
   Label,
@@ -213,6 +217,30 @@ export const api = {
       return commands.setFolderRoleOverrides(accountId, overrides);
     }
     return (await getPreviewApi()).setFolderRoleOverrides(accountId, overrides);
+  },
+
+  async listFolderSyncDivergences(accountId?: string | null): Promise<FolderSyncDivergence[]> {
+    if (isTauriRuntime()) {
+      return commands.listFolderSyncDivergences(accountId ?? null);
+    }
+    return (await getPreviewApi()).listFolderSyncDivergences(accountId ?? null);
+  },
+
+  async previewDivergenceMerge(folderId: string): Promise<DivergenceMergePreview> {
+    if (isTauriRuntime()) {
+      return commands.previewDivergenceMerge(folderId);
+    }
+    return (await getPreviewApi()).previewDivergenceMerge(folderId);
+  },
+
+  async resolveFolderSyncDivergence(
+    folderId: string,
+    action: DivergenceResolutionAction,
+  ): Promise<DivergenceResolutionReport> {
+    if (isTauriRuntime()) {
+      return commands.resolveFolderSyncDivergence(folderId, action);
+    }
+    return (await getPreviewApi()).resolveFolderSyncDivergence(folderId, action);
   },
 
   async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {

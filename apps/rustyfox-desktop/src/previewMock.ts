@@ -10,6 +10,9 @@ import type {
   Contact,
   ContactSuggestion,
   DiscoveredMailConfig,
+  DivergenceMergePreview,
+  DivergenceResolutionAction,
+  DivergenceResolutionReport,
   Draft,
   DraftAttachmentView,
   FilterAction,
@@ -20,6 +23,7 @@ import type {
   Folder,
   FolderRoleOverride,
   FolderStats,
+  FolderSyncDivergence,
   ImapConnectionTestResult,
   ImportStats,
   Label,
@@ -610,6 +614,7 @@ const previewOutbox: OutboxMessage[] = [];
 const previewOutboxTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const previewOutboxListeners = new Set<(evt: OutboxSendEvent) => void>();
 const previewRoleOverridesByAccount = new Map<string, FolderRoleOverride[]>();
+const previewResolvedDivergences = new Set<string>();
 
 function emitPreviewOutboxResult(evt: OutboxSendEvent) {
   for (const fn of previewOutboxListeners) {
@@ -2738,6 +2743,61 @@ export const previewApi = {
     }
     previewRoleOverridesByAccount.set(accountId, overrides.map((o) => ({ ...o })));
     return overrides.map((o) => ({ ...o }));
+  },
+
+  async listFolderSyncDivergences(accountId?: string | null): Promise<FolderSyncDivergence[]> {
+    const mode = getPreviewQueryParam("divergence");
+    if (!mode || mode === "0" || previewResolvedDivergences.has("demo_inbox")) {
+      return [];
+    }
+    if (accountId && accountId !== "demo_acc_1") {
+      return [];
+    }
+    const now = Math.floor(Date.now() / 1000);
+    return [
+      {
+        folder_id: "demo_inbox",
+        account_id: "demo_acc_1",
+        folder_display_name: "INBOX",
+        folder_imap_name: "INBOX",
+        kind: mode === "vanished" ? "folder_vanished" : mode === "mass" ? "mass_disappeared" : "server_empty",
+        local_synced_count: 42,
+        missing_count: 42,
+        server_count: mode === "mass" ? 5 : 0,
+        detected_at: now - 120,
+        updated_at: now - 30,
+      },
+    ];
+  },
+
+  async previewDivergenceMerge(folderId: string): Promise<DivergenceMergePreview> {
+    return {
+      folder_id: folderId,
+      total_missing_count: 42,
+      uploadable_count: 39,
+      uploadable_bytes: 18_432_000,
+      headers_only_count: 3,
+    };
+  },
+
+  async resolveFolderSyncDivergence(
+    folderId: string,
+    action: DivergenceResolutionAction,
+  ): Promise<DivergenceResolutionReport> {
+    previewResolvedDivergences.add(folderId);
+    return {
+      folder_id: folderId,
+      action,
+      resolved: true,
+      processed_count: action === "merge_upload" ? 39 : 42,
+      skipped_headers_only_count: action === "merge_upload" ? 3 : 0,
+      deduplicated_count: 0,
+      remaining_count: 0,
+      quarantine_retention_days: 30,
+      archive_account_id: action === "keep_local_archive" ? "local_preserved_archive" : null,
+      archive_folder_id: action === "keep_local_archive" ? "local_preserved_inbox" : null,
+      stopped_reason: null,
+    };
   },
 
   async listAccountStatuses(): Promise<AccountConnectionStatus[]> {

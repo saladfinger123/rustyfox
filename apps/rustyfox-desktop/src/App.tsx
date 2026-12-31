@@ -2303,6 +2303,7 @@ export function App() {
               accountStatuses={mailbox.accountStatuses}
               syncingAccounts={mailbox.syncingAccounts}
               foldersByAccount={mailbox.foldersByAccount}
+              divergencesByFolder={mailbox.divergencesByFolder}
               hiddenFolderIds={settings.hiddenFolderIds}
               draftCountsByAccount={mailbox.draftCountsByAccount}
               folderSortMode={settings.folderSortMode}
@@ -2537,6 +2538,18 @@ export function App() {
                       : undefined
                   }
                   onRetryMessages={mailbox.refreshMessages}
+                  activeFolderDivergence={
+                    !mailbox.specialView && !mailbox.isSearching && mailbox.activeFolderId
+                      ? (mailbox.divergencesByFolder[mailbox.activeFolderId] ?? null)
+                      : null
+                  }
+                  onDivergenceResolved={() => {
+                    void mailbox.refreshShellAndAccounts();
+                    void mailbox.refreshMessages({ background: true });
+                  }}
+                  initialMergeConfirmOpen={
+                    !isTauriRuntime() && getPreviewQueryParam("divergence") === "merge"
+                  }
                 />
               </Panel>
 

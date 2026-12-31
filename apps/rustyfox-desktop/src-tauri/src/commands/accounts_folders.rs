@@ -4,7 +4,9 @@ use futures_util::StreamExt;
 use rustyfox_core::{
     mime::encode_mutf7_folder,
     model::{
-        Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, FolderRoleOverride, TlsMode,
+        Account, AccountKind, AccountSyncPolicy, DivergenceMergePreview,
+        DivergenceResolutionAction, DivergenceResolutionReport, Folder, FolderRole,
+        FolderRoleOverride, FolderSyncDivergence, TlsMode,
     },
     presets::{PROVIDER_PRESETS, ProviderPreset, lookup_preset_by_email},
 };
@@ -16,8 +18,8 @@ use rustyfox_proto::{
     idle::is_auth_error_msg,
     imap::{
         MoveAndResolveOutcome, imap_create_folder, imap_delete_folder, imap_delete_permanently,
-        imap_move_messages_and_resolve_uids_with_ensure,
-        imap_rename_folder, imap_set_flags, probe_imap_tls,
+        imap_move_messages_and_resolve_uids_with_ensure, imap_rename_folder, imap_set_flags,
+        merge_upload_divergence_cancellable, probe_imap_tls,
     },
     smtp::probe_smtp_tls,
 };
@@ -965,6 +967,169 @@ pub(crate) async fn set_folder_role_overrides(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn list_folder_sync_divergences(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+) -> Result<Vec<FolderSyncDivergence>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_folder_sync_divergences(account_id.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn preview_divergence_merge(
+    state: State<'_, AppState>,
+    folder_id: String,
+) -> Result<DivergenceMergePreview, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .preview_divergence_merge(&folder_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_folder_sync_divergence(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    folder_id: String,
+    action: DivergenceResolutionAction,
+) -> Result<DivergenceResolutionReport, String> {
+    let pool = state.db_pool.clone();
+    let fid_lookup = folder_id.clone();
+    let (div, acct) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let div = store
+            .get_folder_sync_divergence(&fid_lookup)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no pending sync divergence for folder: {fid_lookup}"))?;
+        let acct = store
+            .get_account(&div.account_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("account not found: {}", div.account_id))?;
+        Ok((div, acct))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let _global_guard = state.global_storage_lock.read().await;
+    let sync_lock = state.account_sync_lock(&acct.id);
+    let _sync_guard = sync_lock.lock().await;
+
+    let report = match action {
+        DivergenceResolutionAction::AcceptServer => {
+            let pool = state.db_pool.clone();
+            let fid = folder_id.clone();
+            tokio::task::spawn_blocking(move || {
+                let store = pool.get().map_err(|e| e.to_string())?;
+                store
+                    .resolve_divergence_accept_server(&fid)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        }
+        DivergenceResolutionAction::KeepLocalArchive => {
+            let pool = state.db_pool.clone();
+            let fid = folder_id.clone();
+            let archive_label = state
+                .tr("本地保留存档", "Local Preserved Archive")
+                .to_string();
+            tokio::task::spawn_blocking(move || {
+                let store = pool.get().map_err(|e| e.to_string())?;
+                store
+                    .resolve_divergence_keep_local_archive(&fid, &archive_label)
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        }
+        DivergenceResolutionAction::MergeUpload => {
+            if state.demo_mode {
+                let pool = state.db_pool.clone();
+                let fid = folder_id.clone();
+                tokio::task::spawn_blocking(move || -> Result<DivergenceResolutionReport, String> {
+                    let store = pool.get().map_err(|e| e.to_string())?;
+                    let prev = store
+                        .preview_divergence_merge(&fid)
+                        .map_err(|e| e.to_string())?;
+                    store
+                        .clear_folder_sync_divergence(&fid)
+                        .map_err(|e| e.to_string())?;
+                    Ok(DivergenceResolutionReport {
+                        folder_id: fid,
+                        action: DivergenceResolutionAction::MergeUpload,
+                        resolved: true,
+                        processed_count: prev.uploadable_count,
+                        skipped_headers_only_count: prev.headers_only_count,
+                        deduplicated_count: 0,
+                        remaining_count: 0,
+                        quarantine_retention_days: rustyfox_core::model::QUARANTINE_RETENTION_DAYS,
+                        archive_account_id: None,
+                        archive_folder_id: None,
+                        stopped_reason: None,
+                    })
+                })
+                .await
+                .map_err(|e| e.to_string())??
+            } else {
+                if acct.kind != AccountKind::Imap {
+                    return Err(state
+                        .tr("仅 IMAP 账户支持合并补传", "Merge upload is only available for IMAP accounts")
+                        .to_string());
+                }
+                let pw = WindowsCredentialStore
+                    .get(&format!("account:{}", acct.id))
+                    .map_err(|e| e.to_string())?;
+                if pw.is_empty() {
+                    return Err(state
+                        .tr("缺少账户密码，无法连接服务器补传", "Missing account password for merge upload")
+                        .to_string());
+                }
+                let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
+                let pool = state.db_pool.clone();
+                let data_dir = state.data_dir.clone();
+                let fid = folder_id.clone();
+                let acct_for_upload = acct.clone();
+                tokio::task::spawn_blocking(move || -> Result<DivergenceResolutionReport, String> {
+                    let rt = tokio::runtime::Handle::current();
+                    let store = pool.get().map_err(|e| e.to_string())?;
+                    let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+                    rt.block_on(merge_upload_divergence_cancellable(
+                        &store,
+                        &eml_store,
+                        &acct_for_upload,
+                        &pw,
+                        &fid,
+                        &mut cancel_rx,
+                    ))
+                    .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())??
+            }
+        }
+    };
+
+    let _ = app.emit("folder-divergence-changed", serde_json::json!({
+        "account_id": div.account_id,
+        "folder_id": folder_id,
+    }));
+    let _ = app.emit("mailbox-updated", ());
+    Ok(report)
 }
 
 #[tauri::command]

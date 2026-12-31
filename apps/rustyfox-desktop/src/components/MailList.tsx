@@ -25,6 +25,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
+import { FolderDivergenceBanner } from "./FolderDivergenceBanner";
 import {
   countLoadedIds,
   findRowIndex,
@@ -47,6 +48,7 @@ import type {
   DensityMode,
   Draft,
   DragMessagesPayload,
+  FolderSyncDivergence,
   Label,
   LabelWithCounts,
   MailSortBy,
@@ -170,6 +172,9 @@ interface MailListProps {
   onLoadMore: () => Promise<void>;
   onLoadOlder?: () => Promise<void>;
   onRetryMessages: () => Promise<void>;
+  activeFolderDivergence?: FolderSyncDivergence | null;
+  onDivergenceResolved?: () => void;
+  initialMergeConfirmOpen?: boolean;
 }
 
 type DisplayRow =
@@ -274,6 +279,9 @@ export function MailList({
   onLoadMore,
   onLoadOlder,
   onRetryMessages,
+  activeFolderDivergence = null,
+  onDivergenceResolved,
+  initialMergeConfirmOpen = false,
 }: MailListProps) {
   const { t, lang } = useI18n();
   const effectiveHighlightQuery = searchQuery ?? searchInput;
@@ -1682,6 +1690,14 @@ export function MailList({
             ))}
           </div>
         </div>
+      )}
+
+      {!isDraftsView && !isActiveSearch && activeFolderDivergence && onDivergenceResolved && (
+        <FolderDivergenceBanner
+          divergence={activeFolderDivergence}
+          onResolved={onDivergenceResolved}
+          initialMergeConfirmOpen={initialMergeConfirmOpen}
+        />
       )}
 
       {loadingMessages && rawItemCount === 0 ? (

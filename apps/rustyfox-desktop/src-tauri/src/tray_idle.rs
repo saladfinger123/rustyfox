@@ -708,6 +708,13 @@ pub(crate) fn trigger_background_account_sync(
                             &summary.reset_role_overrides,
                         );
                     }
+                    let _ = app2.emit(
+                        "folder-divergence-changed",
+                        serde_json::json!({
+                            "account_id": aid,
+                            "diverged_folder_ids": summary.diverged_folder_ids,
+                        }),
+                    );
                     if mode == SyncMode::Full
                         || summary.messages_fetched > 0
                         || !summary.newly_fetched_inbox_ids.is_empty()

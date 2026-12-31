@@ -11,6 +11,7 @@ import type {
   BulkQueryAction,
   Draft,
   Folder,
+  FolderSyncDivergence,
   ImportProgress,
   Label,
   LabelWithCounts,
@@ -89,6 +90,7 @@ export function useMailbox({
   const [status, setStatus] = useState<ShellStatus | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [foldersByAccount, setFoldersByAccount] = useState<Record<string, Folder[]>>({});
+  const [divergencesByFolder, setDivergencesByFolder] = useState<Record<string, FolderSyncDivergence>>({});
   const [labels, setLabels] = useState<LabelWithCounts[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
@@ -423,7 +425,7 @@ export function useMailbox({
   const refreshShellAndAccounts = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
-      const [st, accts, lbls, trusted, sigs, namedSigs, allDrafts, statuses, savedList] = await Promise.all([
+      const [st, accts, lbls, trusted, sigs, namedSigs, allDrafts, statuses, savedList, divList] = await Promise.all([
         api.getShellStatus(),
         api.listAccounts(),
         api.listLabels(),
@@ -433,6 +435,7 @@ export function useMailbox({
         api.listDrafts(null).catch(() => null),
         api.listAccountStatuses().catch(() => null),
         api.listSavedSearches().catch(() => null),
+        api.listFolderSyncDivergences(null).catch(() => null),
       ]);
       await syncFolderRedirects();
       const folderPairs = await Promise.all(
@@ -467,6 +470,13 @@ export function useMailbox({
       setSignaturesByAccount(sigs);
       setSignatures(namedSigs);
       setFoldersByAccount(map);
+      if (divList !== null) {
+        const divMap: Record<string, FolderSyncDivergence> = {};
+        for (const d of divList) {
+          divMap[d.folder_id] = d;
+        }
+        setDivergencesByFolder(divMap);
+      }
       setSyncPolicies(policyMap);
       if (savedList !== null) {
         setSavedSearches(savedList);
@@ -538,10 +548,11 @@ export function useMailbox({
   const refreshFoldersAndLabelsOnly = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
-      const [accts, lbls, allDrafts] = await Promise.all([
+      const [accts, lbls, allDrafts, divList] = await Promise.all([
         api.listAccounts(),
         api.listLabels(),
         api.listDrafts(null).catch(() => null),
+        api.listFolderSyncDivergences(null).catch(() => null),
       ]);
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
@@ -554,6 +565,13 @@ export function useMailbox({
       setAccounts(accts);
       setLabels(lbls);
       setFoldersByAccount(map);
+      if (divList !== null) {
+        const divMap: Record<string, FolderSyncDivergence> = {};
+        for (const d of divList) {
+          divMap[d.folder_id] = d;
+        }
+        setDivergencesByFolder(divMap);
+      }
       if (allDrafts !== null) {
         const draftCounts: Record<string, number> = {};
         for (const d of allDrafts) {
@@ -1254,6 +1272,9 @@ export function useMailbox({
             }),
           );
         }
+        void refreshFoldersAndLabelsRef.current();
+      }),
+      listen("folder-divergence-changed", () => {
         void refreshFoldersAndLabelsRef.current();
       }),
     ])
@@ -2308,6 +2329,7 @@ export function useMailbox({
     status,
     accounts,
     foldersByAccount,
+    divergencesByFolder,
     allFolders,
     activeFolder,
     labels,
