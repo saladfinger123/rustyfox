@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.4.2] - 2026-12-31
+
+### Fixed
+- **Main-Thread Stack Overflow Crash (`0xc00000fd`, affects v0.4.0 & v0.4.1)**:
+  - Boxed oversized async IMAP/sync/attachment futures on shared paths so every desktop IPC and MCP async command stays under 16 KB (with compile-time/test `size_of_val` regression guards including `get_diagnostics_summary`) and raised `rustyfox.exe`'s Windows MSVC main-thread stack reserve from 1 MiB to 8 MiB (`/STACK:8388608`). Fixes crashes during mark-read, move, send, save draft, and attachment operations.
+- **Server-Aligned IMAP Folders & Duplicate Folder Auto-Merge (Schema v18)**:
+  - Stopped pre-creating hardcoded English `Sent`/`Drafts`/`Archive`/`Trash` folders when adding an IMAP account; initial folders now align directly with the server's real `LIST` tree (filtering `\Noselect`/`\NonExistent`, querying RFC 2342 `NAMESPACE` for personal prefix/delimiter).
+  - Auto-merges legacy duplicate empty shells (e.g. `Sent` + `已发送`, `Drafts` + `草稿箱`, `Trash` + `已删除`) after a complete full `LIST` while preserving all messages, labels, filters, saved searches, pending ops, and persistent folder ID redirects, with crash-safe SHA-256 verified `.eml` relocation; never merges two real server-side folders.
+  - Creates missing role folders (such as Archive or Trash) on IMAP only when first used, honoring `NAMESPACE` prefix/delimiter and rolling back permanently rejected or discarded moves to the original folder with UID restoration (after confirming source existence on the server).
+  - Added per-account manual special-folder mapping in Account Settings (effective role unified across sidebar, unread counts, drafts, empty trash, junk/remote-image guard, search, sync exclusions, and MCP), plus cleanup of unreferenced empty previously synced folders removed or renamed on the server.
+- **Reading Pane Attachment Bar & Global Remote Images Option**:
+  - Replaced the redundant `body_only` "Download full .eml" banner with a unified attachment bar showing attachment count, total size, file cards, and Save All (hiding cleanly when a message has no visible attachments while retaining the compact inline-image prompt and `headers_only` fallback). Single-clicking uncached cloud attachments opens in-app preview with loading/retry support without writing to Downloads; double-click opens with the system app.
+  - Added a global "Always show" remote-images preference alongside the sender allowlist (reachable from Settings and the reading banner), keeping local-proxy SSRF/SVG/size protections intact while continuing to block `sender_auth = fail` and Junk folder messages unless explicitly allowed once.
+
+### Added
+- **Mass-Disappearance & Vanished-Folder Sync Protection (Schema v19)**:
+  - Holds back local messages and `.eml` files instead of silently deleting them when a folder drops from `>=30` synced messages to `0`, loses `>=50` messages (`>=80%`), or disappears from a complete full `LIST` (covering UIDVALIDITY resets and outside-window deletions while excluding normal full rebinds, cross-folder moves, effective Junk/Trash, and incomplete/errored server responses). Retention pruning skips held-back messages.
+  - Added a non-modal folder-top choice banner and sidebar indicator with three equal-weight actions (none deletes any mail on the server): **Use Server** (moves local-only `.eml` files to local `Quarantine/` kept 30 days for manual recovery, with an Open Folder button and pre-choice warning for header-only messages lacking `.eml`), **Keep Local** (moves to read-only Local Archive), and **Merge & Upload** (inline confirmation showing uploadable count/size and header-only count, followed by resumable `Message-ID`-deduplicated IMAP upload preserving original date/flags and stopping on permanent rejection or search error).
+- **MCP Tools (24 total) & Skill Sync**:
+  - Added `list_sync_divergences` (read-only) and `resolve_sync_divergence` (write, acquiring the account sync lock and always enforcing interactive desktop confirmation via `McpApprovalBroker`, returning `approval_unavailable` when Desktop is closed). Updated tool descriptions, server `instructions`, and `skills/rustyfox/SKILL.md`.
+
+### Upgrade & Rollback Notes
+- **Back up `rustyfox.db` and `mcp_policy.toml` before upgrading** (`%LOCALAPPDATA%\dev.rustyfox.mail\rustyfox.db` or legacy `%LOCALAPPDATA%\RustyFox\rustyfox.db`, and `%APPDATA%\RustyFox\mcp_policy.toml`). RustyFox does not create automatic pre-upgrade backups.
+- Launching `v0.4.2` automatically upgrades `rustyfox.db` from schema **v17 to v19** (migrations `0018`, `0019`). Once upgraded, the database **cannot be rolled back directly** to `v0.4.1` or earlier.
+
 ## [0.4.1] - 2026-12-31
 
 ### Fixed
