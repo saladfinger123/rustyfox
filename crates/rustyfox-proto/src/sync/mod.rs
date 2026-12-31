@@ -1064,6 +1064,11 @@ where
     };
     let effective_policy = effective_policy_owned.as_ref().unwrap_or(policy);
 
+    for folder in &mut folders_to_sync {
+        if let Ok(eff_role) = store.effective_folder_role(folder) {
+            folder.role = eff_role;
+        }
+    }
     folders_to_sync.sort_by_key(|f| f.role != FolderRole::Inbox);
 
     let now_ts = Utc::now().timestamp();

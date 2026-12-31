@@ -1459,7 +1459,20 @@ export const previewApi = {
   },
 
   async listFolders(accountId: string): Promise<Folder[]> {
-    const base = previewFolders.filter((f) => f.account_id === accountId);
+    const rawBase = previewFolders.filter((f) => f.account_id === accountId);
+    const overrides = previewRoleOverridesByAccount.get(accountId) ?? [];
+    const byFolder = new Map(overrides.map((o) => [o.folder_id, o.role]));
+    const overriddenRoles = new Set(overrides.map((o) => o.role));
+    const roleRank = (r: Folder["role"]) =>
+      r === "inbox" ? 0 : r === "sent" ? 1 : r === "drafts" ? 2 : r === "archive" ? 3 : r === "junk" ? 4 : r === "trash" ? 5 : 6;
+    const base = rawBase
+      .map((f) => {
+        const direct = byFolder.get(f.id);
+        if (direct) return { ...f, role: direct };
+        if (overriddenRoles.has(f.role)) return { ...f, role: "custom" as const };
+        return f;
+      })
+      .sort((a, b) => roleRank(a.role) - roleRank(b.role) || a.display_name.localeCompare(b.display_name));
     if (getPreviewQueryParam("manyFolders") === "1" && accountId === "demo_acc_1") {
       const extraNames = [
         "项目/华东一期",

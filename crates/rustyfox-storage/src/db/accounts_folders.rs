@@ -777,7 +777,21 @@ impl StorageStore {
         Ok(())
     }
 
-    pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>, StorageError> {
+    pub(super) fn effective_folder_role_sql(alias: &str) -> String {
+        format!(
+            "COALESCE(
+                (SELECT o.role FROM folder_role_overrides o
+                 WHERE o.account_id = {alias}.account_id AND o.folder_id = {alias}.id
+                 LIMIT 1),
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM folder_role_overrides o2
+                    WHERE o2.account_id = {alias}.account_id AND o2.role = {alias}.role
+                ) THEN 'custom' ELSE {alias}.role END
+            )"
+        )
+    }
+
+    fn list_folders_raw(&self, account_id: &str) -> Result<Vec<Folder>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
              FROM folders
@@ -810,11 +824,55 @@ impl StorageStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// List folders for `account_id` with effective roles applied (manual special-folder overrides
+    /// take precedence; displaced auto-detected folders become `FolderRole::Custom`) and sorted by
+    /// effective role.
+    pub fn list_folders(&self, account_id: &str) -> Result<Vec<Folder>, StorageError> {
+        let eff_sql = Self::effective_folder_role_sql("f");
+        let sql = format!(
+            "SELECT f.id, f.account_id, f.imap_name, f.display_name, {eff_sql} AS eff_role,
+                    f.uid_validity, f.last_uid, f.unread_count
+             FROM folders f
+             WHERE f.account_id = ?1
+             ORDER BY
+               CASE {eff_sql}
+                 WHEN 'inbox' THEN 0
+                 WHEN 'sent' THEN 1
+                 WHEN 'drafts' THEN 2
+                 WHEN 'archive' THEN 3
+                 WHEN 'junk' THEN 4
+                 WHEN 'trash' THEN 5
+                 ELSE 6
+               END ASC,
+               LOWER(f.display_name) ASC,
+               f.id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok(Folder {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                imap_name: r.get(2)?,
+                display_name: r.get(3)?,
+                role: str_to_role(&r.get::<_, String>(4)?),
+                uid_validity: r.get(5)?,
+                last_uid: r.get(6)?,
+                unread_count: r.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Fetch a single folder by ID with its effective role applied.
     pub fn get_folder(&self, folder_id: &str) -> Result<Option<Folder>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
-             FROM folders WHERE id = ?1",
-        )?;
+        let eff_sql = Self::effective_folder_role_sql("f");
+        let sql = format!(
+            "SELECT f.id, f.account_id, f.imap_name, f.display_name, {eff_sql} AS eff_role,
+                    f.uid_validity, f.last_uid, f.unread_count
+             FROM folders f
+             WHERE f.id = ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         stmt.query_row(params![folder_id], |r| {
             Ok(Folder {
                 id: r.get(0)?,
@@ -1003,17 +1061,17 @@ impl StorageStore {
         Ok(reset)
     }
 
-    /// Return the effective role of `folder`, honoring any manual special-folder override first.
+    /// Return the effective role of `folder`: manual special-folder overrides take precedence,
+    /// and any auto-detected folder whose role was manually reassigned to another folder is
+    /// downgraded to `FolderRole::Custom`.
     pub fn effective_folder_role(&self, folder: &Folder) -> Result<FolderRole, StorageError> {
-        let override_role: Option<String> = self
+        let eff_sql = Self::effective_folder_role_sql("f");
+        let sql = format!("SELECT {eff_sql} FROM folders f WHERE f.id = ?1");
+        let role_str: Option<String> = self
             .conn
-            .query_row(
-                "SELECT role FROM folder_role_overrides WHERE account_id = ?1 AND folder_id = ?2 LIMIT 1",
-                params![folder.account_id, folder.id],
-                |r| r.get(0),
-            )
+            .query_row(&sql, params![folder.id], |r| r.get(0))
             .optional()?;
-        if let Some(r) = override_role {
+        if let Some(r) = role_str {
             return Ok(str_to_role(&r));
         }
         Ok(folder.role)
@@ -1035,7 +1093,7 @@ impl StorageStore {
             let overridden: Option<Folder> = self
                 .conn
                 .prepare(
-                    "SELECT f.id, f.account_id, f.imap_name, f.display_name, f.role, f.uid_validity, f.last_uid, f.unread_count
+                    "SELECT f.id, f.account_id, f.imap_name, f.display_name, o.role, f.uid_validity, f.last_uid, f.unread_count
                      FROM folder_role_overrides o
                      JOIN folders f ON f.id = o.folder_id
                      WHERE o.account_id = ?1 AND o.role = ?2 AND f.account_id = ?1
@@ -2175,7 +2233,7 @@ impl StorageStore {
             .map(|f| (f.imap_name.as_str(), f))
             .collect();
 
-        let all_folders = self.list_folders(account_id)?;
+        let all_folders = self.list_folders_raw(account_id)?;
         let ghost_candidates: Vec<Folder> = all_folders
             .iter()
             .filter(|f| {

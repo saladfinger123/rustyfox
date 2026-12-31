@@ -1818,6 +1818,7 @@ export function AccountsAndArchiveTab({
                         }
                       }
                       setRoleOverridesDraft(next);
+                      onDataChanged();
                       toast.success(t("accounts.specialFoldersSaved"));
                     })
                     .catch((err) => {

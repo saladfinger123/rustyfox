@@ -3630,3 +3630,109 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn b0_sync_junk_and_trash_exclusion_follows_effective_role() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let selected_folders = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sel_srv = selected_folders.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                let sel = sel_srv.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                        let mut parts = line.trim().splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        let rest = parts.next().unwrap_or("");
+                        match cmd.as_str() {
+                            "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let resp = format!(
+                                    "* LIST () \"/\" \"INBOX\"\r\n\
+                                     * LIST (\\Junk) \"/\" \"Junk\"\r\n\
+                                     * LIST () \"/\" \"Work/MySpam\"\r\n\
+                                     {tag} OK LIST\r\n"
+                                );
+                                let _ = wr.write_all(resp.as_bytes()).await;
+                            }
+                            "SELECT" | "EXAMINE" => {
+                                let fname = rest.trim().trim_matches('"').to_string();
+                                sel.lock().unwrap().push(fname);
+                                let _ = wr.write_all(format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 1] ok\r\n{tag} OK SELECT\r\n").as_bytes()).await;
+                            }
+                            "STATUS" => {
+                                let _ = wr.write_all(format!("{tag} NO STATUS unsupported\r\n").as_bytes()).await;
+                            }
+                            "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                            _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_b0_sync_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_b0_sync".into(),
+            kind: AccountKind::Imap,
+            email: "b0s@example.com".into(),
+            display_name: "B0S".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "b0s@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let _in = store.get_or_create_folder_with_display(&acct.id, "INBOX", "INBOX", FolderRole::Inbox).unwrap();
+        let _auto_junk = store.get_or_create_folder_with_display(&acct.id, "Junk", "Junk", FolderRole::Junk).unwrap();
+        let custom_junk = store.get_or_create_folder_with_display(&acct.id, "Work/MySpam", "Work/MySpam", FolderRole::Custom).unwrap();
+        store
+            .set_folder_role_overrides(
+                &acct.id,
+                &[rustyfox_core::model::FolderRoleOverride {
+                    role: FolderRole::Junk,
+                    folder_id: custom_junk.id.clone(),
+                }],
+            )
+            .unwrap();
+
+        let mut pol = AccountSyncPolicy::default_for_account(&acct.id);
+        pol.sync_junk_and_trash = false;
+        let mut never = SyncCancelReceiver::never();
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, mut caps) = login_and_prepare_session(c, "b0s@example.com", "pw", false).await.unwrap();
+        sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 50, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+            .await
+            .unwrap();
+        let _ = s.logout().await;
+
+        let synced = selected_folders.lock().unwrap().clone();
+        assert!(synced.iter().any(|f| f == "INBOX"), "INBOX must sync: {synced:?}");
+        assert!(synced.iter().any(|f| f == "Junk"), "displaced Junk must sync as normal folder: {synced:?}");
+        assert!(!synced.iter().any(|f| f == "Work/MySpam"), "effective Junk override must be excluded when sync_junk_and_trash=false: {synced:?}");
+
+        srv.abort();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

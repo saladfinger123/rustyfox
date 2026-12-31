@@ -117,8 +117,9 @@ fn append_folder_role_filter(
 ) -> String {
     if let Some(role) = folder_role.map(str::trim).filter(|s| !s.is_empty()) {
         args.push(Value::Text(role.to_lowercase()));
+        let eff_sql = StorageStore::effective_folder_role_sql("f_role");
         let clause = format!(
-            "EXISTS (SELECT 1 FROM folders f_role WHERE f_role.id = m.folder_id AND LOWER(f_role.role) = ?{})",
+            "EXISTS (SELECT 1 FROM folders f_role WHERE f_role.id = m.folder_id AND LOWER({eff_sql}) = ?{})",
             args.len()
         );
         if where_clause.is_empty() {
@@ -1197,8 +1198,9 @@ impl StorageStore {
         if let Some(ref folder) = q.folder {
             joins.push_str(" INNER JOIN folders fld ON fld.id = m.folder_id");
             args.push(Value::Text(folder.to_lowercase()));
+            let eff_sql = Self::effective_folder_role_sql("fld");
             wheres.push(format!(
-                "(LOWER(fld.display_name) = ?{n} OR LOWER(fld.imap_name) = ?{n} OR LOWER(fld.role) = ?{n})",
+                "(LOWER(fld.display_name) = ?{n} OR LOWER(fld.imap_name) = ?{n} OR LOWER({eff_sql}) = ?{n})",
                 n = args.len()
             ));
         }
@@ -2301,7 +2303,8 @@ impl StorageStore {
                 cc_addrs: String,
             }
             let candidates: Vec<PruneCandidate> = {
-                let mut sql = String::from(
+                let eff_f = Self::effective_folder_role_sql("f");
+                let mut sql = format!(
                     "SELECT m.rowid, m.id, m.eml_rel_path, m.subject, m.from_name, m.from_addr, m.to_addrs, m.cc_addrs
                      FROM messages m
                      JOIN folders f ON f.id = m.folder_id
@@ -2311,14 +2314,14 @@ impl StorageStore {
                        AND m.is_starred = 0
                        AND m.manually_fetched = 0
                        AND m.imap_uid IS NOT NULL
-                       AND f.role NOT IN ('sent', 'drafts')
+                       AND {eff_f} NOT IN ('sent', 'drafts')
                        AND NOT EXISTS (SELECT 1 FROM message_labels ml WHERE ml.message_id = m.id)
                        AND NOT EXISTS (
                            SELECT 1 FROM imap_pending_ops p
                            WHERE p.account_id = m.account_id
                              AND p.src_folder_imap = f.imap_name
                              AND p.uid = m.imap_uid
-                       )",
+                       )"
                 );
                 let mut bind: Vec<rusqlite::types::Value> = vec![
                     rusqlite::types::Value::Text(account_id.to_string()),
@@ -2905,11 +2908,13 @@ impl StorageStore {
 
             let mut folder_rows: Vec<FolderSyncRow> = Vec::new();
             {
-                let mut stmt = self.conn.prepare_cached(
-                    "SELECT id, imap_name, display_name, role, sync_initialized, sync_complete
-                     FROM folders
-                     WHERE account_id = ?1",
-                )?;
+                let eff_sql = Self::effective_folder_role_sql("f");
+                let q_sql = format!(
+                    "SELECT f.id, f.imap_name, f.display_name, {eff_sql}, f.sync_initialized, f.sync_complete
+                     FROM folders f
+                     WHERE f.account_id = ?1"
+                );
+                let mut stmt = self.conn.prepare(&q_sql)?;
                 let mapped = stmt.query_map(params![acct.id], |r| {
                     let role_str: String = r.get(3)?;
                     Ok(FolderSyncRow {
@@ -2998,8 +3003,9 @@ impl StorageStore {
         }
         if let Some(ref role) = role_filter {
             hdr_args.push(Value::Text(role.clone()));
+            let eff_sql = Self::effective_folder_role_sql("f_r");
             hdr_wheres.push(format!(
-                "EXISTS (SELECT 1 FROM folders f_r WHERE f_r.id = m.folder_id AND LOWER(f_r.role) = ?{})",
+                "EXISTS (SELECT 1 FROM folders f_r WHERE f_r.id = m.folder_id AND LOWER({eff_sql}) = ?{})",
                 hdr_args.len()
             ));
         }

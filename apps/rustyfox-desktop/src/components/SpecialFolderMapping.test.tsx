@@ -77,6 +77,7 @@ describe("AccountsAndArchiveTab special folder mapping (A4.1)", () => {
   });
 
   it("renders 5 role dropdowns with Auto-detect default, full paths, duplicate prevention, and saves overrides", async () => {
+    const onDataChanged = vi.fn();
     render(
       <I18nProvider locale="zh-CN">
         <AccountsAndArchiveTab
@@ -85,7 +86,7 @@ describe("AccountsAndArchiveTab special folder mapping (A4.1)", () => {
           folders={sampleFolders}
           signatures={{}}
           onChangeSection={() => {}}
-          onDataChanged={() => {}}
+          onDataChanged={onDataChanged}
           onSignatureSaved={() => {}}
         />
       </I18nProvider>,
@@ -132,6 +133,7 @@ describe("AccountsAndArchiveTab special folder mapping (A4.1)", () => {
         { role: "sent", folder_id: "fld_sent" },
         { role: "archive", folder_id: "fld_custom_arch" },
       ]);
+      expect(onDataChanged).toHaveBeenCalledTimes(1);
     });
   });
 });

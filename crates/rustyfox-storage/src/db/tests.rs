@@ -5417,3 +5417,124 @@ use crate::EmlStore;
         assert!(store.get_folder("fld_real_sent_su").unwrap().is_some());
         assert!(store.list_folder_id_redirects().unwrap().is_empty());
     }
+
+    #[test]
+    fn b0_effective_role_propagates_to_list_folders_get_folder_empty_trash_search_and_local_coverage() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account {
+            id: "acc_b0".into(),
+            kind: AccountKind::Imap,
+            email: "b0@example.com".into(),
+            display_name: "B0".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "b0@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let _inbox = store.get_or_create_folder_with_display(&acct.id, "INBOX", "INBOX", FolderRole::Inbox).unwrap();
+        let auto_sent = store.get_or_create_folder_with_display(&acct.id, "Sent Mail", "已发送", FolderRole::Sent).unwrap();
+        let auto_trash = store.get_or_create_folder_with_display(&acct.id, "Trash", "已删除", FolderRole::Trash).unwrap();
+        let auto_junk = store.get_or_create_folder_with_display(&acct.id, "Junk", "垃圾邮件", FolderRole::Junk).unwrap();
+        let custom_sent = store.get_or_create_folder_with_display(&acct.id, "Work/MySent", "Work/MySent", FolderRole::Custom).unwrap();
+        let custom_trash = store.get_or_create_folder_with_display(&acct.id, "Work/MyBin", "Work/MyBin", FolderRole::Custom).unwrap();
+        let custom_junk = store.get_or_create_folder_with_display(&acct.id, "Work/MySpam", "Work/MySpam", FolderRole::Custom).unwrap();
+
+        store
+            .set_folder_role_overrides(
+                &acct.id,
+                &[
+                    rustyfox_core::model::FolderRoleOverride { role: FolderRole::Sent, folder_id: custom_sent.id.clone() },
+                    rustyfox_core::model::FolderRoleOverride { role: FolderRole::Trash, folder_id: custom_trash.id.clone() },
+                    rustyfox_core::model::FolderRoleOverride { role: FolderRole::Junk, folder_id: custom_junk.id.clone() },
+                ],
+            )
+            .unwrap();
+
+        let listed = store.list_folders(&acct.id).unwrap();
+        let by_id: std::collections::HashMap<&str, &Folder> = listed.iter().map(|f| (f.id.as_str(), f)).collect();
+        assert_eq!(by_id[custom_sent.id.as_str()].role, FolderRole::Sent);
+        assert_eq!(by_id[custom_trash.id.as_str()].role, FolderRole::Trash);
+        assert_eq!(by_id[custom_junk.id.as_str()].role, FolderRole::Junk);
+        assert_eq!(by_id[auto_sent.id.as_str()].role, FolderRole::Custom);
+        assert_eq!(by_id[auto_trash.id.as_str()].role, FolderRole::Custom);
+        assert_eq!(by_id[auto_junk.id.as_str()].role, FolderRole::Custom);
+
+        let pos = |id: &str| listed.iter().position(|f| f.id == id).unwrap();
+        assert!(pos(&custom_sent.id) < pos(&auto_sent.id));
+        assert!(pos(&custom_junk.id) < pos(&auto_junk.id));
+        assert!(pos(&custom_trash.id) < pos(&auto_trash.id));
+
+        assert_eq!(store.get_folder(&custom_trash.id).unwrap().unwrap().role, FolderRole::Trash);
+        assert_eq!(store.get_folder(&auto_trash.id).unwrap().unwrap().role, FolderRole::Custom);
+
+        assert!(store.empty_trash_folder_db_only(&custom_trash.id).is_ok());
+        assert!(store.empty_trash_folder_db_only(&auto_trash.id).is_err());
+
+        for (mid, fid, subj) in [
+            ("m_custom_sent", custom_sent.id.as_str(), "AlphaSent"),
+            ("m_displaced_sent", auto_sent.id.as_str(), "BetaOldSent"),
+        ] {
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: mid.into(),
+                        account_id: acct.id.clone(),
+                        folder_id: fid.into(),
+                        imap_uid: Some(1),
+                        rfc_message_id: Some(format!("<{mid}@example.com>")),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("t_{mid}"),
+                        subject: subj.into(),
+                        from_name: None,
+                        from_addr: "b0@example.com".into(),
+                        to_addrs: "p@example.com".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1_700_000_000,
+                        snippet: subj.into(),
+                        is_read: true,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: 64,
+                        eml_rel_path: String::new(),
+                        content_sha256: mid.into(),
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: subj.into(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+        }
+        let (sent_hits, sent_total) = store
+            .search_messages_page("folder:sent", Some(&acct.id), None, 20, 0)
+            .unwrap();
+        assert_eq!(sent_total, 1);
+        assert_eq!(sent_hits[0].id, "m_custom_sent");
+
+        let mut pol = AccountSyncPolicy::default_for_account(&acct.id);
+        pol.sync_junk_and_trash = false;
+        store.upsert_account_sync_policy(&pol).unwrap();
+        let cov_eff_junk = store
+            .get_search_local_coverage(Some(&acct.id), Some(&custom_junk.id), None)
+            .unwrap();
+        assert!(
+            cov_eff_junk.reasons.contains(&rustyfox_core::search::LocalCoverageReason::ExcludedFolders),
+            "effective Junk folder must report ExcludedFolders when sync_junk_and_trash=false"
+        );
+        let cov_displaced_junk = store
+            .get_search_local_coverage(Some(&acct.id), Some(&auto_junk.id), None)
+            .unwrap();
+        assert!(
+            !cov_displaced_junk.reasons.contains(&rustyfox_core::search::LocalCoverageReason::ExcludedFolders),
+            "displaced auto Junk folder must NOT be excluded as Junk when sync_junk_and_trash=false"
+        );
+    }
