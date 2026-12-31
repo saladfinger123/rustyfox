@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type React from "react";
-import { Download, ExternalLink, FileText, Image as ImageIcon, X, ZoomIn, ZoomOut } from "lucide-react";
+import { AlertCircle, Download, ExternalLink, FileText, Image as ImageIcon, Loader2, RotateCcw, X, ZoomIn, ZoomOut } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
 import { acquireScrollLock, useAnimatedPresence } from "../hooks/useAnimatedPresence";
@@ -30,6 +30,7 @@ export function AttachmentPreviewModal({
   const [error, setError] = useState<string | null>(null);
   const [payload, setPayload] = useState<AttachmentPreviewPayload | null>(null);
   const [zoom, setZoom] = useState(100);
+  const [retrySeq, setRetrySeq] = useState(0);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
   const objectUrlRef = useRef<string | null>(null);
@@ -117,7 +118,7 @@ export function AttachmentPreviewModal({
     return () => {
       cancelled = true;
     };
-  }, [open, messageId, partIndex, tnefIndex]);
+  }, [open, messageId, partIndex, tnefIndex, retrySeq]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -289,10 +290,22 @@ export function AttachmentPreviewModal({
 
         <div className="rf-preview-modal-body">
           {loading ? (
-            <div className="rf-empty-state">{t("preview.decoding")}</div>
+            <div className="rf-empty-state rf-preview-status-state" role="status" aria-live="polite">
+              <Loader2 size={18} className="spin" aria-hidden="true" />
+              <span>{t("preview.decoding")}</span>
+            </div>
           ) : error ? (
-            <div className="rf-empty-state" style={{ color: "var(--status-danger)" }}>
-              {t("preview.failed", { err: error })}
+            <div className="rf-empty-state rf-preview-status-state" role="alert">
+              <AlertCircle size={20} style={{ color: "var(--status-danger)" }} aria-hidden="true" />
+              <div className="rf-preview-error-msg">{t("preview.failed", { err: error })}</div>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => setRetrySeq((n) => n + 1)}
+              >
+                <RotateCcw size={13} aria-hidden="true" />
+                <span>{t("preview.retryBtn")}</span>
+              </button>
             </div>
           ) : !payload ? null : payload.kind === "image" && payload.data_uri ? (
             <div className="rf-preview-image-stage">

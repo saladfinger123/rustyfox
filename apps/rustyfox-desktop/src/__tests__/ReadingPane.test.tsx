@@ -1519,19 +1519,29 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     await waitFor(() => expect(onHydrateMessage).toHaveBeenCalledWith("msg_cid_and_att", true));
   });
 
-  it("downloads uncached cloud attachment on single click with in-progress, error retry, and completion states", async () => {
-    let attempt = 0;
+  it("opens preview on single click of uncached cloud attachment without writing Downloads, and keeps cloud icon after explicit download", async () => {
+    const extractCalls: unknown[] = [];
+    const previewCalls: unknown[] = [];
     const pending: { resolve?: (val: string) => void } = {};
-    mockIPC((cmd) => {
+    mockIPC((cmd, args) => {
       if (cmd === "get_draft") return null;
       if (cmd === "extract_attachment_to_downloads") {
-        attempt += 1;
-        if (attempt === 1) {
-          return Promise.reject(new Error("IMAP timeout"));
-        }
+        extractCalls.push(args);
         return new Promise<string>((resolve) => {
           pending.resolve = resolve;
         });
+      }
+      if (cmd === "read_attachment_preview") {
+        previewCalls.push(args);
+        return {
+          filename: "cloud_spec.pdf",
+          content_type: "text/plain",
+          size_bytes: 102400,
+          kind: "text",
+          data_uri: null,
+          text_content: "已从服务器按需取回预览正文",
+          message: null,
+        };
       }
       return null;
     });
@@ -1583,21 +1593,185 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     const cardBtn = screen.getByText("cloud_spec.pdf").closest("button")!;
     expect(container.querySelector(".rf-attach-cloud-icon")).toBeTruthy();
 
-    // First single click triggers automatic download after 220ms debounce -> fails -> shows retry state
+    // Single click opens in-app preview modal and NEVER writes to Downloads
     fireEvent.click(cardBtn);
-    await waitFor(() => expect(screen.getByText("下载失败，点击重试")).toBeTruthy(), { timeout: 1500 });
-    expect(attempt).toBe(1);
+    await waitFor(() => expect(previewCalls.length).toBe(1), { timeout: 1500 });
+    expect(extractCalls.length).toBe(0);
+    expect(await screen.findByText("已从服务器按需取回预览正文")).toBeTruthy();
 
-    // Clicking failed card retries immediately -> shows in-progress state
-    fireEvent.click(cardBtn);
+    // Close preview modal
+    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+
+    // Explicit Download button writes to Downloads and shows in-progress, while cloud icon stays per is_cached=false
+    fireEvent.click(screen.getByRole("button", { name: "下载 cloud_spec.pdf" }));
     await waitFor(() => expect(screen.getByText("正在下载...")).toBeTruthy());
-    expect(attempt).toBe(2);
+    expect(extractCalls.length).toBe(1);
 
-    // Resolve retry -> clears cloud icon & downloading state
     pending.resolve?.("C:\\Downloads\\cloud_spec.pdf");
-    await waitFor(() => expect(container.querySelector(".rf-attach-cloud-icon")).toBeNull());
-    expect(screen.queryByText("正在下载...")).toBeNull();
-    expect(screen.queryByText("下载失败，点击重试")).toBeNull();
+    await waitFor(() => expect(screen.queryByText("正在下载...")).toBeNull());
+    expect(container.querySelector(".rf-attach-cloud-icon")).toBeTruthy();
+  });
+
+  it("retries double-click system open on failure without calling extractAttachment, while card click still opens preview", async () => {
+    let openAttempts = 0;
+    const extractCalls: unknown[] = [];
+    const previewCalls: unknown[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "open_attachment_with_system_app") {
+        openAttempts += 1;
+        if (openAttempts === 1) {
+          return Promise.reject(new Error("IMAP connection reset"));
+        }
+        return "C:\\cache\\spec.pdf";
+      }
+      if (cmd === "extract_attachment_to_downloads") {
+        extractCalls.push(args);
+        return "C:\\Downloads\\spec.pdf";
+      }
+      if (cmd === "read_attachment_preview") {
+        previewCalls.push(args);
+        return {
+          filename: "spec.pdf",
+          content_type: "text/plain",
+          size_bytes: 4096,
+          kind: "text",
+          data_uri: null,
+          text_content: "预览仍可用",
+          message: null,
+        };
+      }
+      return null;
+    });
+
+    const d = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_open_fail",
+        sync_state: "body_only",
+        has_attachment: true,
+      },
+      attachments: [
+        {
+          id: "att_open_1",
+          message_id: "msg_open_fail",
+          filename: "spec.pdf",
+          content_type: "application/pdf",
+          size_bytes: 4096,
+          content_id: null,
+          part_index: 0,
+          imap_section: "2",
+          is_cached: false,
+          is_inline: false,
+        },
+      ],
+    });
+
+    render(
+      <ReadingPane
+        detail={d}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    const cardBtn = screen.getByText("spec.pdf").closest("button")!;
+    fireEvent.doubleClick(cardBtn);
+    await waitFor(() => expect(screen.getByText("打开失败")).toBeTruthy());
+    expect(openAttempts).toBe(1);
+
+    // Clicking the card body in failed state still opens in-app preview
+    fireEvent.click(cardBtn);
+    await waitFor(() => expect(previewCalls.length).toBe(1), { timeout: 1500 });
+    expect(extractCalls.length).toBe(0);
+    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+
+    // Clicking explicit Retry button repeats open_attachment_with_system_app (NOT extract_attachment_to_downloads)
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(openAttempts).toBe(2));
+    await waitFor(() => expect(screen.queryByText("打开失败")).toBeNull());
+    expect(extractCalls.length).toBe(0);
+  });
+
+  it("cancels pending single-click preview timer when switching to another message", async () => {
+    const previewCalls: unknown[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "read_attachment_preview") {
+        previewCalls.push(args);
+        return {
+          filename: "old.pdf",
+          content_type: "text/plain",
+          size_bytes: 1024,
+          kind: "text",
+          data_uri: null,
+          text_content: "old",
+          message: null,
+        };
+      }
+      return null;
+    });
+
+    const firstMsg = sampleDetail({
+      header: { ...sampleDetail().header, id: "msg_switch_1", has_attachment: true },
+      attachments: [
+        {
+          id: "att_sw_1",
+          message_id: "msg_switch_1",
+          filename: "old.pdf",
+          content_type: "application/pdf",
+          size_bytes: 1024,
+          content_id: null,
+          part_index: 0,
+          imap_section: null,
+          is_cached: true,
+          is_inline: false,
+        },
+      ],
+    });
+    const secondMsg = sampleDetail({
+      header: { ...sampleDetail().header, id: "msg_switch_2", subject: "第二封邮件", has_attachment: false },
+      attachments: [],
+    });
+
+    const commonProps = {
+      allLabels: [],
+      trustedSenders: [],
+      resolvedTheme: "light" as const,
+      fontSize: 14,
+      onZoom: vi.fn(),
+      onSelectMessage: vi.fn(),
+      onReply: vi.fn(),
+      onMailto: vi.fn(),
+      onQuickSend: vi.fn(async () => {}),
+      onTrustSender: vi.fn(async () => {}),
+      onToggleStar: vi.fn(),
+      onToggleRead: vi.fn(),
+      onToggleLabel: vi.fn(async () => {}),
+      onClickLabelFilter: vi.fn(),
+      onMoveRole: vi.fn(),
+    };
+
+    const { rerender } = render(<ReadingPane detail={firstMsg} {...commonProps} />);
+    fireEvent.click(screen.getByText("old.pdf").closest("button")!);
+
+    // Switch message before 220ms debounce elapses
+    rerender(<ReadingPane detail={secondMsg} {...commonProps} />);
+    await new Promise((r) => setTimeout(r, 320));
+    expect(previewCalls.length).toBe(0);
   });
 
   it("renders consistent attachment bar inside stacked conversation cards", () => {

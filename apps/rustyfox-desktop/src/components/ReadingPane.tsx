@@ -66,6 +66,7 @@ import {
   extractHttpsHost,
   formatOutgoingWarning,
   formatSize,
+  getPreviewQueryParam,
 } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { BrandMark } from "./BrandMark";
@@ -767,6 +768,20 @@ export function ReadingPane({
     () => (detail ? filterVisibleAttachments(detail.attachments, detail.sanitized_html) : []),
     [detail],
   );
+  const autoOpenedPreviewRef = useRef(false);
+  useEffect(() => {
+    if (autoOpenedPreviewRef.current) return;
+    if (getPreviewQueryParam("openPreview") !== "1") return;
+    if (!detail || visibleAttachments.length === 0) return;
+    autoOpenedPreviewRef.current = true;
+    const first = visibleAttachments[0];
+    setPreviewTarget({
+      messageId: detail.header.id,
+      partIndex: first.part_index,
+      filename: first.filename,
+      tnefIndex: null,
+    });
+  }, [detail, visibleAttachments]);
   const isRemoteDraftMsg = useMemo(() => {
     if (!detail) return false;
     return folders.some((f) => f.id === detail.header.folder_id && f.role === "drafts");

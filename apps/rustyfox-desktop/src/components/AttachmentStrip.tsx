@@ -13,6 +13,7 @@ import {
   FolderDown,
   Loader2,
   Paperclip,
+  RotateCcw,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
@@ -78,8 +79,8 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [singleRowLimit, setSingleRowLimit] = useState<number | null>(null);
-  const [downloadState, setDownloadState] = useState<
-    Record<string, { status: "downloading" | "done" | "error"; error?: string }>
+  const [actionState, setActionState] = useState<
+    Record<string, { status: "busy" | "error"; action: "download" | "open"; error?: string }>
   >({});
   const [tnefState, setTnefState] = useState<
     Record<string, { open: boolean; loading: boolean; listing?: TnefListing; error?: string }>
@@ -89,9 +90,13 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const currentMessageIdRef = useRef(messageId);
   currentMessageIdRef.current = messageId;
   useEffect(() => {
+    if (clickTimerRef.current !== null) {
+      window.clearTimeout(clickTimerRef.current);
+      clickTimerRef.current = null;
+    }
     setExpanded(false);
     setSingleRowLimit(null);
-    setDownloadState({});
+    setActionState({});
     setTnefState({});
   }, [messageId]);
   useEffect(() => {
@@ -143,20 +148,32 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const displayedAttachments =
     hiddenCount > 0 ? visibleAttachments.slice(0, effectiveThreshold) : visibleAttachments;
 
+  const clearActionKey = (key: string) => {
+    setActionState((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
   const handleDownloadAttachment = async (att: AttachmentMeta) => {
     const reqMessageId = messageId;
     const key = `${reqMessageId}:${att.part_index}`;
-    if (downloadState[key]?.status === "downloading") return;
-    setDownloadState((prev) => ({ ...prev, [key]: { status: "downloading" } }));
+    if (actionState[key]?.status === "busy") return;
+    setActionState((prev) => ({ ...prev, [key]: { status: "busy", action: "download" } }));
     try {
       const dest = await api.extractAttachment(reqMessageId, att.part_index, att.filename);
       if (currentMessageIdRef.current !== reqMessageId) return;
-      setDownloadState((prev) => ({ ...prev, [key]: { status: "done" } }));
+      clearActionKey(key);
       toast.success(t("reading.downloadedTo", { path: dest }));
     } catch (err) {
       if (currentMessageIdRef.current !== reqMessageId) return;
       const errMsg = String(err);
-      setDownloadState((prev) => ({ ...prev, [key]: { status: "error", error: errMsg } }));
+      setActionState((prev) => ({
+        ...prev,
+        [key]: { status: "error", action: "download", error: errMsg },
+      }));
       toast.error(t("reading.downloadFailed", { err: errMsg }));
     }
   };
@@ -164,21 +181,22 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const handleOpenSystemApp = (att: AttachmentMeta) => {
     const reqMessageId = messageId;
     const key = `${reqMessageId}:${att.part_index}`;
-    const shouldTrack = att.is_cached === false && downloadState[key]?.status !== "done";
-    if (shouldTrack) {
-      setDownloadState((prev) => ({ ...prev, [key]: { status: "downloading" } }));
-    }
+    if (actionState[key]?.status === "busy") return;
+    setActionState((prev) => ({ ...prev, [key]: { status: "busy", action: "open" } }));
     void api
       .openAttachmentWithSystemApp(reqMessageId, att.part_index, att.filename)
       .then(() => {
-        if (shouldTrack && currentMessageIdRef.current === reqMessageId) {
-          setDownloadState((prev) => ({ ...prev, [key]: { status: "done" } }));
+        if (currentMessageIdRef.current === reqMessageId) {
+          clearActionKey(key);
         }
       })
       .catch((err) => {
         const errMsg = String(err);
-        if (shouldTrack && currentMessageIdRef.current === reqMessageId) {
-          setDownloadState((prev) => ({ ...prev, [key]: { status: "error", error: errMsg } }));
+        if (currentMessageIdRef.current === reqMessageId) {
+          setActionState((prev) => ({
+            ...prev,
+            [key]: { status: "error", action: "open", error: errMsg },
+          }));
         }
         toast.error(t("reading.openAttachmentFailed", { err: errMsg }));
       });
@@ -309,22 +327,20 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
           const isTnef = isTnefAttachmentMeta(att);
           const key = `${messageId}:${att.part_index}`;
           const tState = tnefState[key];
-          const dlState = downloadState[key];
-          const isDownloading = dlState?.status === "downloading";
-          const isError = dlState?.status === "error";
-          const isUncached = att.is_cached === false && dlState?.status !== "done";
+          const actState = actionState[key];
+          const isBusy = actState?.status === "busy";
+          const isError = actState?.status === "error";
+          const isUncached = att.is_cached === false;
           const fileMeta = getAttachmentFileMeta(att.filename, att.content_type);
-          const cardTitle = isError
-            ? `${att.filename}\n${t("reading.attachDownloadFailedRetry")}${dlState?.error ? `: ${dlState.error}` : ""}`
-            : isDownloading
-              ? `${att.filename}\n${t("reading.attachDownloading")}`
-              : isUncached
-                ? `${att.filename}\n${t("reading.uncachedAttachmentTip")}`
-                : `${att.filename}\n${t("reading.openAttachmentSystemTip")}`;
+          const cardTitle = isBusy
+            ? `${att.filename}\n${actState.action === "open" ? t("reading.attachOpening") : t("reading.attachDownloading")}`
+            : isUncached
+              ? `${att.filename}\n${t("reading.uncachedAttachmentTip")}`
+              : `${att.filename}\n${t("reading.openAttachmentSystemTip")}`;
           return (
             <div
               key={att.id}
-              className={`rf-attach-chip-group rf-attach-card${isDownloading ? " is-downloading" : ""}${isError ? " is-error" : ""}`}
+              className={`rf-attach-chip-group rf-attach-card${isBusy ? " is-downloading" : ""}${isError ? " is-error" : ""}`}
               data-file-kind={fileMeta.kind}
               data-cached={isUncached ? "false" : "true"}
             >
@@ -332,32 +348,26 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
                 type="button"
                 className="rf-attach-chip-main rf-attach-card-main"
                 aria-expanded={isTnef ? Boolean(tState?.open) : undefined}
-                aria-busy={isDownloading || undefined}
-                disabled={isDownloading}
+                aria-busy={isBusy || undefined}
+                disabled={isBusy}
                 onClick={() => {
-                  if (isDownloading) return;
+                  if (isBusy) return;
                   if (isTnef) {
                     handleToggleTnef(att);
                     return;
                   }
-                  if (isError) {
-                    void handleDownloadAttachment(att);
-                    return;
-                  }
+                  const reqMessageId = messageId;
                   if (clickTimerRef.current !== null) {
                     window.clearTimeout(clickTimerRef.current);
                   }
                   clickTimerRef.current = window.setTimeout(() => {
                     clickTimerRef.current = null;
-                    if (isUncached) {
-                      void handleDownloadAttachment(att);
-                    } else {
-                      onPreview(messageId, att);
-                    }
+                    if (currentMessageIdRef.current !== reqMessageId) return;
+                    onPreview(reqMessageId, att);
                   }, 220);
                 }}
                 onDoubleClick={(e) => {
-                  if (isTnef || isDownloading) return;
+                  if (isTnef || isBusy) return;
                   e.preventDefault();
                   if (clickTimerRef.current !== null) {
                     window.clearTimeout(clickTimerRef.current);
@@ -373,15 +383,23 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
                 <span className="rf-attach-card-meta">
                   <span className="rf-attach-card-name">{att.filename}</span>
                   <span className="rf-attach-card-sub tabular">
-                    {isDownloading ? (
+                    {isBusy ? (
                       <>
                         <Loader2 size={10} className="spin rf-attach-status-icon" aria-hidden="true" />
-                        <span>{t("reading.attachDownloading")}</span>
+                        <span>
+                          {actState.action === "open"
+                            ? t("reading.attachOpening")
+                            : t("reading.attachDownloading")}
+                        </span>
                       </>
                     ) : isError ? (
                       <>
                         <AlertCircle size={10} className="rf-attach-status-icon" aria-hidden="true" />
-                        <span className="rf-attach-error-text">{t("reading.attachDownloadFailedRetry")}</span>
+                        <span className="rf-attach-error-text">
+                          {actState.action === "open"
+                            ? t("reading.attachOpenFailedShort")
+                            : t("reading.attachDownloadFailedShort")}
+                        </span>
                       </>
                     ) : (
                       <>
@@ -402,7 +420,29 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
                   </span>
                 </span>
               </button>
-              {!isDownloading && (
+              {isError && actState && (
+                <button
+                  type="button"
+                  className="rf-attach-retry-btn"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (actState.action === "open") {
+                      handleOpenSystemApp(att);
+                    } else {
+                      void handleDownloadAttachment(att);
+                    }
+                  }}
+                  title={
+                    actState.action === "open"
+                      ? t("reading.attachRetryOpenTip", { err: actState.error ?? "" })
+                      : t("reading.attachRetryDownloadTip", { err: actState.error ?? "" })
+                  }
+                >
+                  <RotateCcw size={11} strokeWidth={strokeW} aria-hidden="true" />
+                  <span>{t("reading.attachRetryBtn")}</span>
+                </button>
+              )}
+              {!isBusy && !isError && (
                 <span className="rf-attach-card-actions">
                   {isTnef ? (
                     <button

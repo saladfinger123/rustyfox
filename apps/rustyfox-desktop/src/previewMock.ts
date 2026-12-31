@@ -2728,6 +2728,9 @@ export const previewApi = {
   },
 
   async readAttachmentPreview(_messageId: string, _partIndex: number): Promise<AttachmentPreviewPayload> {
+    if (getPreviewQueryParam("previewErr") === "1") {
+      throw new Error("IMAP 连接超时，无法从服务器拉取附件段（SECTION 2）");
+    }
     return {
       filename: "preview_demo.txt",
       content_type: "text/plain",

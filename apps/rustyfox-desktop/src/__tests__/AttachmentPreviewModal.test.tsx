@@ -221,4 +221,74 @@ describe("AttachmentPreviewModal", () => {
     expect(await screen.findByText("附件超过 5 MB 预览上限，请另存到本地查看")).toBeTruthy();
     expect(screen.getByRole("button", { name: "另存到本地查看" })).toBeTruthy();
   });
+
+  it("shows error reason with Retry button and recovers on retry for both regular and TNEF attachments", async () => {
+    let regularAttempts = 0;
+    let tnefAttempts = 0;
+    mockIPC((cmd) => {
+      if (cmd === "read_attachment_preview") {
+        regularAttempts += 1;
+        if (regularAttempts === 1) {
+          return Promise.reject(new Error("IMAP timeout on section 2"));
+        }
+        return {
+          filename: "budget.txt",
+          content_type: "text/plain",
+          size_bytes: 64,
+          kind: "text",
+          data_uri: null,
+          text_content: "重试后成功加载的常规附件内容",
+          message: null,
+        };
+      }
+      if (cmd === "read_tnef_attachment_preview") {
+        tnefAttempts += 1;
+        if (tnefAttempts === 1) {
+          return Promise.reject(new Error("TNEF fetch failed"));
+        }
+        return {
+          filename: "inner.txt",
+          content_type: "text/plain",
+          size_bytes: 48,
+          kind: "text",
+          data_uri: null,
+          text_content: "重试后成功加载的 winmail.dat 内层附件",
+          message: null,
+        };
+      }
+      return null;
+    });
+
+    const { rerender } = render(
+      <AttachmentPreviewModal
+        open
+        messageId="m_retry"
+        partIndex={0}
+        filename="budget.txt"
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/IMAP timeout on section 2/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("重试后成功加载的常规附件内容")).toBeTruthy();
+    expect(regularAttempts).toBe(2);
+
+    // Switch to winmail.dat inner attachment -> fails first -> retries -> succeeds
+    rerender(
+      <AttachmentPreviewModal
+        open
+        messageId="m_retry"
+        partIndex={1}
+        tnefIndex={0}
+        filename="inner.txt"
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/TNEF fetch failed/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("重试后成功加载的 winmail.dat 内层附件")).toBeTruthy();
+    expect(tnefAttempts).toBe(2);
+  });
 });
