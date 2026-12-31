@@ -1388,24 +1388,46 @@ impl StorageStore {
         allowed_accounts: &[String],
         limit: usize,
     ) -> Result<Vec<MessageHeader>, StorageError> {
-        if allowed_accounts.is_empty() {
-            return self.search_messages(raw_query, limit);
-        }
+        self.search_messages_page_for_accounts(raw_query, None, None, allowed_accounts, limit, 0)
+            .map(|(rows, _)| rows)
+    }
+
+    pub fn search_messages_page_for_accounts(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        allowed_accounts: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
         let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
                     m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m";
+        let allowed_opt = (!allowed_accounts.is_empty()).then_some(allowed_accounts);
         let (joins, where_clause, mut args) =
-            Self::build_search_filter_with_accounts(raw_query, None, Some(allowed_accounts), None);
-        let limit_idx = args.len() + 1;
+            Self::build_search_filter_with_accounts(raw_query, account_id, allowed_opt, folder_id);
+
+        let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
+        let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
+        let total_i64: i64 =
+            count_stmt.query_row(rusqlite::params_from_iter(args.clone()), |r| r.get(0))?;
+        let total = total_i64.max(0) as usize;
+
         args.push(Value::Integer(limit.clamp(1, 500) as i64));
+        let limit_idx = args.len();
+        args.push(Value::Integer(offset as i64));
+        let offset_idx = args.len();
         let sql = format!(
-            "{select_cols}{joins}{where_clause} ORDER BY m.date_ts DESC LIMIT ?{limit_idx}"
+            "{select_cols}{joins}{where_clause} ORDER BY m.date_ts DESC, m.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args.iter()), row_to_message_header)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), row_to_message_header)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((rows, total))
     }
 
     pub fn search_messages_page(
@@ -2765,7 +2787,23 @@ impl StorageStore {
         folder_id: Option<&str>,
         folder_role: Option<&str>,
     ) -> Result<SearchLocalCoverage, StorageError> {
+        self.get_search_local_coverage_for_accounts(account_id, folder_id, folder_role, &[])
+    }
+
+    pub fn get_search_local_coverage_for_accounts(
+        &self,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+        allowed_accounts: &[String],
+    ) -> Result<SearchLocalCoverage, StorageError> {
         let mut cov = SearchLocalCoverage::default();
+        let is_allowed = |aid: &str| {
+            allowed_accounts.is_empty()
+                || allowed_accounts
+                    .iter()
+                    .any(|allowed| allowed.trim().eq_ignore_ascii_case(aid))
+        };
         let push_reason = |reasons: &mut Vec<LocalCoverageReason>, r: LocalCoverageReason| {
             if !reasons.contains(&r) {
                 reasons.push(r);
@@ -2778,20 +2816,32 @@ impl StorageStore {
             None
         };
 
+        if let Some(ref fld) = scoped_folder
+            && !is_allowed(&fld.account_id)
+        {
+            return Ok(cov);
+        }
+
         let effective_acct_id = scoped_folder
             .as_ref()
             .map(|f| f.account_id.as_str())
             .or_else(|| account_id.map(str::trim).filter(|s| !s.is_empty()));
 
+        if let Some(aid) = effective_acct_id
+            && !is_allowed(aid)
+        {
+            return Ok(cov);
+        }
+
         let imap_accounts = if let Some(aid) = effective_acct_id {
             match self.get_account(aid)? {
-                Some(a) if a.kind == AccountKind::Imap => vec![a],
+                Some(a) if a.kind == AccountKind::Imap && is_allowed(&a.id) => vec![a],
                 _ => Vec::new(),
             }
         } else {
             self.list_accounts()?
                 .into_iter()
-                .filter(|a| a.kind == AccountKind::Imap)
+                .filter(|a| a.kind == AccountKind::Imap && is_allowed(&a.id))
                 .collect()
         };
 

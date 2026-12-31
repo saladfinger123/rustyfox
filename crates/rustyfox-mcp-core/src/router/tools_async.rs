@@ -289,7 +289,7 @@ pub(super) async fn handle_send_family(
     let validated_res = tokio::task::spawn_blocking(
         move || -> Result<Result<ValidatedSend, Value>, (i32, String)> {
             let policy = ctx_a1.load_policy();
-            let (store, _) = match ctx_a1.open_stores_checked() {
+            let (store, eml_store) = match ctx_a1.open_stores_checked() {
                 Ok(pair) => pair,
                 Err(StoreOpenError::MissingDataDir(msg)) => return Ok(Err(super::tool_err(msg))),
                 Err(StoreOpenError::Other(msg)) => return Err((-32000, msg)),
@@ -328,13 +328,13 @@ pub(super) async fn handle_send_family(
                             "Policy denied: allow_read is false; enable allow_read before replying to existing messages.",
                         )));
                     }
-                    const HINT: &str = "Expected `{ \"message_id\": \"<id>\", \"text_body\": \"...\", \"html_body\": \"...\" }`.";
+                    const HINT: &str = "Expected `{ \"message_id\": \"<id>\", \"text_body\": \"...\", \"html_body\": \"...\", \"reply_all\": false, \"cc\": [...] }`.";
                     let input: ReplyEmailInput = parse_tool_input("reply_email", &args_a1, HINT)?;
                     let mid = require_non_empty_param("reply_email", "message_id", &input.message_id, HINT)?;
                     let orig = match super::authz::authorize_message(&store, &policy, mid) {
                         Ok(d) => d,
                         Err(AuthzError::NotFound(_)) => {
-                            return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
+                            return Ok(Err(super::tool_err(format!("Original message not found: {mid}"))));
                         }
                         Err(AuthzError::Denied { account_id, message }) => {
                             super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
@@ -342,35 +342,28 @@ pub(super) async fn handle_send_family(
                         }
                         Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
                     };
-                    let clean_orig_subj: String = orig
-                        .header
-                        .subject
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .collect();
-                    let subj = if clean_orig_subj.to_lowercase().starts_with("re:")
-                        || clean_orig_subj.starts_with("回复:")
-                        || clean_orig_subj.starts_with("回复：")
-                    {
-                        clean_orig_subj
-                    } else {
-                        format!("Re: {clean_orig_subj}")
-                    };
-                    let mut refs = orig.header.references.clone();
-                    if let Some(ref rfc_id) = orig.header.rfc_message_id
-                        && !refs.contains(rfc_id)
-                    {
-                        refs.push(rfc_id.clone());
-                    }
+                    let own_email = store
+                        .get_account(&orig.header.account_id)
+                        .map_err(|e| (-32000, e.to_string()))?
+                        .map(|a| a.email)
+                        .unwrap_or_default();
+                    let extra_cc = input.cc.into_vec();
+                    let reply = super::authz::compute_reply_targets(
+                        &orig,
+                        &eml_store,
+                        &own_email,
+                        input.reply_all,
+                        &extra_cc,
+                    );
                     (
                         orig.header.account_id,
-                        vec![orig.header.from_addr],
-                        vec![],
-                        subj,
+                        reply.to,
+                        reply.cc,
+                        reply.subject,
                         input.text_body,
                         input.html_body,
-                        orig.header.rfc_message_id,
-                        refs,
+                        reply.in_reply_to,
+                        reply.references,
                     )
                 }
                 _ => {

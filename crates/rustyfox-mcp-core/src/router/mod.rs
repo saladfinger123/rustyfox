@@ -364,9 +364,21 @@ impl ServerHandler for RustyFoxMcpServer {
     ) -> Result<CallToolResponse, McpError> {
         let args = Value::Object(request.arguments.unwrap_or_default());
         let name = request.name.as_ref();
-        let result_val = dispatch_tool_call_inner(&self.ctx, name, &args, true, Some(context.ct))
-            .await
-            .map_err(map_legacy_err)?;
+        // MCP 2025-03-26 predates `structuredContent`; omit it for 2025-03-26 peers so we never
+        // duplicate payload or send unsupported fields.
+        let include_structured = context
+            .peer
+            .peer_info()
+            .is_none_or(|info| info.protocol_version.as_str() >= ProtocolVersion::V_2025_06_18.as_str());
+        let result_val = dispatch_tool_call_inner(
+            &self.ctx,
+            name,
+            &args,
+            include_structured,
+            Some(context.ct),
+        )
+        .await
+        .map_err(map_legacy_err)?;
 
         let is_err = result_val
             .get("isError")
@@ -381,18 +393,22 @@ impl ServerHandler for RustyFoxMcpServer {
                 .unwrap_or("Tool execution failed");
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
         }
-        let structured = result_val
-            .get("structuredContent")
-            .cloned()
-            .unwrap_or(Value::Null);
         let text = result_val
             .get("content")
             .and_then(|c| c.get(0))
             .and_then(|item| item.get("text"))
             .and_then(Value::as_str)
             .map(ToString::to_string)
-            .unwrap_or_else(|| serde_json::to_string_pretty(&structured).unwrap_or_default());
+            .unwrap_or_default();
 
+        if !include_structured {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+        }
+
+        let structured = result_val
+            .get("structuredContent")
+            .cloned()
+            .unwrap_or(Value::Null);
         let mut res = CallToolResult::structured(structured);
         res.content = vec![ContentBlock::text(text)];
         Ok(res.into())
@@ -498,17 +514,27 @@ pub async fn handle_jsonrpc_value_compat(
     let id_val = id.unwrap_or(Value::Null);
 
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {
-                "tools": { "listChanged": false },
-                "resources": { "subscribe": true, "listChanged": false }
-            },
-            "serverInfo": {
-                "name": "rustyfox-mcp",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        })),
+        "initialize" => {
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(PROTOCOL_VERSION);
+            let negotiated = match requested {
+                "2025-03-26" | "2025-06-18" | "2025-11-25" => requested,
+                _ => PROTOCOL_VERSION,
+            };
+            Ok(json!({
+                "protocolVersion": negotiated,
+                "capabilities": {
+                    "tools": { "listChanged": false },
+                    "resources": { "subscribe": true, "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "rustyfox-mcp",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": schema::tool_definitions() })),
         "tools/call" => dispatch_tool_call(ctx, params, include_structured).await,
@@ -517,6 +543,17 @@ pub async fn handle_jsonrpc_value_compat(
             Ok(json!({ "resourceTemplates": schema::resource_template_definitions() }))
         }
         "resources/read" => resources::dispatch_resource_read(ctx, params).await,
+        "resources/subscribe" => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing resource uri".to_string()));
+            match uri {
+                Ok(u) => resources::authorize_subscribe_uri(ctx, u).await.map(|()| json!({})),
+                Err(e) => Err(e),
+            }
+        }
+        "resources/unsubscribe" => Ok(json!({})),
         other => Err((-32601, format!("Method not found: {other}"))),
     };
 
@@ -530,15 +567,28 @@ pub async fn handle_jsonrpc_value_compat(
     })
 }
 
+/// Byte threshold above which `structuredContent`-capable tool replies avoid duplicating the full
+/// JSON payload verbatim inside `content[0].text`, emitting a concise summary pointer instead.
+pub const COMPACT_TEXT_DUP_THRESHOLD_BYTES: usize = 4_096;
+
 fn tool_ok(payload: Value, include_structured: bool) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
     if include_structured {
+        let compact = serde_json::to_string(&payload).unwrap_or_default();
+        let text = if compact.len() <= COMPACT_TEXT_DUP_THRESHOLD_BYTES {
+            compact
+        } else {
+            format!(
+                "Structured result ({} bytes) returned in structuredContent. Read fields from structuredContent (untrusted email boundaries are preserved inside structuredContent).",
+                compact.len()
+            )
+        };
         json!({
             "content": [{ "type": "text", "text": text }],
             "structuredContent": payload,
             "isError": false
         })
     } else {
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
         json!({
             "content": [{ "type": "text", "text": text }],
             "isError": false

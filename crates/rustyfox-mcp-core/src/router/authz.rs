@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     path::{Component, Path},
 };
@@ -9,16 +10,28 @@ use rustyfox_core::{
     model::{AccountKind, AttachmentMeta, Folder, MessageDetail, MessageHeader, MessageSyncState},
     sender_warnings::MessageWarning,
 };
-use rustyfox_storage::StorageStore;
+use rustyfox_storage::{EmlStore, StorageStore};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::policy::McpPolicy;
 
+use super::schema::split_address_header_list;
+
+pub const DEFAULT_MESSAGE_BODY_MAX_CHARS: usize = 8_000;
+pub const MAX_MESSAGE_BODY_MAX_CHARS: usize = 100_000;
+pub const DEFAULT_THREAD_BODY_MAX_CHARS: usize = 4_000;
+pub const MAX_THREAD_BODY_MAX_CHARS: usize = 50_000;
+pub const MAX_INLINE_BASE64_BYTES: usize = 256 * 1024;
+
 const RESERVED_WIN_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct UntrustedMessageOutput {
@@ -33,9 +46,19 @@ pub struct UntrustedMessageOutput {
     pub body_parts_differ: bool,
     pub hidden_text_present: bool,
     pub text_body: String,
+    pub body_total_chars: usize,
+    pub body_offset: usize,
+    pub body_returned_chars: usize,
+    pub body_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_body_offset: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alternative_text: Option<String>,
     pub sanitized_html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub html_total_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub html_truncated: bool,
     pub attachments: Vec<AttachmentMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<MessageWarning>,
@@ -203,24 +226,93 @@ pub(super) fn frame_untrusted_text(plain: &str) -> (String, String) {
     (nonce, framed)
 }
 
-pub(super) fn frame_untrusted_message(
+pub(super) struct BodyWindow<'a> {
+    pub slice: &'a str,
+    pub total_chars: usize,
+    pub offset: usize,
+    pub returned_chars: usize,
+    pub truncated: bool,
+    pub next_offset: Option<usize>,
+}
+
+pub(super) fn slice_chars_window(text: &str, offset: usize, max_chars: usize) -> BodyWindow<'_> {
+    let mut total_chars = 0usize;
+    let mut start_byte: Option<usize> = None;
+    let mut end_byte: Option<usize> = None;
+    let mut end_char = 0usize;
+
+    for (byte_idx, _) in text.char_indices() {
+        if total_chars == offset {
+            start_byte = Some(byte_idx);
+        }
+        if total_chars == offset.saturating_add(max_chars) {
+            end_byte = Some(byte_idx);
+            end_char = total_chars;
+        }
+        total_chars += 1;
+    }
+
+    let actual_offset = offset.min(total_chars);
+    let slice = match start_byte {
+        Some(sb) => match end_byte {
+            Some(eb) => &text[sb..eb],
+            None => {
+                end_char = total_chars;
+                &text[sb..]
+            }
+        },
+        None => {
+            end_char = total_chars;
+            ""
+        }
+    };
+    let returned_chars = end_char.saturating_sub(actual_offset);
+    let truncated = end_char < total_chars;
+    let next_offset = truncated.then_some(end_char);
+    BodyWindow {
+        slice,
+        total_chars,
+        offset: actual_offset,
+        returned_chars,
+        truncated,
+        next_offset,
+    }
+}
+
+pub(super) fn frame_untrusted_message_window(
     detail: &MessageDetail,
     include_html: bool,
+    max_body_chars: usize,
+    body_offset: usize,
 ) -> UntrustedMessageOutput {
     let displayed = display_text(detail);
-    let (nonce, framed_text) = frame_untrusted_text(&displayed.text);
-    let framed_alt = displayed
-        .alternative_text
-        .as_deref()
-        .map(|alt| frame_untrusted_text_with_nonce(&nonce, alt));
-    let sanitized_html = if include_html {
-        detail
+    let win = slice_chars_window(&displayed.text, body_offset, max_body_chars.max(1));
+    // Truncate BEFORE wrapping with untrusted-content boundary markers so both
+    // `<<<BEGIN ...>>>` and `<<<END ...>>>` are always intact.
+    let (nonce, framed_text) = frame_untrusted_text(win.slice);
+    let framed_alt = displayed.alternative_text.as_deref().map(|alt| {
+        let alt_win = slice_chars_window(alt, 0, max_body_chars.max(1));
+        frame_untrusted_text_with_nonce(&nonce, alt_win.slice)
+    });
+    let (sanitized_html, html_total_chars, html_truncated) = if include_html {
+        match detail
             .html_body
             .as_deref()
             .map(sanitize_email_html)
             .filter(|s| !s.trim().is_empty())
+        {
+            Some(clean) => {
+                let hwin = slice_chars_window(&clean, 0, max_body_chars.max(1));
+                (
+                    Some(hwin.slice.to_string()),
+                    Some(hwin.total_chars),
+                    hwin.truncated,
+                )
+            }
+            None => (None, None, false),
+        }
     } else {
-        None
+        (None, None, false)
     };
 
     let notice = match detail.header.sync_state {
@@ -251,9 +343,176 @@ pub(super) fn frame_untrusted_message(
         body_parts_differ: displayed.body_parts_differ,
         hidden_text_present: displayed.hidden_text_present,
         text_body: framed_text,
+        body_total_chars: win.total_chars,
+        body_offset: win.offset,
+        body_returned_chars: win.returned_chars,
+        body_truncated: win.truncated,
+        next_body_offset: win.next_offset,
         alternative_text: framed_alt,
         sanitized_html,
+        html_total_chars,
+        html_truncated,
         attachments: visible_attachments,
         warnings: Vec::new(),
+    }
+}
+
+pub(super) struct ComputedReplyTargets {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+}
+
+/// Extract a canonical lowercase bare email address from an RFC 5322 mailbox string
+/// (e.g. `"Alice <ALICE@Example.test>"` -> `"alice@example.test"`).
+pub(super) fn canonical_email_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut lt_pos = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && ch == '<' {
+            lt_pos = Some(idx);
+        } else if !in_quotes && ch == '>' && let Some(start) = lt_pos {
+            return trimmed[start + 1..idx].trim().to_ascii_lowercase();
+        }
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+/// Compute reply recipients, subject, and threading headers for `reply_email` and `create_reply_draft`.
+///
+/// - Honors `Reply-To` from the SSOT `.eml` when present, falling back to `From`.
+/// - When `reply_all == false` (default), targets ONLY the primary reply recipient(s) plus any
+///   explicit `extra_cc` — never silently expanding to original `To`/`Cc`.
+/// - When `reply_all == true`, adds remaining original `To` and `Cc` recipients into `cc`.
+/// - Excludes `own_email` and deduplicates case-insensitively across `to` and `cc`.
+pub(super) fn compute_reply_targets(
+    orig: &MessageDetail,
+    eml_store: &EmlStore,
+    own_email: &str,
+    reply_all: bool,
+    extra_cc: &[String],
+) -> ComputedReplyTargets {
+    let reply_to_list: Vec<String> = if !orig.header.eml_rel_path.trim().is_empty() {
+        eml_store
+            .read_eml(&orig.header.eml_rel_path)
+            .ok()
+            .and_then(|raw| rustyfox_core::eml::extract_reply_to(&raw))
+            .map(|rt| split_address_header_list(&rt))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let primary_candidates: Vec<String> = if !reply_to_list.is_empty() {
+        reply_to_list
+    } else if !orig.header.from_addr.trim().is_empty() {
+        vec![orig.header.from_addr.trim().to_string()]
+    } else {
+        Vec::new()
+    };
+
+    let own_key = canonical_email_addr(own_email);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut to: Vec<String> = Vec::new();
+    let mut cc: Vec<String> = Vec::new();
+
+    let push_dedup = |dest: &mut Vec<String>,
+                      seen: &mut HashSet<String>,
+                      addr: &str,
+                      exclude_own: bool| {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = canonical_email_addr(trimmed);
+        if key.is_empty() {
+            return;
+        }
+        if exclude_own && !own_key.is_empty() && key == own_key {
+            return;
+        }
+        if seen.insert(key) {
+            dest.push(trimmed.to_string());
+        }
+    };
+
+    for addr in &primary_candidates {
+        push_dedup(&mut to, &mut seen, addr, true);
+    }
+
+    if reply_all {
+        let orig_to = split_address_header_list(&orig.header.to_addrs);
+        for addr in &orig_to {
+            if to.is_empty() {
+                // Replying-all to a message we sent ourselves: promote non-self original `To` into `To`.
+                push_dedup(&mut to, &mut seen, addr, true);
+            } else {
+                push_dedup(&mut cc, &mut seen, addr, true);
+            }
+        }
+        for addr in &split_address_header_list(&orig.header.cc_addrs) {
+            push_dedup(&mut cc, &mut seen, addr, true);
+        }
+    }
+
+    for addr in extra_cc {
+        push_dedup(&mut cc, &mut seen, addr, true);
+    }
+
+    // If every candidate was our own address (e.g. replying to a self-addressed note), keep the
+    // first primary candidate so `to` does not become unexpectedly empty.
+    if to.is_empty()
+        && let Some(first) = primary_candidates.first()
+    {
+        push_dedup(&mut to, &mut seen, first, false);
+    }
+
+    let clean_orig_subj: String = orig
+        .header
+        .subject
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let subject = if clean_orig_subj.to_lowercase().starts_with("re:")
+        || clean_orig_subj.starts_with("回复:")
+        || clean_orig_subj.starts_with("回复：")
+    {
+        clean_orig_subj
+    } else {
+        format!("Re: {clean_orig_subj}")
+    };
+
+    let mut references = orig.header.references.clone();
+    if let Some(ref rfc_id) = orig.header.rfc_message_id
+        && !references.contains(rfc_id)
+    {
+        references.push(rfc_id.clone());
+    }
+
+    ComputedReplyTargets {
+        to,
+        cc,
+        subject,
+        in_reply_to: orig.header.rfc_message_id.clone(),
+        references,
     }
 }

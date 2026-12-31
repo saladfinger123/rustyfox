@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
 use rmcp::serve_server;
 use rustyfox_mcp_core::{
     McpContext, RustyFoxMcpServer, generate_health_nonce, handle_jsonrpc_line,
-    policy::default_policy_path, validate_bearer_token, verify_health_hmac,
+    handle_jsonrpc_value_compat, policy::default_policy_path, validate_bearer_token,
+    verify_health_hmac,
 };
 use rustyfox_storage::WindowsCredentialStore;
 use serde_json::{Value, json};
@@ -13,7 +14,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::{Mutex, mpsc},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -477,6 +478,13 @@ fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> String {
     .to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestSafety {
+    ReadOnly,
+    WriteTool,
+    SendTool,
+}
+
 fn is_send_tool(req: &Value) -> bool {
     if req.get("method").and_then(Value::as_str) != Some("tools/call") {
         return false;
@@ -487,6 +495,423 @@ fn is_send_tool(req: &Value) -> bool {
             .and_then(Value::as_str),
         Some("send_email" | "reply_email" | "forward_email")
     )
+}
+
+fn classify_request_safety(req: &Value) -> RequestSafety {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
+    if method != "tools/call" {
+        return RequestSafety::ReadOnly;
+    }
+    if is_send_tool(req) {
+        return RequestSafety::SendTool;
+    }
+    let name = req
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match name {
+        "list_accounts"
+        | "list_folders"
+        | "search_messages"
+        | "get_message"
+        | "get_thread"
+        | "list_labels"
+        | "list_filters"
+        | "list_drafts"
+        | "get_draft" => RequestSafety::ReadOnly,
+        "extract_attachment" => {
+            let has_output_path = req
+                .get("params")
+                .and_then(|p| p.get("arguments"))
+                .and_then(|a| a.get("output_path"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_output_path {
+                RequestSafety::WriteTool
+            } else {
+                RequestSafety::ReadOnly
+            }
+        }
+        _ => RequestSafety::WriteTool,
+    }
+}
+
+fn reconnect_probe_interval() -> Duration {
+    let ms = std::env::var("RUSTYFOX_MCP_RECONNECT_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(2_000)
+        .clamp(20, 30_000);
+    Duration::from_millis(ms)
+}
+
+struct DynamicBridge {
+    proxy_active: bool,
+    session: ProxySession,
+    bearer_token: Option<String>,
+    last_initialize_req: Option<String>,
+    initialized_sent: bool,
+    negotiated_structured: bool,
+    subscribed_uris: HashSet<String>,
+    last_probe_at: Option<Instant>,
+    probe_interval: Duration,
+}
+
+impl DynamicBridge {
+    fn new(bearer_token: Option<String>, probe_interval: Duration) -> Self {
+        Self {
+            proxy_active: false,
+            session: ProxySession::default(),
+            bearer_token,
+            last_initialize_req: None,
+            initialized_sent: false,
+            negotiated_structured: false,
+            subscribed_uris: HashSet::new(),
+            last_probe_at: None,
+            probe_interval,
+        }
+    }
+
+    fn reset_proxy_session(&mut self) {
+        self.session.abort();
+        self.session = ProxySession::default();
+        self.proxy_active = false;
+    }
+
+    /// Probe Desktop HTTP and, if reachable, optionally bootstrap a fresh Streamable HTTP
+    /// session by replaying the client's saved `initialize`, `notifications/initialized`,
+    /// and `resources/subscribe` calls.
+    async fn try_connect_desktop(
+        &mut self,
+        desktop_addr: &str,
+        require_auth: bool,
+        replay_handshake: bool,
+        notification_tx: Option<&mpsc::UnboundedSender<String>>,
+    ) -> bool {
+        self.last_probe_at = Some(Instant::now());
+        if self.bearer_token.is_none() {
+            self.bearer_token = load_bearer_token();
+        }
+        if !probe_desktop_http(desktop_addr, self.bearer_token.as_deref(), require_auth).await {
+            // If Desktop started for the first time and generated a fresh token after we launched,
+            // refresh once from env / credential store and retry the health HMAC probe.
+            let refreshed = load_bearer_token();
+            if refreshed != self.bearer_token {
+                self.bearer_token = refreshed;
+                if !probe_desktop_http(desktop_addr, self.bearer_token.as_deref(), require_auth).await
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+
+        self.reset_proxy_session();
+
+        if replay_handshake && let Some(ref init_line) = self.last_initialize_req {
+            match forward_to_desktop_http(
+                desktop_addr,
+                self.bearer_token.as_deref(),
+                None,
+                init_line,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                ProxyOutcome::Response { session_id, .. }
+                | ProxyOutcome::AcceptedNoBody { session_id } => {
+                    self.session.session_id = session_id;
+                }
+                _ => return false,
+            }
+
+            if self.initialized_sent {
+                let init_notif =
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#;
+                let _ = forward_to_desktop_http(
+                    desktop_addr,
+                    self.bearer_token.as_deref(),
+                    self.session.session_id.as_deref(),
+                    init_notif,
+                    Duration::from_secs(5),
+                )
+                .await;
+                if let Some(ref sid) = self.session.session_id
+                    && let Some(tx) = notification_tx
+                {
+                    self.session.sse_started = true;
+                    spawn_sse_forwarder(
+                        desktop_addr.to_string(),
+                        self.bearer_token.clone(),
+                        sid.clone(),
+                        self.session.sse_cancel.child_token(),
+                        tx.clone(),
+                    );
+                }
+            }
+
+            let uris: Vec<String> = self.subscribed_uris.iter().cloned().collect();
+            for (idx, uri) in uris.into_iter().enumerate() {
+                let sub_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("rf-resub-{idx}"),
+                    "method": "resources/subscribe",
+                    "params": { "uri": uri }
+                })
+                .to_string();
+                let _ = forward_to_desktop_http(
+                    desktop_addr,
+                    self.bearer_token.as_deref(),
+                    self.session.session_id.as_deref(),
+                    &sub_req,
+                    Duration::from_secs(5),
+                )
+                .await;
+            }
+        }
+
+        self.proxy_active = true;
+        true
+    }
+
+    async fn handle_line(
+        &mut self,
+        ctx: &McpContext,
+        notification_tx: Option<&mpsc::UnboundedSender<String>>,
+        trimmed: &str,
+    ) -> Option<String> {
+        if trimmed.is_empty() {
+            return None;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    format!("Parse error: {e}"),
+                ));
+            }
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
+        let is_notification = id.is_none() && method.starts_with("notifications/");
+        let id_val = id.unwrap_or(Value::Null);
+
+        if method == "initialize" {
+            self.last_initialize_req = Some(trimmed.to_string());
+            let requested = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(Value::as_str)
+                .unwrap_or("2025-11-25");
+            self.negotiated_structured = requested >= "2025-06-18";
+        } else if method == "notifications/initialized" {
+            self.initialized_sent = true;
+        } else if method == "resources/subscribe"
+            && let Some(uri) = req
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+        {
+            self.subscribed_uris.insert(uri.to_string());
+        } else if method == "resources/unsubscribe"
+            && let Some(uri) = req
+                .get("params")
+                .and_then(|p| p.get("uri"))
+                .and_then(Value::as_str)
+        {
+            self.subscribed_uris.remove(uri);
+        }
+
+        let safety = classify_request_safety(&req);
+        let policy = ctx.load_policy();
+        let desktop_addr = policy.server.http_bind.clone();
+        let require_auth = policy.server.require_bearer_token;
+        let approval_timeout_secs = policy.limits.approval_timeout_secs;
+
+        if !policy.server.http_enabled && self.proxy_active {
+            self.reset_proxy_session();
+        }
+
+        // If currently in standalone fallback and HTTP is enabled, check whether Desktop has
+        // started (immediately on initialize or write/send tools, throttled on routine reads).
+        if !self.proxy_active && policy.server.http_enabled {
+            let should_probe = method == "initialize"
+                || safety != RequestSafety::ReadOnly
+                || self
+                    .last_probe_at
+                    .is_none_or(|t| t.elapsed() >= self.probe_interval);
+            if should_probe {
+                let replay_handshake = method != "initialize";
+                let _ = self
+                    .try_connect_desktop(
+                        &desktop_addr,
+                        require_auth,
+                        replay_handshake,
+                        notification_tx,
+                    )
+                    .await;
+            }
+        }
+
+        if self.proxy_active {
+            let outcome = forward_to_desktop_http(
+                &desktop_addr,
+                self.bearer_token.as_deref(),
+                self.session.session_id.as_deref(),
+                trimmed,
+                proxy_timeout_for_request(&req, approval_timeout_secs),
+            )
+            .await;
+
+            match outcome {
+                ProxyOutcome::Response { body, session_id } => {
+                    if let Some(sid) = session_id {
+                        self.session.session_id = Some(sid);
+                    }
+                    return Some(body);
+                }
+                ProxyOutcome::AcceptedNoBody { session_id } => {
+                    if let Some(sid) = session_id {
+                        self.session.session_id = Some(sid);
+                    }
+                    if method == "notifications/initialized"
+                        && !self.session.sse_started
+                        && let Some(ref sid) = self.session.session_id
+                        && let Some(tx) = notification_tx
+                    {
+                        self.session.sse_started = true;
+                        spawn_sse_forwarder(
+                            desktop_addr.clone(),
+                            self.bearer_token.clone(),
+                            sid.clone(),
+                            self.session.sse_cancel.child_token(),
+                            tx.clone(),
+                        );
+                    }
+                    return None;
+                }
+                ProxyOutcome::HttpError { status, body } => {
+                    // If Desktop restarted and rejected our stale Mcp-Session-Id (400/404),
+                    // drop the stale session. Replay ONCE strictly for ReadOnly requests;
+                    // NEVER retry send or write tools automatically.
+                    if matches!(status, 400 | 404) && self.session.session_id.is_some() {
+                        self.reset_proxy_session();
+                        if safety == RequestSafety::ReadOnly
+                            && method != "initialize"
+                            && self
+                                .try_connect_desktop(
+                                    &desktop_addr,
+                                    require_auth,
+                                    true,
+                                    notification_tx,
+                                )
+                                .await
+                            && let ProxyOutcome::Response {
+                                body: retry_body,
+                                session_id: retry_sid,
+                            } = forward_to_desktop_http(
+                                &desktop_addr,
+                                self.bearer_token.as_deref(),
+                                self.session.session_id.as_deref(),
+                                trimmed,
+                                proxy_timeout_for_request(&req, approval_timeout_secs),
+                            )
+                            .await
+                        {
+                            if let Some(sid) = retry_sid {
+                                self.session.session_id = Some(sid);
+                            }
+                            return Some(retry_body);
+                        }
+                    }
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(jsonrpc_error(
+                            id_val,
+                            -32002,
+                            format!("Desktop MCP proxy HTTP {status}: {body}"),
+                        ))
+                    };
+                }
+                ProxyOutcome::IoOrTimeoutAfterSend(err) => {
+                    // Request bytes were already dispatched to Desktop; execution state is uncertain.
+                    // NEVER retry and NEVER fall back locally (especially for send/write tools).
+                    self.reset_proxy_session();
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(jsonrpc_error(
+                            id_val,
+                            -32003,
+                            format!(
+                                "Desktop MCP proxy failed after request dispatch (not retrying): {err}"
+                            ),
+                        ))
+                    };
+                }
+                ProxyOutcome::ConnectFailed(err) => {
+                    // Desktop is unreachable before sending any bytes. Tear down stale proxy session.
+                    self.reset_proxy_session();
+                    self.last_probe_at = Some(Instant::now());
+                    match safety {
+                        RequestSafety::SendTool => {
+                            return if is_notification {
+                                None
+                            } else {
+                                Some(jsonrpc_error(
+                                    id_val,
+                                    -32003,
+                                    format!(
+                                        "Desktop MCP proxy unreachable for send tool (refusing local fallback): {err}"
+                                    ),
+                                ))
+                            };
+                        }
+                        RequestSafety::WriteTool => {
+                            return if is_notification {
+                                None
+                            } else {
+                                Some(jsonrpc_error(
+                                    id_val,
+                                    -32003,
+                                    format!(
+                                        "Desktop MCP proxy disconnected before write tool execution (not falling back locally): {err}"
+                                    ),
+                                ))
+                            };
+                        }
+                        RequestSafety::ReadOnly => {
+                            // Read-only requests degrade seamlessly to local standalone SQLite reads.
+                            return handle_jsonrpc_value_compat(
+                                ctx,
+                                req,
+                                self.negotiated_structured,
+                            )
+                            .await
+                            .map(|v| v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Standalone local execution (Desktop not running or HTTP disabled by policy).
+        handle_jsonrpc_value_compat(ctx, req, self.negotiated_structured)
+            .await
+            .map(|v| v.to_string())
+    }
+
+    async fn shutdown(&mut self, desktop_addr: &str) {
+        self.session.abort();
+        if let Some(ref sid) = self.session.session_id {
+            close_desktop_http_session(desktop_addr, self.bearer_token.as_deref(), sid).await;
+        }
+    }
 }
 
 fn proxy_timeout_for_request(req: &Value, approval_timeout_secs: u32) -> Duration {
@@ -512,6 +937,7 @@ fn proxy_timeout_for_request(req: &Value, approval_timeout_secs: u32) -> Duratio
     Duration::from_secs(30)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn process_stdio_line(
     ctx: &McpContext,
@@ -701,17 +1127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_require_existing_store(true)
         .with_test_password(std::env::var("RUSTYFOX_TEST_PASSWORD").ok());
 
-    let policy = ctx.load_policy();
-    let desktop_addr = policy.server.http_bind.clone();
-    let require_auth = policy.server.require_bearer_token;
-    let bearer_token = load_bearer_token();
-
-    // Desktop-first proxy detection on startup; skip proxy when HTTP MCP is disabled by policy.
-    let use_proxy = policy.server.http_enabled
-        && !standalone_only
-        && probe_desktop_http(&desktop_addr, bearer_token.as_deref(), require_auth).await;
-
-    if !use_proxy {
+    if standalone_only {
         return run_standalone_stdio(ctx, tokio::io::stdin(), tokio::io::stdout()).await;
     }
 
@@ -732,9 +1148,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let mut bridge = DynamicBridge::new(load_bearer_token(), reconnect_probe_interval());
+    // Perform an initial startup probe so desktop-already-running sessions connect immediately.
+    let init_policy = ctx.load_policy();
+    if init_policy.server.http_enabled {
+        let _ = bridge
+            .try_connect_desktop(
+                &init_policy.server.http_bind,
+                init_policy.server.require_bearer_token,
+                false,
+                Some(&notif_tx),
+            )
+            .await;
+    }
+
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
-    let mut session = ProxySession::default();
 
     loop {
         line.clear();
@@ -747,18 +1176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        if let Some(resp) = process_stdio_line(
-            &ctx,
-            true,
-            &desktop_addr,
-            bearer_token.as_deref(),
-            require_auth,
-            &mut session,
-            Some(&notif_tx),
-            trimmed,
-        )
-        .await
-        {
+        if let Some(resp) = bridge.handle_line(&ctx, Some(&notif_tx), trimmed).await {
             let mut out = stdout.lock().await;
             out.write_all(resp.as_bytes()).await?;
             out.write_all(b"\n").await?;
@@ -766,10 +1184,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    session.abort();
-    if let Some(ref sid) = session.session_id {
-        close_desktop_http_session(&desktop_addr, bearer_token.as_deref(), sid).await;
-    }
+    let final_addr = ctx.load_policy().server.http_bind;
+    bridge.shutdown(&final_addr).await;
     drop(notif_tx);
     let _ = writer_task.await;
 
@@ -1068,5 +1484,74 @@ mod tests {
             extract_json_payload_from_http_body(&decoded, true).as_deref(),
             Some("{\"a\":1}")
         );
+    }
+
+    #[tokio::test]
+    async fn b4_uncertain_write_and_send_after_dispatch_never_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_b4_noretry_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let policy_path = dir.join("mcp_policy.toml");
+        let mut pol = McpPolicy::default();
+        pol.server.http_bind = addr.clone();
+        pol.server.http_enabled = true;
+        pol.server.require_bearer_token = false;
+        pol.permissions.allow_delete = rustyfox_mcp_core::WritePermission::Allow;
+        pol.permissions.allow_send = rustyfox_mcp_core::WritePermission::Allow;
+        save_policy(&policy_path, &pol).unwrap();
+
+        let ctx = McpContext::new(dir.clone(), policy_path, "stdio");
+        let _ = ctx.open_stores().unwrap();
+
+        // Fake server that reads request bytes then abruptly closes connection (simulating crash mid-request).
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                drop(s);
+            }
+        });
+
+        let mut bridge = DynamicBridge::new(None, Duration::from_secs(60));
+        bridge.proxy_active = true;
+        bridge.session.session_id = Some("sid-1".into());
+
+        // 1. Uncertain write (delete_message) must fail with -32003 and make exactly 1 attempt (no retry)
+        let del_resp = bridge
+            .handle_line(
+                &ctx,
+                None,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_message","arguments":{"message_id":"m1"}}}"#,
+            )
+            .await
+            .expect("error");
+        let del_v: Value = serde_json::from_str(&del_resp).unwrap();
+        assert_eq!(del_v["error"]["code"], -32003);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "uncertain write must never retry");
+
+        // 2. Uncertain send (send_email) must fail with -32003 and make exactly 1 attempt (no retry, no fallback)
+        bridge.proxy_active = true;
+        bridge.session.session_id = Some("sid-2".into());
+        let send_resp = bridge
+            .handle_line(
+                &ctx,
+                None,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_email","arguments":{"account_id":"acc1","to":["bob@example.test"],"subject":"hi","text_body":"body"}}}"#,
+            )
+            .await
+            .expect("error");
+        let send_v: Value = serde_json::from_str(&send_resp).unwrap();
+        assert_eq!(send_v["error"]["code"], -32003);
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "uncertain send must never retry");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

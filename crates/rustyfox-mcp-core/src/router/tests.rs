@@ -705,9 +705,9 @@ use uuid::Uuid;
         let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
         seed_two_accounts(&ctx);
 
-        // 1. All 19 tools carry annotations and outputSchema, and zero policy/update tools exist
+        // 1. All 22 tools carry annotations and outputSchema, and zero policy/update tools exist
         let tools = schema::tool_definitions();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 22);
         for tool in &tools {
             let name = tool.name.as_ref();
             assert!(!name.contains("policy") && !name.contains("update_policy") && !name.contains("check_for_update"));
@@ -715,7 +715,7 @@ use uuid::Uuid;
             let ann = tool.annotations.as_ref().expect("annotations present");
             if matches!(
                 name,
-                "list_accounts" | "list_folders" | "search_messages" | "get_message" | "get_thread" | "list_labels" | "list_filters"
+                "list_accounts" | "list_folders" | "search_messages" | "get_message" | "get_thread" | "list_labels" | "list_filters" | "list_drafts" | "get_draft"
             ) {
                 assert_eq!(ann.read_only_hint, Some(true), "{name} readOnlyHint");
                 assert_eq!(ann.destructive_hint, Some(false), "{name} destructiveHint");
@@ -1552,6 +1552,506 @@ use uuid::Uuid;
                 }
             }
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b1_search_pagination_local_coverage_blocking_and_zero_account_leakage() {
+        use rustyfox_core::model::{MessageDetail, MessageHeader, MessageSyncState};
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_b1_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
+        seed_two_accounts(&ctx);
+
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            // Seed 2 more messages in acc1 (total 3 in acc1: m1, m1_b, m1_c) and mark acc1 inbox synced
+            let acc1_arch = store
+                .get_or_create_folder("acc1", "Archive", FolderRole::Archive)
+                .unwrap();
+            for (id, fld, ts, subj) in [
+                ("m1_b", "fld_acc1_inbox", 1_780_000_010, "Invoice 2"),
+                ("m1_c", acc1_arch.id.as_str(), 1_780_000_020, "Invoice 3"),
+            ] {
+                store
+                    .insert_message(&MessageDetail {
+                        header: MessageHeader {
+                            id: id.into(),
+                            account_id: "acc1".into(),
+                            folder_id: fld.into(),
+                            imap_uid: Some(10),
+                            rfc_message_id: Some(format!("<{id}@example.test>")),
+                            in_reply_to: None,
+                            references: vec![],
+                            thread_id: format!("thr_{id}"),
+                            subject: subj.into(),
+                            from_name: None,
+                            from_addr: "billing@partner.test".into(),
+                            to_addrs: "alice@example.test".into(),
+                            cc_addrs: String::new(),
+                            date_ts: ts,
+                            snippet: subj.into(),
+                            is_read: false,
+                            is_starred: false,
+                            has_attachment: false,
+                            size_bytes: 100,
+                            eml_rel_path: String::new(),
+                            content_sha256: format!("sha_{id}"),
+                            sync_state: MessageSyncState::Full,
+                            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                        },
+                        text_body: subj.into(),
+                        html_body: None,
+                        attachments: vec![],
+                    })
+                    .unwrap();
+            }
+            // Add a headers_only message inside disallowed acc2 to verify zero coverage leakage
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: "m2_hdr".into(),
+                        account_id: "acc2".into(),
+                        folder_id: "fld_acc2_inbox".into(),
+                        imap_uid: Some(20),
+                        rfc_message_id: Some("<m2hdr@example.test>".into()),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: "thr_m2_hdr".into(),
+                        subject: "Secret acc2".into(),
+                        from_name: None,
+                        from_addr: "secret@other.test".into(),
+                        to_addrs: "bob@example.test".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1_780_000_030,
+                        snippet: String::new(),
+                        is_read: false,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: 50,
+                        eml_rel_path: String::new(),
+                        content_sha256: "sha_m2_hdr".into(),
+                        sync_state: MessageSyncState::HeadersOnly,
+                        sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: String::new(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+        }
+
+        let mut pol = McpPolicy::default();
+        pol.limits.allowed_accounts = vec!["acc1".into()];
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        // Page 1 across allowed accounts (total=3, never counts acc2!)
+        let p1 = call_tool(&ctx, 1, "search_messages", json!({ "query": "", "limit": 2, "offset": 0 })).await;
+        let v1: Value = serde_json::from_str(p1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v1["count"], 2);
+        assert_eq!(v1["total"], 3);
+        assert_eq!(v1["offset"], 0);
+        assert_eq!(v1["has_more"], true);
+        assert_eq!(v1["has_blocking_error"], false);
+        assert_eq!(v1["local_coverage"]["headers_only_count"], 0, "must not leak acc2 headers_only_count");
+
+        // Page 2
+        let p2 = call_tool(&ctx, 2, "search_messages", json!({ "query": "", "limit": 2, "offset": 2 })).await;
+        let v2: Value = serde_json::from_str(p2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v2["count"], 1);
+        assert_eq!(v2["total"], 3);
+        assert_eq!(v2["has_more"], false);
+
+        // Folder scope narrows total to 2 (m_acc1 + m1_b in fld_acc1_inbox)
+        let pf = call_tool(
+            &ctx,
+            3,
+            "search_messages",
+            json!({ "query": "", "account_id": "acc1", "folder_id": "fld_acc1_inbox" }),
+        )
+        .await;
+        let vf: Value = serde_json::from_str(pf["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(vf["total"], 2);
+
+        // Disallowed account_id and disallowed folder_id are both denied
+        let denied_acct = call_tool(&ctx, 4, "search_messages", json!({ "query": "", "account_id": "acc2" })).await;
+        assert_eq!(denied_acct["result"]["isError"], true);
+        let denied_fld = call_tool(&ctx, 5, "search_messages", json!({ "query": "", "folder_id": "fld_acc2_inbox" })).await;
+        assert_eq!(denied_fld["result"]["isError"], true);
+
+        // Blocking error surfaces structured blocking flag + notice
+        let blocked = call_tool(&ctx, 6, "search_messages", json!({ "query": "after:2026-13-40" })).await;
+        let vb: Value = serde_json::from_str(blocked["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(vb["total"], 0);
+        assert_eq!(vb["has_blocking_error"], true);
+        assert!(vb["blocking_notice"].as_str().unwrap_or("").contains("after:2026-13-40"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b2_reply_drafts_list_get_and_reply_all_follow_reply_to_and_policy() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_b2_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let broker = crate::approval::McpApprovalBroker::new();
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http")
+            .with_approval_broker(broker.clone())
+            .with_test_password(Some("pw".into()));
+        seed_two_accounts(&ctx);
+
+        // Seed an email with Reply-To, multiple To/Cc, including own account address (`alice@qq.com`)
+        {
+            let (store, eml_store) = ctx.open_stores().unwrap();
+            let raw_eml = concat!(
+                "From: Sender <sender@partner.test>\r\n",
+                "Reply-To: Support Desk <support@partner.test>\r\n",
+                "To: alice@qq.com, Colleague <colleague@partner.test>\r\n",
+                "Cc: cc1@partner.test, ALICE@QQ.COM, Support Desk <support@partner.test>\r\n",
+                "Message-ID: <orig-b2@partner.test>\r\n",
+                "Subject: Project Plan\r\n",
+                "\r\n",
+                "Please review.\r\n"
+            );
+            let (rel, sha) = eml_store
+                .write_eml("acc1", "INBOX", 1_780_000_100, "m_b2", raw_eml.as_bytes())
+                .unwrap();
+            let detail = rustyfox_core::eml::parse_eml_bytes(
+                raw_eml.as_bytes(),
+                rustyfox_core::eml::ParseEmlParams {
+                    id: "m_b2".into(),
+                    account_id: "acc1",
+                    folder_id: "fld_acc1_inbox",
+                    imap_uid: Some(99),
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            store.insert_message(&detail).unwrap();
+        }
+
+        // Default policy denies create_reply_draft (allow_draft=false)
+        let denied_draft = call_tool(
+            &ctx,
+            1,
+            "create_reply_draft",
+            json!({ "message_id": "m_b2", "text_body": "Thanks" }),
+        )
+        .await;
+        assert_eq!(denied_draft["result"]["isError"], true);
+
+        let mut pol = McpPolicy::default();
+        pol.permissions.allow_draft = true;
+        pol.permissions.allow_send = crate::policy::WritePermission::Ask;
+        pol.limits.allowed_recipient_domains = vec!["partner.test".into()];
+        pol.limits.max_recipients_per_send = 4;
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        // 1. create_reply_draft default (reply_all=false): follows Reply-To, does NOT expand CC
+        let dr1 = call_tool(
+            &ctx,
+            2,
+            "create_reply_draft",
+            json!({ "message_id": "m_b2", "text_body": "Single reply" }),
+        )
+        .await;
+        assert_eq!(dr1["result"]["isError"], false);
+        let d1: Value = serde_json::from_str(dr1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(d1["draft"]["to_addrs"], "Support Desk <support@partner.test>");
+        assert_eq!(d1["draft"]["cc_addrs"], "");
+        assert_eq!(d1["draft"]["subject"], "Re: Project Plan");
+        assert_eq!(d1["draft"]["in_reply_to"], "<orig-b2@partner.test>");
+        let dr1_id = d1["draft"]["id"].as_str().unwrap().to_string();
+
+        // 2. create_reply_draft with reply_all=true + extra cc: excludes own email, deduplicates
+        let dr2 = call_tool(
+            &ctx,
+            3,
+            "create_reply_draft",
+            json!({
+                "message_id": "m_b2",
+                "text_body": "Reply all body",
+                "reply_all": true,
+                "cc": ["extra@partner.test", "alice@qq.com", "cc1@partner.test"]
+            }),
+        )
+        .await;
+        assert_eq!(dr2["result"]["isError"], false);
+        let d2: Value = serde_json::from_str(dr2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(d2["draft"]["to_addrs"], "Support Desk <support@partner.test>");
+        let cc_str = d2["draft"]["cc_addrs"].as_str().unwrap();
+        assert!(cc_str.contains("colleague@partner.test"), "cc={cc_str}");
+        assert!(cc_str.contains("cc1@partner.test"), "cc={cc_str}");
+        assert!(cc_str.contains("extra@partner.test"), "cc={cc_str}");
+        assert!(!cc_str.to_lowercase().contains("alice@qq.com"), "must exclude own addr: {cc_str}");
+
+        // 3. list_drafts & get_draft
+        let listed = call_tool(&ctx, 4, "list_drafts", json!({ "account_id": "acc1" })).await;
+        let lv: Value = serde_json::from_str(listed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(lv["total"], 2);
+        let fetched = call_tool(&ctx, 5, "get_draft", json!({ "draft_id": dr1_id })).await;
+        let fv: Value = serde_json::from_str(fetched["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(fv["draft"]["text_body"], "Single reply");
+
+        // 4. reply_email domain check blocks disallowed extra cc domain before approval
+        let bad_dom = call_tool(
+            &ctx,
+            6,
+            "reply_email",
+            json!({
+                "message_id": "m_b2",
+                "text_body": "Should fail domain",
+                "cc": ["outsider@blocked.org"]
+            }),
+        )
+        .await;
+        assert_eq!(bad_dom["result"]["isError"], true);
+        assert!(bad_dom["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("allowed_recipient_domains"));
+
+        // 5. reply_email with reply_all=true + extra cc shows ALL recipients in approval modal
+        let ctx_spawn = ctx.clone();
+        let broker_watch = broker.clone();
+        let handle = tokio::spawn(async move {
+            call_tool(
+                &ctx_spawn,
+                7,
+                "reply_email",
+                json!({
+                    "message_id": "m_b2",
+                    "text_body": "Reply all approval check",
+                    "reply_all": true,
+                    "cc": ["extra@partner.test"]
+                }),
+            )
+            .await
+        });
+        let pending = loop {
+            let list = broker_watch.list_pending();
+            if !list.is_empty() {
+                break list.into_iter().next().unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(pending.to_addrs, vec!["Support Desk <support@partner.test>"]);
+        assert_eq!(pending.cc_addrs.len(), 3, "cc_addrs={:?}", pending.cc_addrs);
+        assert!(pending.cc_addrs.iter().any(|c| c.contains("colleague@partner.test")));
+        assert!(pending.cc_addrs.iter().any(|c| c.contains("cc1@partner.test")));
+        assert!(pending.cc_addrs.iter().any(|c| c.contains("extra@partner.test")));
+        broker_watch.resolve(&pending.request_id, &pending.content_hash, false).unwrap();
+        let rejected = handle.await.unwrap();
+        assert_eq!(rejected["result"]["isError"], true);
+
+        // 6. reply_email default (reply_all=false) shows ONLY Reply-To in approval modal (never expands)
+        let ctx_spawn2 = ctx.clone();
+        let broker_watch2 = broker.clone();
+        let handle2 = tokio::spawn(async move {
+            call_tool(
+                &ctx_spawn2,
+                8,
+                "reply_email",
+                json!({ "message_id": "m_b2", "text_body": "Default single reply" }),
+            )
+            .await
+        });
+        let pending2 = loop {
+            let list = broker_watch2.list_pending();
+            if !list.is_empty() {
+                break list.into_iter().next().unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(pending2.to_addrs, vec!["Support Desk <support@partner.test>"]);
+        assert!(pending2.cc_addrs.is_empty(), "default reply must not expand cc");
+        broker_watch2.resolve(&pending2.request_id, &pending2.content_hash, false).unwrap();
+        let _ = handle2.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b3_body_truncation_thread_pagination_base64_cap_and_no_structured_dup() {
+        use rustyfox_core::model::{MessageDetail, MessageHeader, MessageSyncState};
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_b3_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
+        seed_two_accounts(&ctx);
+
+        let long_body: String = (0..12_000).map(|i| if i % 2 == 0 { '甲' } else { 'a' }).collect();
+        {
+            let (store, eml_store) = ctx.open_stores().unwrap();
+            // Long body message
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: "m_long".into(),
+                        account_id: "acc1".into(),
+                        folder_id: "fld_acc1_inbox".into(),
+                        imap_uid: Some(50),
+                        rfc_message_id: Some("<long@example.test>".into()),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: "thr_long".into(),
+                        subject: "Long Body".into(),
+                        from_name: None,
+                        from_addr: "sender@example.test".into(),
+                        to_addrs: "alice@qq.com".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1_780_000_500,
+                        snippet: "Long".into(),
+                        is_read: false,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: 20_000,
+                        eml_rel_path: String::new(),
+                        content_sha256: "sha_long".into(),
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: long_body.clone(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+
+            // Thread with 4 messages for pagination
+            for idx in 0..4 {
+                store
+                    .insert_message(&MessageDetail {
+                        header: MessageHeader {
+                            id: format!("m_tp_{idx}"),
+                            account_id: "acc1".into(),
+                            folder_id: "fld_acc1_inbox".into(),
+                            imap_uid: Some(60 + idx as u32),
+                            rfc_message_id: Some(format!("<tp{idx}@example.test>")),
+                            in_reply_to: None,
+                            references: vec![],
+                            thread_id: "thr_paged".into(),
+                            subject: format!("Thread {idx}"),
+                            from_name: None,
+                            from_addr: "sender@example.test".into(),
+                            to_addrs: "alice@qq.com".into(),
+                            cc_addrs: String::new(),
+                            date_ts: 1_780_000_600 + idx as i64,
+                            snippet: "hi".into(),
+                            is_read: false,
+                            is_starred: false,
+                            has_attachment: false,
+                            size_bytes: 100,
+                            eml_rel_path: String::new(),
+                            content_sha256: format!("sha_tp_{idx}"),
+                            sync_state: MessageSyncState::Full,
+                            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                        },
+                        text_body: format!("Message {idx} content"),
+                        html_body: None,
+                        attachments: vec![],
+                    })
+                    .unwrap();
+            }
+
+            // Message with a 300 KiB attachment (> 256 KiB inline base64 cap)
+            let big_bytes = vec![b'X'; 300 * 1024];
+            let b64_att = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &big_bytes);
+            let raw_att_eml = format!(
+                "From: sender@example.test\r\nTo: alice@qq.com\r\nSubject: Big Att\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n--bnd\r\nContent-Type: text/plain\r\n\r\nSee file\r\n--bnd\r\nContent-Type: application/octet-stream; name=\"report.bin\"\r\nContent-Disposition: attachment; filename=\"report.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{b64_att}\r\n--bnd--\r\n"
+            );
+            let (rel, sha) = eml_store
+                .write_eml("acc1", "INBOX", 1_780_000_700, "m_bigatt", raw_att_eml.as_bytes())
+                .unwrap();
+            let det = rustyfox_core::eml::parse_eml_bytes(
+                raw_att_eml.as_bytes(),
+                rustyfox_core::eml::ParseEmlParams {
+                    id: "m_bigatt".into(),
+                    account_id: "acc1",
+                    folder_id: "fld_acc1_inbox",
+                    imap_uid: Some(70),
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            store.insert_message(&det).unwrap();
+        }
+
+        // 1. Default truncation at 8,000 chars preserves untrusted boundary markers & next_body_offset
+        let r1 = call_tool(&ctx, 1, "get_message", json!({ "message_id": "m_long" })).await;
+        let v1: Value = serde_json::from_str(r1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v1["body_total_chars"], 12_000);
+        assert_eq!(v1["body_offset"], 0);
+        assert_eq!(v1["body_returned_chars"], 8_000);
+        assert_eq!(v1["body_truncated"], true);
+        assert_eq!(v1["next_body_offset"], 8_000);
+        let nonce1 = v1["content_boundary"].as_str().unwrap();
+        let body1 = v1["text_body"].as_str().unwrap();
+        assert!(body1.starts_with(&format!("<<<BEGIN UNTRUSTED EXTERNAL EMAIL [{nonce1}]>>>")));
+        assert!(body1.ends_with(&format!("<<<END UNTRUSTED EXTERNAL EMAIL [{nonce1}]>>>")));
+
+        // 2. Continue reading from body_offset=8000 completes cleanly
+        let r2 = call_tool(&ctx, 2, "get_message", json!({ "message_id": "m_long", "body_offset": 8_000 })).await;
+        let v2: Value = serde_json::from_str(r2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v2["body_offset"], 8_000);
+        assert_eq!(v2["body_returned_chars"], 4_000);
+        assert_eq!(v2["body_truncated"], false);
+        assert!(v2.get("next_body_offset").is_none());
+
+        // 3. Large structured response avoids duplicating full payload into content[0].text
+        let r_struct = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "get_message", "arguments": { "message_id": "m_long" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        let content_text = r_struct["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(content_text.len() < 300, "large structured payload must not duplicate into content: len={}", content_text.len());
+        assert!(content_text.contains("structuredContent"));
+        assert_eq!(r_struct["result"]["structuredContent"]["body_total_chars"], 12_000);
+
+        // 4. Thread pagination
+        let tp1 = call_tool(&ctx, 4, "get_thread", json!({ "thread_id": "thr_paged", "limit": 2, "offset": 0 })).await;
+        let tv1: Value = serde_json::from_str(tp1["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tv1["total"], 4);
+        assert_eq!(tv1["count"], 2);
+        assert_eq!(tv1["has_more"], true);
+        assert_eq!(tv1["next_offset"], 2);
+        let tp2 = call_tool(&ctx, 5, "get_thread", json!({ "thread_id": "thr_paged", "limit": 2, "offset": 2 })).await;
+        let tv2: Value = serde_json::from_str(tp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tv2["count"], 2);
+        assert_eq!(tv2["has_more"], false);
+        assert!(tv2.get("next_offset").is_none());
+
+        // 5. Attachment > 256 KiB rejected for inline base64 with export guidance; succeeds with output_path
+        let att_err = call_tool(&ctx, 6, "extract_attachment", json!({ "message_id": "m_bigatt", "part_index": 0 })).await;
+        assert_eq!(att_err["result"]["isError"], true);
+        let err_txt = att_err["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(err_txt.contains("256 KiB") && err_txt.contains("output_path"), "err={err_txt}");
+
+        let mut pol = McpPolicy::default();
+        pol.permissions.allow_attachment_write = true;
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+        let att_ok = call_tool(
+            &ctx,
+            7,
+            "extract_attachment",
+            json!({ "message_id": "m_bigatt", "part_index": 0, "output_path": "report.bin" }),
+        )
+        .await;
+        assert_eq!(att_ok["result"]["isError"], false, "att_ok={att_ok}");
+        assert!(dir.join("McpExports").join("report.bin").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

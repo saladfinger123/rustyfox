@@ -4,7 +4,7 @@ use rmcp::model::{JsonObject, Resource, ResourceTemplate, Tool, ToolAnnotations}
 use rustyfox_core::{
     filters::FilterRule,
     model::{Account, Draft, Folder, LabelWithCounts, MessageHeader},
-    search::{SearchMatchContext, SearchWarning},
+    search::{SearchLocalCoverage, SearchMatchContext, SearchWarning},
 };
 use rustyfox_proto::sync::SyncSummary;
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -12,6 +12,14 @@ use serde::{Deserialize, Deserializer, Serialize, de};
 use super::authz::UntrustedMessageOutput;
 
 fn default_search_limit() -> u64 {
+    50
+}
+
+fn default_thread_limit() -> u64 {
+    10
+}
+
+fn default_drafts_limit() -> u64 {
     50
 }
 
@@ -192,9 +200,18 @@ pub struct ListFoldersInput {
 pub struct SearchMessagesInput {
     /// Search query with keywords or operators (`from:`, `to:`, `cc:`, `subject:`, `folder:`, `label:`, `has:attachment`, `is:unread|read|starred`, `after:`/`before:` `YYYY-MM-DD|7d|2w|3m|1y`, `filename:`, `filetype:`, `larger:`/`smaller:` `K|M|G`); empty string lists recent mail.
     pub query: String,
-    /// Max results to return (1..=500, default 50).
+    /// Optional account ID filter from `list_accounts`, e.g. `"acc_1"`.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Optional folder ID filter from `list_folders`, e.g. `"fld_inbox"`.
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    /// Max results to return per page (1..=500, default 50).
     #[serde(default = "default_search_limit")]
     pub limit: u64,
+    /// Zero-based pagination offset (default 0).
+    #[serde(default)]
+    pub offset: u64,
     /// When true, includes `match_contexts` showing matched fields and a short body/header excerpt per hit (default false).
     #[serde(default)]
     pub include_match_contexts: bool,
@@ -208,6 +225,12 @@ pub struct GetMessageInput {
     /// When true, also returns `sanitized_html` in addition to display text (default false).
     #[serde(default)]
     pub include_html: bool,
+    /// Optional max characters to return from the display body (100..=100000, default 8000).
+    #[serde(default)]
+    pub max_body_chars: Option<u64>,
+    /// Zero-based character offset for continuing a truncated body read (`next_body_offset` from prior call, default 0).
+    #[serde(default)]
+    pub body_offset: u64,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -218,6 +241,15 @@ pub struct GetThreadInput {
     /// Optional account ID to scope the thread when IDs collide across accounts, e.g. `"acc_1"`.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// Max messages per page (1..=50, default 10).
+    #[serde(default = "default_thread_limit")]
+    pub limit: u64,
+    /// Zero-based message offset for paginating long threads (default 0).
+    #[serde(default)]
+    pub offset: u64,
+    /// Optional max characters per message body (100..=50000, default 4000).
+    #[serde(default)]
+    pub max_body_chars: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -228,7 +260,7 @@ pub struct ExtractAttachmentInput {
     /// Zero-based attachment `part_index` from `get_message.attachments` (default 0).
     #[serde(default)]
     pub part_index: u64,
-    /// Optional single filename only (no `/`, `\`, `:`, or `..`, e.g. `"invoice.pdf"`); saves under `<data_dir>/McpExports/` when `allow_attachment_write=true`. Omit to return inline base64.
+    /// Optional single filename only (no `/`, `\`, `:`, or `..`, e.g. `"invoice.pdf"`); saves under `<data_dir>/McpExports/` when `allow_attachment_write=true`. Omit to return inline base64 (capped at 256 KiB).
     #[serde(default)]
     pub output_path: Option<String>,
 }
@@ -254,6 +286,42 @@ pub struct CreateDraftInput {
     /// Optional RFC 5322 `Message-ID` header value from `header.rfc_message_id` (e.g. `"<msg1@example.test>"`), NOT internal `message_id`.
     #[serde(default)]
     pub in_reply_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateReplyDraftInput {
+    /// Internal message ID to reply to, e.g. `"msg_123"`.
+    pub message_id: String,
+    /// Plain-text reply body.
+    pub text_body: String,
+    /// Optional HTML reply body.
+    #[serde(default)]
+    pub html_body: String,
+    /// `false` (default) replies only to `Reply-To`/`From`; `true` includes other original `To`/`Cc` recipients (excluding own address).
+    #[serde(default)]
+    pub reply_all: bool,
+    /// Optional extra CC recipients as email array or comma-separated string.
+    #[serde(default)]
+    pub cc: AddressListInput,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListDraftsInput {
+    /// Optional account ID filter from `list_accounts`, e.g. `"acc_1"`.
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Max drafts to return (1..=200, default 50).
+    #[serde(default = "default_drafts_limit")]
+    pub limit: u64,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetDraftInput {
+    /// Draft ID from `list_drafts`, `create_draft`, or `create_reply_draft`, e.g. `"drf_..."`.
+    pub draft_id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -377,6 +445,12 @@ pub struct ReplyEmailInput {
     /// Optional HTML reply body.
     #[serde(default)]
     pub html_body: Option<String>,
+    /// `false` (default) replies only to `Reply-To`/`From`; `true` includes other original `To`/`Cc` recipients (excluding own address).
+    #[serde(default)]
+    pub reply_all: bool,
+    /// Optional extra CC recipients as email array or comma-separated string.
+    #[serde(default)]
+    pub cc: AddressListInput,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -414,7 +488,14 @@ pub struct ListFoldersOutput {
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SearchMessagesOutput {
     pub count: usize,
+    pub total: usize,
+    pub offset: usize,
+    pub has_more: bool,
     pub messages: Vec<MessageHeader>,
+    pub has_blocking_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocking_notice: Option<String>,
+    pub local_coverage: SearchLocalCoverage,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<SearchWarning>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -426,6 +507,12 @@ pub struct GetThreadOutput {
     pub untrusted_content: bool,
     pub security_notice: String,
     pub thread_id: String,
+    pub total: usize,
+    pub count: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     pub messages: Vec<UntrustedMessageOutput>,
 }
 
@@ -437,6 +524,26 @@ pub struct ExtractAttachmentOutput {
     pub base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_to: Option<String>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct DraftSummary {
+    pub id: String,
+    pub account_id: String,
+    pub to_addrs: String,
+    pub cc_addrs: String,
+    pub subject: String,
+    pub in_reply_to: Option<String>,
+    pub updated_at: i64,
+    pub text_preview: String,
+    pub text_chars: usize,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListDraftsOutput {
+    pub count: usize,
+    pub total: usize,
+    pub drafts: Vec<DraftSummary>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -580,10 +687,25 @@ pub fn tool_definitions() -> Vec<Tool> {
             "Create a local email draft (requires allow_draft).",
             local_mut_non_idemp.clone(),
         ),
+        tool_with::<CreateReplyDraftInput, DraftOutput>(
+            "create_reply_draft",
+            "Create a local reply draft prefilled with Reply-To/From, Re: subject, and In-Reply-To (supports reply_all and extra cc; requires allow_draft and allow_read).",
+            local_mut_non_idemp.clone(),
+        ),
         tool_with::<UpdateDraftInput, DraftOutput>(
             "update_draft",
-            "Update an existing local draft (requires allow_draft).",
+            "Update an existing local draft (requires allow_draft and allow_read).",
             local_mut_idemp.clone(),
+        ),
+        tool_with::<ListDraftsInput, ListDraftsOutput>(
+            "list_drafts",
+            "List saved local drafts ordered by most recently updated (requires allow_read).",
+            read_only.clone(),
+        ),
+        tool_with::<GetDraftInput, DraftOutput>(
+            "get_draft",
+            "Read a single saved local draft by draft_id (requires allow_read).",
+            read_only.clone(),
         ),
         tool_with::<SetMessageFlagsInput, SetMessageFlagsOutput>(
             "set_message_flags",
