@@ -358,6 +358,12 @@ impl EmlStore {
             )));
         }
         let new_full = self.resolve_mail_path(new_rel_path)?;
+        if new_full.exists() {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("target .eml already exists on disk: {new_rel_path}"),
+            )));
+        }
         if let Some(parent) = new_full.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -365,12 +371,7 @@ impl EmlStore {
             Ok(()) => {}
             Err(_) => {
                 let bytes = std::fs::read(&old_full)?;
-                let mut f = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&new_full)?;
-                f.write_all(&bytes)?;
-                f.sync_all()?;
+                write_file_atomic(&new_full, &bytes)?;
                 std::fs::remove_file(&old_full)?;
             }
         }

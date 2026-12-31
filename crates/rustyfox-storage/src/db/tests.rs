@@ -4894,3 +4894,320 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a3_drain_recovers_when_file_moved_before_db_update() {
+        let dir = std::env::temp_dir().join(format!("rf_a3_moved_crash_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_crash1".into(),
+            kind: AccountKind::Imap,
+            email: "c1@example.com".into(),
+            display_name: "C1".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "c1@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_ghost".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Sent,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_srv".into(),
+                account_id: acct.id.clone(),
+                imap_name: "&XfJT0ZAB-".into(),
+                display_name: "已发送".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(1),
+                last_uid: 10,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let raw = b"From: c1@example.com\r\nTo: p@example.com\r\nSubject: Moved Crash\r\nMessage-ID: <mc1@example.com>\r\n\r\nPayload\r\n";
+        let (orig_rel, sha) = eml_store.write_eml(&acct.id, "Sent", 1_700_000_000, "msg_mc1", raw).unwrap();
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "msg_mc1".into(),
+                    account_id: acct.id.clone(),
+                    folder_id: "fld_ghost".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<mc1@example.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_mc1".into(),
+                    subject: "Moved Crash".into(),
+                    from_name: None,
+                    from_addr: "c1@example.com".into(),
+                    to_addrs: "p@example.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_000,
+                    snippet: "Payload".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: raw.len() as u64,
+                    eml_rel_path: orig_rel.clone(),
+                    content_sha256: sha,
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: "Payload".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+
+        let listed = vec![crate::ListedServerFolder {
+            imap_name: "&XfJT0ZAB-".into(),
+            display_name: "已发送".into(),
+            role: FolderRole::Sent,
+            from_special_use: true,
+            is_all_mail: false,
+        }];
+        store.reconcile_legacy_ghost_folders_db_only(&acct.id, &listed).unwrap();
+        assert_eq!(store.count_pending_eml_relocations(Some(&acct.id)).unwrap(), 1);
+
+        // Simulate crash AFTER move_eml_to_rel succeeded on disk, BEFORE DB updated messages.eml_rel_path.
+        let target_rel = eml_store
+            .plan_move_eml_rel_path(&orig_rel, &acct.id, "已发送", 1_700_000_000, "msg_mc1")
+            .unwrap();
+        eml_store.move_eml_to_rel(&orig_rel, &target_rel).unwrap();
+        assert!(!eml_store.resolve_mail_path(&orig_rel).unwrap().exists());
+        assert!(eml_store.resolve_mail_path(&target_rel).unwrap().is_file());
+
+        // On restart, drain_pending_eml_relocations MUST adopt target_rel after verifying sha256.
+        let moved = store.drain_pending_eml_relocations(Some(&acct.id)).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(store.count_pending_eml_relocations(Some(&acct.id)).unwrap(), 0);
+        let recovered = store.get_message_detail("msg_mc1").unwrap().unwrap();
+        assert_eq!(recovered.header.eml_rel_path, target_rel);
+        assert_eq!(eml_store.read_eml(&recovered.header.eml_rel_path).unwrap(), raw);
+
+        // Also verify collision-suffixed `_1` target persisted in `planned_rel_path`:
+        let raw_coll = b"From: c1@example.com\r\nTo: p@example.com\r\nSubject: Collision Crash\r\nMessage-ID: <mc2@example.com>\r\n\r\nCollision Payload\r\n";
+        let (orig_coll, sha_coll) = eml_store.write_eml(&acct.id, "Sent", 1_700_000_001, "msg_mc2", raw_coll).unwrap();
+        // Occupy canonical path at target with a DIFFERENT file so `plan_move_eml_rel_path` chooses `_1`.
+        let canon_rel = crate::eml_store::build_eml_rel_path(&acct.id, "已发送", 1_700_000_001, "msg_mc2");
+        let canon_full = eml_store.resolve_mail_path(&canon_rel).unwrap();
+        std::fs::create_dir_all(canon_full.parent().unwrap()).unwrap();
+        std::fs::write(&canon_full, b"From: other@example.com\r\nSubject: Other\r\n\r\nUnrelated\r\n").unwrap();
+        let suffixed_rel = eml_store
+            .plan_move_eml_rel_path(&orig_coll, &acct.id, "已发送", 1_700_000_001, "msg_mc2")
+            .unwrap();
+        assert!(suffixed_rel.ends_with("msg_mc2_1.eml"), "got {suffixed_rel}");
+
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "msg_mc2".into(),
+                    account_id: acct.id.clone(),
+                    folder_id: "fld_srv".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<mc2@example.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_mc2".into(),
+                    subject: "Collision Crash".into(),
+                    from_name: None,
+                    from_addr: "c1@example.com".into(),
+                    to_addrs: "p@example.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_001,
+                    snippet: "Collision".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: raw_coll.len() as u64,
+                    eml_rel_path: orig_coll.clone(),
+                    content_sha256: sha_coll,
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: "Collision Payload".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+        // Simulate pre-move persisted `planned_rel_path` (`_1`), then file moved before DB updated.
+        store
+            .conn
+            .execute(
+                "INSERT INTO pending_eml_relocations (message_id, account_id, target_folder_id, planned_rel_path, created_at)
+                 VALUES ('msg_mc2', ?1, 'fld_srv', ?2, 1700000001)",
+                params![acct.id, suffixed_rel],
+            )
+            .unwrap();
+        eml_store.move_eml_to_rel(&orig_coll, &suffixed_rel).unwrap();
+        assert_eq!(store.drain_pending_eml_relocations(Some(&acct.id)).unwrap(), 1);
+        assert_eq!(store.count_pending_eml_relocations(Some(&acct.id)).unwrap(), 0);
+        let rec2 = store.get_message_detail("msg_mc2").unwrap().unwrap();
+        assert_eq!(rec2.header.eml_rel_path, suffixed_rel);
+        assert_eq!(eml_store.read_eml(&rec2.header.eml_rel_path).unwrap(), raw_coll);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a3_drain_handles_both_files_exist_incomplete_target_and_missing_both() {
+        let dir = std::env::temp_dir().join(format!("rf_a3_partial_crash_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_crash2".into(),
+            kind: AccountKind::Imap,
+            email: "c2@example.com".into(),
+            display_name: "C2".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "c2@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_srv".into(),
+                account_id: acct.id.clone(),
+                imap_name: "&XfJT0ZAB-".into(),
+                display_name: "已发送".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(1),
+                last_uid: 10,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let insert_queued = |msg_id: &str, ts: i64, raw: &[u8]| -> (String, String) {
+            let (orig_rel, sha) = eml_store.write_eml(&acct.id, "Sent", ts, msg_id, raw).unwrap();
+            let planned_rel = eml_store
+                .plan_move_eml_rel_path(&orig_rel, &acct.id, "已发送", ts, msg_id)
+                .unwrap();
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: msg_id.into(),
+                        account_id: acct.id.clone(),
+                        folder_id: "fld_srv".into(),
+                        imap_uid: None,
+                        rfc_message_id: Some(format!("<{msg_id}@example.com>")),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("thr_{msg_id}"),
+                        subject: msg_id.into(),
+                        from_name: None,
+                        from_addr: "c2@example.com".into(),
+                        to_addrs: "p@example.com".into(),
+                        cc_addrs: String::new(),
+                        date_ts: ts,
+                        snippet: "Body".into(),
+                        is_read: true,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: raw.len() as u64,
+                        eml_rel_path: orig_rel.clone(),
+                        content_sha256: sha,
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: "Body".into(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO pending_eml_relocations (message_id, account_id, target_folder_id, planned_rel_path, created_at)
+                     VALUES (?1, ?2, 'fld_srv', ?3, ?4)",
+                    params![msg_id, acct.id, planned_rel, ts],
+                )
+                .unwrap();
+            (orig_rel, planned_rel)
+        };
+
+        // Case 1: Both old & new exist, and new is a complete copy (crash after copy, before delete old).
+        let raw_dual = b"From: c2@example.com\r\nSubject: Dual Complete\r\n\r\nFull body for dual copy test\r\n";
+        let (old_dual, new_dual) = insert_queued("msg_dual", 1_700_000_010, raw_dual);
+        let new_dual_full = eml_store.resolve_mail_path(&new_dual).unwrap();
+        std::fs::create_dir_all(new_dual_full.parent().unwrap()).unwrap();
+        std::fs::write(&new_dual_full, raw_dual).unwrap();
+
+        // Case 2: Both old & new exist, but new is half-written/truncated!
+        let raw_half = b"From: c2@example.com\r\nSubject: Half Written\r\n\r\nComplete original message payload that must never be lost\r\n";
+        let (old_half, new_half) = insert_queued("msg_half", 1_700_000_020, raw_half);
+        let new_half_full = eml_store.resolve_mail_path(&new_half).unwrap();
+        std::fs::create_dir_all(new_half_full.parent().unwrap()).unwrap();
+        std::fs::write(&new_half_full, &raw_half[..20]).unwrap();
+
+        // Case 3: Only new exists, but new is truncated/corrupt (old missing) -> MUST NOT adopt!
+        let raw_corrupt_only = b"From: c2@example.com\r\nSubject: Corrupt Only\r\n\r\nOriginal payload\r\n";
+        let (old_corrupt, new_corrupt) = insert_queued("msg_corrupt_only", 1_700_000_030, raw_corrupt_only);
+        eml_store.delete_eml(&old_corrupt).unwrap();
+        let new_corrupt_full = eml_store.resolve_mail_path(&new_corrupt).unwrap();
+        std::fs::create_dir_all(new_corrupt_full.parent().unwrap()).unwrap();
+        std::fs::write(&new_corrupt_full, b"truncated").unwrap();
+
+        // Case 4: Neither old nor new exists -> MUST keep queue row (never silently drop).
+        let raw_missing = b"From: c2@example.com\r\nSubject: Missing Both\r\n\r\nGone\r\n";
+        let (old_missing, _new_missing) = insert_queued("msg_missing_both", 1_700_000_040, raw_missing);
+        eml_store.delete_eml(&old_missing).unwrap();
+
+        let moved = store.drain_pending_eml_relocations(Some(&acct.id)).unwrap();
+        assert_eq!(moved, 2, "only dual-complete and recovered half-written should complete");
+        assert_eq!(
+            store.count_pending_eml_relocations(Some(&acct.id)).unwrap(),
+            2,
+            "corrupt-only and missing-both must stay queued instead of silently clearing"
+        );
+
+        // Verify Case 1: dual complete adopted new and deleted old.
+        let d1 = store.get_message_detail("msg_dual").unwrap().unwrap();
+        assert_eq!(d1.header.eml_rel_path, new_dual);
+        assert_eq!(eml_store.read_eml(&new_dual).unwrap(), raw_dual);
+        assert!(!eml_store.resolve_mail_path(&old_dual).unwrap().exists());
+
+        // Verify Case 2: half-written target replaced cleanly from intact old without data loss.
+        let d2 = store.get_message_detail("msg_half").unwrap().unwrap();
+        assert_eq!(d2.header.eml_rel_path, new_half);
+        assert_eq!(eml_store.read_eml(&new_half).unwrap(), raw_half);
+        assert!(!eml_store.resolve_mail_path(&old_half).unwrap().exists());
+
+        // Verify Case 3: corrupt-only was NOT adopted.
+        let d3 = store.get_message_detail("msg_corrupt_only").unwrap().unwrap();
+        assert_eq!(d3.header.eml_rel_path, old_corrupt);
+
+        // Verify Case 4: missing-both was NOT updated and stayed in queue.
+        let d4 = store.get_message_detail("msg_missing_both").unwrap().unwrap();
+        assert_eq!(d4.header.eml_rel_path, old_missing);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

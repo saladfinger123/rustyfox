@@ -1513,8 +1513,9 @@ impl StorageStore {
     }
 
     /// Relocate `.eml` files queued in `pending_eml_relocations` one by one after a ghost-folder
-    /// merge transaction has committed. Updates `messages.eml_rel_path` per message immediately
-    /// after each file move so paths remain valid at every instant and crashes resume cleanly.
+    /// merge transaction has committed. Persists `planned_rel_path` before touching disk and
+    /// verifies `content_sha256` on restart so mid-move crashes (file moved before DB commit,
+    /// copy-then-delete leaving both files, or half-written target) recover safely without data loss.
     pub fn drain_pending_eml_relocations(
         &self,
         account_id: Option<&str>,
@@ -1522,36 +1523,38 @@ impl StorageStore {
         let Some(eml_store) = self.eml_store() else {
             return Ok(0);
         };
-        let queue: Vec<(String, String, String)> = if let Some(aid) = account_id {
+        let queue: Vec<(String, String, String, String)> = if let Some(aid) = account_id {
             let mut stmt = self.conn.prepare(
-                "SELECT message_id, account_id, target_folder_id
+                "SELECT message_id, account_id, target_folder_id, planned_rel_path
                  FROM pending_eml_relocations
                  WHERE account_id = ?1
                  ORDER BY created_at ASC, message_id ASC",
             )?;
-            let rows = stmt.query_map(params![aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = stmt.query_map(params![aid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
             rows.collect::<Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT message_id, account_id, target_folder_id
+                "SELECT message_id, account_id, target_folder_id, planned_rel_path
                  FROM pending_eml_relocations
                  ORDER BY created_at ASC, message_id ASC",
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
         let mut moved_count = 0usize;
-        for (message_id, acct_id, target_folder_id) in queue {
-            let msg_row: Option<(String, i64, String)> = self
+        for (message_id, acct_id, target_folder_id, stored_planned_rel) in queue {
+            let msg_row: Option<(String, i64, String, String)> = self
                 .conn
                 .query_row(
-                    "SELECT folder_id, date_ts, eml_rel_path FROM messages WHERE id = ?1",
+                    "SELECT folder_id, date_ts, eml_rel_path, content_sha256 FROM messages WHERE id = ?1",
                     params![message_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            let Some((cur_folder_id, date_ts, old_rel)) = msg_row else {
+            let Some((cur_folder_id, date_ts, old_rel, content_sha256)) = msg_row else {
                 let _ = self.conn.execute(
                     "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
                     params![message_id],
@@ -1577,23 +1580,33 @@ impl StorageStore {
             } else {
                 target_folder.imap_name.as_str()
             };
-            if !eml_store
+            let old_exists = eml_store
                 .resolve_mail_path(&old_rel)
-                .is_ok_and(|p| p.is_file())
-            {
-                let _ = self.conn.execute(
-                    "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
-                    params![message_id],
-                );
-                continue;
-            }
-            let planned_rel = eml_store.plan_move_eml_rel_path(
-                &old_rel,
-                &acct_id,
-                target_seg,
-                date_ts,
-                &message_id,
-            )?;
+                .is_ok_and(|p| p.is_file());
+
+            // Reuse persisted planned_rel_path across restarts so collision suffixes (`_1`) remain
+            // stable even if the target file already exists on disk from before a crash.
+            let planned_rel = if !stored_planned_rel.trim().is_empty() {
+                stored_planned_rel
+            } else if old_exists {
+                let planned = eml_store.plan_move_eml_rel_path(
+                    &old_rel,
+                    &acct_id,
+                    target_seg,
+                    date_ts,
+                    &message_id,
+                )?;
+                self.conn.execute(
+                    "UPDATE pending_eml_relocations SET planned_rel_path = ?1 WHERE message_id = ?2",
+                    params![planned, message_id],
+                )?;
+                planned
+            } else {
+                // Fallback when old file vanished before planned_rel_path was recorded: inspect the
+                // canonical target path directly without bumping collision suffixes.
+                crate::eml_store::build_eml_rel_path(&acct_id, target_seg, date_ts, &message_id)
+            };
+
             if planned_rel == old_rel {
                 let _ = self.conn.execute(
                     "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
@@ -1601,13 +1614,33 @@ impl StorageStore {
                 );
                 continue;
             }
-            if let Err(err) = eml_store.move_eml_to_rel(&old_rel, &planned_rel) {
-                eprintln!(
-                    "[storage] deferred .eml relocation failed for {message_id} ('{old_rel}' -> '{planned_rel}'): {err}; keeping queued for retry"
-                );
-                continue;
-            }
-            let db_upd = (|| -> Result<(), StorageError> {
+
+            let new_exists = eml_store
+                .resolve_mail_path(&planned_rel)
+                .is_ok_and(|p| p.is_file());
+            let expected_sha = if !content_sha256.trim().is_empty() {
+                Some(content_sha256.trim().to_ascii_lowercase())
+            } else if old_exists {
+                eml_store
+                    .read_eml(&old_rel)
+                    .ok()
+                    .map(|b| crate::eml_store::hex_sha256(&b))
+            } else {
+                None
+            };
+            let new_matches_expected = if new_exists {
+                match (&expected_sha, eml_store.read_eml(&planned_rel)) {
+                    (Some(exp), Ok(bytes)) => {
+                        crate::eml_store::hex_sha256(&bytes).eq_ignore_ascii_case(exp)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            // Helper closure to atomically point `messages.eml_rel_path` at `planned_rel` and clear queue.
+            let commit_db_rel = || -> Result<(), StorageError> {
                 self.begin_tx()?;
                 let r = (|| -> Result<(), StorageError> {
                     self.conn.execute(
@@ -1627,8 +1660,83 @@ impl StorageStore {
                         Err(e)
                     }
                 }
-            })();
-            match db_upd {
+            };
+
+            match (old_exists, new_exists) {
+                (false, false) => {
+                    eprintln!(
+                        "[storage] pending .eml relocation for {message_id}: neither source '{old_rel}' nor target '{planned_rel}' exists on disk; keeping queue row for visibility"
+                    );
+                    continue;
+                }
+                (false, true) => {
+                    if !new_matches_expected {
+                        eprintln!(
+                            "[storage] pending .eml relocation for {message_id}: source '{old_rel}' is missing and target '{planned_rel}' failed sha256 verification; refusing to adopt incomplete/mismatched file and keeping queue row"
+                        );
+                        continue;
+                    }
+                    if let Err(err) = commit_db_rel() {
+                        eprintln!(
+                            "[storage] DB recovery update for already-moved .eml {message_id} ('{planned_rel}') failed: {err}; keeping queue row"
+                        );
+                        continue;
+                    }
+                    moved_count += 1;
+                    continue;
+                }
+                (true, true) => {
+                    if new_matches_expected {
+                        // Copy succeeded completely before crash removed source: commit DB first, then delete old.
+                        if let Err(err) = commit_db_rel() {
+                            eprintln!(
+                                "[storage] DB recovery update for dual-copy .eml {message_id} ('{planned_rel}') failed: {err}; keeping both files and queue row"
+                            );
+                            continue;
+                        }
+                        if let Err(err) = eml_store.delete_eml(&old_rel) {
+                            eprintln!(
+                                "[storage] removed DB reference to old .eml '{old_rel}' for {message_id} after adopting '{planned_rel}', but deleting old file failed: {err}"
+                            );
+                        }
+                        moved_count += 1;
+                        continue;
+                    }
+                    // Target file is incomplete/corrupt while source still exists.
+                    let old_intact = match (&expected_sha, eml_store.read_eml(&old_rel)) {
+                        (Some(exp), Ok(bytes)) => {
+                            crate::eml_store::hex_sha256(&bytes).eq_ignore_ascii_case(exp)
+                        }
+                        (None, Ok(_)) => true,
+                        _ => false,
+                    };
+                    if !old_intact {
+                        eprintln!(
+                            "[storage] pending .eml relocation for {message_id}: both '{old_rel}' and '{planned_rel}' failed integrity check; leaving files untouched and keeping queue row"
+                        );
+                        continue;
+                    }
+                    eprintln!(
+                        "[storage] pending .eml relocation for {message_id}: incomplete/corrupt target '{planned_rel}' found alongside intact source '{old_rel}'; removing corrupt target and retrying move"
+                    );
+                    if let Err(err) = eml_store.delete_eml(&planned_rel) {
+                        eprintln!(
+                            "[storage] failed to remove incomplete target '{planned_rel}' for {message_id}: {err}; keeping queue row"
+                        );
+                        continue;
+                    }
+                    // Fall through to perform clean move from `old_rel` -> `planned_rel`.
+                }
+                (true, false) => {}
+            }
+
+            if let Err(err) = eml_store.move_eml_to_rel(&old_rel, &planned_rel) {
+                eprintln!(
+                    "[storage] deferred .eml relocation failed for {message_id} ('{old_rel}' -> '{planned_rel}'): {err}; keeping queued for retry"
+                );
+                continue;
+            }
+            match commit_db_rel() {
                 Ok(()) => {
                     moved_count += 1;
                 }
@@ -2037,8 +2145,8 @@ impl StorageStore {
                         if !eml_rel.trim().is_empty() {
                             self.conn.execute(
                                 "INSERT OR REPLACE INTO pending_eml_relocations
-                                    (message_id, account_id, target_folder_id, created_at)
-                                 VALUES (?1, ?2, ?3, ?4)",
+                                    (message_id, account_id, target_folder_id, planned_rel_path, created_at)
+                                 VALUES (?1, ?2, ?3, '', ?4)",
                                 params![msg_id, account_id, target.id, now],
                             )?;
                         }

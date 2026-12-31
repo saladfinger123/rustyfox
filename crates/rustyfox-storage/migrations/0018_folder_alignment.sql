@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS pending_eml_relocations (
     message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
     account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     target_folder_id TEXT NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    planned_rel_path TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
 
