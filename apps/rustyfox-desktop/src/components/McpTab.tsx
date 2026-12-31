@@ -1022,7 +1022,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
               <div className="rf-section-heading" style={{ flexWrap: "wrap", rowGap: 8 }}>
                 <span>
                   {t("mcp.skillsHeading", {
-                    version: skillTargets[0]?.bundled_version ?? "0.4.0",
+                    version: skillTargets[0]?.bundled_version ?? "0.4.1",
                   })}
                 </span>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

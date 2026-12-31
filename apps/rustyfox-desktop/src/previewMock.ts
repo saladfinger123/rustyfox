@@ -1210,7 +1210,7 @@ export const previewApi = {
     const showConflict = getPreviewQueryParam("dataDirConflict") === "1";
     return {
       app_name: "RustyFox",
-      app_version: "0.4.0",
+      app_version: "0.4.1",
       arch: "aarch64",
       demo_mode: !isPreviewEmptyMode(),
       data_dir: "C:\\Users\\demo\\AppData\\Local\\dev.rustyfox.mail",
@@ -2970,7 +2970,7 @@ export const previewApi = {
         ],
         state: allStates ? "up_to_date" : "not_installed",
         installed_version: allStates ? "0.4.0" : null,
-        bundled_version: "0.4.0",
+        bundled_version: "0.4.1",
       },
       {
         target_id: "claude_code",
@@ -2985,7 +2985,7 @@ export const previewApi = {
         covered_agents: ["Claude Code"],
         state: allStates ? "update_available" : "up_to_date",
         installed_version: allStates ? "0.3.1" : "0.4.0",
-        bundled_version: "0.4.0",
+        bundled_version: "0.4.1",
       },
       {
         target_id: "antigravity",
@@ -3000,7 +3000,7 @@ export const previewApi = {
         covered_agents: ["Antigravity"],
         state: allStates ? "user_modified" : "not_installed",
         installed_version: allStates ? "0.4.0" : null,
-        bundled_version: "0.4.0",
+        bundled_version: "0.4.1",
       },
       {
         target_id: "windsurf",
@@ -3015,7 +3015,7 @@ export const previewApi = {
         covered_agents: ["Windsurf"],
         state: "not_installed",
         installed_version: null,
-        bundled_version: "0.4.0",
+        bundled_version: "0.4.1",
       },
     ];
   },

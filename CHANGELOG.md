@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.1] - 2026-12-31
 
 ### Fixed
 - **Unified Data Directory Resolution & Standalone MCP Guard**:

@@ -2,7 +2,7 @@
   "schema": "rust-anything-cases/1",
   "cases": {
     "mcp-policy-allows-send": {
-      "digest": "a5097218c6348c362fa0bcb0b8f2a380814aba64a5746eec3b47ac6c3c613c5b",
+      "digest": "965762d3e6e53139c7abf3c8e20ed0a9d6e737615f750d7345ddde7915b4d808",
       "wild": []
     },
     "mcp-policy-ask-standalone": {
@@ -10,11 +10,11 @@
       "wild": []
     },
     "mcp-policy-blocks-send": {
-      "digest": "363d19b0e72968988ffbad79fcad97b9adcfc641200973fe1e4ae881148df77e",
+      "digest": "16ce0c4243f1da45c0311664dbec23289116af79a8ad4e3449063f0b075ee8b3",
       "wild": []
     },
     "mcp-read-and-draft": {
-      "digest": "1deb7b002f2e37443a54fd4fa9bb6849f65a249944c0ac3bc5d0a0bf1c69e062",
+      "digest": "35f5b37e9b463983bbdebecf77b2210ec8979f5efe59157e1f7e6b18a52704b3",
       "wild": []
     }
   }
