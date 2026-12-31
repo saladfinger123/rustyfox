@@ -125,29 +125,29 @@ impl StorageStore {
         Ok(false)
     }
 
-    /// Partition candidate expunged message IDs in `folder_id` into:
+    /// Partition candidate expunged message IDs currently in `folder_id` into:
     /// - `moved_elsewhere_ids`: already present in another folder of `account_id`
-    /// - `outside_window_ids`: older than `cutoff_ts` when a narrowed sync time window is active
-    /// - `truly_missing_ids`: genuinely missing from server
+    /// - `truly_missing_ids`: genuinely missing from server (R6: outside-window messages queried
+    ///   in the local-UID union are reconciled identically to in-window messages)
     pub fn classify_expunged_messages_for_divergence(
         &self,
         account_id: &str,
         folder_id: &str,
         candidate_ids: &[String],
-        cutoff_ts: Option<i64>,
+        _cutoff_ts: Option<i64>,
     ) -> Result<ExpungedClassification, StorageError> {
         let mut out = ExpungedClassification::default();
         if candidate_ids.is_empty() {
             return Ok(out);
         }
         let mut stmt = self.conn.prepare(
-            "SELECT rfc_message_id, content_sha256, date_ts FROM messages WHERE id = ?1",
+            "SELECT rfc_message_id, content_sha256 FROM messages WHERE id = ?1 AND folder_id = ?2",
         )?;
         for id in candidate_ids {
-            let row: Option<(Option<String>, String, i64)> = stmt
-                .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            let row: Option<(Option<String>, String)> = stmt
+                .query_row(params![id, folder_id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
-            let Some((rfc_mid, sha, date_ts)) = row else {
+            let Some((rfc_mid, sha)) = row else {
                 continue;
             };
             if self.message_exists_in_other_folder(
@@ -157,13 +157,6 @@ impl StorageStore {
                 &sha,
             )? {
                 out.moved_elsewhere_ids.push(id.clone());
-                continue;
-            }
-            if let Some(cutoff) = cutoff_ts
-                && date_ts > 0
-                && date_ts < cutoff
-            {
-                out.outside_window_ids.push(id.clone());
                 continue;
             }
             out.truly_missing_ids.push(id.clone());
@@ -224,16 +217,19 @@ impl StorageStore {
             )?;
             let mut ins = self.conn.prepare(
                 "INSERT OR IGNORE INTO folder_divergence_messages (folder_id, message_id)
-                 VALUES (?1, ?2)",
+                 SELECT ?1, id FROM messages WHERE id = ?2 AND folder_id = ?1",
             )?;
             for mid in missing_message_ids {
                 ins.execute(params![folder_id, mid])?;
             }
-            // Refresh missing_count strictly from surviving message rows.
+            // Refresh missing_count strictly from surviving message rows still in `folder_id`.
             self.conn.execute(
                 "UPDATE folder_sync_divergences
                  SET missing_count = (
-                     SELECT COUNT(*) FROM folder_divergence_messages WHERE folder_id = ?1
+                     SELECT COUNT(*)
+                     FROM folder_divergence_messages dm
+                     JOIN messages m ON m.id = dm.message_id
+                     WHERE dm.folder_id = ?1 AND m.folder_id = ?1
                  )
                  WHERE folder_id = ?1",
                 params![folder_id],
@@ -266,14 +262,28 @@ impl StorageStore {
     ) -> Result<Vec<FolderSyncDivergence>, StorageError> {
         let sql_all = "SELECT d.folder_id, d.account_id, f.display_name, f.imap_name, d.kind,
                               d.local_synced_count,
-                              (SELECT COUNT(*) FROM folder_divergence_messages dm WHERE dm.folder_id = d.folder_id) AS live_missing,
+                              (SELECT COUNT(*)
+                               FROM folder_divergence_messages dm
+                               JOIN messages m ON m.id = dm.message_id
+                               WHERE dm.folder_id = d.folder_id AND m.folder_id = d.folder_id) AS live_missing,
+                              (SELECT COALESCE(SUM(CASE WHEN m.sync_state = 'headers_only' OR trim(m.eml_rel_path) = '' THEN 1 ELSE 0 END), 0)
+                               FROM folder_divergence_messages dm
+                               JOIN messages m ON m.id = dm.message_id
+                               WHERE dm.folder_id = d.folder_id AND m.folder_id = d.folder_id) AS live_headers_only,
                               d.server_count, d.detected_at, d.updated_at
                        FROM folder_sync_divergences d
                        JOIN folders f ON f.id = d.folder_id
                        ORDER BY d.detected_at ASC, f.display_name ASC";
         let sql_one = "SELECT d.folder_id, d.account_id, f.display_name, f.imap_name, d.kind,
                               d.local_synced_count,
-                              (SELECT COUNT(*) FROM folder_divergence_messages dm WHERE dm.folder_id = d.folder_id) AS live_missing,
+                              (SELECT COUNT(*)
+                               FROM folder_divergence_messages dm
+                               JOIN messages m ON m.id = dm.message_id
+                               WHERE dm.folder_id = d.folder_id AND m.folder_id = d.folder_id) AS live_missing,
+                              (SELECT COALESCE(SUM(CASE WHEN m.sync_state = 'headers_only' OR trim(m.eml_rel_path) = '' THEN 1 ELSE 0 END), 0)
+                               FROM folder_divergence_messages dm
+                               JOIN messages m ON m.id = dm.message_id
+                               WHERE dm.folder_id = d.folder_id AND m.folder_id = d.folder_id) AS live_headers_only,
                               d.server_count, d.detected_at, d.updated_at
                        FROM folder_sync_divergences d
                        JOIN folders f ON f.id = d.folder_id
@@ -288,9 +298,10 @@ impl StorageStore {
                 kind: str_to_divergence_kind(&r.get::<_, String>(4)?),
                 local_synced_count: r.get::<_, i64>(5)?.max(0) as u32,
                 missing_count: r.get::<_, i64>(6)?.max(0) as u32,
-                server_count: r.get::<_, i64>(7)?.max(0) as u32,
-                detected_at: r.get(8)?,
-                updated_at: r.get(9)?,
+                headers_only_count: r.get::<_, i64>(7)?.max(0) as u32,
+                server_count: r.get::<_, i64>(8)?.max(0) as u32,
+                detected_at: r.get(9)?,
+                updated_at: r.get(10)?,
             })
         };
         let rows: Vec<FolderSyncDivergence> = if let Some(aid) = account_id {
@@ -312,7 +323,14 @@ impl StorageStore {
         let mut stmt = self.conn.prepare(
             "SELECT d.folder_id, d.account_id, f.display_name, f.imap_name, d.kind,
                     d.local_synced_count,
-                    (SELECT COUNT(*) FROM folder_divergence_messages dm WHERE dm.folder_id = d.folder_id) AS live_missing,
+                    (SELECT COUNT(*)
+                     FROM folder_divergence_messages dm
+                     JOIN messages m ON m.id = dm.message_id
+                     WHERE dm.folder_id = d.folder_id AND m.folder_id = d.folder_id) AS live_missing,
+                    (SELECT COALESCE(SUM(CASE WHEN m.sync_state = 'headers_only' OR trim(m.eml_rel_path) = '' THEN 1 ELSE 0 END), 0)
+                     FROM folder_divergence_messages dm
+                     JOIN messages m ON m.id = dm.message_id
+                     WHERE dm.folder_id = d.folder_id AND m.folder_id = d.folder_id) AS live_headers_only,
                     d.server_count, d.detected_at, d.updated_at
              FROM folder_sync_divergences d
              JOIN folders f ON f.id = d.folder_id
@@ -328,9 +346,10 @@ impl StorageStore {
                     kind: str_to_divergence_kind(&r.get::<_, String>(4)?),
                     local_synced_count: r.get::<_, i64>(5)?.max(0) as u32,
                     missing_count: r.get::<_, i64>(6)?.max(0) as u32,
-                    server_count: r.get::<_, i64>(7)?.max(0) as u32,
-                    detected_at: r.get(8)?,
-                    updated_at: r.get(9)?,
+                    headers_only_count: r.get::<_, i64>(7)?.max(0) as u32,
+                    server_count: r.get::<_, i64>(8)?.max(0) as u32,
+                    detected_at: r.get(9)?,
+                    updated_at: r.get(10)?,
                 })
             })
             .optional()?;
@@ -342,10 +361,54 @@ impl StorageStore {
         folder_id: &str,
     ) -> Result<HashSet<String>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT message_id FROM folder_divergence_messages WHERE folder_id = ?1",
+            "SELECT dm.message_id
+             FROM folder_divergence_messages dm
+             JOIN messages m ON m.id = dm.message_id
+             WHERE dm.folder_id = ?1 AND m.folder_id = ?1",
         )?;
         let rows = stmt.query_map(params![folder_id], |r| r.get::<_, String>(0))?;
         rows.collect::<Result<HashSet<_>, _>>().map_err(Into::into)
+    }
+
+    pub(crate) fn folder_has_sync_divergence_row(&self, folder_id: &str) -> Result<bool, StorageError> {
+        let hit: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM folder_sync_divergences WHERE folder_id = ?1 LIMIT 1",
+                params![folder_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    pub(crate) fn prune_empty_folder_sync_divergence(
+        &self,
+        folder_id: &str,
+    ) -> Result<(), StorageError> {
+        if !self.folder_has_sync_divergence_row(folder_id)? {
+            return Ok(());
+        }
+        let rem: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM folder_divergence_messages dm
+             JOIN messages m ON m.id = dm.message_id
+             WHERE dm.folder_id = ?1 AND m.folder_id = ?1",
+            params![folder_id],
+            |r| r.get(0),
+        )?;
+        if rem <= 0 {
+            self.conn.execute(
+                "DELETE FROM folder_sync_divergences WHERE folder_id = ?1",
+                params![folder_id],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE folder_sync_divergences SET missing_count = ?1, updated_at = ?2 WHERE folder_id = ?3",
+                params![rem, Utc::now().timestamp(), folder_id],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn clear_folder_sync_divergence(&self, folder_id: &str) -> Result<bool, StorageError> {
@@ -366,7 +429,10 @@ impl StorageStore {
     ) -> Result<usize, StorageError> {
         if message_ids.is_empty() {
             let rem: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM folder_divergence_messages WHERE folder_id = ?1",
+                "SELECT COUNT(*)
+                 FROM folder_divergence_messages dm
+                 JOIN messages m ON m.id = dm.message_id
+                 WHERE dm.folder_id = ?1 AND m.folder_id = ?1",
                 params![folder_id],
                 |r| r.get(0),
             )?;
@@ -384,7 +450,10 @@ impl StorageStore {
                 del.execute(params![folder_id, mid])?;
             }
             let rem: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM folder_divergence_messages WHERE folder_id = ?1",
+                "SELECT COUNT(*)
+                 FROM folder_divergence_messages dm
+                 JOIN messages m ON m.id = dm.message_id
+                 WHERE dm.folder_id = ?1 AND m.folder_id = ?1",
                 params![folder_id],
                 |r| r.get(0),
             )?;
@@ -488,7 +557,7 @@ impl StorageStore {
             let tx_res = (|| -> Result<Vec<String>, StorageError> {
                 let mut emls = Vec::new();
                 for id in &classified.moved_elsewhere_ids {
-                    if let Some((_, rel)) = self.delete_message_db_only(id)?
+                    if let Some((_, rel)) = self.delete_message_db_only_in_folder(id, &div.folder_id)?
                         && !rel.is_empty()
                     {
                         emls.push(rel);
@@ -498,7 +567,7 @@ impl StorageStore {
                     // Remaining truly missing count fell below trigger threshold (normal small diff);
                     // reconcile them too and clear divergence.
                     for id in &classified.truly_missing_ids {
-                        if let Some((_, rel)) = self.delete_message_db_only(id)?
+                        if let Some((_, rel)) = self.delete_message_db_only_in_folder(id, &div.folder_id)?
                             && !rel.is_empty()
                         {
                             emls.push(rel);
@@ -509,7 +578,12 @@ impl StorageStore {
                     self.conn.execute(
                         "UPDATE folder_sync_divergences
                          SET local_synced_count = ?1,
-                             missing_count = (SELECT COUNT(*) FROM folder_divergence_messages WHERE folder_id = ?2),
+                             missing_count = (
+                                 SELECT COUNT(*)
+                                 FROM folder_divergence_messages dm
+                                 JOIN messages m ON m.id = dm.message_id
+                                 WHERE dm.folder_id = ?2 AND m.folder_id = ?2
+                             ),
                              updated_at = ?3
                          WHERE folder_id = ?2",
                         params![adjusted_local_synced as i64, div.folder_id, Utc::now().timestamp()],
@@ -575,7 +649,7 @@ impl StorageStore {
                     m.eml_rel_path, m.size_bytes, m.sync_state
              FROM folder_divergence_messages dm
              JOIN messages m ON m.id = dm.message_id
-             WHERE dm.folder_id = ?1
+             WHERE dm.folder_id = ?1 AND m.folder_id = ?1
              ORDER BY m.date_ts ASC, m.id ASC",
         )?;
         let rows = stmt.query_map(params![folder_id], |r| {
@@ -619,7 +693,7 @@ impl StorageStore {
         self.begin_tx()?;
         let tx_res = (|| -> Result<(), StorageError> {
             for id in &missing_ids {
-                if let Some((_, rel)) = self.delete_message_db_only(id)? {
+                if let Some((_, rel)) = self.delete_message_db_only_in_folder(id, folder_id)? {
                     processed += 1;
                     if !rel.is_empty() {
                         emls_to_quarantine.push(rel);
@@ -766,8 +840,8 @@ impl StorageStore {
                 self.conn.execute(
                     "UPDATE messages
                      SET account_id = ?1, folder_id = ?2, imap_uid = NULL, eml_rel_path = ?3
-                     WHERE id = ?4",
-                    params![archive_acct.id, archive_fld.id, new_rel, mid],
+                     WHERE id = ?4 AND folder_id = ?5",
+                    params![archive_acct.id, archive_fld.id, new_rel, mid, folder_id],
                 )?;
                 processed += 1;
             }
@@ -812,29 +886,127 @@ impl StorageStore {
         }
     }
 
-    /// Update a message's `imap_uid` after B3 merge upload or dedup match (clearing stale UID
-    /// to `NULL` if the new UID was not resolved, so subsequent syncs rebind cleanly by Message-ID).
+    /// Update a message's `imap_uid` after B3 merge upload or dedup match.
+    ///
+    /// R4 Case 2: If `new_uid` is already occupied in the same folder by another row with matching
+    /// `rfc_message_id` (or matching `content_sha256` when `rfc_message_id` is absent) — e.g., an
+    /// APPEND succeeded whose response was lost and a subsequent sync downloaded a duplicate —
+    /// merges both rows into one while preserving the fuller `.eml` file, local labels, star, and
+    /// `manually_fetched` flag, and quarantines any redundant `.eml` after commit.
     pub fn mark_divergence_message_uploaded(
         &self,
         folder_id: &str,
         message_id: &str,
         new_uid: Option<u32>,
     ) -> Result<usize, StorageError> {
+        struct RowMeta {
+            id: String,
+            rfc_mid: Option<String>,
+            sha256: String,
+            eml_rel: String,
+            sync_state: String,
+            is_starred: bool,
+            manually_fetched: bool,
+        }
+        fn fullness_score(r: &RowMeta) -> u8 {
+            let has_eml = !r.eml_rel.trim().is_empty();
+            match (r.sync_state.as_str(), has_eml) {
+                ("full", true) => 3,
+                (_, true) => 2,
+                ("body_only", false) => 1,
+                _ => 0,
+            }
+        }
+        fn is_same_message(a: &RowMeta, b: &RowMeta) -> bool {
+            let mid_a = a.rfc_mid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let mid_b = b.rfc_mid.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            if let (Some(ma), Some(mb)) = (mid_a, mid_b) {
+                return ma == mb;
+            }
+            let sha_a = a.sha256.trim();
+            let sha_b = b.sha256.trim();
+            !sha_a.is_empty() && sha_a == sha_b
+        }
+
+        let mut dup_eml_to_quarantine: Option<String> = None;
         self.begin_tx()?;
         let res = (|| -> Result<usize, StorageError> {
-            let final_uid = if let Some(u) = new_uid {
-                let occupied: Option<String> = self
-                    .conn
+            let occupied_id: Option<String> = if let Some(u) = new_uid {
+                self.conn
                     .query_row(
                         "SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 AND id != ?3 LIMIT 1",
                         params![folder_id, u, message_id],
                         |r| r.get(0),
                     )
-                    .optional()?;
-                if occupied.is_none() { Some(u) } else { None }
+                    .optional()?
             } else {
                 None
             };
+
+            let fetch_meta = |id: &str| -> Result<Option<RowMeta>, StorageError> {
+                self.conn
+                    .query_row(
+                        "SELECT id, rfc_message_id, content_sha256, eml_rel_path, sync_state, is_starred, manually_fetched
+                         FROM messages
+                         WHERE id = ?1 AND folder_id = ?2",
+                        params![id, folder_id],
+                        |r| {
+                            Ok(RowMeta {
+                                id: r.get(0)?,
+                                rfc_mid: r.get(1)?,
+                                sha256: r.get(2)?,
+                                eml_rel: r.get(3)?,
+                                sync_state: r.get(4)?,
+                                is_starred: r.get::<_, i64>(5)? != 0,
+                                manually_fetched: r.get::<_, i64>(6)? != 0,
+                            })
+                        },
+                    )
+                    .optional()
+                    .map_err(Into::into)
+            };
+
+            if let (Some(u), Some(other_id)) = (new_uid, occupied_id.as_deref())
+                && let (Some(held), Some(other)) = (fetch_meta(message_id)?, fetch_meta(other_id)?)
+                && is_same_message(&held, &other)
+            {
+                let (keep, drop_row) = if fullness_score(&held) >= fullness_score(&other) {
+                    (held, other)
+                } else {
+                    (other, held)
+                };
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO message_labels (message_id, label_id)
+                     SELECT ?1, label_id FROM message_labels WHERE message_id = ?2",
+                    params![keep.id, drop_row.id],
+                )?;
+                let merged_star = i32::from(keep.is_starred || drop_row.is_starred);
+                let merged_manual = i32::from(keep.manually_fetched || drop_row.manually_fetched);
+                self.conn.execute(
+                    "UPDATE outbox_messages SET sent_message_id = ?1 WHERE sent_message_id = ?2",
+                    params![keep.id, drop_row.id],
+                )?;
+                let dropped_eml = self
+                    .delete_message_db_only_in_folder(&drop_row.id, folder_id)?
+                    .map(|(_, rel)| rel)
+                    .unwrap_or_default();
+                if !dropped_eml.trim().is_empty() && dropped_eml != keep.eml_rel {
+                    dup_eml_to_quarantine = Some(dropped_eml);
+                }
+                self.conn.execute(
+                    "UPDATE messages
+                     SET imap_uid = ?1, is_starred = ?2, manually_fetched = ?3
+                     WHERE id = ?4 AND folder_id = ?5",
+                    params![u, merged_star, merged_manual, keep.id, folder_id],
+                )?;
+                let rem = self.remove_divergence_messages(
+                    folder_id,
+                    &[keep.id.clone(), drop_row.id.clone()],
+                )?;
+                return Ok(rem);
+            }
+
+            let final_uid = if occupied_id.is_none() { new_uid } else { None };
             self.conn.execute(
                 "UPDATE messages SET imap_uid = ?1 WHERE id = ?2 AND folder_id = ?3",
                 params![final_uid, message_id, folder_id],
@@ -845,6 +1017,11 @@ impl StorageStore {
         match res {
             Ok(rem) => {
                 self.commit_tx()?;
+                if let Some(rel) = dup_eml_to_quarantine
+                    && let Some(eml_store) = self.eml_store()
+                {
+                    let _ = eml_store.quarantine_eml(&rel);
+                }
                 Ok(rem)
             }
             Err(e) => {

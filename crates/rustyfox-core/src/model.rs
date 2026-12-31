@@ -238,6 +238,8 @@ pub struct FolderSyncDivergence {
     pub kind: DivergenceKind,
     pub local_synced_count: u32,
     pub missing_count: u32,
+    #[serde(default)]
+    pub headers_only_count: u32,
     pub server_count: u32,
     pub detected_at: i64,
     pub updated_at: i64,

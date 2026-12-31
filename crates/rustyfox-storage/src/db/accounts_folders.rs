@@ -1297,12 +1297,39 @@ impl StorageStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn list_folder_synced_message_ids(
+        &self,
+        folder_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid IS NOT NULL")?;
+        let rows = stmt.query_map(params![folder_id], |r| r.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn is_message_imap_uid_null(&self, id: &str) -> Result<bool, StorageError> {
         let res: Option<Option<u32>> = self
             .conn
             .query_row(
                 "SELECT imap_uid FROM messages WHERE id = ?1",
                 params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(matches!(res, Some(None)))
+    }
+
+    pub fn is_message_imap_uid_null_in_folder(
+        &self,
+        id: &str,
+        folder_id: &str,
+    ) -> Result<bool, StorageError> {
+        let res: Option<Option<u32>> = self
+            .conn
+            .query_row(
+                "SELECT imap_uid FROM messages WHERE id = ?1 AND folder_id = ?2",
+                params![id, folder_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1418,6 +1445,13 @@ impl StorageStore {
         Ok(cleared)
     }
 
+    /// Rebind an incoming server UID onto an existing local duplicate in `folder_id`.
+    ///
+    /// Matches either unbound rows (`imap_uid IS NULL`, e.g. after UIDVALIDITY reset or local move)
+    /// OR held-back divergence rows (R1 + R4 Case 1: server recovered mail with a brand-new UID
+    /// while the held-back local copy still carries its stale old UID). Preserves local labels and
+    /// full `.eml` and removes the rebound message from `folder_divergence_messages` (auto-clearing
+    /// the divergence when zero missing messages remain).
     pub fn rebind_imap_uid_if_duplicate(
         &self,
         folder_id: &str,
@@ -1431,7 +1465,13 @@ impl StorageStore {
             self.conn
                 .query_row(
                     "SELECT id FROM messages
-                     WHERE folder_id = ?1 AND rfc_message_id = ?2 AND imap_uid IS NULL
+                     WHERE folder_id = ?1 AND rfc_message_id = ?2
+                       AND (
+                           imap_uid IS NULL
+                           OR id IN (SELECT message_id FROM folder_divergence_messages WHERE folder_id = ?1)
+                       )
+                     ORDER BY CASE WHEN trim(eml_rel_path) != '' THEN 0 ELSE 1 END,
+                              CASE WHEN imap_uid IS NULL THEN 0 ELSE 1 END
                      LIMIT 1",
                     params![folder_id, mid],
                     |r| r.get(0),
@@ -1447,7 +1487,13 @@ impl StorageStore {
                     self.conn
                         .query_row(
                             "SELECT id FROM messages
-                             WHERE folder_id = ?1 AND content_sha256 = ?2 AND imap_uid IS NULL
+                             WHERE folder_id = ?1 AND content_sha256 = ?2
+                               AND (
+                                   imap_uid IS NULL
+                                   OR id IN (SELECT message_id FROM folder_divergence_messages WHERE folder_id = ?1)
+                               )
+                             ORDER BY CASE WHEN trim(eml_rel_path) != '' THEN 0 ELSE 1 END,
+                                      CASE WHEN imap_uid IS NULL THEN 0 ELSE 1 END
                              LIMIT 1",
                             params![folder_id, sha],
                             |r| r.get(0),
@@ -1461,10 +1507,25 @@ impl StorageStore {
         let Some(id) = existing_id else {
             return Ok(false);
         };
+        // Avoid UNIQUE(folder_id, imap_uid) violation if another row already holds `new_uid`.
+        let uid_taken: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 AND id != ?3 LIMIT 1",
+                params![folder_id, new_uid, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if uid_taken.is_some() {
+            return Ok(false);
+        }
         self.conn.execute(
-            "UPDATE messages SET imap_uid = ?1, is_read = ?2, is_starred = ?3 WHERE id = ?4",
-            params![new_uid, i32::from(is_read), i32::from(is_starred), id],
+            "UPDATE messages
+             SET imap_uid = ?1, is_read = ?2, is_starred = MAX(is_starred, ?3)
+             WHERE id = ?4 AND folder_id = ?5",
+            params![new_uid, i32::from(is_read), i32::from(is_starred), id, folder_id],
         )?;
+        let _ = self.remove_divergence_messages(folder_id, &[id])?;
         Ok(true)
     }
 
@@ -2128,6 +2189,87 @@ impl StorageStore {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// R9: After a complete non-empty full IMAP `LIST`, remove local folder rows that were
+    /// previously synced (`sync_initialized = 1 OR uid_validity IS NOT NULL OR last_uid > 0`),
+    /// are no longer present in the server `LIST`, contain zero messages, have no pending IMAP
+    /// ops, no pending sync divergence, and no references from filters, saved searches, manual
+    /// role overrides, unfinished outbox entries, or sync exclusions.
+    pub fn prune_empty_vanished_synced_folders(
+        &self,
+        account_id: &str,
+        listed_imap_names: &[String],
+    ) -> Result<Vec<String>, StorageError> {
+        if listed_imap_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(acct) = self.get_account(account_id)? else {
+            return Ok(Vec::new());
+        };
+        if acct.kind != AccountKind::Imap {
+            return Ok(Vec::new());
+        }
+        let listed_set: HashSet<&str> = listed_imap_names.iter().map(String::as_str).collect();
+        let all_folders = self.list_folders(account_id)?;
+        let mut to_remove: Vec<String> = Vec::new();
+        for f in &all_folders {
+            if listed_set.contains(f.imap_name.as_str()) {
+                continue;
+            }
+            if f.role == FolderRole::Inbox || f.imap_name.eq_ignore_ascii_case("INBOX") {
+                continue;
+            }
+            let sync_init = self.is_folder_sync_initialized(&f.id)?;
+            let was_synced = sync_init || f.uid_validity.is_some() || f.last_uid > 0;
+            if !was_synced {
+                continue;
+            }
+            if self.folder_has_sync_divergence_row(&f.id)? {
+                continue;
+            }
+            if self.folder_has_any_reference(account_id, f)? {
+                continue;
+            }
+            to_remove.push(f.id.clone());
+        }
+        if to_remove.is_empty() {
+            return Ok(Vec::new());
+        }
+        let own_tx = self.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let mut removed = Vec::new();
+        let res = (|| -> Result<(), StorageError> {
+            for fid in &to_remove {
+                let n = self.conn.execute(
+                    "DELETE FROM folders
+                     WHERE id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM messages WHERE folder_id = ?1)
+                       AND NOT EXISTS (SELECT 1 FROM folder_sync_divergences WHERE folder_id = ?1)",
+                    params![fid],
+                )?;
+                if n > 0 {
+                    removed.push(fid.clone());
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                Ok(removed)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
     }
 
     fn deduplicate_pending_ops_conservatively(&self, account_id: &str) -> Result<(), StorageError> {

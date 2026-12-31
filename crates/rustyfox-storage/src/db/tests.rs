@@ -5632,3 +5632,239 @@ use crate::EmlStore;
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn make_r_test_account(id: &str, email: &str) -> Account {
+        Account {
+            id: id.into(),
+            kind: AccountKind::Imap,
+            email: email.into(),
+            display_name: id.into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: email.into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_r_test_detail(
+        id: &str,
+        account_id: &str,
+        folder_id: &str,
+        imap_uid: Option<u32>,
+        eml_rel_path: &str,
+        content_sha256: &str,
+        rfc_mid: &str,
+        subject: &str,
+    ) -> MessageDetail {
+        MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: account_id.into(),
+                folder_id: folder_id.into(),
+                imap_uid,
+                rfc_message_id: Some(rfc_mid.into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: format!("thr_{id}"),
+                subject: subject.into(),
+                from_name: None,
+                from_addr: "a@x.test".into(),
+                to_addrs: "u@example.com".into(),
+                cc_addrs: String::new(),
+                date_ts: 1_700_000_000,
+                snippet: subject.into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 128,
+                eml_rel_path: eml_rel_path.into(),
+                content_sha256: content_sha256.into(),
+                sync_state: MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+            },
+            text_body: format!("body {id}"),
+            html_body: None,
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn r2_moving_held_back_message_removes_it_and_stale_rows_cannot_touch_other_folder() {
+        let dir = std::env::temp_dir().join(format!("rf_r2_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        store.upsert_account(&make_r_test_account("a_r2", "r2@example.com")).unwrap();
+        let f_in = store.get_or_create_folder("a_r2", "INBOX", FolderRole::Inbox).unwrap();
+        let f_work = store.get_or_create_folder("a_r2", "Work", FolderRole::Custom).unwrap();
+
+        for (id, uid) in [("m_stay", 1u32), ("m_move", 2u32), ("m_stale", 3u32)] {
+            let raw = format!("From: a@x.test\r\nTo: r2@example.com\r\nSubject: {id}\r\nMessage-ID: <{id}@x.test>\r\n\r\nbody {id}\r\n");
+            let (rel, sha) = eml_store.write_eml("a_r2", "INBOX", 1_700_000_000, id, raw.as_bytes()).unwrap();
+            store.insert_message(&make_r_test_detail(id, "a_r2", &f_in.id, Some(uid), &rel, &sha, &format!("<{id}@x.test>"), id)).unwrap();
+        }
+
+        store
+            .upsert_folder_sync_divergence(
+                "a_r2",
+                &f_in.id,
+                rustyfox_core::model::DivergenceKind::ServerEmpty,
+                3,
+                0,
+                &["m_stay".into(), "m_move".into(), "m_stale".into()],
+            )
+            .unwrap();
+
+        // 1. Normal user move removes m_move from INBOX divergence and decrements missing_count
+        assert!(store.move_message_to_folder("m_move", &f_work.id).unwrap());
+        let div_after_move = store.get_folder_sync_divergence(&f_in.id).unwrap().unwrap();
+        assert_eq!(div_after_move.missing_count, 2, "moving m_move must remove it from divergence count");
+        assert!(!store.list_divergence_message_ids(&f_in.id).unwrap().contains("m_move"));
+
+        // 2. Even if a stale folder_divergence_messages row points to a message now in Work,
+        // list/get/preview/accept_server must strictly scope to messages.folder_id = INBOX.
+        store
+            .conn
+            .execute("UPDATE messages SET folder_id = ?1 WHERE id = 'm_stale'", params![f_work.id])
+            .unwrap();
+        let div_scoped = store.get_folder_sync_divergence(&f_in.id).unwrap().unwrap();
+        assert_eq!(div_scoped.missing_count, 1, "stale row in another folder must not be counted");
+        let prev = store.preview_divergence_merge(&f_in.id).unwrap();
+        assert_eq!(prev.total_missing_count, 1);
+
+        let rep = store.resolve_divergence_accept_server(&f_in.id).unwrap();
+        assert_eq!(rep.processed_count, 1);
+        assert!(store.get_message_detail("m_stay").unwrap().is_none());
+        assert!(store.get_message_detail("m_move").unwrap().is_some(), "moved message must survive accept_server");
+        assert!(store.get_message_detail("m_stale").unwrap().is_some(), "stale-tracked message in Work must survive accept_server");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_rebind_held_back_with_old_uid_and_merge_duplicate_on_uploaded_uid_collision() {
+        let dir = std::env::temp_dir().join(format!("rf_r4_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        store.upsert_account(&make_r_test_account("a_r4", "r4@example.com")).unwrap();
+        let f_in = store.get_or_create_folder("a_r4", "INBOX", FolderRole::Inbox).unwrap();
+
+        // Case 1: held-back row still has old non-NULL imap_uid = 10; server returns same Message-ID as UID 500
+        let raw1 = b"From: a@x.test\r\nTo: r4@example.com\r\nSubject: Case1\r\nMessage-ID: <r4_case1@x.test>\r\n\r\nfull body 1\r\n";
+        let (rel1, sha1) = eml_store.write_eml("a_r4", "INBOX", 1_700_000_000, "m_r4_1", raw1).unwrap();
+        store.insert_message(&make_r_test_detail("m_r4_1", "a_r4", &f_in.id, Some(10), &rel1, &sha1, "<r4_case1@x.test>", "Case1")).unwrap();
+        store.set_messages_label(&["m_r4_1".into()], "VIP", true).unwrap();
+        store
+            .upsert_folder_sync_divergence(
+                "a_r4",
+                &f_in.id,
+                rustyfox_core::model::DivergenceKind::ServerEmpty,
+                1,
+                0,
+                &["m_r4_1".into()],
+            )
+            .unwrap();
+
+        let rebound = store
+            .rebind_imap_uid_if_duplicate(&f_in.id, Some("<r4_case1@x.test>"), Some(&sha1), 500, true, false)
+            .unwrap();
+        assert!(rebound, "R4 case 1: held-back row with old non-NULL UID must rebind to new UID 500");
+        assert_eq!(store.get_message_detail("m_r4_1").unwrap().unwrap().header.imap_uid, Some(500));
+        assert!(store.get_folder_sync_divergence(&f_in.id).unwrap().is_none(), "rebound message must auto-clear divergence");
+        let lbls1 = store.get_labels_for_messages(&["m_r4_1".into()]).unwrap();
+        assert_eq!(lbls1.get("m_r4_1").map(|v| v.len()).unwrap_or(0), 1);
+
+        // Case 2: lost-response APPEND followed by sync downloaded m_synced (UID 600, headers_only),
+        // while m_held (full .eml + VIP label) is still in folder_divergence_messages.
+        let raw2 = b"From: a@x.test\r\nTo: r4@example.com\r\nSubject: Case2\r\nMessage-ID: <r4_case2@x.test>\r\n\r\nfull body 2\r\n";
+        let (rel2, sha2) = eml_store.write_eml("a_r4", "INBOX", 1_700_000_010, "m_held", raw2).unwrap();
+        store.insert_message(&make_r_test_detail("m_held", "a_r4", &f_in.id, Some(20), &rel2, &sha2, "<r4_case2@x.test>", "Case2")).unwrap();
+        store.set_messages_label(&["m_held".into()], "VIP", true).unwrap();
+        let mut synced_dup = make_r_test_detail("m_synced", "a_r4", &f_in.id, Some(600), "", "", "<r4_case2@x.test>", "Case2");
+        synced_dup.header.sync_state = MessageSyncState::HeadersOnly;
+        store.insert_message(&synced_dup).unwrap();
+        store
+            .upsert_folder_sync_divergence(
+                "a_r4",
+                &f_in.id,
+                rustyfox_core::model::DivergenceKind::ServerEmpty,
+                1,
+                0,
+                &["m_held".into()],
+            )
+            .unwrap();
+
+        let rem = store.mark_divergence_message_uploaded(&f_in.id, "m_held", Some(600)).unwrap();
+        assert_eq!(rem, 0);
+        let ids_in_inbox = store.list_folder_message_ids(&f_in.id).unwrap();
+        // Only m_r4_1 + ONE merged Case2 row should exist (2 total, not 3!)
+        assert_eq!(ids_in_inbox.len(), 2, "R4 case 2: duplicate row must be merged into a single row, got {ids_in_inbox:?}");
+        let kept = store.get_message_detail("m_held").unwrap().expect("full .eml row should survive merge");
+        assert_eq!(kept.header.imap_uid, Some(600));
+        assert_eq!(kept.header.sync_state, MessageSyncState::Full);
+        assert_eq!(kept.header.eml_rel_path, rel2);
+        let lbls2 = store.get_labels_for_messages(&["m_held".into()]).unwrap();
+        assert_eq!(lbls2.get("m_held").map(|v| v.len()).unwrap_or(0), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r7_retention_pruning_skips_held_back_divergence_messages_in_both_modes() {
+        let dir = std::env::temp_dir().join(format!("rf_r7_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        store.upsert_account(&make_r_test_account("a_r7", "r7@example.com")).unwrap();
+        let f_in = store.get_or_create_folder("a_r7", "INBOX", FolderRole::Inbox).unwrap();
+
+        for (id, uid) in [("m_held_1", 1u32), ("m_held_2", 2u32), ("m_normal_old", 3u32)] {
+            let raw = format!("From: a@x.test\r\nTo: r7@example.com\r\nSubject: {id}\r\nMessage-ID: <{id}@x.test>\r\n\r\nbody {id}\r\n");
+            let (rel, sha) = eml_store.write_eml("a_r7", "INBOX", 1_600_000_000, id, raw.as_bytes()).unwrap();
+            let mut det = make_r_test_detail(id, "a_r7", &f_in.id, Some(uid), &rel, &sha, &format!("<{id}@x.test>"), id);
+            det.header.date_ts = 1_600_000_000;
+            store.insert_message(&det).unwrap();
+        }
+        store
+            .upsert_folder_sync_divergence(
+                "a_r7",
+                &f_in.id,
+                rustyfox_core::model::DivergenceKind::ServerEmpty,
+                2,
+                0,
+                &["m_held_1".into(), "m_held_2".into()],
+            )
+            .unwrap();
+
+        // 1. PruneToHeaders must skip held-back messages while downgrading m_normal_old
+        let pruned_hdr = store
+            .prune_expired_local_messages_in_folders("a_r7", Some(&[f_in.id.clone()]), 1_700_000_000, RetentionPolicy::PruneToHeaders)
+            .unwrap();
+        assert_eq!(pruned_hdr.len(), 1);
+        assert_eq!(store.get_message_detail("m_held_1").unwrap().unwrap().header.sync_state, MessageSyncState::Full);
+        assert_eq!(store.get_message_detail("m_held_2").unwrap().unwrap().header.sync_state, MessageSyncState::Full);
+        assert_eq!(store.get_message_detail("m_normal_old").unwrap().unwrap().header.sync_state, MessageSyncState::HeadersOnly);
+
+        // 2. PruneLocal must skip held-back messages while deleting m_normal_old
+        let _ = store
+            .prune_expired_local_messages_in_folders("a_r7", Some(&[f_in.id.clone()]), 1_700_000_000, RetentionPolicy::PruneLocal)
+            .unwrap();
+        assert!(store.get_message_detail("m_held_1").unwrap().is_some(), "R7: held-back m_held_1 must not be pruned");
+        assert!(store.get_message_detail("m_held_2").unwrap().is_some(), "R7: held-back m_held_2 must not be pruned");
+        assert!(store.get_message_detail("m_normal_old").unwrap().is_none(), "non-held-back expired mail should still prune");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

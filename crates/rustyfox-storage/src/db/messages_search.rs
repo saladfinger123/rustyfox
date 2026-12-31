@@ -1069,9 +1069,14 @@ impl StorageStore {
             "UPDATE messages SET folder_id = ?1, eml_rel_path = ?2, imap_uid = NULL WHERE id = ?3",
             params![target_folder_id, new_rel, message_id],
         )?;
-        if updated > 0 && refresh_unread {
-            self.refresh_folder_unread_count(&old_folder_id)?;
-            self.refresh_folder_unread_count(target_folder_id)?;
+        if updated > 0 {
+            // R2: Moving a message out of a diverged folder removes it from that folder's
+            // held-back list and refreshes/clears the divergence count immediately.
+            self.remove_divergence_messages(&old_folder_id, &[message_id.to_string()])?;
+            if refresh_unread {
+                self.refresh_folder_unread_count(&old_folder_id)?;
+                self.refresh_folder_unread_count(target_folder_id)?;
+            }
         }
         Ok((updated > 0, if updated > 0 { pending_move } else { None }))
     }
@@ -2321,6 +2326,11 @@ impl StorageStore {
                            WHERE p.account_id = m.account_id
                              AND p.src_folder_imap = f.imap_name
                              AND p.uid = m.imap_uid
+                       )
+                       AND NOT EXISTS (
+                           SELECT 1 FROM folder_divergence_messages dm
+                           WHERE dm.folder_id = m.folder_id
+                             AND dm.message_id = m.id
                        )"
                 );
                 let mut bind: Vec<rusqlite::types::Value> = vec![
@@ -2508,6 +2518,43 @@ impl StorageStore {
             .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
             .execute(params![msg_rowid])?;
         if n > 0 {
+            self.prune_empty_folder_sync_divergence(&folder_id)?;
+            Ok(Some((folder_id, eml_rel_path)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Folder-scoped variant of `delete_message_db_only`: refuses to delete the message if it has
+    /// already been moved out of `expected_folder_id` (R2/R3 concurrency & move guard).
+    pub fn delete_message_db_only_in_folder(
+        &self,
+        message_id: &str,
+        expected_folder_id: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        let target: Option<(i64, String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT rowid, folder_id, eml_rel_path
+                 FROM messages
+                 WHERE id = ?1 AND folder_id = ?2",
+            )?
+            .query_row(params![message_id, expected_folder_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((msg_rowid, folder_id, eml_rel_path)) = target else {
+            return Ok(None);
+        };
+        self.conn
+            .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
+            .execute(params![msg_rowid])?;
+        let n = self
+            .conn
+            .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
+            .execute(params![msg_rowid])?;
+        if n > 0 {
+            self.prune_empty_folder_sync_divergence(&folder_id)?;
             Ok(Some((folder_id, eml_rel_path)))
         } else {
             Ok(None)

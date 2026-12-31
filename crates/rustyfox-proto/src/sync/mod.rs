@@ -967,6 +967,18 @@ where
                 );
             }
         }
+        // R9: Remove previously synced empty local folders that vanished from a complete full LIST
+        // when they have zero messages, zero pending ops, zero divergences, and zero references.
+        if !discovered_folders.is_empty()
+            && let Err(err) =
+                store.prune_empty_vanished_synced_folders(&account.id, &listed_imap_names)
+        {
+            eprintln!(
+                "[sync] vanished empty folder prune warning for {}: {err}",
+                account.id
+            );
+        }
+
         // A4.1: Revert any manual special-folder override whose folder vanished from the server.
         match store.clear_missing_folder_role_overrides(&account.id, &listed_imap_names) {
             Ok(reset) => {
@@ -1508,9 +1520,12 @@ where
     let mut pre_reset_ids: Option<Vec<String>> = None;
     if let Some(remote_uv) = mailbox.uid_validity {
         if folder.uid_validity.is_some_and(|local_uv| local_uv != remote_uv) {
+            // R1: Only capture messages that actually had a server UID before reset so prior
+            // local-only / detached headers_only rows (imap_uid IS NULL) are never mistaken for
+            // vanished server messages.
             pre_reset_ids = Some(
                 store
-                    .list_folder_message_ids(&folder.id)
+                    .list_folder_synced_message_ids(&folder.id)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?,
             );
             store
@@ -1895,48 +1910,156 @@ where
         return Err(ImapError::Cancelled.into());
     }
 
-    // Fail-closed: only prune un-rebound pre-reset rows after a complete, untruncated, full-scope sync.
-    let can_prune_pre_reset = !truncated_incremental
+    // R1: Fail-closed post-UIDVALIDITY reconciliation. Only reconcile un-rebound pre-reset rows
+    // after a complete, untruncated sync, using the exact same classification & mass-disappearance
+    // protection thresholds as Phase 1. Never delete held-back rows here.
+    let can_reconcile_pre_reset = !truncated_incremental
         && !max_per_folder_truncated
         && !window_applied
         && cutoff_ts.is_none()
         && policy.time_window != SyncTimeWindow::NewOnly
-        && policy.download_scope == SyncDownloadScope::Full
+        && (policy.download_scope == SyncDownloadScope::Full || mailbox.exists == 0)
         && !disable_bodystructure
         && !had_partial_items;
-    if can_prune_pre_reset && let Some(candidate_ids) = pre_reset_ids {
-        let mut ghost_emls: Vec<String> = Vec::new();
-        store
-            .begin_tx()
+    if can_reconcile_pre_reset && let Some(candidate_ids) = pre_reset_ids {
+        let existing_div = store
+            .get_folder_sync_divergence(&folder.id)
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
-        let prune_res = (|| -> Result<(), ImapError> {
-            for id in candidate_ids {
-                if store
-                    .is_message_imap_uid_null(&id)
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?
-                    && let Some((_, rel)) = store
-                        .delete_message_db_only(&id)
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?
-                    && !rel.is_empty()
-                {
-                    ghost_emls.push(rel);
-                }
-            }
-            Ok(())
-        })();
-        match prune_res.and_then(|()| {
+        let held_back_ids = if existing_div.is_some() {
             store
-                .commit_tx()
-                .map_err(|e| ImapError::Protocol(e.to_string()))
-        }) {
-            Ok(()) => {
-                for rel in ghost_emls {
-                    let _ = eml_store.quarantine_eml(&rel);
+                .list_divergence_message_ids(&folder.id)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+        } else {
+            HashSet::new()
+        };
+
+        let mut unrebound_ids: Vec<String> = Vec::new();
+        for id in &candidate_ids {
+            if store
+                .is_message_imap_uid_null_in_folder(id, &folder.id)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+            {
+                unrebound_ids.push(id.clone());
+            }
+        }
+
+        if !unrebound_ids.is_empty() {
+            let mut ids_to_delete: Vec<String> = Vec::new();
+            let mut divergence_to_upsert: Option<(DivergenceKind, usize, Vec<String>)> = None;
+
+            if matches!(folder.role, FolderRole::Junk | FolderRole::Trash) {
+                for id in unrebound_ids {
+                    if !held_back_ids.contains(&id) {
+                        ids_to_delete.push(id);
+                    }
+                }
+            } else {
+                let classified = store
+                    .classify_expunged_messages_for_divergence(
+                        &account.id,
+                        &folder.id,
+                        &unrebound_ids,
+                        None,
+                    )
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+
+                for id in &classified.moved_elsewhere_ids {
+                    if !held_back_ids.contains(id) {
+                        ids_to_delete.push(id.clone());
+                    }
+                }
+
+                let mut all_missing: Vec<String> = classified.truly_missing_ids.clone();
+                let mut seen_missing: HashSet<String> = all_missing.iter().cloned().collect();
+                for hid in &held_back_ids {
+                    if store
+                        .is_message_imap_uid_null_in_folder(hid, &folder.id)
+                        .map_err(|e| ImapError::Protocol(e.to_string()))?
+                        && seen_missing.insert(hid.clone())
+                    {
+                        all_missing.push(hid.clone());
+                    }
+                }
+
+                let effective_local_synced = candidate_ids
+                    .len()
+                    .max(all_missing.len())
+                    .saturating_sub(classified.moved_elsewhere_ids.len());
+
+                if let Some(kind) = evaluate_mass_disappearance_trigger(
+                    effective_local_synced,
+                    all_missing.len(),
+                    mailbox.exists as usize,
+                ) {
+                    divergence_to_upsert = Some((kind, effective_local_synced, all_missing));
+                } else if let Some(ref prev_div) = existing_div {
+                    let mut still_held: Vec<String> = Vec::new();
+                    for id in all_missing {
+                        if held_back_ids.contains(&id) {
+                            still_held.push(id);
+                        } else {
+                            ids_to_delete.push(id);
+                        }
+                    }
+                    if !still_held.is_empty() {
+                        divergence_to_upsert =
+                            Some((prev_div.kind, effective_local_synced, still_held));
+                    } else {
+                        let _ = store.clear_folder_sync_divergence(&folder.id);
+                    }
+                } else {
+                    for id in classified.truly_missing_ids {
+                        if !held_back_ids.contains(&id) {
+                            ids_to_delete.push(id);
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                let _ = store.rollback_tx();
-                return Err(e.into());
+
+            if !ids_to_delete.is_empty() || divergence_to_upsert.is_some() {
+                let mut ghost_emls: Vec<String> = Vec::new();
+                store
+                    .begin_tx()
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                let prune_res = (|| -> Result<(), ImapError> {
+                    for id in ids_to_delete {
+                        if let Some((_, rel)) = store
+                            .delete_message_db_only_in_folder(&id, &folder.id)
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?
+                            && !rel.is_empty()
+                        {
+                            ghost_emls.push(rel);
+                        }
+                    }
+                    if let Some((kind, eff_local, missing_ids)) = divergence_to_upsert {
+                        store
+                            .upsert_folder_sync_divergence(
+                                &account.id,
+                                &folder.id,
+                                kind,
+                                eff_local,
+                                mailbox.exists as usize,
+                                &missing_ids,
+                            )
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    }
+                    Ok(())
+                })();
+                match prune_res.and_then(|()| {
+                    store
+                        .commit_tx()
+                        .map_err(|e| ImapError::Protocol(e.to_string()))
+                }) {
+                    Ok(()) => {
+                        for rel in ghost_emls {
+                            let _ = eml_store.quarantine_eml(&rel);
+                        }
+                    }
+                    Err(e) => {
+                        let _ = store.rollback_tx();
+                        return Err(e.into());
+                    }
+                }
             }
         }
     }
@@ -2079,11 +2202,12 @@ fn apply_phase1_expunges_with_protection(
             // Messages already present in another folder of the account were moved on another device.
             ids_to_delete.extend(classified.moved_elsewhere_ids.iter().cloned());
 
-            // Exclude moved-elsewhere and outside-window messages from effective local synced denominator.
+            // R6: Outside-window messages are included in the local-UID union query, so their
+            // absence from `remote_uids` reflects a genuine server-side deletion and is reconciled
+            // identically to in-window messages.
             let effective_local_synced = local_by_uid
                 .len()
-                .saturating_sub(classified.moved_elsewhere_ids.len())
-                .saturating_sub(classified.outside_window_ids.len());
+                .saturating_sub(classified.moved_elsewhere_ids.len());
 
             if let Some(kind) = evaluate_mass_disappearance_trigger(
                 effective_local_synced,
@@ -2132,7 +2256,7 @@ fn apply_phase1_expunges_with_protection(
             }
             for id in ids_to_delete {
                 if let Some((_, rel)) = store
-                    .delete_message_db_only(&id)
+                    .delete_message_db_only_in_folder(&id, &folder.id)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?
                     && !rel.is_empty()
                 {

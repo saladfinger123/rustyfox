@@ -1166,6 +1166,71 @@ where
         .await
 }
 
+/// Execute `UID SEARCH <query>` and strictly verify the server's tagged response is `OK`.
+///
+/// `async-imap 0.11.3`'s `Session::uid_search` stops on any tagged `Done` response without
+/// checking `status`, silently returning `Ok(empty)` on tagged `NO`/`BAD`. Inspecting the
+/// tagged `Response::Done` ensures `NO`/`BAD`/EOF always return `Err` (R5).
+pub(crate) async fn uid_search_strict<T>(
+    session: &mut Session<T>,
+    query: &str,
+) -> Result<std::collections::HashSet<u32>, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    use async_imap::imap_proto::{MailboxDatum, Response, Status};
+
+    let req_id = session
+        .run_command(format!("UID SEARCH {query}"))
+        .await
+        .map_err(|e| map_imap_err("UID SEARCH write failed", e))?;
+    let mut ids = std::collections::HashSet::new();
+    loop {
+        let Some(resp) = session
+            .read_response()
+            .await
+            .map_err(|e| ImapError::Protocol(format!("UID SEARCH read failed: {e}")))?
+        else {
+            return Err(ImapError::Protocol(
+                "UID SEARCH connection closed before tagged response".to_string(),
+            ));
+        };
+        match resp.parsed() {
+            Response::MailboxData(MailboxDatum::Search(nums)) => {
+                for n in nums {
+                    ids.insert(*n);
+                }
+            }
+            Response::Done {
+                tag,
+                status,
+                information,
+                ..
+            } if *tag == req_id => match status {
+                Status::Ok => return Ok(ids),
+                Status::No => {
+                    let info = information.as_deref().unwrap_or("NO");
+                    return Err(ImapError::Protocol(format!(
+                        "UID SEARCH rejected (NO): {info}"
+                    )));
+                }
+                Status::Bad => {
+                    let info = information.as_deref().unwrap_or("BAD");
+                    return Err(ImapError::Protocol(format!(
+                        "UID SEARCH rejected (BAD): {info}"
+                    )));
+                }
+                other => {
+                    return Err(ImapError::Protocol(format!(
+                        "UID SEARCH unexpected status {other:?}"
+                    )));
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
 /// B3: Resumable, deduplicated merge upload for a diverged folder on an open IMAP session.
 /// - Creates the folder on server first if it no longer exists (`folder_vanished`).
 /// - Deduplicates by `HEADER Message-ID` before each `APPEND` so retries/resumes never create duplicates.
@@ -1223,7 +1288,7 @@ where
                     .run(imap_ensure_folder_on_session(session, &target_imap))
                     .await
                 {
-                    Ok(_) => cancel
+                    Ok(_) => match cancel
                         .run(with_imap_timeout("IMAP EXAMINE created folder", async {
                             session
                                 .examine(&target_imap)
@@ -1231,7 +1296,25 @@ where
                                 .map_err(|e| map_imap_err(&format!("EXAMINE '{target_imap}' failed"), e))
                         }))
                         .await
-                        .is_ok(),
+                    {
+                        Ok(_) => true,
+                        Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
+                        Err(ex_err) => {
+                            return Ok(DivergenceResolutionReport {
+                                folder_id: folder_id.to_string(),
+                                action: DivergenceResolutionAction::MergeUpload,
+                                resolved: false,
+                                processed_count: 0,
+                                skipped_headers_only_count: 0,
+                                deduplicated_count: 0,
+                                remaining_count: div.missing_count,
+                                quarantine_retention_days: QUARANTINE_RETENTION_DAYS,
+                                archive_account_id: None,
+                                archive_folder_id: None,
+                                stopped_reason: Some(ex_err.to_string()),
+                            });
+                        }
+                    },
                     Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                     Err(ce) if ce.is_permanent_rejection() => {
                         return Ok(DivergenceResolutionReport {
@@ -1289,6 +1372,8 @@ where
                 .unwrap_or_default();
 
             // 1. Deduplicate on server by HEADER Message-ID before APPEND.
+            // R5: Never fall through to APPEND if EXAMINE or UID SEARCH fails (NO/BAD/timeout/network);
+            // stop immediately and report the error so the user can resume without creating duplicates.
             if !clean_mid.is_empty() {
                 if !examined {
                     match cancel
@@ -1305,44 +1390,37 @@ where
                             stopped_reason = Some("cancelled".to_string());
                             break;
                         }
-                        Err(e) if e.is_transient_network() => {
+                        Err(e) => {
                             stopped_reason = Some(e.to_string());
                             break;
                         }
-                        Err(_) => {}
                     }
                 }
-                if examined {
-                    let query = format!("HEADER Message-ID \"{clean_mid}\"");
-                    match cancel
-                        .run(with_imap_timeout("IMAP UID SEARCH merge dedup", async {
-                            session
-                                .uid_search(&query)
-                                .await
-                                .map_err(|e| map_imap_err("UID SEARCH merge dedup failed", e))
-                        }))
-                        .await
-                    {
-                        Ok(uids) if !uids.is_empty() => {
-                            let matched_uid = uids.iter().max().copied();
-                            let _ = store.mark_divergence_message_uploaded(
-                                folder_id,
-                                &cand.message_id,
-                                matched_uid,
-                            );
-                            deduplicated_count += 1;
-                            continue;
-                        }
-                        Ok(_) => {}
-                        Err(ImapError::Cancelled) => {
-                            stopped_reason = Some("cancelled".to_string());
-                            break;
-                        }
-                        Err(e) if e.is_transient_network() => {
-                            stopped_reason = Some(e.to_string());
-                            break;
-                        }
-                        Err(_) => {}
+                let query = format!("HEADER Message-ID \"{clean_mid}\"");
+                match cancel
+                    .run(with_imap_timeout("IMAP UID SEARCH merge dedup", async {
+                        uid_search_strict(session, &query).await
+                    }))
+                    .await
+                {
+                    Ok(uids) if !uids.is_empty() => {
+                        let matched_uid = uids.iter().max().copied();
+                        let _ = store.mark_divergence_message_uploaded(
+                            folder_id,
+                            &cand.message_id,
+                            matched_uid,
+                        );
+                        deduplicated_count += 1;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(ImapError::Cancelled) => {
+                        stopped_reason = Some("cancelled".to_string());
+                        break;
+                    }
+                    Err(e) => {
+                        stopped_reason = Some(e.to_string());
+                        break;
                     }
                 }
             }
@@ -1377,10 +1455,7 @@ where
                             let query = format!("HEADER Message-ID \"{clean_mid}\"");
                             if let Ok(uids) = cancel
                                 .run(with_imap_timeout("IMAP UID SEARCH post-append", async {
-                                    session
-                                        .uid_search(&query)
-                                        .await
-                                        .map_err(|e| map_imap_err("UID SEARCH post-append failed", e))
+                                    uid_search_strict(session, &query).await
                                 }))
                                 .await
                             {
