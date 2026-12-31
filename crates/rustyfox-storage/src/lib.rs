@@ -17,7 +17,7 @@ pub use data_dir::{
 pub use db::{
     AuditLogEntry, FilterMatchPreview, FilterRunReport, FolderStats, FolderSyncSnapshot,
     McpAuditRecord, NewOutboxMessage, OutboxMessage, OutboxStatus, PendingEmlMove, PendingImapOp,
-    SendSlotReservation, StorageError, StorageStore,
+    ResolvedRoleFolder, RolledBackMoveOp, SendSlotReservation, StorageError, StorageStore,
 };
 pub use eml_store::EmlStore;
 pub use mbox::{

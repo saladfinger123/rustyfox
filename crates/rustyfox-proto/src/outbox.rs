@@ -142,17 +142,11 @@ pub fn enqueue_outgoing_to_outbox(
 fn resolve_sent_folder(
     store: &StorageStore,
     account: &Account,
-    is_zh: bool,
+    _is_zh: bool,
 ) -> Result<rustyfox_core::model::Folder, rustyfox_storage::StorageError> {
-    let mut sent_folder = match store.find_folder_by_role(&account.id, FolderRole::Sent)? {
-        Some(f) => f,
-        None => store.get_or_create_folder(&account.id, "Sent", FolderRole::Sent)?,
-    };
-    if sent_folder.display_name == "Sent" && is_zh {
-        sent_folder.display_name = "已发送".to_string();
-        let _ = store.upsert_folder(&sent_folder);
-    }
-    Ok(sent_folder)
+    store
+        .resolve_or_create_role_folder(&account.id, FolderRole::Sent)
+        .map(|r| r.folder)
 }
 
 /// Idempotently copy a `sent` outbox `.eml` into the local `Mail/<acct>/<Sent>/` tree and SQLite `messages`.

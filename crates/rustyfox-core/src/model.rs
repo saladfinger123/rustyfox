@@ -193,6 +193,17 @@ pub enum FolderRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct RolledBackMoveOp {
+    pub op_id: i64,
+    pub account_id: String,
+    pub message_id: String,
+    pub src_folder_imap: String,
+    pub target_folder_imap: String,
+    pub uid: u32,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
 pub struct Folder {
     pub id: String,
     pub account_id: String,

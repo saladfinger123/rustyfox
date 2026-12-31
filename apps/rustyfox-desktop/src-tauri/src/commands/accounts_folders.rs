@@ -14,7 +14,7 @@ use rustyfox_proto::{
     idle::is_auth_error_msg,
     imap::{
         imap_create_folder, imap_delete_folder, imap_delete_permanently,
-        imap_move_messages_and_resolve_uids,
+        imap_move_messages_and_resolve_uids_with_ensure,
         imap_rename_folder, imap_set_flags, probe_imap_tls,
     },
     smtp::probe_smtp_tls,
@@ -1413,6 +1413,7 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
 
 pub(crate) async fn move_messages_to_folder_inner(
     state: &AppState,
+    app: Option<&tauri::AppHandle>,
     message_ids: Vec<String>,
     target_folder_id: String,
 ) -> Result<Vec<RestoreFolderItem>, String> {
@@ -1420,7 +1421,7 @@ pub(crate) async fn move_messages_to_folder_inner(
     let pool = state.db_pool.clone();
     let demo_mode = state.demo_mode;
 
-    type ImapMoveGroup = (Account, String, String, String, Vec<u32>, Vec<i64>, Vec<(String, String)>);
+    type ImapMoveGroup = (Account, String, String, String, bool, Vec<u32>, Vec<i64>, Vec<(String, String)>);
     let (moved_items, groups) = tokio::task::spawn_blocking(
         move || -> Result<(Vec<RestoreFolderItem>, Vec<ImapMoveGroup>), String> {
             let store = pool.get().map_err(|e| e.to_string())?;
@@ -1433,6 +1434,9 @@ pub(crate) async fn move_messages_to_folder_inner(
                         if is_zh { "目标文件夹不存在" } else { "Target folder not found" }
                     )
                 })?;
+            let ensure_target = target.uid_validity.is_none()
+                && target.last_uid == 0
+                && !target.imap_name.eq_ignore_ascii_case("INBOX");
             let mut moved_items: Vec<RestoreFolderItem> = Vec::new();
             let mut grouped: HashMap<(String, String, String), ImapMoveGroup> = HashMap::new();
 
@@ -1484,6 +1488,11 @@ pub(crate) async fn move_messages_to_folder_inner(
                                         .map_err(|e| e.to_string())?;
                                 }
                             } else {
+                                let payload = if ensure_target {
+                                    r#"{"ensure_target_folder":true}"#
+                                } else {
+                                    "{}"
+                                };
                                 let op_id = store
                                     .enqueue_imap_op_for_message(
                                         &acct.id,
@@ -1491,7 +1500,7 @@ pub(crate) async fn move_messages_to_folder_inner(
                                         &src_imap,
                                         Some(&target.imap_name),
                                         uid,
-                                        "{}",
+                                        payload,
                                         "",
                                         Some(id),
                                     )
@@ -1503,17 +1512,18 @@ pub(crate) async fn move_messages_to_folder_inner(
                                 );
                                 let entry = grouped
                                     .entry(key)
-                                    .or_insert_with(|| (acct, src_imap, target.imap_name.clone(), target.id.clone(), Vec::new(), Vec::new(), Vec::new()));
-                                if !entry.4.contains(&uid) {
-                                    entry.4.push(uid);
+                                    .or_insert_with(|| (acct, src_imap, target.imap_name.clone(), target.id.clone(), ensure_target, Vec::new(), Vec::new(), Vec::new()));
+                                entry.4 = entry.4 || ensure_target;
+                                if !entry.5.contains(&uid) {
+                                    entry.5.push(uid);
                                 }
-                                if !entry.5.contains(&op_id) {
-                                    entry.5.push(op_id);
+                                if !entry.6.contains(&op_id) {
+                                    entry.6.push(op_id);
                                 }
                                 if let Some(ref rfc_id) = detail.header.rfc_message_id
                                     && !rfc_id.trim().is_empty()
                                 {
-                                    entry.6.push((id.clone(), rfc_id.clone()));
+                                    entry.7.push((id.clone(), rfc_id.clone()));
                                 }
                             }
                         }
@@ -1537,7 +1547,7 @@ pub(crate) async fn move_messages_to_folder_inner(
         .map_err(|e| e.to_string())??;
 
     if !demo_mode {
-        for (acct, src_imap, dst_imap, target_fid, _uids, op_ids, msg_rfc_ids) in groups {
+        for (acct, src_imap, dst_imap, target_fid, ensure_target, _uids, op_ids, msg_rfc_ids) in groups {
             let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
@@ -1557,18 +1567,22 @@ pub(crate) async fn move_messages_to_folder_inner(
                 Some(Err((true, "Missing account credential for IMAP move_folder".to_string())))
             } else {
                 match cancel_rx
-                    .run(imap_move_messages_and_resolve_uids(
+                    .run(imap_move_messages_and_resolve_uids_with_ensure(
                         &acct,
                         &pw,
                         &src_imap,
                         &dst_imap,
                         &active_uids,
                         &msg_rfc_ids,
+                        ensure_target,
                     ))
                     .await
                 {
-                    Ok(resolved) => {
-                        crate::commands::messages::backfill_moved_uids(state, &target_fid, resolved).await;
+                    Ok(res) => {
+                        if res.target_created {
+                            crate::commands::messages::emit_folder_auto_created(app, &acct.id, &dst_imap);
+                        }
+                        crate::commands::messages::backfill_moved_uids(state, &target_fid, res.resolved_uids).await;
                         Some(Ok(()))
                     }
                     Err(e) if e.is_cancelled() => None,
@@ -1576,7 +1590,7 @@ pub(crate) async fn move_messages_to_folder_inner(
                 }
             };
             if let Some(outcome) = outcome {
-                finalize_folder_imap_writeback(state, &active_op_ids, outcome).await;
+                crate::commands::messages::finalize_imap_writeback(state, app, &active_op_ids, outcome).await;
             }
         }
     }
@@ -1586,11 +1600,12 @@ pub(crate) async fn move_messages_to_folder_inner(
 
 #[tauri::command]
 pub(crate) async fn move_messages_to_folder(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     message_ids: Vec<String>,
     target_folder_id: String,
 ) -> Result<Vec<RestoreFolderItem>, String> {
-    move_messages_to_folder_inner(&state, message_ids, target_folder_id).await
+    move_messages_to_folder_inner(&state, Some(&app), message_ids, target_folder_id).await
 }
 
 #[tauri::command]

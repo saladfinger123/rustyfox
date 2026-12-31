@@ -682,14 +682,14 @@ pub(super) fn dispatch_sync_tool(
             let src_folder = store
                 .get_folder(&detail.header.folder_id)
                 .map_err(|e| (-32000, e.to_string()))?;
-            let archive_fld = match store
-                .find_folder_by_role(&detail.header.account_id, FolderRole::Archive)
-                .map_err(|e| (-32000, e.to_string()))?
-            {
-                Some(f) => f,
-                None => store
-                    .get_or_create_folder(&detail.header.account_id, "Archive", FolderRole::Archive)
-                    .map_err(|e| (-32000, e.to_string()))?,
+            let resolved_archive = store
+                .resolve_or_create_role_folder(&detail.header.account_id, FolderRole::Archive)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let archive_fld = resolved_archive.folder;
+            let move_payload = if resolved_archive.needs_remote_create {
+                r#"{"ensure_target_folder":true}"#
+            } else {
+                "{}"
             };
             store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
             let tx_res = (|| -> Result<Option<rustyfox_storage::PendingEmlMove>, String> {
@@ -705,7 +705,7 @@ pub(super) fn dispatch_sync_tool(
                         src_folder.as_ref(),
                         Some(&archive_fld),
                         detail.header.imap_uid,
-                        "{}",
+                        move_payload,
                     )?;
                 }
                 Ok(mv_plan)

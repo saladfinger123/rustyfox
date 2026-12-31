@@ -4235,3 +4235,133 @@ use crate::EmlStore;
         assert!(store.delete_saved_search(&p_all.id).unwrap());
         assert_eq!(store.list_saved_searches().unwrap().len(), 2);
     }
+
+    #[test]
+    fn a2_role_folder_naming_honors_inbox_prefix_and_discard_move_restores_uid_and_eml() {
+        let dir = std::env::temp_dir().join(format!("rf_a2_storage_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_dot".into(),
+            kind: AccountKind::Imap,
+            email: "u@cyrus.test".into(),
+            display_name: "Cyrus".into(),
+            imap_host: "imap.cyrus.test".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.cyrus.test".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "u@cyrus.test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        store.set_account_imap_delimiter(&acct.id, ".").unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_dot_inbox".into(),
+                account_id: acct.id.clone(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(10),
+                last_uid: 5,
+                unread_count: 1,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_dot_sent".into(),
+                account_id: acct.id.clone(),
+                imap_name: "INBOX.Sent".into(),
+                display_name: "INBOX.Sent".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(11),
+                last_uid: 1,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        // Missing Archive on INBOX.-prefixed server resolves to INBOX.Archive with needs_remote_create=true.
+        let resolved = store
+            .resolve_or_create_role_folder(&acct.id, FolderRole::Archive)
+            .unwrap();
+        assert!(resolved.created_locally);
+        assert!(resolved.needs_remote_create);
+        assert_eq!(resolved.folder.imap_name, "INBOX.Archive");
+
+        // Write a message in INBOX with UID 42, move it locally to INBOX.Archive, enqueue move op.
+        let raw = b"From: a@test\r\nTo: u@cyrus.test\r\nSubject: Rollback Me\r\nMessage-ID: <rb1@test>\r\n\r\nHello\r\n";
+        let (rel, sha) = eml_store
+            .write_eml(&acct.id, "INBOX", 1_700_000_000, "msg_rb1", raw)
+            .unwrap();
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "msg_rb1".into(),
+                    account_id: acct.id.clone(),
+                    folder_id: "fld_dot_inbox".into(),
+                    imap_uid: Some(42),
+                    rfc_message_id: Some("<rb1@test>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_rb1".into(),
+                    subject: "Rollback Me".into(),
+                    from_name: None,
+                    from_addr: "a@test".into(),
+                    to_addrs: "u@cyrus.test".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_000,
+                    snippet: "Hello".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: raw.len() as u64,
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: "Hello".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+
+        let (moved, mv_plan) = store
+            .move_message_db_only("msg_rb1", &resolved.folder.id, true)
+            .unwrap();
+        assert!(moved);
+        if let Some(mv) = mv_plan {
+            store.apply_pending_eml_moves(&[mv]);
+        }
+        let op_id = store
+            .enqueue_imap_op_for_message(
+                &acct.id,
+                "move",
+                "INBOX",
+                Some("INBOX.Archive"),
+                42,
+                r#"{"ensure_target_folder":true}"#,
+                "",
+                Some("msg_rb1"),
+            )
+            .unwrap();
+
+        // Discard pending move -> message MUST return to INBOX with UID 42 and valid .eml on disk.
+        let (discarded, rolled) = store.discard_pending_imap_ops_with_rollback(&[op_id]).unwrap();
+        assert_eq!(discarded, 1);
+        assert_eq!(rolled.len(), 1);
+        assert!(store.list_pending_imap_ops(&acct.id).unwrap().is_empty());
+
+        let det = store.get_message_detail("msg_rb1").unwrap().unwrap();
+        assert_eq!(det.header.folder_id, "fld_dot_inbox");
+        assert_eq!(det.header.imap_uid, Some(42));
+        assert!(eml_store.resolve_mail_path(&det.header.eml_rel_path).unwrap().is_file());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

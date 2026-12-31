@@ -2922,3 +2922,415 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn a2_offline_queue_creates_inbox_prefixed_archive_before_move_and_handles_alreadyexists() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let cmds = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cmds_srv = cmds.clone();
+        let create_calls = Arc::new(Mutex::new(0usize));
+        let create_calls_srv = create_calls.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let (rd, mut wr) = socket.into_split();
+                let mut reader = BufReader::new(rd);
+                let _ = wr
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] Mock Ready\r\n")
+                    .await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim().to_string();
+                    cmds_srv.lock().unwrap().push(trimmed.clone());
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    match cmd.as_str() {
+                        "LOGIN" => {
+                            let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                        }
+                        "CAPABILITY" => {
+                            let _ = wr
+                                .write_all(format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK\r\n").as_bytes())
+                                .await;
+                        }
+                        "SELECT" => {
+                            let _ = wr
+                                .write_all(format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 77] ok\r\n{tag} OK SELECT\r\n").as_bytes())
+                                .await;
+                        }
+                        "CREATE" => {
+                            let call_num = {
+                                let mut c = create_calls_srv.lock().unwrap();
+                                *c += 1;
+                                *c
+                            };
+                            if call_num == 1 {
+                                let _ = wr.write_all(format!("{tag} OK CREATE completed\r\n").as_bytes()).await;
+                            } else {
+                                let _ = wr
+                                    .write_all(format!("{tag} NO [ALREADYEXISTS] Mailbox already exists\r\n").as_bytes())
+                                    .await;
+                            }
+                        }
+                        "UID" => {
+                            let _ = wr.write_all(format!("{tag} OK UID MOVE completed\r\n").as_bytes()).await;
+                        }
+                        "LOGOUT" => {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await;
+                            break;
+                        }
+                        _ => {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_a2_create_move_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let acct = Account {
+            id: "acc_a2".into(),
+            kind: AccountKind::Imap,
+            email: "u@cyrus.test".into(),
+            display_name: "Cyrus".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "u@cyrus.test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        store.set_account_imap_delimiter(&acct.id, ".").unwrap();
+        store.set_account_imap_namespace_prefix(&acct.id, "INBOX.").unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_a2_inbox".into(),
+                account_id: acct.id.clone(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(77),
+                last_uid: 10,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        // Offline archive resolves to INBOX.Archive and queues create-then-move.
+        let resolved = store
+            .resolve_or_create_role_folder(&acct.id, FolderRole::Archive)
+            .unwrap();
+        assert_eq!(resolved.folder.imap_name, "INBOX.Archive");
+        assert!(resolved.needs_remote_create);
+
+        store
+            .enqueue_imap_op_for_message(
+                &acct.id,
+                "move",
+                "INBOX",
+                Some(&resolved.folder.imap_name),
+                10,
+                r#"{"ensure_target_folder":true}"#,
+                "",
+                Some("m_10"),
+            )
+            .unwrap();
+
+        // Session 1: CREATE succeeds BEFORE UID MOVE, reporting created_folders=["INBOX.Archive"].
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, caps1) = login_and_prepare_session(c1, "u@cyrus.test", "pw", false).await.unwrap();
+        let mut never = SyncCancelReceiver::never();
+        let rep1 = crate::imap::flush_pending_imap_ops_on_session_cancellable(
+            &store,
+            &mut s1,
+            &caps1,
+            &acct.id,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = s1.logout().await;
+        assert_eq!(rep1.flushed, 1);
+        assert_eq!(rep1.created_folders, vec!["INBOX.Archive".to_string()]);
+        assert!(rep1.rolled_back_moves.is_empty());
+
+        let log = cmds.lock().unwrap().clone();
+        let create_pos = log
+            .iter()
+            .position(|l| l.contains("CREATE") && l.contains("INBOX.Archive"))
+            .expect("CREATE INBOX.Archive must be sent");
+        let move_pos = log
+            .iter()
+            .position(|l| l.contains("UID MOVE") && l.contains("INBOX.Archive"))
+            .expect("UID MOVE INBOX.Archive must be sent");
+        assert!(create_pos < move_pos, "CREATE must precede UID MOVE: {log:?}");
+
+        // Session 2: second op when CREATE returns ALREADYEXISTS must still succeed and NOT report newly created.
+        store
+            .enqueue_imap_op_for_message(
+                &acct.id,
+                "move",
+                "INBOX",
+                Some(&resolved.folder.imap_name),
+                11,
+                r#"{"ensure_target_folder":true}"#,
+                "",
+                Some("m_11"),
+            )
+            .unwrap();
+        let mut c2 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c2.read_response().await.unwrap();
+        let (mut s2, caps2) = login_and_prepare_session(c2, "u@cyrus.test", "pw", false).await.unwrap();
+        let rep2 = crate::imap::flush_pending_imap_ops_on_session_cancellable(
+            &store,
+            &mut s2,
+            &caps2,
+            &acct.id,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = s2.logout().await;
+        assert_eq!(rep2.flushed, 1);
+        assert!(rep2.created_folders.is_empty(), "ALREADYEXISTS should not report newly created");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a2_rejected_move_rolls_back_after_max_attempts_and_next_sync_creates_no_duplicate() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let now_rfc = Utc::now().to_rfc2822();
+        let raw_eml = format!(
+            "From: peer@test\r\nTo: me@test\r\nMessage-ID: <rej-1@test>\r\nSubject: Reject Move\r\nDate: {now_rfc}\r\n\r\nBody\r\n"
+        );
+        let raw_bytes = raw_eml.into_bytes();
+        let raw_srv = raw_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let (rd, mut wr) = socket.into_split();
+                let mut reader = BufReader::new(rd);
+                let _ = wr
+                    .write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE UIDPLUS] Mock Ready\r\n")
+                    .await;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    let mut parts = trimmed.splitn(3, ' ');
+                    let tag = parts.next().unwrap_or("");
+                    let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                    let rest = parts.next().unwrap_or("");
+                    match cmd.as_str() {
+                        "LOGIN" => {
+                            let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                        }
+                        "CAPABILITY" => {
+                            let _ = wr
+                                .write_all(format!("* CAPABILITY IMAP4rev1 MOVE UIDPLUS\r\n{tag} OK\r\n").as_bytes())
+                                .await;
+                        }
+                        "LIST" => {
+                            let _ = wr
+                                .write_all(format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes())
+                                .await;
+                        }
+                        "SELECT" => {
+                            let _ = wr
+                                .write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 55] ok\r\n* OK [UIDNEXT 2] ok\r\n{tag} OK SELECT\r\n").as_bytes())
+                                .await;
+                        }
+                        "CREATE" => {
+                            let _ = wr
+                                .write_all(format!("{tag} NO Server forbids creating Archive\r\n").as_bytes())
+                                .await;
+                        }
+                        "UID" => {
+                            let upper = rest.to_ascii_uppercase();
+                            if upper.starts_with("FETCH") && upper.contains("FLAGS") {
+                                let _ = wr
+                                    .write_all(format!("* 1 FETCH (UID 1 FLAGS ())\r\n{tag} OK FETCH\r\n").as_bytes())
+                                    .await;
+                            } else if upper.starts_with("FETCH") {
+                                let hdr = format!("* 1 FETCH (UID 1 FLAGS () BODY[] {{{}}}\r\n", raw_srv.len());
+                                let _ = wr.write_all(hdr.as_bytes()).await;
+                                let _ = wr.write_all(&raw_srv).await;
+                                let _ = wr.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                            } else {
+                                let _ = wr.write_all(format!("{tag} NO Rejected\r\n").as_bytes()).await;
+                            }
+                        }
+                        "LOGOUT" => {
+                            let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await;
+                            break;
+                        }
+                        _ => {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_a2_reject_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_rej".into(),
+            kind: AccountKind::Imap,
+            email: "me@test".into(),
+            display_name: "Me".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_rej_inbox".into(),
+                account_id: acct.id.clone(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(55),
+                last_uid: 1,
+                unread_count: 1,
+            })
+            .unwrap();
+        let (rel, sha) = eml_store.write_eml(&acct.id, "INBOX", Utc::now().timestamp(), "msg_rej1", &raw_bytes).unwrap();
+        let detail = rustyfox_core::eml::parse_eml_bytes(
+            &raw_bytes,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "msg_rej1".into(),
+                account_id: &acct.id,
+                folder_id: "fld_rej_inbox",
+                imap_uid: Some(1),
+                eml_rel_path: rel,
+                content_sha256: sha,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&detail).unwrap();
+
+        // Locally archive the message and enqueue move op targeting non-existent Archive.
+        let arch = store.resolve_or_create_role_folder(&acct.id, FolderRole::Archive).unwrap();
+        let (moved, mv_plan) = store.move_message_db_only("msg_rej1", &arch.folder.id, true).unwrap();
+        assert!(moved);
+        if let Some(mv) = mv_plan {
+            store.apply_pending_eml_moves(&[mv]);
+        }
+        let op_id = store
+            .enqueue_imap_op_for_message(
+                &acct.id,
+                "move",
+                "INBOX",
+                Some(&arch.folder.imap_name),
+                1,
+                r#"{"ensure_target_folder":true}"#,
+                "",
+                Some("msg_rej1"),
+            )
+            .unwrap();
+
+        // Simulate transient network error first: must NOT increment attempts or roll back.
+        store.record_pending_imap_op_transient_error(op_id, "connection reset").unwrap();
+        assert_eq!(store.get_pending_imap_op(op_id).unwrap().unwrap().attempts, 0);
+        assert_eq!(store.get_message_detail("msg_rej1").unwrap().unwrap().header.folder_id, arch.folder.id);
+
+        // Run 5 server rejections -> 1..4 stay pending; 5th rolls back to INBOX + restores UID 1!
+        let mut never = SyncCancelReceiver::never();
+        for attempt in 1..=5 {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, caps) = login_and_prepare_session(c, "me@test", "pw", false).await.unwrap();
+            let rep = crate::imap::flush_pending_imap_ops_on_session_cancellable(
+                &store,
+                &mut s,
+                &caps,
+                &acct.id,
+                &mut never,
+            )
+            .await
+            .unwrap();
+            let _ = s.logout().await;
+            if attempt < 5 {
+                assert!(rep.rolled_back_moves.is_empty());
+                assert_eq!(store.get_pending_imap_op(op_id).unwrap().unwrap().attempts, attempt);
+            } else {
+                assert_eq!(rep.rolled_back_moves.len(), 1);
+                assert_eq!(rep.rolled_back_moves[0].message_id, "msg_rej1");
+                assert!(store.get_pending_imap_op(op_id).unwrap().is_none());
+            }
+        }
+
+        let restored = store.get_message_detail("msg_rej1").unwrap().unwrap();
+        assert_eq!(restored.header.folder_id, "fld_rej_inbox");
+        assert_eq!(restored.header.imap_uid, Some(1));
+        assert!(eml_store.resolve_mail_path(&restored.header.eml_rel_path).unwrap().is_file());
+
+        // Next full sync must NOT create a duplicate message in INBOX.
+        let mut c_sync = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c_sync.read_response().await.unwrap();
+        let (mut s_sync, mut caps_sync) = login_and_prepare_session(c_sync, "me@test", "pw", false).await.unwrap();
+        let pol = AccountSyncPolicy::default_for_account(&acct.id);
+        let sum = sync_session_imap_with_target(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s_sync,
+            &mut caps_sync,
+            200,
+            SyncMode::ManualFull,
+            &pol,
+            None,
+            None::<&mut NoReconnect>,
+            None,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = s_sync.logout().await;
+        assert_eq!(sum.messages_fetched, 0, "UID 1 was restored so sync must not duplicate it");
+        assert_eq!(store.list_folder_message_ids("fld_rej_inbox").unwrap().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

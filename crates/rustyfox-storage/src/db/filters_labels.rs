@@ -354,24 +354,6 @@ impl StorageStore {
         Ok(())
     }
 
-    fn resolve_or_create_role_folder(
-        &self,
-        account_id: &str,
-        role: FolderRole,
-        fallback_imap_name: &str,
-        fallback_display: &str,
-    ) -> Result<rustyfox_core::model::Folder, StorageError> {
-        if let Some(existing) = self.find_folder_by_role(account_id, role)? {
-            return Ok(existing);
-        }
-        let mut fld = self.get_or_create_folder(account_id, fallback_imap_name, role)?;
-        if fld.display_name == fallback_imap_name {
-            fld.display_name = fallback_display.to_string();
-            let _ = self.upsert_folder(&fld);
-        }
-        Ok(fld)
-    }
-
     /// Evaluate and optionally apply all enabled filter rules to a single stored message.
     pub fn apply_filters_to_message(
         &self,
@@ -471,26 +453,29 @@ impl StorageStore {
                 self.get_folder(target_fld)?
                     .filter(|f| f.account_id == detail.header.account_id)
             } else if plan.archive {
-                Some(self.resolve_or_create_role_folder(
-                    &detail.header.account_id,
-                    FolderRole::Archive,
-                    "Archive",
-                    "归档",
-                )?)
+                Some(
+                    self.resolve_or_create_role_folder(
+                        &detail.header.account_id,
+                        FolderRole::Archive,
+                    )?
+                    .folder,
+                )
             } else if plan.move_to_trash {
-                Some(self.resolve_or_create_role_folder(
-                    &detail.header.account_id,
-                    FolderRole::Trash,
-                    "Trash",
-                    "已删除",
-                )?)
+                Some(
+                    self.resolve_or_create_role_folder(
+                        &detail.header.account_id,
+                        FolderRole::Trash,
+                    )?
+                    .folder,
+                )
             } else if plan.move_to_junk {
-                Some(self.resolve_or_create_role_folder(
-                    &detail.header.account_id,
-                    FolderRole::Junk,
-                    "Junk",
-                    "垃圾邮件",
-                )?)
+                Some(
+                    self.resolve_or_create_role_folder(
+                        &detail.header.account_id,
+                        FolderRole::Junk,
+                    )?
+                    .folder,
+                )
             } else {
                 None
             };
@@ -644,13 +629,21 @@ impl StorageStore {
                         }
                         if let Some(ref dst) = target_fld {
                             if dst.imap_name != origin_src {
+                                let payload = if dst.uid_validity.is_none()
+                                    && dst.last_uid == 0
+                                    && !dst.imap_name.eq_ignore_ascii_case("INBOX")
+                                {
+                                    r#"{"ensure_target_folder":true}"#
+                                } else {
+                                    "{}"
+                                };
                                 self.enqueue_imap_op_for_message(
                                     &src.account_id,
                                     "move",
                                     &origin_src,
                                     Some(&dst.imap_name),
                                     uid,
-                                    "{}",
+                                    payload,
                                     "",
                                     Some(&msg_id),
                                 )?;

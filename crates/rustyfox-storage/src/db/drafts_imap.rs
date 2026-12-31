@@ -1,6 +1,6 @@
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use rustyfox_core::model::{Draft, DraftAttachmentMeta};
+use rustyfox_core::model::{Draft, DraftAttachmentMeta, RolledBackMoveOp};
 
 use super::{StorageError, StorageStore};
 
@@ -583,6 +583,172 @@ impl StorageStore {
             params![id],
         )?;
         Ok(n > 0)
+    }
+
+    /// Roll back a pending `"move"` op inside the current DB transaction: delete the op,
+    /// move the message back to its origin folder, and restore its original IMAP UID when free.
+    /// Caller must run `apply_pending_eml_moves` after `COMMIT`.
+    pub(super) fn rollback_pending_move_op_db_only(
+        &self,
+        op: &PendingImapOp,
+        reason: &str,
+    ) -> Result<(Option<RolledBackMoveOp>, Option<super::PendingEmlMove>), StorageError> {
+        self.delete_pending_imap_op(op.id)?;
+        if op.op_kind != "move" {
+            return Ok((None, None));
+        }
+        let Some(ref msg_id) = op.message_id else {
+            return Ok((None, None));
+        };
+        let src_folder_id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM folders WHERE account_id = ?1 AND imap_name = ?2",
+                params![op.account_id, op.src_folder_imap],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(src_fid) = src_folder_id else {
+            return Ok((None, None));
+        };
+        let cur_msg: Option<(String, Option<u32>)> = self
+            .conn
+            .query_row(
+                "SELECT folder_id, imap_uid FROM messages WHERE id = ?1",
+                params![msg_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((cur_fid, cur_uid)) = cur_msg else {
+            return Ok((None, None));
+        };
+
+        let mut pending_move = None;
+        if cur_fid != src_fid {
+            let (_moved, mv_plan) = self.move_message_db_only(msg_id, &src_fid, true)?;
+            pending_move = mv_plan;
+        }
+        if (cur_fid != src_fid || cur_uid.is_none()) && op.uid > 0 {
+            let occupied: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT id FROM messages WHERE folder_id = ?1 AND imap_uid = ?2 LIMIT 1",
+                    params![src_fid, op.uid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if occupied.is_none() {
+                self.conn.execute(
+                    "UPDATE messages SET imap_uid = ?1 WHERE id = ?2 AND folder_id = ?3 AND imap_uid IS NULL",
+                    params![op.uid, msg_id, src_fid],
+                )?;
+            }
+        }
+        Ok((
+            Some(RolledBackMoveOp {
+                op_id: op.id,
+                account_id: op.account_id.clone(),
+                message_id: msg_id.clone(),
+                src_folder_imap: op.src_folder_imap.clone(),
+                target_folder_imap: op.target_folder_imap.clone().unwrap_or_default(),
+                uid: op.uid,
+                reason: reason.to_string(),
+            }),
+            pending_move,
+        ))
+    }
+
+    /// Record an explicit server rejection for a pending IMAP op. When a `"move"` op exhausts
+    /// `max_attempts`, atomically restores the message to its origin folder with its original UID
+    /// and removes the failed op so local and remote state never stay diverged.
+    pub fn mark_pending_imap_op_failed_or_rollback(
+        &self,
+        id: i64,
+        err: &str,
+        max_attempts: u32,
+    ) -> Result<Option<RolledBackMoveOp>, StorageError> {
+        let own_tx = self.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let res = (|| -> Result<(Option<RolledBackMoveOp>, Option<super::PendingEmlMove>), StorageError> {
+            let Some(op) = self.get_pending_imap_op(id)? else {
+                return Ok((None, None));
+            };
+            let next_attempts = op.attempts.saturating_add(1);
+            if op.op_kind == "move" && next_attempts >= max_attempts {
+                self.rollback_pending_move_op_db_only(&op, err)
+            } else {
+                self.mark_pending_imap_op_failed(id, err)?;
+                Ok((None, None))
+            }
+        })();
+        match res {
+            Ok((rolled_back, mv_plan)) => {
+                if own_tx {
+                    self.commit_tx()?;
+                    if let Some(mv) = mv_plan {
+                        self.apply_pending_eml_moves(&[mv]);
+                    }
+                }
+                Ok(rolled_back)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Discard pending IMAP ops requested by the user. Any discarded `"move"` op is cleanly
+    /// rolled back to its origin folder with its original IMAP UID restored.
+    pub fn discard_pending_imap_ops_with_rollback(
+        &self,
+        ids: &[i64],
+    ) -> Result<(usize, Vec<RolledBackMoveOp>), StorageError> {
+        if ids.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let mut deferred_moves: Vec<super::PendingEmlMove> = Vec::new();
+        let mut rolled_back: Vec<RolledBackMoveOp> = Vec::new();
+        let mut discarded = 0usize;
+
+        self.begin_tx()?;
+        let res = (|| -> Result<(), StorageError> {
+            for &id in ids {
+                let Some(op) = self.get_pending_imap_op(id)? else {
+                    continue;
+                };
+                if op.op_kind == "move" {
+                    let (rb, mv_plan) =
+                        self.rollback_pending_move_op_db_only(&op, "discarded by user")?;
+                    if let Some(r) = rb {
+                        rolled_back.push(r);
+                    }
+                    if let Some(mv) = mv_plan {
+                        deferred_moves.push(mv);
+                    }
+                    discarded += 1;
+                } else {
+                    self.delete_pending_imap_op(id)?;
+                    discarded += 1;
+                }
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.commit_tx()?;
+                self.apply_pending_eml_moves(&deferred_moves);
+                Ok((discarded, rolled_back))
+            }
+            Err(e) => {
+                let _ = self.rollback_tx();
+                Err(e)
+            }
+        }
     }
 
     pub fn list_trusted_remote_senders(&self) -> Result<Vec<String>, StorageError> {

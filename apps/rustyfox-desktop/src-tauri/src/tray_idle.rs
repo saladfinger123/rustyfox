@@ -680,9 +680,24 @@ pub(crate) fn trigger_background_account_sync(
                     if mode == SyncMode::Full {
                         st.record_full_reconcile(&aid);
                     }
+                    for created_imap in &summary.auto_created_folders {
+                        crate::commands::messages::emit_folder_auto_created(
+                            Some(&app2),
+                            &aid,
+                            created_imap,
+                        );
+                    }
+                    if !summary.rolled_back_moves.is_empty() {
+                        crate::commands::messages::emit_imap_moves_rolled_back(
+                            Some(&app2),
+                            &summary.rolled_back_moves,
+                        );
+                    }
                     if mode == SyncMode::Full
                         || summary.messages_fetched > 0
                         || !summary.newly_fetched_inbox_ids.is_empty()
+                        || !summary.auto_created_folders.is_empty()
+                        || !summary.rolled_back_moves.is_empty()
                     {
                         let _ = app2.emit("mailbox-updated", ());
                         let unread = compute_total_unread(&st.db_pool);

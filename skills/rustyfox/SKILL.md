@@ -59,7 +59,7 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 | Tool | Required Policy Flag | Notes |
 | :--- | :--- | :--- |
 | `list_accounts` | `allow_read` | Filtered by `allowed_accounts` |
-| `list_folders` | `allow_read` | Folders & unread counts for an account |
+| `list_folders` | `allow_read` | Server-aligned folders & unread counts for an account (optional roles such as Archive may not exist until first use) |
 | `search_messages` | `allow_read` | Paged CJK + DSL search (`account_id`, `folder_id`, `offset`, `total`, `has_more`, `local_coverage`, `has_blocking_error`, `include_match_contexts`) |
 | `get_message` | `allow_read` | Framed body with `max_body_chars` (default 8000), `body_offset`, `body_truncated`, `next_body_offset`, optional `include_html` |
 | `get_thread` | `allow_read` | Chronological paged thread (`limit` default 10, `offset`, `max_body_chars` default 4000, `has_more`) |
@@ -73,10 +73,10 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 | `create_reply_draft` | `allow_draft` + `allow_read` | Prefills `Reply-To`/`From`, `Re:` subject, `In-Reply-To`; supports `reply_all` & `cc` |
 | `update_draft` | `allow_draft` + `allow_read` | Updates an existing local draft |
 | `set_message_flags` | `allow_mark_read_flag` | Marks read/unread or starred/unstarred + queues IMAP writeback |
-| `move_message` | `allow_move_archive_label` (+ `allow_delete` if target is Trash) | Same-account folder move + `.eml` SSOT move |
-| `archive_message` | `allow_move_archive_label` | Moves message to account Archive folder |
+| `move_message` | `allow_move_archive_label` (+ `allow_delete` if target is Trash) | Same-account folder move + `.eml` SSOT move; creates unconfirmed IMAP target before MOVE and rolls back on exhausted server rejection |
+| `archive_message` | `allow_move_archive_label` | Moves message to account Archive folder (creates Archive on IMAP using server namespace/delimiter first if absent) |
 | `manage_labels` | `allow_move_archive_label` | Add/remove a label on `message_id` or `message_ids` |
-| `delete_message` | `allow_delete` (`"ask"` or `true`; + `allow_permanent_delete` if `permanent=true`) | Trash by default; permanent delete is irreversible |
+| `delete_message` | `allow_delete` (`"ask"` or `true`; + `allow_permanent_delete` if `permanent=true`) | Moves to Trash by default (creating Trash on IMAP first if absent); permanent delete is irreversible |
 | `send_email` | `allow_send` (`"ask"` or `true`) | Enforces recipient count, domain allowlist, hourly quota, and approval hash |
 | `reply_email` | `allow_send` (`"ask"` or `true`) + `allow_read` | Honors `Reply-To`; supports `reply_all` (default `false`) and extra `cc` |
 | `forward_email` | `allow_send` (`"ask"` or `true`) + `allow_read` | Same send policy, domain check, and quota |

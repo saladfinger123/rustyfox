@@ -219,6 +219,7 @@ where
         is_read: Option<bool>,
         is_starred: Option<bool>,
         target_imap: Option<String>,
+        ensure_target_folder: bool,
     }
 
     struct PartialResolvedItem {
@@ -474,9 +475,15 @@ where
                         None
                     };
                     let star_opt = plan.star.then_some(true);
-                    let move_target = target_fld
-                        .filter(|f| f.imap_name != folder.imap_name)
-                        .map(|f| f.imap_name);
+                    let (move_target, ensure_target_folder) = match target_fld.filter(|f| f.imap_name != folder.imap_name) {
+                        Some(f) => {
+                            let ensure = f.uid_validity.is_none()
+                                && f.last_uid == 0
+                                && !f.imap_name.eq_ignore_ascii_case("INBOX");
+                            (Some(f.imap_name), ensure)
+                        }
+                        None => (None, false),
+                    };
                     if read_opt.is_some() || star_opt.is_some() || move_target.is_some() {
                         pending_filter_ops.push(PendingFilterWriteback {
                             msg_id: detail.header.id.clone(),
@@ -484,6 +491,7 @@ where
                             is_read: read_opt,
                             is_starred: star_opt,
                             target_imap: move_target,
+                            ensure_target_folder,
                         });
                     }
                 }
@@ -544,9 +552,15 @@ where
                         None
                     };
                     let star_opt = plan.star.then_some(true);
-                    let move_target = target_fld
-                        .filter(|f| f.imap_name != folder.imap_name)
-                        .map(|f| f.imap_name);
+                    let (move_target, ensure_target_folder) = match target_fld.filter(|f| f.imap_name != folder.imap_name) {
+                        Some(f) => {
+                            let ensure = f.uid_validity.is_none()
+                                && f.last_uid == 0
+                                && !f.imap_name.eq_ignore_ascii_case("INBOX");
+                            (Some(f.imap_name), ensure)
+                        }
+                        None => (None, false),
+                    };
                     if read_opt.is_some() || star_opt.is_some() || move_target.is_some() {
                         pending_filter_ops.push(PendingFilterWriteback {
                             msg_id: detail.header.id.clone(),
@@ -554,6 +568,7 @@ where
                             is_read: read_opt,
                             is_starred: star_opt,
                             target_imap: move_target,
+                            ensure_target_folder,
                         });
                     }
                 }
@@ -585,6 +600,11 @@ where
                     filter_writebacks_enqueued = true;
                 }
                 if let Some(target_imap) = op.target_imap {
+                    let payload = if op.ensure_target_folder {
+                        r#"{"ensure_target_folder":true}"#
+                    } else {
+                        "{}"
+                    };
                     store
                         .enqueue_imap_op_for_message(
                             &account.id,
@@ -592,7 +612,7 @@ where
                             &folder.imap_name,
                             Some(&target_imap),
                             op.uid,
-                            "{}",
+                            payload,
                             "",
                             Some(&op.msg_id),
                         )
@@ -855,9 +875,7 @@ where
     let mut summary = SyncSummary {
         account_id: account.id.clone(),
         folders_synced: 1,
-        messages_fetched: 0,
-        filters_matched: 0,
-        newly_fetched_inbox_ids: Vec::new(),
+        ..SyncSummary::default()
     };
     let display_name = if !folder.display_name.trim().is_empty() {
         folder.display_name.clone()

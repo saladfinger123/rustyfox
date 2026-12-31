@@ -1,6 +1,6 @@
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use rustyfox_core::model::{Account, AccountSyncPolicy, Folder, FolderRole, SyncTimeWindow};
+use rustyfox_core::model::{Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, SyncTimeWindow};
 
 use super::{
     StorageError, StorageStore, kind_to_str, role_to_str, row_to_account, str_to_role, tls_to_str,
@@ -26,6 +26,17 @@ pub struct RebuildMessageRow {
     pub is_read: bool,
     pub is_starred: bool,
     pub sync_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRoleFolder {
+    pub folder: Folder,
+    /// True when this call created the local folder row because the role was missing.
+    pub created_locally: bool,
+    /// True when the account is IMAP and the resolved folder is not yet confirmed on the
+    /// server (`uid_validity.is_none() && last_uid == 0` and not `INBOX`), so remote IMAP
+    /// writeback must `CREATE` (idempotent on ALREADYEXISTS) before `MOVE`/`APPEND`.
+    pub needs_remote_create: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
@@ -790,6 +801,143 @@ impl StorageStore {
         })
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Infer an account's personal IMAP namespace prefix (e.g. `"INBOX."`) from persisted
+    /// metadata or existing non-INBOX folders.
+    pub fn effective_imap_namespace_prefix(&self, account_id: &str) -> Result<String, StorageError> {
+        let stored = self.get_account_imap_namespace_prefix(account_id)?;
+        if !stored.is_empty() {
+            return Ok(stored);
+        }
+        let delim = self.get_account_imap_delimiter(account_id)?;
+        let folders = self.list_folders(account_id)?;
+        let expected_lower = format!("inbox{delim}");
+        let synced_non_inbox: Vec<&Folder> = folders
+            .iter()
+            .filter(|f| !f.imap_name.eq_ignore_ascii_case("INBOX") && f.uid_validity.is_some())
+            .collect();
+        let candidates: Vec<&Folder> = if !synced_non_inbox.is_empty() {
+            synced_non_inbox
+        } else {
+            folders
+                .iter()
+                .filter(|f| !f.imap_name.eq_ignore_ascii_case("INBOX"))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Ok(String::new());
+        }
+        let mut detected: Option<String> = None;
+        for f in candidates {
+            if !f.imap_name.to_ascii_lowercase().starts_with(&expected_lower) {
+                return Ok(String::new());
+            }
+            if detected.is_none() {
+                detected = Some(f.imap_name[..expected_lower.len()].to_string());
+            }
+        }
+        Ok(detected.unwrap_or_default())
+    }
+
+    /// Compute the canonical `(imap_name, display_name)` for creating a missing standard role
+    /// folder on `account_id`, honoring the server's IMAP namespace prefix and delimiter.
+    pub fn plan_role_folder_name(
+        &self,
+        account_id: &str,
+        role: FolderRole,
+    ) -> Result<(String, String), StorageError> {
+        let leaf = match role {
+            FolderRole::Inbox => return Ok(("INBOX".to_string(), "INBOX".to_string())),
+            FolderRole::Sent => "Sent",
+            FolderRole::Drafts => "Drafts",
+            FolderRole::Archive => "Archive",
+            FolderRole::Trash => "Trash",
+            FolderRole::Junk => "Junk",
+            FolderRole::Custom => {
+                return Err(StorageError::InvalidInput(
+                    "plan_role_folder_name requires a standard role".into(),
+                ));
+            }
+        };
+        let is_imap = self
+            .get_account(account_id)?
+            .is_some_and(|a| a.kind == AccountKind::Imap);
+        if !is_imap {
+            return Ok((leaf.to_string(), leaf.to_string()));
+        }
+        let prefix = self.effective_imap_namespace_prefix(account_id)?;
+        if prefix.is_empty() {
+            Ok((leaf.to_string(), leaf.to_string()))
+        } else {
+            let full = format!("{prefix}{leaf}");
+            Ok((full.clone(), full))
+        }
+    }
+
+    /// Single shared resolver for role-based folders across Desktop, MCP, Filters, and Outbox.
+    /// Returns an existing folder of `role` if present, or creates a local folder using the
+    /// server's namespace prefix and delimiter, indicating whether remote IMAP `CREATE` is needed.
+    pub fn resolve_or_create_role_folder(
+        &self,
+        account_id: &str,
+        role: FolderRole,
+    ) -> Result<ResolvedRoleFolder, StorageError> {
+        let is_imap = self
+            .get_account(account_id)?
+            .is_some_and(|a| a.kind == AccountKind::Imap);
+        if let Some(existing) = self.find_folder_by_role(account_id, role)? {
+            let needs_remote_create = is_imap
+                && role != FolderRole::Inbox
+                && existing.uid_validity.is_none()
+                && existing.last_uid == 0;
+            return Ok(ResolvedRoleFolder {
+                folder: existing,
+                created_locally: false,
+                needs_remote_create,
+            });
+        }
+        let (imap_name, display_name) = self.plan_role_folder_name(account_id, role)?;
+        let folder =
+            self.get_or_create_folder_with_display(account_id, &imap_name, &display_name, role)?;
+        let needs_remote_create = is_imap
+            && role != FolderRole::Inbox
+            && folder.uid_validity.is_none()
+            && folder.last_uid == 0;
+        Ok(ResolvedRoleFolder {
+            folder,
+            created_locally: true,
+            needs_remote_create,
+        })
+    }
+
+    /// Returns true if `imap_name` on an IMAP account has not yet been confirmed on the server
+    /// (`uid_validity IS NULL AND last_uid = 0`, or missing row), so remote writeback should
+    /// run idempotent `CREATE` before `MOVE`/`APPEND`.
+    pub fn folder_needs_remote_create(&self, account_id: &str, imap_name: &str) -> bool {
+        if imap_name.trim().is_empty() || imap_name.eq_ignore_ascii_case("INBOX") {
+            return false;
+        }
+        let Ok(Some(acct)) = self.get_account(account_id) else {
+            return false;
+        };
+        if acct.kind != AccountKind::Imap {
+            return false;
+        }
+        let row: Option<(Option<u32>, u32)> = self
+            .conn
+            .query_row(
+                "SELECT uid_validity, last_uid FROM folders WHERE account_id = ?1 AND imap_name = ?2",
+                params![account_id, imap_name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match row {
+            Some((None, 0)) | None => true,
+            Some(_) => false,
+        }
     }
 
     pub fn list_folder_message_ids(&self, folder_id: &str) -> Result<Vec<String>, StorageError> {

@@ -20,8 +20,9 @@ mod outbox;
 #[cfg(test)]
 mod tests;
 
-pub use accounts_folders::{FolderStats, FolderSyncSnapshot, RebuildMessageRow};
+pub use accounts_folders::{FolderStats, FolderSyncSnapshot, RebuildMessageRow, ResolvedRoleFolder};
 pub use drafts_imap::PendingImapOp;
+pub use rustyfox_core::model::RolledBackMoveOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
 pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};
 pub use messages_search::PendingEmlMove;

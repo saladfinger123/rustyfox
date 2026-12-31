@@ -9,7 +9,7 @@ use rustyfox_core::{
 };
 use rustyfox_proto::{
     idle::is_auth_error_msg,
-    imap::{ImapError, flush_pending_imap_ops_cancellable, imap_append_message_dedup},
+    imap::{ImapError, flush_pending_imap_ops_cancellable_report, imap_append_message_dedup},
     outbox::{
         OutboxError, enqueue_outgoing_to_outbox, finalize_outbox_append,
         finalize_outbox_smtp_outcome, prepare_outbox_append, prepare_outbox_send,
@@ -1078,9 +1078,7 @@ pub(crate) async fn sync_account_ui(
         return Ok(SyncSummary {
             account_id,
             folders_synced: 1,
-            messages_fetched: 0,
-            filters_matched: 0,
-            newly_fetched_inbox_ids: Vec::new(),
+            ..SyncSummary::default()
         });
     }
     let cancel_rx = state.subscribe_sync_cancel(&account.id);
@@ -1238,6 +1236,12 @@ pub(crate) async fn sync_account_ui(
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);
+    for created_imap in &summary.auto_created_folders {
+        crate::commands::messages::emit_folder_auto_created(Some(&app), &account.id, created_imap);
+    }
+    if !summary.rolled_back_moves.is_empty() {
+        crate::commands::messages::emit_imap_moves_rolled_back(Some(&app), &summary.rolled_back_moves);
+    }
     if !summary.newly_fetched_inbox_ids.is_empty() {
         crate::tray_idle::notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
     }
@@ -1291,9 +1295,7 @@ pub(crate) async fn sync_folder_ui(
         return Ok(SyncSummary {
             account_id,
             folders_synced: target_ids.len(),
-            messages_fetched: 0,
-            filters_matched: 0,
-            newly_fetched_inbox_ids: Vec::new(),
+            ..SyncSummary::default()
         });
     }
 
@@ -1412,6 +1414,12 @@ pub(crate) async fn sync_folder_ui(
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);
+    for created_imap in &summary.auto_created_folders {
+        crate::commands::messages::emit_folder_auto_created(Some(&app), &account.id, created_imap);
+    }
+    if !summary.rolled_back_moves.is_empty() {
+        crate::commands::messages::emit_imap_moves_rolled_back(Some(&app), &summary.rolled_back_moves);
+    }
     if !summary.newly_fetched_inbox_ids.is_empty() {
         crate::tray_idle::notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
     }
@@ -1444,9 +1452,7 @@ pub(crate) async fn sync_folder_older_ui(
         return Ok(SyncSummary {
             account_id,
             folders_synced: 1,
-            messages_fetched: 0,
-            filters_matched: 0,
-            newly_fetched_inbox_ids: Vec::new(),
+            ..SyncSummary::default()
         });
     }
     let cancel_rx = state.subscribe_sync_cancel(&account.id);
@@ -1505,6 +1511,12 @@ pub(crate) async fn sync_folder_older_ui(
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);
+    for created_imap in &summary.auto_created_folders {
+        crate::commands::messages::emit_folder_auto_created(Some(&app), &account.id, created_imap);
+    }
+    if !summary.rolled_back_moves.is_empty() {
+        crate::commands::messages::emit_imap_moves_rolled_back(Some(&app), &summary.rolled_back_moves);
+    }
     Ok(summary)
 }
 
@@ -1686,6 +1698,7 @@ pub(crate) async fn retry_pending_imap_ops(
     }
 
     let mut total_flushed = 0usize;
+    let mut any_rolled_back = false;
     let mut last_err: Option<String> = None;
     for acct in affected_accounts {
         let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
@@ -1716,7 +1729,7 @@ pub(crate) async fn retry_pending_imap_ops(
         let res = tokio::task::spawn_blocking(move || {
             let store = pool_bg.get().map_err(|e| ImapError::Protocol(e.to_string()))?;
             let rt = tokio::runtime::Handle::current();
-            rt.block_on(flush_pending_imap_ops_cancellable(
+            rt.block_on(flush_pending_imap_ops_cancellable_report(
                 &store,
                 &acct_bg,
                 &pw,
@@ -1727,13 +1740,29 @@ pub(crate) async fn retry_pending_imap_ops(
         .map_err(|e| ImapError::Protocol(e.to_string()))
         .and_then(|inner| inner);
         match res {
-            Ok(flushed) => total_flushed += flushed,
+            Ok(rep) => {
+                total_flushed += rep.flushed;
+                for created_imap in &rep.created_folders {
+                    crate::commands::messages::emit_folder_auto_created(
+                        Some(&app),
+                        &acct.id,
+                        created_imap,
+                    );
+                }
+                if !rep.rolled_back_moves.is_empty() {
+                    any_rolled_back = true;
+                    crate::commands::messages::emit_imap_moves_rolled_back(
+                        Some(&app),
+                        &rep.rolled_back_moves,
+                    );
+                }
+            }
             Err(ImapError::Cancelled) => {}
             Err(e) => last_err = Some(e.to_string()),
         }
     }
 
-    if total_flushed > 0 {
+    if total_flushed > 0 || any_rolled_back {
         let _ = app.emit("mailbox-updated", ());
     } else if let Some(err) = last_err {
         return Err(err);
@@ -1743,6 +1772,7 @@ pub(crate) async fn retry_pending_imap_ops(
 
 #[tauri::command]
 pub(crate) async fn discard_pending_imap_ops(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     op_ids: Vec<i64>,
 ) -> Result<usize, String> {
@@ -1750,12 +1780,16 @@ pub(crate) async fn discard_pending_imap_ops(
         return Ok(0);
     }
     let pool = state.db_pool.clone();
-    tokio::task::spawn_blocking(move || {
+    let (discarded, rolled_back) = tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         store
-            .delete_pending_imap_ops(&op_ids)
+            .discard_pending_imap_ops_with_rollback(&op_ids)
             .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    if discarded > 0 || !rolled_back.is_empty() {
+        let _ = app.emit("mailbox-updated", ());
+    }
+    Ok(discarded)
 }

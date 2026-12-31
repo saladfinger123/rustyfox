@@ -15,7 +15,7 @@ use rustyfox_core::{
         MessageDetail, MessageSyncState, RetentionPolicy, SyncDownloadScope, SyncTimeWindow,
     },
 };
-use rustyfox_storage::{EmlStore, FolderSyncSnapshot, StorageStore, eml_store::hex_sha256};
+use rustyfox_storage::{EmlStore, FolderSyncSnapshot, RolledBackMoveOp, StorageStore, eml_store::hex_sha256};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
@@ -98,6 +98,10 @@ pub struct SyncSummary {
     pub filters_matched: usize,
     #[serde(default)]
     pub newly_fetched_inbox_ids: Vec<String>,
+    #[serde(default)]
+    pub auto_created_folders: Vec<String>,
+    #[serde(default)]
+    pub rolled_back_moves: Vec<RolledBackMoveOp>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
@@ -533,10 +537,7 @@ async fn sync_account_imap_with_policy_and_progress(
         if account.kind != AccountKind::Imap {
             return Ok(SyncSummary {
                 account_id: account.id.clone(),
-                folders_synced: 0,
-                messages_fetched: 0,
-                filters_matched: 0,
-                newly_fetched_inbox_ids: Vec::new(),
+                ..SyncSummary::default()
             });
         }
 
@@ -645,10 +646,7 @@ pub async fn sync_folders_imap_with_progress_and_cancel(
         if account.kind != AccountKind::Imap || folder_ids.is_empty() {
             return Ok(SyncSummary {
                 account_id: account.id.clone(),
-                folders_synced: 0,
-                messages_fetched: 0,
-                filters_matched: 0,
-                newly_fetched_inbox_ids: Vec::new(),
+                ..SyncSummary::default()
             });
         }
         let valid_ids: Vec<String> = {
@@ -671,10 +669,7 @@ pub async fn sync_folders_imap_with_progress_and_cancel(
         if valid_ids.is_empty() {
             return Ok(SyncSummary {
                 account_id: account.id.clone(),
-                folders_synced: 0,
-                messages_fetched: 0,
-                filters_matched: 0,
-                newly_fetched_inbox_ids: Vec::new(),
+                ..SyncSummary::default()
             });
         }
         let policy = store
@@ -857,17 +852,24 @@ where
         return Err(ImapError::Cancelled);
     }
     // Flush any offline local writebacks before fetching remote state so local edits win cleanly.
-    if let Err(err) =
-        flush_pending_imap_ops_on_session_cancellable(store, session, caps, &account.id, cancel)
-            .await
+    let mut pre_created_folders: Vec<String> = Vec::new();
+    let mut pre_rolled_back: Vec<RolledBackMoveOp> = Vec::new();
+    match flush_pending_imap_ops_on_session_cancellable(store, session, caps, &account.id, cancel)
+        .await
     {
-        if err.is_cancelled() || err.is_transient_network() {
-            return Err(err);
+        Ok(rep) => {
+            pre_created_folders.extend(rep.created_folders);
+            pre_rolled_back.extend(rep.rolled_back_moves);
         }
-        eprintln!(
-            "[imap] flush_pending_imap_ops warning for account {}: {}",
-            account.id, err
-        );
+        Err(err) => {
+            if err.is_cancelled() || err.is_transient_network() {
+                return Err(err);
+            }
+            eprintln!(
+                "[imap] flush_pending_imap_ops warning for account {}: {}",
+                account.id, err
+            );
+        }
     }
     if let Err(err) = crate::outbox::flush_pending_outbox_sent_copies_on_session_cancellable(
         store,
@@ -998,6 +1000,8 @@ where
         messages_fetched: 0,
         filters_matched: 0,
         newly_fetched_inbox_ids: Vec::new(),
+        auto_created_folders: pre_created_folders,
+        rolled_back_moves: pre_rolled_back,
     };
     let mut synced_folder_ids: Vec<String> = Vec::new();
     let mut first_err: Option<ImapError> = None;
@@ -1896,11 +1900,19 @@ where
         if cancel.is_cancelled() {
             return Err(ImapError::Cancelled.into());
         }
-        if let Err(ImapError::Cancelled) =
-            flush_pending_imap_ops_on_session_cancellable(store, session, caps, &account.id, cancel)
-                .await
+        match flush_pending_imap_ops_on_session_cancellable(store, session, caps, &account.id, cancel)
+            .await
         {
-            return Err(ImapError::Cancelled.into());
+            Ok(rep) => {
+                for f in rep.created_folders {
+                    if !summary.auto_created_folders.contains(&f) {
+                        summary.auto_created_folders.push(f);
+                    }
+                }
+                summary.rolled_back_moves.extend(rep.rolled_back_moves);
+            }
+            Err(ImapError::Cancelled) => return Err(ImapError::Cancelled.into()),
+            Err(_) => {}
         }
     }
     Ok(true)

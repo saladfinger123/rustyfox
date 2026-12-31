@@ -9,7 +9,7 @@ use rustyfox_core::{
     mime::{decode_mutf7_folder, infer_folder_role_detailed},
     model::{Account, FolderRole, TlsMode},
 };
-use rustyfox_storage::StorageStore;
+use rustyfox_storage::{RolledBackMoveOp, StorageStore};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
@@ -189,6 +189,54 @@ impl ImapError {
 
     pub fn is_cancelled(&self) -> bool {
         matches!(self, ImapError::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MoveAndResolveOutcome {
+    pub resolved_uids: HashMap<String, u32>,
+    pub target_created: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FlushPendingOpsReport {
+    pub flushed: usize,
+    pub created_folders: Vec<String>,
+    pub rolled_back_moves: Vec<RolledBackMoveOp>,
+}
+
+/// Returns true when a server `CREATE` error indicates the mailbox already exists
+/// (RFC 5530 `[ALREADYEXISTS]` or common server wording), which must be treated as success.
+pub fn is_mailbox_already_exists_error(err: &ImapError) -> bool {
+    let ImapError::Protocol(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("alreadyexists")
+        || lower.contains("already exists")
+        || lower.contains("mailbox exists")
+        || lower.contains("folder exists")
+        || lower.contains("duplicate folder")
+        || msg.contains("已存在")
+}
+
+/// Ensure `imap_name` exists on the server via `CREATE`.
+/// Returns `Ok(true)` if newly created, `Ok(false)` if the server reported it already exists,
+/// or `Err(e)` for transient network failures or explicit server rejections.
+pub async fn imap_ensure_folder_on_session<T>(
+    session: &mut Session<T>,
+    imap_name: &str,
+) -> Result<bool, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if imap_name.trim().is_empty() || imap_name.eq_ignore_ascii_case("INBOX") {
+        return Ok(false);
+    }
+    match imap_create_folder_on_session(session, imap_name).await {
+        Ok(()) => Ok(true),
+        Err(e) if is_mailbox_already_exists_error(&e) => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -844,7 +892,14 @@ where
                 }
             }
             Err(e) if e.is_transient_network() => return Err(e),
-            Err(_) => {}
+            Err(_) => {
+                // Target Sent folder may not exist yet on the server; try idempotent CREATE before APPEND.
+                match imap_ensure_folder_on_session(session, folder_imap_name).await {
+                    Ok(_) => {}
+                    Err(ce) if ce.is_transient_network() => return Err(ce),
+                    Err(_) => {}
+                }
+            }
         }
     }
     imap_append_message_on_session(session, folder_imap_name, raw_eml, seen).await?;
@@ -925,10 +980,46 @@ pub async fn imap_move_messages_and_resolve_uids(
     uids: &[u32],
     msg_rfc_ids: &[(String, String)],
 ) -> Result<std::collections::HashMap<String, u32>, ImapError> {
+    imap_move_messages_and_resolve_uids_with_ensure(
+        account,
+        password,
+        src_folder,
+        target_folder,
+        uids,
+        msg_rfc_ids,
+        false,
+    )
+    .await
+    .map(|o| o.resolved_uids)
+}
+
+/// Move `uids` from `src_folder` to `target_folder`, optionally ensuring `target_folder` exists
+/// via `CREATE` (treating ALREADYEXISTS as success) strictly BEFORE issuing `MOVE`.
+pub async fn imap_move_messages_and_resolve_uids_with_ensure(
+    account: &Account,
+    password: &str,
+    src_folder: &str,
+    target_folder: &str,
+    uids: &[u32],
+    msg_rfc_ids: &[(String, String)],
+    ensure_target_folder: bool,
+) -> Result<MoveAndResolveOutcome, ImapError> {
     Box::pin(async move {
         let client = connect_imap_tls(account).await?;
         let (mut session, caps) =
             login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let mut target_created = false;
+        if ensure_target_folder && src_folder != target_folder {
+            match imap_ensure_folder_on_session(&mut session, target_folder).await {
+                Ok(created) => {
+                    target_created = created;
+                }
+                Err(e) => {
+                    logout_with_timeout(&mut session).await;
+                    return Err(e);
+                }
+            }
+        }
         let move_res =
             imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
         let mut resolved = std::collections::HashMap::new();
@@ -967,7 +1058,10 @@ pub async fn imap_move_messages_and_resolve_uids(
             }
         }
         logout_with_timeout(&mut session).await;
-        move_res.map(|()| resolved)
+        move_res.map(|()| MoveAndResolveOutcome {
+            resolved_uids: resolved,
+            target_created,
+        })
     })
     .await
 }
@@ -1117,6 +1211,7 @@ where
     let mut never = crate::sync::SyncCancelReceiver::never();
     flush_pending_imap_ops_on_session_cancellable(store, session, caps, account_id, &mut never)
         .await
+        .map(|r| r.flushed)
 }
 
 pub async fn flush_pending_imap_ops_on_session_cancellable<T>(
@@ -1125,7 +1220,7 @@ pub async fn flush_pending_imap_ops_on_session_cancellable<T>(
     caps: &[String],
     account_id: &str,
     cancel: &mut crate::sync::SyncCancelReceiver,
-) -> Result<usize, ImapError>
+) -> Result<FlushPendingOpsReport, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
@@ -1136,7 +1231,7 @@ where
         .list_pending_imap_ops(account_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
     if ops.is_empty() {
-        return Ok(0);
+        return Ok(FlushPendingOpsReport::default());
     }
     // Always run `set_flags` before `move`/`delete_permanent` for the same `(folder, uid)`
     // so flag updates queued after a local offline move land before the UID leaves its origin folder.
@@ -1159,14 +1254,15 @@ where
     let mut folder_uidvalidity_ok: HashMap<String, bool> = HashMap::new();
     let mut failed_flag_uids: std::collections::HashSet<(String, u32)> =
         std::collections::HashSet::new();
-    let mut flushed = 0usize;
+    let mut ensured_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut report = FlushPendingOpsReport::default();
     for op in ops {
         if cancel.is_cancelled() {
             return Err(ImapError::Cancelled);
         }
         if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
-            // Keep dead-lettered ops in `imap_pending_ops` so `pending_uids_by_folder`
-            // continues protecting local deletes/moves from sync resurrection.
+            // Keep dead-lettered non-move ops in `imap_pending_ops`; move ops are rolled back
+            // as soon as they reach MAX_PENDING_IMAP_OP_ATTEMPTS.
             continue;
         }
         if op.op_kind == "append_sent" {
@@ -1181,6 +1277,29 @@ where
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&op.src_folder_imap);
+            if !ensured_targets.contains(target) && store.folder_needs_remote_create(account_id, target) {
+                match cancel
+                    .run(imap_ensure_folder_on_session(session, target))
+                    .await
+                {
+                    Ok(created) => {
+                        ensured_targets.insert(target.to_string());
+                        if created && !report.created_folders.iter().any(|f| f == target) {
+                            report.created_folders.push(target.to_string());
+                        }
+                    }
+                    Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
+                    Err(e) => {
+                        let err_msg = e.to_string();
+                        if e.is_transient_network() {
+                            let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
+                            return Err(e);
+                        }
+                        let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
+                        continue;
+                    }
+                }
+            }
             match store.read_eml_bytes(rel_path) {
                 Ok(Some(raw_eml)) => {
                     match cancel
@@ -1189,7 +1308,7 @@ where
                     {
                         Ok(()) => {
                             let _ = store.delete_pending_imap_op(op.id);
-                            flushed += 1;
+                            report.flushed += 1;
                         }
                         Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                         Err(e) => {
@@ -1254,7 +1373,13 @@ where
                             let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
                             return Err(e);
                         }
-                        let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
+                        if let Ok(Some(rb)) = store.mark_pending_imap_op_failed_or_rollback(
+                            op.id,
+                            &err_msg,
+                            MAX_PENDING_IMAP_OP_ATTEMPTS,
+                        ) {
+                            report.rolled_back_moves.push(rb);
+                        }
                         continue;
                     }
                 };
@@ -1286,15 +1411,47 @@ where
             }
             "move" => {
                 let target = op.target_folder_imap.as_deref().unwrap_or("Archive");
-                cancel
-                    .run(imap_move_messages_on_session(
-                        session,
-                        caps,
-                        &op.src_folder_imap,
-                        target,
-                        &[op.uid],
-                    ))
-                    .await
+                let payload: serde_json::Value =
+                    serde_json::from_str(&op.payload_json).unwrap_or_default();
+                let ensure_target = payload
+                    .get("ensure_target_folder")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+                    || store.folder_needs_remote_create(account_id, target);
+                let ensure_res = if ensure_target
+                    && target != op.src_folder_imap
+                    && !ensured_targets.contains(target)
+                {
+                    match cancel
+                        .run(imap_ensure_folder_on_session(session, target))
+                        .await
+                    {
+                        Ok(created) => {
+                            ensured_targets.insert(target.to_string());
+                            if created && !report.created_folders.iter().any(|f| f == target) {
+                                report.created_folders.push(target.to_string());
+                            }
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                };
+                match ensure_res {
+                    Ok(()) => {
+                        cancel
+                            .run(imap_move_messages_on_session(
+                                session,
+                                caps,
+                                &op.src_folder_imap,
+                                target,
+                                &[op.uid],
+                            ))
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "delete_permanent" => {
                 cancel
@@ -1311,7 +1468,7 @@ where
         match res {
             Ok(()) => {
                 let _ = store.delete_pending_imap_op(op.id);
-                flushed += 1;
+                report.flushed += 1;
             }
             Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
             Err(e) => {
@@ -1323,18 +1480,35 @@ where
                     let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
                     return Err(e);
                 }
-                let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
-                if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
-                    eprintln!(
-                        "[imap] dead-lettered pending op {} (kind={}, folder={}, uid={}) after reaching max attempts ({}): {}",
-                        op.id, op.op_kind, op.src_folder_imap, op.uid, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
-                    );
+                match store.mark_pending_imap_op_failed_or_rollback(
+                    op.id,
+                    &err_msg,
+                    MAX_PENDING_IMAP_OP_ATTEMPTS,
+                ) {
+                    Ok(Some(rb)) => {
+                        eprintln!(
+                            "[imap] rolled back pending move op {} (msg={}, {} -> {}, uid={}) after reaching max attempts ({}): {}",
+                            op.id, rb.message_id, rb.src_folder_imap, rb.target_folder_imap, rb.uid, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
+                        );
+                        report.rolled_back_moves.push(rb);
+                    }
+                    Ok(None) => {
+                        if op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS {
+                            eprintln!(
+                                "[imap] dead-lettered pending op {} (kind={}, folder={}, uid={}) after reaching max attempts ({}): {}",
+                                op.id, op.op_kind, op.src_folder_imap, op.uid, MAX_PENDING_IMAP_OP_ATTEMPTS, err_msg
+                            );
+                        }
+                    }
+                    Err(db_err) => {
+                        eprintln!("[imap] failed to record/rollback pending op {}: {db_err}", op.id);
+                    }
                 }
                 // Protocol errors (NO/BAD) affect only this op; continue flushing remaining ops.
             }
         }
     }
-    Ok(flushed)
+    Ok(report)
 }
 
 /// Connect to the account's IMAP server and flush queued pending operations.
@@ -1344,7 +1518,9 @@ pub async fn flush_pending_imap_ops(
     password: &str,
 ) -> Result<usize, ImapError> {
     let mut never = crate::sync::SyncCancelReceiver::never();
-    flush_pending_imap_ops_cancellable(store, account, password, &mut never).await
+    flush_pending_imap_ops_cancellable_report(store, account, password, &mut never)
+        .await
+        .map(|r| r.flushed)
 }
 
 pub async fn flush_pending_imap_ops_cancellable(
@@ -1353,6 +1529,17 @@ pub async fn flush_pending_imap_ops_cancellable(
     password: &str,
     cancel: &mut crate::sync::SyncCancelReceiver,
 ) -> Result<usize, ImapError> {
+    flush_pending_imap_ops_cancellable_report(store, account, password, cancel)
+        .await
+        .map(|r| r.flushed)
+}
+
+pub async fn flush_pending_imap_ops_cancellable_report(
+    store: &StorageStore,
+    account: &Account,
+    password: &str,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<FlushPendingOpsReport, ImapError> {
     Box::pin(async move {
         if cancel.is_cancelled() {
             return Err(ImapError::Cancelled);

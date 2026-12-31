@@ -1155,6 +1155,34 @@ export function useMailbox({
           toast.success(t("otp.copiedToast", { code: evt.payload }));
         }
       }),
+      listen<{ account_id: string; imap_name: string; display_name: string }>(
+        "folder-auto-created",
+        (evt) => {
+          const p = evt.payload;
+          if (!p) return;
+          toast.info(t("folder.autoCreatedToast", { name: p.display_name || p.imap_name }));
+          void refreshFoldersAndLabelsRef.current();
+        },
+      ),
+      listen<{
+        account_id: string;
+        count: number;
+        src_folder_imap: string;
+        src_folder_display: string;
+        target_folder_imap: string;
+        reason: string;
+      }>("imap-move-rolled-back", (evt) => {
+        const p = evt.payload;
+        if (!p) return;
+        toast.warning(
+          t("folder.moveRolledBackToast", {
+            count: p.count,
+            folder: p.src_folder_display || p.src_folder_imap,
+          }),
+        );
+        void refreshFoldersAndLabelsRef.current();
+        void refreshMessagesRef.current({ background: true });
+      }),
     ])
       .then((fns) => {
         if (cancelled) fns.forEach((fn) => fn());

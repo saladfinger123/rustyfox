@@ -1053,14 +1053,14 @@ pub(super) async fn handle_delete_message(
                 trash_folder_id: None,
             })?))
         } else {
-            let trash = match store
-                .find_folder_by_role(&detail.header.account_id, FolderRole::Trash)
-                .map_err(|e| (-32000, e.to_string()))?
-            {
-                Some(f) => f,
-                None => store
-                    .get_or_create_folder(&detail.header.account_id, "Trash", FolderRole::Trash)
-                    .map_err(|e| (-32000, e.to_string()))?,
+            let resolved_trash = store
+                .resolve_or_create_role_folder(&detail.header.account_id, FolderRole::Trash)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let trash = resolved_trash.folder;
+            let move_payload = if resolved_trash.needs_remote_create {
+                r#"{"ensure_target_folder":true}"#
+            } else {
+                "{}"
             };
             store.begin_tx().map_err(|e| (-32000, e.to_string()))?;
             let tx_res = (|| -> Result<Option<rustyfox_storage::PendingEmlMove>, String> {
@@ -1076,7 +1076,7 @@ pub(super) async fn handle_delete_message(
                         src_folder.as_ref(),
                         Some(&trash),
                         detail.header.imap_uid,
-                        "{}",
+                        move_payload,
                     )?;
                 }
                 Ok(mv_plan)
@@ -1308,6 +1308,14 @@ pub(super) async fn handle_move_message(
                 .move_message_db_only(&input.message_id, &input.target_folder_id, true)
                 .map_err(|e| e.to_string())?;
             if moved {
+                let move_payload = if target_folder.uid_validity.is_none()
+                    && target_folder.last_uid == 0
+                    && !target_folder.imap_name.eq_ignore_ascii_case("INBOX")
+                {
+                    r#"{"ensure_target_folder":true}"#
+                } else {
+                    "{}"
+                };
                 super::authz::enqueue_imap_writeback_if_online(
                     &store,
                     &detail.header.account_id,
@@ -1316,7 +1324,7 @@ pub(super) async fn handle_move_message(
                     src_folder.as_ref(),
                     Some(&target_folder),
                     detail.header.imap_uid,
-                    "{}",
+                    move_payload,
                 )?;
             }
             Ok((moved, mv_plan))

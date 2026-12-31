@@ -1900,6 +1900,8 @@ export const zhCN = {
   "search.resultsTitle": "搜索结果",
   "search.moreChipsTitle": "展开其余 {count} 个条件",
   "search.collapseChips": "收起",
+  "folder.autoCreatedToast": "已在服务器创建文件夹“{name}”",
+  "folder.moveRolledBackToast": "服务器拒绝移动，已将 {count} 封邮件恢复到原文件夹“{folder}”",
 } as const;
 
 export type I18nKey = keyof typeof zhCN;
