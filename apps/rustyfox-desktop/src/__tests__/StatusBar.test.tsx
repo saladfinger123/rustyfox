@@ -120,7 +120,7 @@ describe("StatusBar", () => {
             acc_1: {
               account_id: "acc_1",
               stage: "fetching",
-              folder_name: "MGS-III",
+              folder_name: "Project Alpha",
               folder_index: 2,
               folder_total: 4,
               fetched: 25,
@@ -144,7 +144,7 @@ describe("StatusBar", () => {
         />
       </I18nProvider>,
     );
-    expect(screen.getByText("alice@example.com: Fetching MGS-III (25/50)")).toBeTruthy();
+    expect(screen.getByText("alice@example.com: Fetching Project Alpha (25/50)")).toBeTruthy();
     expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("38");
     expect(screen.getByText("3 selected")).toBeTruthy();
   });

@@ -10,6 +10,30 @@ pub async fn hydrate_message_from_imap(
     message_id: &str,
     download_full: bool,
 ) -> Result<MessageDetail, ImapError> {
+    hydrate_message_from_imap_cancellable(
+        store,
+        eml_store,
+        account,
+        password,
+        message_id,
+        download_full,
+        SyncCancelReceiver::never(),
+    )
+    .await
+}
+
+pub async fn hydrate_message_from_imap_cancellable(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    message_id: &str,
+    download_full: bool,
+    mut cancel: SyncCancelReceiver,
+) -> Result<MessageDetail, ImapError> {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     let mut existing = store
         .get_message_detail(message_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?
@@ -37,11 +61,17 @@ pub async fn hydrate_message_from_imap(
         .get_account_sync_policy(&account.id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
 
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let client = cancel.run(connect_imap_tls(account)).await?;
+    let (mut session, _caps) = cancel
+        .run(login_and_prepare_session(
+            client,
+            &account.username,
+            password,
+            account.send_imap_id,
+        ))
+        .await?;
     let mut reconnector = TlsAccountReconnector { account, password };
-    let res = hydrate_message_with_reconnect(
+    let res = hydrate_message_with_reconnect_cancellable(
         store,
         eml_store,
         account,
@@ -51,13 +81,16 @@ pub async fn hydrate_message_from_imap(
         &policy,
         download_full,
         Some(&mut reconnector),
+        &mut cancel,
     )
     .await;
-    logout_with_timeout(&mut session).await;
+    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+        logout_with_timeout(&mut session).await;
+    }
     res
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(super) async fn hydrate_message_with_reconnect<T, R>(
     store: &StorageStore,
     eml_store: &EmlStore,
@@ -67,13 +100,14 @@ pub(super) async fn hydrate_message_with_reconnect<T, R>(
     folder: &Folder,
     policy: &AccountSyncPolicy,
     download_full: bool,
-    mut reconnector: Option<&mut R>,
+    reconnector: Option<&mut R>,
 ) -> Result<MessageDetail, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
     R: ImapReconnector<T>,
 {
-    match hydrate_message_on_session(
+    let mut never = SyncCancelReceiver::never();
+    hydrate_message_with_reconnect_cancellable(
         store,
         eml_store,
         account,
@@ -82,10 +116,44 @@ where
         folder,
         policy,
         download_full,
+        reconnector,
+        &mut never,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn hydrate_message_with_reconnect_cancellable<T, R>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    existing: &MessageDetail,
+    folder: &Folder,
+    policy: &AccountSyncPolicy,
+    download_full: bool,
+    mut reconnector: Option<&mut R>,
+    cancel: &mut SyncCancelReceiver,
+) -> Result<MessageDetail, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+    R: ImapReconnector<T>,
+{
+    match hydrate_message_on_session_cancellable(
+        store,
+        eml_store,
+        account,
+        session,
+        existing,
+        folder,
+        policy,
+        download_full,
+        cancel,
     )
     .await
     {
         Ok(detail) => Ok(detail),
+        Err(ImapError::Cancelled) => Err(ImapError::Cancelled),
         Err(err)
             if !download_full
                 && (is_bodystructure_missing_or_empty(&err)
@@ -107,7 +175,9 @@ where
                     "[imap] hydrate BODYSTRUCTURE failed for message {}, reconnecting with full fetch fallback: {err}",
                     existing.header.id
                 );
-                let (new_sess, _caps) = reconnector.as_mut().expect("checked is_some").reconnect().await?;
+                let (new_sess, _caps) = cancel
+                    .run(reconnector.as_mut().expect("checked is_some").reconnect())
+                    .await?;
                 *session = new_sess;
             } else {
                 eprintln!(
@@ -115,7 +185,7 @@ where
                     existing.header.id
                 );
             }
-            hydrate_message_on_session(
+            hydrate_message_on_session_cancellable(
                 store,
                 eml_store,
                 account,
@@ -124,6 +194,7 @@ where
                 folder,
                 policy,
                 true,
+                cancel,
             )
             .await
         }
@@ -131,7 +202,7 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) async fn hydrate_message_on_session<T>(
     store: &StorageStore,
     eml_store: &EmlStore,
@@ -145,18 +216,52 @@ pub(crate) async fn hydrate_message_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let mut never = SyncCancelReceiver::never();
+    hydrate_message_on_session_cancellable(
+        store,
+        eml_store,
+        account,
+        session,
+        existing,
+        folder,
+        policy,
+        download_full,
+        &mut never,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn hydrate_message_on_session_cancellable<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    existing: &MessageDetail,
+    folder: &Folder,
+    policy: &AccountSyncPolicy,
+    download_full: bool,
+    cancel: &mut SyncCancelReceiver,
+) -> Result<MessageDetail, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     let Some(uid) = existing.header.imap_uid else {
         return Err(ImapError::Protocol(
             "cannot hydrate offline message without IMAP UID".into(),
         ));
     };
-    let mailbox = with_imap_timeout("IMAP SELECT HYDRATE", async {
-        session
-            .select(&folder.imap_name)
-            .await
-            .map_err(|e| map_imap_err(&format!("SELECT '{}' failed", folder.imap_name), e))
-    })
-    .await?;
+    let mailbox = cancel
+        .run(with_imap_timeout("IMAP SELECT HYDRATE", async {
+            session
+                .select(&folder.imap_name)
+                .await
+                .map_err(|e| map_imap_err(&format!("SELECT '{}' failed", folder.imap_name), e))
+        }))
+        .await?;
     if let (Some(expected_uv), Some(actual_uv)) = (folder.uid_validity, mailbox.uid_validity)
         && expected_uv != actual_uv
     {
@@ -170,21 +275,26 @@ where
     let message_id = existing.header.id.as_str();
     if download_full {
         let fetches: Vec<_> = {
-            let stream = with_imap_timeout("IMAP UID HYDRATE FULL", async {
-                session
-                    .uid_fetch(&uid_str, "(UID FLAGS BODY.PEEK[])")
-                    .await
-                    .map_err(|e| map_imap_err("UID BODY.PEEK[] hydrate failed", e))
-            })
-            .await?;
-            collect_stream_with_idle_timeout(
+            let stream = cancel
+                .run(with_imap_timeout("IMAP UID HYDRATE FULL", async {
+                    session
+                        .uid_fetch(&uid_str, "(UID FLAGS BODY.PEEK[])")
+                        .await
+                        .map_err(|e| map_imap_err("UID BODY.PEEK[] hydrate failed", e))
+                }))
+                .await?;
+            collect_stream_with_idle_timeout_cancellable(
                 "IMAP UID HYDRATE FULL",
                 stream,
                 IMAP_BODY_IDLE_TIMEOUT,
                 IMAP_STREAM_MAX_TOTAL,
+                cancel,
             )
             .await?
         };
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
         let item = fetches
             .into_iter()
             .find(|f| f.uid == Some(uid) && f.body().is_some())
@@ -227,18 +337,20 @@ where
             .ok_or_else(|| ImapError::Protocol("message disappeared after hydration".into()))
     } else {
         let fetches: Vec<_> = {
-            let stream = with_imap_timeout("IMAP UID BODYSTRUCTURE HYDRATE", async {
-                session
-                    .uid_fetch(&uid_str, "(UID BODYSTRUCTURE)")
-                    .await
-                    .map_err(|e| map_imap_err("UID BODYSTRUCTURE hydrate failed", e))
-            })
-            .await?;
-            collect_stream_with_idle_timeout(
+            let stream = cancel
+                .run(with_imap_timeout("IMAP UID BODYSTRUCTURE HYDRATE", async {
+                    session
+                        .uid_fetch(&uid_str, "(UID BODYSTRUCTURE)")
+                        .await
+                        .map_err(|e| map_imap_err("UID BODYSTRUCTURE hydrate failed", e))
+                }))
+                .await?;
+            collect_stream_with_idle_timeout_cancellable(
                 "IMAP UID BODYSTRUCTURE HYDRATE",
                 stream,
                 IMAP_STREAM_IDLE_TIMEOUT,
                 IMAP_STREAM_MAX_TOTAL,
+                cancel,
             )
             .await?
         };
@@ -252,6 +364,7 @@ where
             uid,
             &parsed_bs,
             policy.download_inline_images_kb,
+            cancel,
         )
         .await?
         else {
@@ -259,6 +372,9 @@ where
                 "IMAP server returned no body sections; keeping message as headers_only".into(),
             ));
         };
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
         let refreshed_atts = attachments_from_parsed_bs(message_id, &parsed_bs);
         store
             .upgrade_message_to_body_only(

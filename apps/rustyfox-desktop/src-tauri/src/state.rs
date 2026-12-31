@@ -9,9 +9,10 @@ use rustyfox_core::{
     filters::{FilterAction, FilterCondition, FilterMatchMode},
     model::{AccountSyncPolicy, AttachmentMeta, Label, MessageHeader, ThreadSummary},
     otp::DetectedAuthInfo,
+    search::{SearchLocalCoverage, SearchMatchContext, SearchWarning},
 };
 use rustyfox_mcp_core::{McpApprovalBroker, McpEventBus, McpPolicy, http::validate_bearer_token};
-use rustyfox_proto::sync::SyncMode;
+use rustyfox_proto::sync::{AccountDeleteGuard, SyncCancelReceiver, SyncCancelRegistry, SyncMode};
 use rustyfox_storage::{PooledStorage, StoragePool, WindowsCredentialStore};
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -121,6 +122,7 @@ pub(crate) struct AppState {
     pub(crate) approved_read_paths: Mutex<HashSet<String>>,
     pub(crate) approved_write_paths: Mutex<HashSet<String>>,
     pub(crate) sync_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    pub(crate) sync_cancels: SyncCancelRegistry,
     pub(crate) global_storage_lock: Arc<tokio::sync::RwLock<()>>,
     pub(crate) last_full_reconcile: Mutex<HashMap<String, Instant>>,
     pub(crate) sync_dirty: Mutex<HashMap<String, SyncMode>>,
@@ -165,6 +167,32 @@ impl AppState {
             .entry(account_id.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    pub(crate) fn subscribe_sync_cancel(&self, account_id: &str) -> SyncCancelReceiver {
+        self.sync_cancels.subscribe(account_id)
+    }
+
+    pub(crate) fn is_account_deleting(&self, account_id: &str) -> bool {
+        self.sync_cancels.is_deleting(account_id)
+    }
+
+    pub(crate) fn begin_account_delete(&self, account_id: &str) -> Result<AccountDeleteGuard, String> {
+        self.sync_cancels.begin_delete(account_id).map_err(|_| {
+            self.tr(
+                "该账户正在删除中，请稍候",
+                "Account deletion is already in progress",
+            )
+            .to_string()
+        })
+    }
+
+    pub(crate) fn clear_full_reconcile(&self, account_id: &str) {
+        let mut guard = self
+            .last_full_reconcile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.remove(account_id);
     }
 
     #[cfg(test)]
@@ -261,6 +289,25 @@ impl AppState {
         state: &str,
         last_error: Option<String>,
     ) {
+        if self.is_account_deleting(account_id) {
+            return;
+        }
+        if state == "offline"
+            && self
+                .idle_handles
+                .lock()
+                .map(|g| !g.contains_key(account_id))
+                .unwrap_or(false)
+            && self
+                .db_pool
+                .get()
+                .ok()
+                .and_then(|s| s.get_account(account_id).ok())
+                .flatten()
+                .is_none()
+        {
+            return;
+        }
         let snapshot = self.apply_idle_state(account_id, state, last_error);
         let _ = app.emit("account-status-changed", snapshot);
     }
@@ -285,6 +332,9 @@ impl AppState {
     }
 
     pub(crate) fn begin_account_sync(&self, app: &tauri::AppHandle, account_id: &str) {
+        if self.is_account_deleting(account_id) {
+            return;
+        }
         let snapshot = self.apply_begin_sync(account_id);
         let _ = app.emit("account-status-changed", snapshot);
     }
@@ -330,6 +380,16 @@ impl AppState {
         last_sync_ts: Option<i64>,
         error: Option<(&str, String)>,
     ) {
+        if self.is_account_deleting(account_id) {
+            let mut guard = self
+                .account_statuses
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(account_id) {
+                entry.active_syncs = entry.active_syncs.saturating_sub(1);
+            }
+            return;
+        }
         let snapshot = self.apply_finish_sync(account_id, last_sync_ts, error);
         let _ = app.emit("account-status-changed", snapshot);
     }
@@ -601,6 +661,14 @@ pub(crate) struct MessageListPage {
     pub(crate) total: usize,
     pub(crate) offset: usize,
     pub(crate) has_more: bool,
+    /// Structured warnings from parsing the user's search query (empty when valid or no query).
+    pub(crate) warnings: Vec<SearchWarning>,
+    /// Per-message hit excerpts & match locations for the current page (single-message mode).
+    pub(crate) match_contexts: HashMap<String, SearchMatchContext>,
+    /// Per-thread hit excerpts & match locations for the current page (conversation mode).
+    pub(crate) thread_match_contexts: HashMap<String, SearchMatchContext>,
+    /// Local index completeness metadata for the active search scope (populated when query is non-empty).
+    pub(crate) local_coverage: Option<SearchLocalCoverage>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

@@ -3,6 +3,7 @@ import {
   Columns2,
   Copy,
   Filter,
+  ListFilter,
   Mail,
   MailOpen,
   Minus,
@@ -10,6 +11,7 @@ import {
   Moon,
   Palette,
   PanelBottom,
+  PanelsTopLeft,
   Paperclip,
   PenSquare,
   RefreshCw,
@@ -19,20 +21,30 @@ import {
   Server,
   Settings,
   Shield,
-  SlidersHorizontal,
   Square,
   Sun,
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { BrandMark } from "./BrandMark";
+import { SearchFilterPopover, type SearchFilterApplyPayload } from "./SearchFilterPopover";
 import { useI18n } from "../i18n";
 import type { PointOrigin } from "../motion/spatialTransitions";
 import type {
   AccentMode,
+  Account,
   DensityMode,
+  Folder,
+  LabelWithCounts,
   PaneLayout,
+  SavedSearch,
+  SearchScope,
   ShellStatus,
   ThemePreference,
   WorkspaceTab,
@@ -45,8 +57,24 @@ interface TitleBarProps {
   searchInput: string;
   searchInputRef: RefObject<HTMLInputElement | null>;
   searchFocusTrigger?: number;
+  activeFilterCount?: number;
+  filterPopoverOpen?: boolean;
+  filterMoreInitiallyExpanded?: boolean;
+  searchScope?: SearchScope;
+  activeAccountId?: string | null;
+  activeFolderId?: string | null;
+  accounts?: Account[];
+  foldersByAccount?: Record<string, Folder[]>;
+  labels?: LabelWithCounts[];
+  savedSearches?: SavedSearch[];
   status: ShellStatus | null;
+  hasAccounts?: boolean;
+  demoteComposePrimary?: boolean;
   syncing: boolean;
+  syncBusy?: boolean;
+  hasSyncError?: boolean;
+  syncStatusTooltip?: string;
+  syncStatusAria?: string;
   density: DensityMode;
   layout: PaneLayout;
   accent: AccentMode;
@@ -60,9 +88,24 @@ interface TitleBarProps {
   onToggleOverflowMenu: () => void;
   onCloseOverflowMenu: () => void;
   onSearchInputChange: (val: string) => void;
+  onSearchCommit?: (val?: string) => void;
+  onSearchComposingChange?: (composing: boolean) => void;
+  onToggleFilterPopover?: () => void;
+  onCloseFilterPopover?: () => void;
+  onApplySearchFilters?: (payload: SearchFilterApplyPayload) => void;
+  onSaveSearchPreset?: (params: {
+    id?: string | null;
+    name: string;
+    query: string;
+    accountId: string | null;
+    folderId: string | null;
+  }) => Promise<SavedSearch | null>;
+  onRenameSearchPreset?: (id: string, name: string) => Promise<void>;
+  onDeleteSearchPreset?: (id: string) => Promise<void>;
   onOpenCmdk: () => void;
   onOpenMcpTab?: () => void;
   onSyncActive: () => void;
+  onOpenSyncStatus?: () => void;
   onToggleDensity: () => void;
   onToggleLayout: () => void;
   onToggleAccent: () => void;
@@ -104,7 +147,23 @@ export function TitleBar({
   searchInput,
   searchInputRef,
   searchFocusTrigger = 0,
+  activeFilterCount = 0,
+  filterPopoverOpen = false,
+  filterMoreInitiallyExpanded = false,
+  searchScope = "all",
+  activeAccountId = null,
+  activeFolderId = null,
+  accounts = [],
+  foldersByAccount = {},
+  labels = [],
+  savedSearches = [],
+  hasAccounts = true,
+  demoteComposePrimary = false,
   syncing,
+  syncBusy,
+  hasSyncError = false,
+  syncStatusTooltip,
+  syncStatusAria,
   density,
   layout,
   accent,
@@ -118,8 +177,17 @@ export function TitleBar({
   onToggleOverflowMenu,
   onCloseOverflowMenu,
   onSearchInputChange,
+  onSearchCommit,
+  onSearchComposingChange,
+  onToggleFilterPopover,
+  onCloseFilterPopover,
+  onApplySearchFilters,
+  onSaveSearchPreset,
+  onRenameSearchPreset,
+  onDeleteSearchPreset,
   onOpenCmdk,
   onSyncActive,
+  onOpenSyncStatus,
   onToggleDensity,
   onToggleLayout,
   onToggleAccent,
@@ -237,7 +305,7 @@ export function TitleBar({
     </div>
   );
 
-  const isNarrowSearchVisible = narrowSearchOpen || Boolean(searchInput);
+  const isNarrowSearchVisible = narrowSearchOpen || Boolean(searchInput) || filterPopoverOpen;
 
   return (
     <header className="rf-titlebar">
@@ -247,7 +315,7 @@ export function TitleBar({
 
       <button
         type="button"
-        className="rf-btn-primary"
+        className={hasAccounts && !demoteComposePrimary ? "rf-btn-primary" : "rf-btn-secondary"}
         onClick={onOpenCompose}
         title={t("titlebar.composeTooltip")}
       >
@@ -350,6 +418,7 @@ export function TitleBar({
         <Search size={14} strokeWidth={strokeW} />
       </button>
 
+      <div className={`rf-search-bar-wrap${isNarrowSearchVisible ? " narrow-open" : ""}`}>
       <div className={`rf-search-bar${isNarrowSearchVisible ? " narrow-open" : ""}`}>
         <Search size={13} strokeWidth={strokeW} />
         <input
@@ -361,17 +430,29 @@ export function TitleBar({
             if (activeTabId !== "mail") onSelectTab("mail");
           }}
           onBlur={() => {
-            if (!searchInput.trim()) {
+            if (!searchInput.trim() && !filterPopoverOpen) {
               setNarrowSearchOpen(false);
             }
+          }}
+          onCompositionStart={() => onSearchComposingChange?.(true)}
+          onCompositionEnd={(e) => {
+            onSearchComposingChange?.(false);
+            onSearchInputChange(e.currentTarget.value);
           }}
           onChange={(e) => onSearchInputChange(e.target.value)}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (e.key === "Enter") {
+              e.preventDefault();
+              onSearchCommit?.(e.currentTarget.value);
+              return;
+            }
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
-              if (searchInput) {
+              if (filterPopoverOpen) {
+                onCloseFilterPopover?.();
+              } else if (searchInput) {
                 onSearchInputChange("");
               } else {
                 setNarrowSearchOpen(false);
@@ -392,21 +473,79 @@ export function TitleBar({
             <X size={12} />
           </button>
         )}
+        {onToggleFilterPopover && (
+          <button
+            type="button"
+            data-search-filter-trigger="true"
+            className={`rf-search-filter-btn${filterPopoverOpen || activeFilterCount > 0 ? " active" : ""}`}
+            aria-label={t("search.filterBtnAria")}
+            aria-expanded={filterPopoverOpen}
+            aria-haspopup="dialog"
+            title={t("search.filterBtn")}
+            onClick={() => {
+              if (activeTabId !== "mail") onSelectTab("mail");
+              onToggleFilterPopover();
+            }}
+          >
+            <ListFilter size={12} strokeWidth={strokeW} />
+            <span className="rf-search-filter-btn-text">{t("search.filterBtn")}</span>
+            {activeFilterCount > 0 && (
+              <span className="rf-search-filter-badge tabular">{activeFilterCount}</span>
+            )}
+          </button>
+        )}
         <button type="button" className="rf-search-kbd" onClick={onOpenCmdk} title={t("titlebar.cmdkTooltip")}>
           Ctrl+K
         </button>
+      </div>
+      {onApplySearchFilters && onCloseFilterPopover && (
+        <SearchFilterPopover
+          open={filterPopoverOpen}
+          initialMoreExpanded={filterMoreInitiallyExpanded}
+          currentQuery={searchInput}
+          currentScope={searchScope}
+          activeAccountId={activeAccountId}
+          activeFolderId={activeFolderId}
+          accounts={accounts}
+          foldersByAccount={foldersByAccount}
+          labels={labels}
+          savedSearches={savedSearches}
+          onClose={onCloseFilterPopover}
+          onApply={onApplySearchFilters}
+          onSavePreset={
+            onSaveSearchPreset ?? (async () => null)
+          }
+          onRenamePreset={onRenameSearchPreset ?? (async () => {})}
+          onDeletePreset={onDeleteSearchPreset ?? (async () => {})}
+        />
+      )}
       </div>
 
       <div className="rf-titlebar-right">
         <button
           type="button"
-          className="rf-icon-btn"
-          onClick={onSyncActive}
-          aria-label={t("titlebar.syncAria")}
-          title={t("titlebar.syncTooltip")}
+          className={`rf-icon-btn${syncing ? " is-syncing" : ""}`}
+          aria-busy={syncing || syncBusy ? true : undefined}
+          onClick={() => {
+            if (hasSyncError && onOpenSyncStatus) {
+              onOpenSyncStatus();
+              return;
+            }
+            if (syncing || syncBusy) {
+              return;
+            }
+            onSyncActive();
+          }}
+          aria-label={syncStatusAria ?? t("titlebar.syncAria")}
+          title={syncStatusTooltip ?? t("titlebar.syncTooltip")}
         >
           <RefreshCw size={14} strokeWidth={strokeW} className={syncing ? "spin" : undefined} />
         </button>
+        {syncStatusAria && (
+          <span className="rf-sr-only" role="status" aria-live="polite">
+            {syncStatusAria}
+          </span>
+        )}
 
         <div style={{ position: "relative" }}>
           <button
@@ -421,7 +560,7 @@ export function TitleBar({
               setViewMenuOpen((v) => !v);
             }}
           >
-            <SlidersHorizontal size={14} strokeWidth={strokeW} />
+            <PanelsTopLeft size={14} strokeWidth={strokeW} />
           </button>
           {viewMenuOpen && (
             <div

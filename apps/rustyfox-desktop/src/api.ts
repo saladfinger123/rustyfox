@@ -39,10 +39,14 @@ import type {
   OutboxMessage,
   OutboxSendEvent,
   OutgoingWarning,
+  ParsedSearchQueryResult,
   PendingImapOp,
   ProviderPreset,
   RenderedMessage,
+  SavedSearch,
   ScheduledSendOutput,
+  SearchFilterDraftInput,
+  SearchLocalCoverage,
   ShellStatus,
   Signature,
   SyncSummary,
@@ -236,6 +240,65 @@ export const api = {
       );
     }
     return (await getPreviewApi()).searchMessages(params);
+  },
+
+  async parseSearchQuery(query: string): Promise<ParsedSearchQueryResult> {
+    if (isTauriRuntime()) return commands.parseSearchQuery(query);
+    return (await getPreviewApi()).parseSearchQuery(query);
+  },
+
+  async formatSearchQuery(draft: SearchFilterDraftInput): Promise<string> {
+    if (isTauriRuntime()) return commands.formatSearchQuery(draft);
+    return (await getPreviewApi()).formatSearchQuery(draft);
+  },
+
+  async getSearchLocalCoverage(params?: {
+    accountId?: string | null;
+    folderId?: string | null;
+    specialView?: string | null;
+  }): Promise<SearchLocalCoverage> {
+    if (isTauriRuntime()) {
+      return commands.getSearchLocalCoverage(
+        params?.accountId ?? null,
+        params?.folderId ?? null,
+        params?.specialView ?? null,
+      );
+    }
+    return (await getPreviewApi()).getSearchLocalCoverage(params);
+  },
+
+  async listSavedSearches(): Promise<SavedSearch[]> {
+    if (isTauriRuntime()) return commands.listSavedSearches();
+    return (await getPreviewApi()).listSavedSearches();
+  },
+
+  async saveSearchPreset(params: {
+    id?: string | null;
+    name: string;
+    query: string;
+    accountId?: string | null;
+    folderId?: string | null;
+  }): Promise<SavedSearch> {
+    if (isTauriRuntime()) {
+      return commands.saveSearchPreset(
+        params.id ?? null,
+        params.name,
+        params.query,
+        params.accountId ?? null,
+        params.folderId ?? null,
+      );
+    }
+    return (await getPreviewApi()).saveSearchPreset(params);
+  },
+
+  async renameSavedSearch(id: string, name: string): Promise<SavedSearch | null> {
+    if (isTauriRuntime()) return commands.renameSavedSearch(id, name);
+    return (await getPreviewApi()).renameSavedSearch(id, name);
+  },
+
+  async deleteSavedSearch(id: string): Promise<boolean> {
+    if (isTauriRuntime()) return commands.deleteSavedSearch(id);
+    return (await getPreviewApi()).deleteSavedSearch(id);
   },
 
   async listThreadHeaders(threadId: string, accountId?: string | null): Promise<MessageHeader[]> {

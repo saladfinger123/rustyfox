@@ -12,17 +12,19 @@ import type {
 import {
   buildSandboxedSrcDoc,
   filterVisibleAttachments,
-  formatDateTime,
   prepareBodyHtmlWithRemoteImages,
 } from "../utils/emailHtml";
+import { formatFullDateTime, formatShortDate } from "../utils/mail";
 import { AttachmentStrip } from "./AttachmentStrip";
 import { MessageHeaderMeta } from "./MessageHeaderMeta";
+import { SenderAvatar } from "./SenderAvatar";
 
 export interface StackedThreadCardProps {
   item: ThreadItem;
   expanded: boolean;
   loadingBody?: boolean;
   isCurrent: boolean;
+  isSearchMatch?: boolean;
   fontSize: number;
   darkPaper: boolean;
   collapseQuotes: boolean;
@@ -56,6 +58,7 @@ export function StackedThreadCard({
   expanded,
   loadingBody = false,
   isCurrent,
+  isSearchMatch = false,
   fontSize,
   darkPaper,
   collapseQuotes,
@@ -102,11 +105,76 @@ export function StackedThreadCard({
       t("reading.loadingImageAlt"),
       t("reading.failedImageAlt"),
     );
-    return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang);
+    return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang, true);
   }, [expanded, item.body_loaded, item.sanitized_html, item.text_body, shouldLoadRemote, loadingRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms, t, lang]);
 
+  const inlineRightMeta = expanded && !headerExpanded;
+  const rightMetaNode = (
+    <div
+      className="rf-conv-head-right"
+      onClick={
+        inlineRightMeta
+          ? (e) => {
+              e.stopPropagation();
+              onToggleExpand();
+            }
+          : undefined
+      }
+    >
+      {expanded && (
+        <div className="rf-conv-card-actions" onClick={(e) => e.stopPropagation()}>
+          <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyThis")} onClick={() => onReplyItem("reply", item)}>
+            <Reply size={12} strokeWidth={strokeW} />
+          </button>
+          <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyAll")} onClick={() => onReplyItem("reply_all", item)}>
+            <ReplyAll size={12} strokeWidth={strokeW} />
+          </button>
+          <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.forwardThis")} onClick={() => onReplyItem("forward", item)}>
+            <Forward size={12} strokeWidth={strokeW} />
+          </button>
+          {onViewSourceItem && (
+            <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("ctx.viewRawSource")} onClick={() => onViewSourceItem(item)}>
+              <FileCode size={12} strokeWidth={strokeW} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="rf-icon-btn"
+            style={{ width: 24, height: 24 }}
+            title={t("reading.exportEml")}
+            onClick={() => onExportEml(item.header.id, item.header.subject)}
+          >
+            <FileDown size={12} strokeWidth={strokeW} />
+          </button>
+        </div>
+      )}
+      {isSearchMatch && (
+        <span className="rf-thread-match-pill">{t("search.threadMatchedCardBadge")}</span>
+      )}
+      {(visibleThreadAttachments.length > 0 || (!item.body_loaded && item.header.has_attachment)) && !expanded && (
+        <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 2 }}>
+          <Paperclip size={11} />
+          {visibleThreadAttachments.length > 0 ? visibleThreadAttachments.length : null}
+        </span>
+      )}
+      <span
+        className="tabular"
+        style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}
+        title={formatFullDateTime(item.header.date_ts, lang)}
+      >
+        {formatShortDate(item.header.date_ts, lang)}
+      </span>
+      <span className="rf-conv-chevron" aria-hidden="true">
+        {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+      </span>
+    </div>
+  );
+
   return (
-    <article className={`rf-conv-card${expanded ? " expanded" : ""}${isCurrent ? " current" : ""}`}>
+    <article
+      data-thread-card-id={item.header.id}
+      className={`rf-conv-card rf-conv-item${expanded ? " expanded" : ""}${isCurrent ? " current" : ""}${isSearchMatch ? " search-match" : ""}`}
+    >
       <div
         className="rf-conv-card-head"
         role="button"
@@ -120,91 +188,58 @@ export function StackedThreadCard({
           }
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-          {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          {!item.header.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
-          <strong style={{ fontSize: 12.5, flexShrink: 0 }}>{item.header.from_name || item.header.from_addr}</strong>
-          {!expanded && (
-            <span
-              style={{
-                fontSize: 12,
-                color: "var(--ink-secondary)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {item.header.snippet}
-            </span>
+        <div className="rf-conv-head-left">
+          <SenderAvatar
+            name={item.header.from_name}
+            email={item.header.from_addr}
+            size={expanded ? "md" : "sm"}
+          />
+          {!expanded ? (
+            <>
+              {!item.header.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
+              <strong className="rf-conv-sender">{item.header.from_name || item.header.from_addr}</strong>
+              <span className="rf-conv-snippet">
+                {item.header.snippet}
+              </span>
+            </>
+          ) : (
+            <div className="rf-conv-expanded-meta" onClick={(e) => e.stopPropagation()}>
+              <div className="rf-conv-expanded-top">
+                {!item.header.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
+                <MessageHeaderMeta
+                  header={item.header}
+                  replyTo={item.reply_to ?? null}
+                  warnings={item.warnings}
+                  variant="compact"
+                  compactRightSlot={inlineRightMeta ? rightMetaNode : undefined}
+                  expanded={headerExpanded}
+                  onToggleExpanded={() => setHeaderExpanded((v) => !v)}
+                  accounts={accounts}
+                  folders={folders}
+                  trustedSenders={trustedSenders}
+                  strokeW={strokeW}
+                  onMailto={onMailto}
+                  onReplyOnly={
+                    onReplyOnlyItem ? (addr) => onReplyOnlyItem(item, addr) : undefined
+                  }
+                  onSearchAddress={onSearchAddress}
+                  onOpenContacts={onOpenContacts}
+                  onTrustSender={onTrustSender}
+                  onUntrustSender={onUntrustSender}
+                  onRejectSender={onRejectSender}
+                  onSelectFolder={onSelectFolder}
+                />
+              </div>
+            </div>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {(visibleThreadAttachments.length > 0 || (!item.body_loaded && item.header.has_attachment)) && (
-            <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 2 }}>
-              <Paperclip size={11} />
-              {visibleThreadAttachments.length > 0 ? visibleThreadAttachments.length : null}
-            </span>
-          )}
-          <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-            {formatDateTime(item.header.date_ts)}
-          </span>
-        </div>
+        {!inlineRightMeta && rightMetaNode}
       </div>
 
       {expanded && (
         <div className="rf-conv-card-body">
-          <div className="rf-conv-card-subbar">
-            <MessageHeaderMeta
-              header={item.header}
-              replyTo={item.reply_to ?? null}
-              warnings={item.warnings}
-              variant="compact"
-              expanded={headerExpanded}
-              onToggleExpanded={() => setHeaderExpanded((v) => !v)}
-              accounts={accounts}
-              folders={folders}
-              trustedSenders={trustedSenders}
-              strokeW={strokeW}
-              onMailto={onMailto}
-              onReplyOnly={
-                onReplyOnlyItem ? (addr) => onReplyOnlyItem(item, addr) : undefined
-              }
-              onSearchAddress={onSearchAddress}
-              onOpenContacts={onOpenContacts}
-              onTrustSender={onTrustSender}
-              onUntrustSender={onUntrustSender}
-              onRejectSender={onRejectSender}
-              onSelectFolder={onSelectFolder}
-            />
-            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyThis")} onClick={() => onReplyItem("reply", item)}>
-                <Reply size={12} strokeWidth={strokeW} />
-              </button>
-              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.replyAll")} onClick={() => onReplyItem("reply_all", item)}>
-                <ReplyAll size={12} strokeWidth={strokeW} />
-              </button>
-              <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("reading.forwardThis")} onClick={() => onReplyItem("forward", item)}>
-                <Forward size={12} strokeWidth={strokeW} />
-              </button>
-              {onViewSourceItem && (
-                <button type="button" className="rf-icon-btn" style={{ width: 24, height: 24 }} title={t("ctx.viewRawSource")} onClick={() => onViewSourceItem(item)}>
-                  <FileCode size={12} strokeWidth={strokeW} />
-                </button>
-              )}
-              <button
-                type="button"
-                className="rf-icon-btn"
-                style={{ width: 24, height: 24 }}
-                title={t("reading.exportEml")}
-                onClick={() => onExportEml(item.header.id, item.header.subject)}
-              >
-                <FileDown size={12} strokeWidth={strokeW} />
-              </button>
-            </div>
-          </div>
-
           {visibleThreadAttachments.length > 0 && (
-            <div style={{ padding: "6px 14px", borderBottom: "1px solid var(--edge)" }}>
+            <div className="rf-conv-card-attach">
               <AttachmentStrip
                 messageId={item.header.id}
                 attachments={visibleThreadAttachments}

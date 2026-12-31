@@ -18,6 +18,7 @@ import {
   dedupeAddresses,
   formatAddressFull,
   formatAddressListCopy,
+  formatShortDate,
   formatSize,
   getEmailDomain,
   parseAddressEntry,
@@ -242,6 +243,7 @@ export interface MessageHeaderMetaProps {
   replyTo?: string | null;
   warnings?: MessageWarning[];
   variant?: "main" | "compact";
+  compactRightSlot?: React.ReactNode;
   expanded: boolean;
   onToggleExpanded: () => void;
   accounts?: Account[];
@@ -263,6 +265,7 @@ export function MessageHeaderMeta({
   replyTo = null,
   warnings,
   variant = "main",
+  compactRightSlot,
   expanded,
   onToggleExpanded,
   accounts = [],
@@ -665,21 +668,7 @@ export function MessageHeaderMeta({
         >
           <div className="rf-hdr-summary-top">
             <div className="rf-hdr-summary-left">
-              <button
-                type="button"
-                className="rf-hdr-toggle"
-                aria-expanded={false}
-                aria-controls={panelId}
-                aria-label={t("reading.headerExpand")}
-                title={t("reading.headerExpand")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onToggleExpanded();
-                }}
-              >
-                <ChevronRight size={13} strokeWidth={strokeW} />
-              </button>
-              {isCompact && <span>{t("reading.fromColon")}</span>}
+              {isCompact && null}
               <AddressLink
                 addr={fromAddr}
                 role="from"
@@ -703,34 +692,43 @@ export function MessageHeaderMeta({
                   <AlertTriangle size={12} strokeWidth={strokeW} />
                 </span>
               )}
+              <button
+                type="button"
+                className="rf-hdr-toggle"
+                aria-expanded={false}
+                aria-controls={panelId}
+                aria-label={t("reading.headerExpand")}
+                title={t("reading.headerExpand")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleExpanded();
+                }}
+              >
+                <ChevronRight size={13} strokeWidth={strokeW} />
+              </button>
             </div>
-            {!isCompact && (
+            {isCompact && compactRightSlot ? (
+              <div className="rf-hdr-summary-right">{compactRightSlot}</div>
+            ) : !isCompact ? (
               <div className="rf-hdr-summary-right">
-                <span className="tabular mono" title={dateTooltip}>
-                  {formatDateTimeShort(header.date_ts)}
+                <span className="tabular" title={dateTooltip}>
+                  {formatShortDate(header.date_ts, lang)}
                 </span>
-                {header.size_bytes > 0 && (
-                  <span className="tabular mono">{formatSize(header.size_bytes)}</span>
-                )}
-                <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
-                  {header.imap_uid === null ? (
-                    t("reading.localArchiveTag")
-                  ) : header.sync_state === "headers_only" ? (
-                    <>
-                      <Cloud size={11} strokeWidth={strokeW} />
-                      <span>{t("reading.headersOnlyTag")}</span>
-                    </>
-                  ) : header.sync_state === "body_only" ? (
-                    <>
-                      <Cloud size={11} strokeWidth={strokeW} />
-                      <span>{t("reading.bodyOnlyTag")}</span>
-                    </>
-                  ) : (
-                    t("reading.syncedTag")
-                  )}
-                </span>
+                {header.imap_uid === null ? (
+                  <span className="rf-hdr-sync-pill">{t("reading.localArchiveTag")}</span>
+                ) : header.sync_state === "headers_only" ? (
+                  <span className="rf-hdr-sync-pill">
+                    <Cloud size={11} strokeWidth={strokeW} />
+                    <span>{t("reading.headersOnlyTag")}</span>
+                  </span>
+                ) : header.sync_state === "body_only" ? (
+                  <span className="rf-hdr-sync-pill">
+                    <Cloud size={11} strokeWidth={strokeW} />
+                    <span>{t("reading.bodyOnlyTag")}</span>
+                  </span>
+                ) : null}
               </div>
-            )}
+            ) : null}
           </div>
 
           {(toAddrs.length > 0 || ccAddrs.length > 0) && (
@@ -865,11 +863,11 @@ export function MessageHeaderMeta({
             <>
               <div className="rf-hdr-label">{t("reading.dateColon")}</div>
               <div className="rf-hdr-details-row">
-                <span className="tabular mono" title={dateTooltip}>
+                <span className="tabular" title={dateTooltip}>
                   {formatDateTimeFullLocal(header.date_ts, lang)}
                 </span>
                 {header.size_bytes > 0 && (
-                  <span className="tabular mono" style={{ color: "var(--ink-tertiary)" }}>
+                  <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
                     {formatSize(header.size_bytes)}
                   </span>
                 )}
@@ -886,7 +884,7 @@ export function MessageHeaderMeta({
                     <span>{localizeFolderName(matchedFolder.role, matchedFolder.display_name, lang)}</span>
                   </button>
                 )}
-                <span className="mono" style={{ color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <span style={{ color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 3 }}>
                   {header.imap_uid === null ? (
                     t("reading.localArchiveTag")
                   ) : header.sync_state === "headers_only" ? (

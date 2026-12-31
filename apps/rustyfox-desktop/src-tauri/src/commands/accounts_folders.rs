@@ -19,7 +19,8 @@ use rustyfox_proto::{
     smtp::probe_smtp_tls,
 };
 use rustyfox_storage::{EmlStore, FolderStats, WindowsCredentialStore};
-use tauri::State;
+use serde::Serialize;
+use tauri::{Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -702,34 +703,159 @@ pub(crate) async fn save_account_sync_policy(
     Ok(saved)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AccountDeleteProgressEvent {
+    pub(crate) account_id: String,
+    pub(crate) stage: String,
+    pub(crate) detail: Option<String>,
+}
+
+/// Core account-deletion orchestrator factored out with injectable DB/credential/event/IDLE
+/// hooks so both the Tauri IPC command and unit tests exercise the exact same locking,
+/// sync-cancellation, phase reporting, and failure-recovery logic.
+pub(crate) async fn execute_delete_account_flow<FStage, FDelete, FRecover>(
+    state: &AppState,
+    account_id: String,
+    mut on_stage: FStage,
+    delete_fn: FDelete,
+    mut on_recover_idle: FRecover,
+) -> Result<bool, String>
+where
+    FStage: FnMut(&str, Option<String>),
+    FDelete: FnOnce(String) -> Result<bool, String> + Send + 'static,
+    FRecover: FnMut(Account),
+{
+    let delete_guard = state.begin_account_delete(&account_id)?;
+    on_stage("stopping_sync", None);
+
+    // Stop IDLE and periodic reconcile timers immediately so they cannot trigger new syncs.
+    let had_idle = if let Ok(mut guard) = state.idle_handles.lock()
+        && let Some(tx) = guard.remove(&account_id)
+    {
+        let _ = tx.send(true);
+        true
+    } else {
+        false
+    };
+    state.take_sync_dirty_mode(&account_id);
+
+    // Wait for any in-flight sync/IMAP operation (already signalled via `begin_account_delete`)
+    // to finish its current atomic step and release `account_sync_lock`.
+    let global_guard = state.global_storage_lock.read().await;
+    let sync_guard = state.account_sync_lock(&account_id).lock_owned().await;
+
+    on_stage("deleting_data", None);
+    let aid_del = account_id.clone();
+    let delete_res = tokio::task::spawn_blocking(move || delete_fn(aid_del))
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|inner| inner);
+
+    match delete_res {
+        Ok(deleted) => {
+            delete_guard.commit_deleted();
+            state.remove_account_status(&account_id);
+            state.take_sync_dirty_mode(&account_id);
+            state.clear_full_reconcile(&account_id);
+            drop(sync_guard);
+            drop(global_guard);
+            on_stage("done", None);
+            Ok(deleted)
+        }
+        Err(err) => {
+            // Check whether the account row still exists in SQLite (e.g., DB error rolled back
+            // vs. post-commit local `.eml` directory deletion error).
+            let pool_chk = state.db_pool.clone();
+            let aid_chk = account_id.clone();
+            let surviving_acct = tokio::task::spawn_blocking(move || {
+                let store = pool_chk.get().ok()?;
+                let acct = store.get_account(&aid_chk).ok().flatten()?;
+                let auto_sync = store
+                    .get_account_sync_policy(&aid_chk)
+                    .map(|p| p.auto_sync_enabled)
+                    .unwrap_or(true);
+                Some((acct, auto_sync))
+            })
+            .await
+            .ok()
+            .flatten();
+
+            if let Some((acct, auto_sync)) = surviving_acct {
+                // Roll back `deleting = false` and install a fresh un-cancelled handle so
+                // future syncs & IDLE work normally again.
+                drop(delete_guard);
+                drop(sync_guard);
+                drop(global_guard);
+                if (had_idle || auto_sync) && acct.kind == AccountKind::Imap && !state.demo_mode {
+                    on_recover_idle(acct);
+                }
+            } else {
+                // Account row is already gone from SQLite; finalize deletion state cleanly.
+                delete_guard.commit_deleted();
+                state.remove_account_status(&account_id);
+                state.take_sync_dirty_mode(&account_id);
+                state.clear_full_reconcile(&account_id);
+                drop(sync_guard);
+                drop(global_guard);
+            }
+            on_stage("error", Some(err.clone()));
+            Err(err)
+        }
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn delete_account(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     account_id: String,
     delete_local_emls: Option<bool>,
 ) -> Result<bool, String> {
-    if let Ok(mut guard) = state.idle_handles.lock()
-        && let Some(tx) = guard.remove(&account_id)
-    {
-        let _ = tx.send(true);
-    }
-    state.remove_account_status(&account_id);
-    let _global_guard = state.global_storage_lock.read().await;
-    let _sync_guard = state.account_sync_lock(&account_id).lock_owned().await;
     let pool = state.db_pool.clone();
     let delete_emls = delete_local_emls.unwrap_or(false);
-    tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let deleted = store
-            .delete_account(&account_id, delete_emls)
-            .map_err(|e| e.to_string())?;
-        if deleted && let Err(err) = WindowsCredentialStore.delete(&format!("account:{account_id}")) {
-            eprintln!("[secrets] warning: failed to remove credential for deleted account {account_id}: {err}");
-        }
-        Ok(deleted)
-    })
+    let aid_evt = account_id.clone();
+    let app_evt = app.clone();
+    let app_idle = app.clone();
+    let data_dir = state.data_dir.clone();
+
+    let state_ref: &AppState = &state;
+    execute_delete_account_flow(
+        state_ref,
+        account_id,
+        move |stage, detail| {
+            let _ = app_evt.emit(
+                "account-delete-progress",
+                AccountDeleteProgressEvent {
+                    account_id: aid_evt.clone(),
+                    stage: stage.to_string(),
+                    detail,
+                },
+            );
+        },
+        move |aid| {
+            let store = pool.get().map_err(|e| e.to_string())?;
+            let deleted = store
+                .delete_account(&aid, delete_emls)
+                .map_err(|e| e.to_string())?;
+            if deleted
+                && let Err(err) = WindowsCredentialStore.delete(&format!("account:{aid}"))
+            {
+                eprintln!(
+                    "[secrets] warning: failed to remove credential for deleted account {aid}: {err}"
+                );
+            }
+            Ok(deleted)
+        },
+        move |acct| {
+            crate::tray_idle::spawn_idle_for_account(
+                app_idle.clone(),
+                data_dir.clone(),
+                &state_ref.idle_handles,
+                acct,
+            );
+        },
+    )
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -811,14 +937,22 @@ pub(crate) async fn create_folder(
         .await
         .map_err(|e| e.to_string())??;
 
+    let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("账户正在删除中，操作已取消", "Operation cancelled because account is being deleted").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("账户正在删除中，操作已取消", "Operation cancelled because account is being deleted").to_string());
+    }
     if !demo_mode && acct.kind == AccountKind::Imap {
         let pw = WindowsCredentialStore
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
         if !pw.is_empty() {
-            imap_create_folder(&acct, &pw, &imap_name)
+            cancel_rx
+                .run(imap_create_folder(&acct, &pw, &imap_name))
                 .await
                 .map_err(|e| format!("{}: {e}", if is_zh { "远端创建文件夹失败" } else { "Remote folder creation failed" }))?;
         }
@@ -827,6 +961,9 @@ pub(crate) async fn create_folder(
     let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || -> Result<Folder, String> {
         let store = pool.get().map_err(|e| e.to_string())?;
+        if store.get_account(&acct.id).map_err(|e| e.to_string())?.is_none() {
+            return Err(format!("{}: {}", if is_zh { "账户不存在" } else { "Account not found" }, acct.id));
+        }
         let mut fld = store
             .get_or_create_folder(&acct.id, &imap_name, FolderRole::Custom)
             .map_err(|e| e.to_string())?;
@@ -919,14 +1056,22 @@ pub(crate) async fn rename_folder(
         return Ok(old_folder);
     }
 
+    let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("账户正在删除中，操作已取消", "Operation cancelled because account is being deleted").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("账户正在删除中，操作已取消", "Operation cancelled because account is being deleted").to_string());
+    }
     if !demo_mode && acct.kind == AccountKind::Imap && old_folder.imap_name != new_imap {
         let pw = WindowsCredentialStore
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
         if !pw.is_empty() {
-            imap_rename_folder(&acct, &pw, &old_folder.imap_name, &new_imap)
+            cancel_rx
+                .run(imap_rename_folder(&acct, &pw, &old_folder.imap_name, &new_imap))
                 .await
                 .map_err(|e| format!("{}: {e}", if is_zh { "远端重命名文件夹失败" } else { "Remote folder rename failed" }))?;
         }
@@ -975,14 +1120,22 @@ pub(crate) async fn delete_folder(state: State<'_, AppState>, folder_id: String)
     .await
     .map_err(|e| e.to_string())??;
 
+    let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("账户正在删除中，操作已取消", "Operation cancelled because account is being deleted").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("账户正在删除中，操作已取消", "Operation cancelled because account is being deleted").to_string());
+    }
     if !demo_mode && acct.kind == AccountKind::Imap {
         let pw = WindowsCredentialStore
             .get(&format!("account:{}", acct.id))
             .unwrap_or_default();
         if !pw.is_empty() {
-            imap_delete_folder(&acct, &pw, &folder.imap_name)
+            cancel_rx
+                .run(imap_delete_folder(&acct, &pw, &folder.imap_name))
                 .await
                 .map_err(|e| format!("{}: {e}", if is_zh { "远端删除文件夹失败" } else { "Remote folder deletion failed" }))?;
         }
@@ -1095,23 +1248,33 @@ pub(crate) async fn mark_folder_all_read(
     .map_err(|e| e.to_string())??;
 
     if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+        let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
         let _global_guard = state.global_storage_lock.read().await;
         let sync_lock = state.account_sync_lock(&acct.id);
         let _sync_guard = sync_lock.lock().await;
-        let (active_op_ids, active_uids) =
-            crate::commands::messages::filter_still_pending_ops(&state, &op_ids).await;
-        if !active_op_ids.is_empty() && !active_uids.is_empty() {
-            let pw = WindowsCredentialStore
-                .get(&format!("account:{}", acct.id))
-                .unwrap_or_default();
-            let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP mark_folder_all_read".to_string()))
-            } else {
-                imap_set_flags(&acct, &pw, &folder_imap, &active_uids, Some(true), None)
-                    .await
-                    .map_err(|e| (e.is_transient_network(), e.to_string()))
-            };
-            finalize_folder_imap_writeback(&state, &active_op_ids, outcome).await;
+        if !cancel_rx.is_cancelled() {
+            let (active_op_ids, active_uids) =
+                crate::commands::messages::filter_still_pending_ops(&state, &op_ids).await;
+            if !active_op_ids.is_empty() && !active_uids.is_empty() {
+                let pw = WindowsCredentialStore
+                    .get(&format!("account:{}", acct.id))
+                    .unwrap_or_default();
+                let outcome = if pw.is_empty() {
+                    Some(Err((true, "Missing account credential for IMAP mark_folder_all_read".to_string())))
+                } else {
+                    match cancel_rx
+                        .run(imap_set_flags(&acct, &pw, &folder_imap, &active_uids, Some(true), None))
+                        .await
+                    {
+                        Ok(()) => Some(Ok(())),
+                        Err(e) if e.is_cancelled() => None,
+                        Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    finalize_folder_imap_writeback(&state, &active_op_ids, outcome).await;
+                }
+            }
         }
     }
 
@@ -1182,23 +1345,33 @@ pub(crate) async fn empty_trash_folder(state: State<'_, AppState>, folder_id: St
     .map_err(|e| e.to_string())??;
 
     if !demo_mode && acct.kind == AccountKind::Imap && !uids.is_empty() {
+        let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
         let _global_guard = state.global_storage_lock.read().await;
         let sync_lock = state.account_sync_lock(&acct.id);
         let _sync_guard = sync_lock.lock().await;
-        let (active_op_ids, active_uids) =
-            crate::commands::messages::filter_still_pending_ops(&state, &op_ids).await;
-        if !active_op_ids.is_empty() && !active_uids.is_empty() {
-            let pw = WindowsCredentialStore
-                .get(&format!("account:{}", acct.id))
-                .unwrap_or_default();
-            let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP empty_trash".to_string()))
-            } else {
-                imap_delete_permanently(&acct, &pw, &folder_imap, &active_uids)
-                    .await
-                    .map_err(|e| (e.is_transient_network(), e.to_string()))
-            };
-            finalize_folder_imap_writeback(&state, &active_op_ids, outcome).await;
+        if !cancel_rx.is_cancelled() {
+            let (active_op_ids, active_uids) =
+                crate::commands::messages::filter_still_pending_ops(&state, &op_ids).await;
+            if !active_op_ids.is_empty() && !active_uids.is_empty() {
+                let pw = WindowsCredentialStore
+                    .get(&format!("account:{}", acct.id))
+                    .unwrap_or_default();
+                let outcome = if pw.is_empty() {
+                    Some(Err((true, "Missing account credential for IMAP empty_trash".to_string())))
+                } else {
+                    match cancel_rx
+                        .run(imap_delete_permanently(&acct, &pw, &folder_imap, &active_uids))
+                        .await
+                    {
+                        Ok(()) => Some(Ok(())),
+                        Err(e) if e.is_cancelled() => None,
+                        Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    finalize_folder_imap_writeback(&state, &active_op_ids, outcome).await;
+                }
+            }
         }
     }
 
@@ -1332,9 +1505,13 @@ pub(crate) async fn move_messages_to_folder_inner(
 
     if !demo_mode {
         for (acct, src_imap, dst_imap, target_fid, _uids, op_ids, msg_rfc_ids) in groups {
+            let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
+            if cancel_rx.is_cancelled() {
+                continue;
+            }
             let (active_op_ids, active_uids) =
                 crate::commands::messages::filter_still_pending_ops(state, &op_ids).await;
             if active_op_ids.is_empty() || active_uids.is_empty() {
@@ -1344,26 +1521,30 @@ pub(crate) async fn move_messages_to_folder_inner(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP move_folder".to_string()))
+                Some(Err((true, "Missing account credential for IMAP move_folder".to_string())))
             } else {
-                match imap_move_messages_and_resolve_uids(
-                    &acct,
-                    &pw,
-                    &src_imap,
-                    &dst_imap,
-                    &active_uids,
-                    &msg_rfc_ids,
-                )
-                .await
+                match cancel_rx
+                    .run(imap_move_messages_and_resolve_uids(
+                        &acct,
+                        &pw,
+                        &src_imap,
+                        &dst_imap,
+                        &active_uids,
+                        &msg_rfc_ids,
+                    ))
+                    .await
                 {
                     Ok(resolved) => {
                         crate::commands::messages::backfill_moved_uids(state, &target_fid, resolved).await;
-                        Ok(())
+                        Some(Ok(()))
                     }
-                    Err(e) => Err((e.is_transient_network(), e.to_string())),
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
                 }
             };
-            finalize_folder_imap_writeback(state, &active_op_ids, outcome).await;
+            if let Some(outcome) = outcome {
+                finalize_folder_imap_writeback(state, &active_op_ids, outcome).await;
+            }
         }
     }
 

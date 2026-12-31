@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- **Desktop Visual Overhaul (v4 Calm Workspace)**:
+  - Replaced flat hairline-divided panes with a unified neutral shell carrying elevated rounded content surfaces in both Light and Dark themes, backed by a 6-level type scale, borderless list/toolbar chrome, and WCAG AA verified contrast tokens.
+  - Added deterministic local-only initials sender avatars (`SenderAvatar`, zero network requests), humanized relative dates (`今天 14:20` / `昨天` / `周三` / `12月20日` with full timestamp on hover), flat borderless conversation flow, balanced attachment card spacing, centered reading/compose measure, and a dedicated first-run welcome workspace.
+  - Set Rust-Fox Copper as the default accent for first-time installs while preserving existing users' saved Blue/Copper preference, and made the bottom status bar auto-quiet when healthy: routine sync runs inside existing fixed chrome (bottom sidebar row right side when expanded; TitleBar refresh icon when collapsed or on non-mail tabs) with zero layout shift, while errors, unsynced queues, imports, updates, and MCP `RW`/error states continue to use the docked bottom bar.
+- **Structured Search, Filter Popover & Saved Searches (Schema v16–v17)**:
+  - Upgraded `rustyfox-core::search` and SQLite storage (`0016_search_cc_codes_and_coverage.sql`) to support CC/recipient matching, canonical code matching (e.g. `QX042` / `QX-042` / full-width variants without false substring hits), flexible & relative dates (`after:7d`, `2026/12/8`), attachment type & size filters (`filetype:`, `larger:`, `smaller:`), query warnings, highlighted match excerpts, and local coverage reporting (`headers_only` / `body_only` counts).
+  - Added `0017_saved_searches.sql` and `SearchFilterPopover` with reusable filter presets, structured condition chips, search scope switching (`Folder` / `Account` / `All`), and conversation jump-to-matched-message highlighting across Desktop, MCP, and CLI.
+
+### Fixed
+- **Account Deletion During Active IMAP Sync (Schema v15)**:
+  - Added cooperative per-account sync cancellation (`rustyfox-proto::sync::cancel`) and staged deletion UI/recovery in `AccountsAndArchiveTab` so deleting an account while IMAP sync is in flight cancels cleanly without stalling or leaving stale locks.
+  - Added SQLite migration `0015_maintenance_tasks_fk_and_orphan_cleanup.sql` to clean orphan `maintenance_tasks` rows and enforce cascading foreign keys on account deletion.
+- **Narrow Window (`960×600`) & Interaction Polish**:
+  - Collapsed row label pills into accessible colored dots (`title` + `aria-label`) on narrow list widths (`<= 320px`) to preserve subject readability, aligned thread-row senders flush with subjects via a trailing expandable count button (`ArrowRight`/`ArrowLeft` keyboard support), differentiated search/view/sort toolbar icons, raised dark-mode segmented active pills, tightened conversation iframe height measurement, and refined TitleBar refresh click handling (refresh on idle/done, no-op while actively syncing, open Accounts on error).
+
+### Upgrade & Rollback Notes
+- **Back up `rustyfox.db` and `mcp_policy.toml` before upgrading.**
+- Launching `v0.4.0` automatically upgrades `rustyfox.db` from schema **v14 to v17** (migrations `0015`, `0016`, `0017`). Once upgraded, the database **cannot be rolled back directly** to `v0.3.1` or earlier; restore your pre-upgrade backup if you need to downgrade.
+
 ## [0.3.1] - 2026-12-27
 
 ### Security & UI Fixes

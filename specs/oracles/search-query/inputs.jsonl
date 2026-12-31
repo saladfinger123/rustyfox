@@ -11,3 +11,11 @@
 {"fn":"compileFts5TrigramMatch","args":["[\"a\\\"b\\\"c\",\"发票\",\"hello world\"]"]}
 {"fn":"compileFts5TrigramMatch","args":["invalid-json"]}
 {"fn":"compileFts5TrigramMatch","args":["[]"]}
+
+{"fn":"parseSearchQueryJson","args":["from：Alan ＰＫＧ-3 after:2026/12/8 before:2026-12-08"]}
+{"fn":"parseSearchQueryJson","args":["after:7d before:2w after:3m before:1y"]}
+{"fn":"parseSearchQueryJson","args":["after:2026-13-40 before:2026-02-29 larger:abc -folder:INBOX"]}
+{"fn":"parseSearchQueryJson","args":["RE:Budget Fwd:Plan 10:30 https://example.com/a:b mailto:a@b.com std::vec Note: 注意：事项"]}
+{"fn":"parseSearchQueryJson","args":["bcc:carol@test.com size:5M category：work -bcc:dave@test.com"]}
+{"fn":"parseSearchQueryJson","args":["filename:\"项目 报价.pdf\" filetype:图片 filetype:.dwg larger:1.5M smaller:500K"]}
+{"fn":"parseSearchQueryJson","args":["subject:\"5\\\" pipe\" \"RE: 10:30\" -\"草稿:旧版\""]}

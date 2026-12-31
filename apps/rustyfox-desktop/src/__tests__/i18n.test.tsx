@@ -201,7 +201,7 @@ describe("bilingual i18n dictionary & components", () => {
     expect(screen.getByText("All Mail")).toBeTruthy();
     expect(screen.getByText("Inbox")).toBeTruthy();
     expect(screen.getByText("Drafts")).toBeTruthy();
-    expect(screen.getByText("Settings")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Settings" })).toBeTruthy();
     expect(container.textContent).not.toMatch(/[\u4e00-\u9fff]/);
   });
 

@@ -12,7 +12,8 @@ use rustyfox_core::{
 use rustyfox_mcp_core::{MailboxChangeEvent, policy::load_or_default_policy};
 use rustyfox_proto::{
     idle::{IdleConnectionState, is_auth_error_msg, run_account_idle_loop_with_status},
-    sync::{SyncMode, SyncProgressEvent, sync_account_imap_with_progress},
+    imap::ImapError,
+    sync::{SyncMode, SyncProgressEvent, sync_account_imap_with_progress_and_cancel},
 };
 use rustyfox_storage::{EmlStore, StoragePool, WindowsCredentialStore};
 use tauri::{
@@ -536,8 +537,13 @@ pub(crate) fn trigger_background_account_sync(
     // Deduplicate against an already-running or lock-waiting background sync for this account,
     // while awaiting `account_sync_lock` / `global_storage_lock` when held by non-sync operations
     // (flag/move/send/rename) so IDLE pushes are never stranded in `sync_dirty`.
+    if app2.state::<AppState>().is_account_deleting(&aid) {
+        return;
+    }
     if !app2.state::<AppState>().try_claim_bg_sync(&aid) {
-        app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
+        if !app2.state::<AppState>().is_account_deleting(&aid) {
+            app2.state::<AppState>().mark_sync_dirty_mode(&aid, initial_mode);
+        }
         return;
     }
     struct BgSyncGuard {
@@ -554,10 +560,17 @@ pub(crate) fn trigger_background_account_sync(
             app: app2.clone(),
             aid: aid.clone(),
         };
+        let cancel_rx = app2.state::<AppState>().subscribe_sync_cancel(&aid);
+        if cancel_rx.is_cancelled() || app2.state::<AppState>().is_account_deleting(&aid) {
+            return;
+        }
         let global_lock = app2.state::<AppState>().global_storage_lock.clone();
         let _global_guard = global_lock.read_owned().await;
         let lock = app2.state::<AppState>().account_sync_lock(&aid);
         let _sync_guard = lock.lock_owned().await;
+        if cancel_rx.is_cancelled() || app2.state::<AppState>().is_account_deleting(&aid) {
+            return;
+        }
         let mut mode = initial_mode;
         if let Some(dirty_mode) = app2.state::<AppState>().take_sync_dirty_mode(&aid)
             && dirty_mode == SyncMode::Full
@@ -566,18 +579,27 @@ pub(crate) fn trigger_background_account_sync(
         }
         for _ in 0..=MAX_DIRTY_RERUNS {
             let st = app2.state::<AppState>();
+            if cancel_rx.is_cancelled() || st.is_account_deleting(&aid) {
+                break;
+            }
             let pool_pol = st.db_pool.clone();
             let aid_pol = aid.clone();
-            let policy = tokio::task::spawn_blocking(move || {
-                pool_pol
-                    .get()
-                    .ok()
-                    .and_then(|s| s.get_account_sync_policy(&aid_pol).ok())
+            let (account_exists, policy) = tokio::task::spawn_blocking(move || {
+                let Ok(s) = pool_pol.get() else {
+                    return (false, rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid_pol));
+                };
+                let exists = matches!(s.get_account(&aid_pol), Ok(Some(_)));
+                let pol = s
+                    .get_account_sync_policy(&aid_pol)
+                    .unwrap_or_else(|_| rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid_pol));
+                (exists, pol)
             })
             .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid));
+            .unwrap_or_else(|_| (false, rustyfox_core::model::AccountSyncPolicy::default_for_account(&aid)));
+            if !account_exists {
+                st.remove_account_status(&aid);
+                break;
+            }
             if !policy.auto_sync_enabled {
                 break;
             }
@@ -587,38 +609,55 @@ pub(crate) fn trigger_background_account_sync(
             let aid_bg = aid.clone();
             let pool_bg = st.db_pool.clone();
             let app_prog = app2.clone();
-            let sync_res: Result<Option<rustyfox_proto::sync::SyncSummary>, String> =
-                tokio::task::spawn_blocking(move || -> Result<Option<_>, String> {
-                    let store = pool_bg.get().map_err(|e| e.to_string())?;
-                    let eml_store = EmlStore::new(&dir_bg).map_err(|e| e.to_string())?;
-                    let Some(acct) = store.get_account(&aid_bg).map_err(|e| e.to_string())? else {
-                        return Ok(None);
+            let cancel_bg = cancel_rx.clone();
+            enum BgSyncOutcome {
+                Done(rustyfox_proto::sync::SyncSummary),
+                AccountGone,
+                Cancelled,
+                Failed(String),
+            }
+            let outcome: BgSyncOutcome =
+                tokio::task::spawn_blocking(move || -> BgSyncOutcome {
+                    let store = match pool_bg.get() {
+                        Ok(s) => s,
+                        Err(e) => return BgSyncOutcome::Failed(e.to_string()),
                     };
-                    let pw = WindowsCredentialStore
-                        .get(&format!("account:{}", acct.id))
-                        .map_err(|e| e.to_string())?;
+                    let eml_store = match EmlStore::new(&dir_bg) {
+                        Ok(e) => e,
+                        Err(e) => return BgSyncOutcome::Failed(e.to_string()),
+                    };
+                    let acct = match store.get_account(&aid_bg) {
+                        Ok(Some(a)) => a,
+                        Ok(None) => return BgSyncOutcome::AccountGone,
+                        Err(e) => return BgSyncOutcome::Failed(e.to_string()),
+                    };
+                    let pw = match WindowsCredentialStore.get(&format!("account:{}", acct.id)) {
+                        Ok(p) => p,
+                        Err(e) => return BgSyncOutcome::Failed(e.to_string()),
+                    };
                     let on_progress = |ev: SyncProgressEvent| {
                         let _ = app_prog.emit("sync-progress", ev);
                     };
                     let rt = tokio::runtime::Handle::current();
-                    let sum = rt
-                        .block_on(sync_account_imap_with_progress(
-                            &store,
-                            &eml_store,
-                            &acct,
-                            &pw,
-                            max_per_folder,
-                            mode,
-                            Some(&on_progress),
-                        ))
-                        .map_err(|e| e.to_string())?;
-                    Ok(Some(sum))
+                    match rt.block_on(sync_account_imap_with_progress_and_cancel(
+                        &store,
+                        &eml_store,
+                        &acct,
+                        &pw,
+                        max_per_folder,
+                        mode,
+                        Some(&on_progress),
+                        cancel_bg,
+                    )) {
+                        Ok(sum) => BgSyncOutcome::Done(sum),
+                        Err(ImapError::Cancelled) => BgSyncOutcome::Cancelled,
+                        Err(e) => BgSyncOutcome::Failed(e.to_string()),
+                    }
                 })
                 .await
-                .map_err(|e| format!("background sync task failed: {e}"))
-                .and_then(|inner| inner);
-            match sync_res {
-                Ok(Some(summary)) => {
+                .unwrap_or_else(|e| BgSyncOutcome::Failed(format!("background sync task failed: {e}")));
+            match outcome {
+                BgSyncOutcome::Done(summary) => {
                     st.finish_account_sync(
                         &app2,
                         &aid,
@@ -659,10 +698,23 @@ pub(crate) fn trigger_background_account_sync(
                         }
                     }
                 }
-                Ok(None) => {
+                BgSyncOutcome::AccountGone => {
                     st.remove_account_status(&aid);
+                    break;
                 }
-                Err(err) => {
+                BgSyncOutcome::Cancelled => {
+                    st.finish_account_sync(&app2, &aid, None, None);
+                    let _ = app2.emit(
+                        "sync-progress",
+                        SyncProgressEvent {
+                            account_id: aid.clone(),
+                            stage: "cancelled".to_string(),
+                            ..SyncProgressEvent::default()
+                        },
+                    );
+                    break;
+                }
+                BgSyncOutcome::Failed(err) => {
                     eprintln!("[idle-sync] account {aid} sync failed: {err}");
                     let next_state = if is_auth_error_msg(&err) {
                         "auth_error"
@@ -689,6 +741,9 @@ pub(crate) fn trigger_background_account_sync(
                         serde_json::json!({ "account_id": aid, "error": err }),
                     );
                 }
+            }
+            if cancel_rx.is_cancelled() || st.is_account_deleting(&aid) {
+                break;
             }
             let Some(next_mode) = st.take_sync_dirty_mode(&aid) else {
                 break;
@@ -763,7 +818,9 @@ pub(crate) fn spawn_idle_for_account(
             rx_reconcile,
             |interval| {
                 let st = app_for_reconcile.state::<AppState>();
-                if st.should_run_full_reconcile(&aid_for_reconcile, interval) {
+                if !st.is_account_deleting(&aid_for_reconcile)
+                    && st.should_run_full_reconcile(&aid_for_reconcile, interval)
+                {
                     trigger_background_account_sync(
                         app_for_reconcile.clone(),
                         dir_for_reconcile.clone(),

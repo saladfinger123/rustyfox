@@ -137,6 +137,8 @@ export function AccountsAndArchiveTab({
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null);
   const [deleteLocalEmls, setDeleteLocalEmls] = useState(false);
   const [deletingAcct, setDeletingAcct] = useState(false);
+  const [deleteStage, setDeleteStage] = useState<"stopping_sync" | "deleting_data" | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [confirmRebuildOpen, setConfirmRebuildOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const presetSeqRef = useRef(0);
@@ -144,7 +146,9 @@ export function AccountsAndArchiveTab({
   const deleteDialogRef = useRef<HTMLDivElement | null>(null);
   const deletePrevFocusRef = useRef<HTMLElement | null>(null);
   const lastDeleteTargetRef = useRef<Account | null>(null);
+  const activeDeleteAccountIdRef = useRef<string | null>(null);
   if (deleteTarget) lastDeleteTargetRef.current = deleteTarget;
+  activeDeleteAccountIdRef.current = deleteTarget?.id ?? null;
   const deleteSnap = deleteTarget ?? lastDeleteTargetRef.current;
   const deletePresence = useAnimatedPresence(Boolean(deleteTarget));
 
@@ -167,18 +171,35 @@ export function AccountsAndArchiveTab({
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
-    let unlisten: (() => void) | undefined;
-    void listen<ImportProgress>("import-progress", (event) => {
-      setImportProgress(event.payload);
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
+    const unlisteners: (() => void)[] = [];
+    void Promise.all([
+      listen<ImportProgress>("import-progress", (event) => {
+        setImportProgress(event.payload);
+      }),
+      listen<{ account_id: string; stage: string; detail?: string | null }>(
+        "account-delete-progress",
+        (event) => {
+          const p = event.payload;
+          if (!p || p.account_id !== activeDeleteAccountIdRef.current) return;
+          if (p.stage === "stopping_sync" || p.stage === "deleting_data") {
+            setDeleteStage(p.stage);
+          } else if (p.stage === "done" || p.stage === "error") {
+            setDeleteStage(null);
+          }
+        },
+      ),
+    ])
+      .then((fns) => {
+        if (cancelled) {
+          for (const fn of fns) fn();
+        } else {
+          unlisteners.push(...fns);
+        }
       })
       .catch(() => {});
     return () => {
       cancelled = true;
-      if (unlisten) unlisten();
+      for (const fn of unlisteners) fn();
     };
   }, []);
 
@@ -696,9 +717,19 @@ export function AccountsAndArchiveTab({
     }
   };
 
+  const closeDeleteModal = () => {
+    if (deletingAcct) return;
+    setDeleteTarget(null);
+    setDeleteLocalEmls(false);
+    setDeleteStage(null);
+    setDeleteError(null);
+  };
+
   const handleConfirmDeleteAccount = async () => {
     if (!deleteTarget) return;
     setDeletingAcct(true);
+    setDeleteError(null);
+    setDeleteStage("stopping_sync");
     try {
       await api.deleteAccount(deleteTarget.id, deleteLocalEmls);
       toast.success(
@@ -711,11 +742,16 @@ export function AccountsAndArchiveTab({
       }
       setDeleteTarget(null);
       setDeleteLocalEmls(false);
+      setDeleteStage(null);
+      setDeleteError(null);
       onDataChanged();
     } catch (err) {
-      toast.error(t("acct.deleteFailed", { err: String(err) }));
+      const msg = String(err);
+      setDeleteError(msg);
+      toast.error(t("acct.deleteFailed", { err: msg }));
     } finally {
       setDeletingAcct(false);
+      setDeleteStage(null);
     }
   };
 
@@ -916,6 +952,8 @@ export function AccountsAndArchiveTab({
                         onClick={() => {
                           setDeleteTarget(a);
                           setDeleteLocalEmls(false);
+                          setDeleteStage(null);
+                          setDeleteError(null);
                         }}
                         title={t("acct.deleteAccountTip")}
                       >
@@ -1994,7 +2032,7 @@ export function AccountsAndArchiveTab({
           className="rf-modal-backdrop"
           data-state={deletePresence.state}
           onTransitionEnd={deletePresence.onTransitionEnd}
-          onClick={() => !deletingAcct && setDeleteTarget(null)}
+          onClick={() => closeDeleteModal()}
         >
           <div
             ref={deleteDialogRef}
@@ -2044,14 +2082,40 @@ export function AccountsAndArchiveTab({
                 onChange={(e) => setDeleteLocalEmls(e.target.checked)}
               />
             </label>
+            {deletingAcct && (
+              <div
+                role="status"
+                aria-live="polite"
+                style={{ fontSize: 12, color: "var(--ink-secondary)" }}
+              >
+                {deleteStage === "deleting_data"
+                  ? t("acct.deleteStageDeletingData")
+                  : t("acct.deleteStageStoppingSync")}
+              </div>
+            )}
+            {deleteError && !deletingAcct && (
+              <div
+                role="alert"
+                style={{
+                  fontSize: 12,
+                  padding: "8px 10px",
+                  border: "1px solid var(--status-danger)",
+                  borderRadius: 4,
+                  background: "var(--surface-1)",
+                  color: "var(--status-danger)",
+                }}
+              >
+                {t("acct.deleteFailed", { err: deleteError })}
+              </div>
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <button
                 type="button"
                 className="rf-btn-secondary"
                 disabled={deletingAcct}
-                onClick={() => setDeleteTarget(null)}
+                onClick={() => closeDeleteModal()}
               >
-                {t("common.cancel")}
+                {deleteError ? t("common.close") : t("common.cancel")}
               </button>
               <button
                 type="button"
@@ -2059,7 +2123,13 @@ export function AccountsAndArchiveTab({
                 disabled={deletingAcct}
                 onClick={() => void handleConfirmDeleteAccount()}
               >
-                {deletingAcct ? t("common.deleting") : t("modal.confirmDelete")}
+                {deletingAcct
+                  ? deleteStage === "deleting_data"
+                    ? t("acct.deleteStageDeletingData")
+                    : t("acct.deleteStageStoppingSync")
+                  : deleteError
+                    ? t("common.retry")
+                    : t("modal.confirmDelete")}
               </button>
             </div>
           </div>

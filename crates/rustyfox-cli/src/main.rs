@@ -287,6 +287,12 @@ async fn run_command(cli: Cli) -> Result<(Value, bool), CliErr> {
             Ok((serde_json::to_value(&folders)?, true))
         }
         Commands::Search { query, limit } => {
+            let parsed = rustyfox_core::search::parse_search_query(&query);
+            if !cli.json && !parsed.warnings.is_empty() {
+                for w in &parsed.warnings {
+                    eprintln!("search warning ({:?}): {}", w.kind, w.raw);
+                }
+            }
             let hits = store.search_messages(&query, limit)?;
             Ok((serde_json::to_value(&hits)?, true))
         }

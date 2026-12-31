@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  AlertCircle,
   Archive,
   ArrowUp,
+  ArrowUpDown,
+  Check,
   ChevronDown,
   ChevronRight,
   Cloud,
   FolderInput,
+  Inbox,
+  Info,
   Mail,
   MailOpen,
   MessagesSquare,
@@ -47,17 +52,33 @@ import type {
   MailSortBy,
   MessageHeader,
   ResolvedMotion,
+  SearchFilterDraft,
+  SearchLocalCoverage,
+  SearchMatchContext,
   SearchScope,
+  SearchWarning,
   ThreadSummary,
 } from "../types";
 import {
   escapeHtmlInline,
   extractHighlightTerms,
+  formatFullDateTime,
   formatShortDate,
+  getPreviewQueryParam,
   hasRecentOtpHint,
   splitHighlightSegments,
 } from "../utils/mail";
+import {
+  buildActiveFilterChips,
+  computeVisibleExtraChipCount,
+  estimateFilterChipWidth,
+  formatLocalCoverageReasons,
+  formatSearchWarningMessage,
+  isHalfTypedSearchInput,
+  matchFieldBadgeLabel,
+} from "../utils/searchUi";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { SenderAvatar } from "./SenderAvatar";
 
 function hasOperatorChip(input: string, chip: string): boolean {
   const escaped = chip.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -70,6 +91,7 @@ interface MailListProps {
   motionMode?: ResolvedMotion;
   listMotionIntent?: ListMotionIntent | null;
   hasActiveFilter?: boolean;
+  hasAccounts?: boolean;
   onClearFilters?: () => void;
   activeFolderLabel: string;
   isInboxView?: boolean;
@@ -79,6 +101,14 @@ interface MailListProps {
   mailSort: MailSortBy;
   searchInput: string;
   searchQuery?: string;
+  searchComposing?: boolean;
+  searchCommitted?: boolean;
+  parsedSearchDraft?: SearchFilterDraft;
+  searchWarnings?: SearchWarning[];
+  matchContexts?: Record<string, SearchMatchContext>;
+  threadMatchContexts?: Record<string, SearchMatchContext>;
+  localCoverage?: SearchLocalCoverage | null;
+  onApplyFilterDraft?: (nextDraft: SearchFilterDraft) => void;
   searchScope?: SearchScope;
   canScopeFolder?: boolean;
   canScopeAccount?: boolean;
@@ -168,6 +198,7 @@ export function MailList({
   motionMode = "full",
   listMotionIntent = null,
   hasActiveFilter = false,
+  hasAccounts = true,
   onClearFilters,
   activeFolderLabel,
   isInboxView = false,
@@ -177,6 +208,14 @@ export function MailList({
   mailSort,
   searchInput,
   searchQuery,
+  searchComposing = false,
+  searchCommitted = false,
+  parsedSearchDraft,
+  searchWarnings = [],
+  matchContexts = {},
+  threadMatchContexts = {},
+  localCoverage = null,
+  onApplyFilterDraft,
   searchScope = "all",
   canScopeFolder = false,
   canScopeAccount = false,
@@ -236,7 +275,7 @@ export function MailList({
   onLoadOlder,
   onRetryMessages,
 }: MailListProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const effectiveHighlightQuery = searchQuery ?? searchInput;
   const highlightTerms = useMemo(
     () => extractHighlightTerms(effectiveHighlightQuery),
@@ -272,6 +311,140 @@ export function MailList({
   const [loadingThreadIds, setLoadingThreadIds] = useState<Set<string>>(() => new Set());
   const [deleteDraftTarget, setDeleteDraftTarget] = useState<Draft | null>(null);
   const [bulkMoreOpen, setBulkMoreOpen] = useState(false);
+  const [viewMenuOpen, setViewMenuOpen] = useState(false);
+  const viewMenuRef = useRef<HTMLDivElement | null>(null);
+  const [coverageDetailsOpen, setCoverageDetailsOpen] = useState(
+    () => getPreviewQueryParam("expandCoverage") === "1",
+  );
+
+  useEffect(() => {
+    if (!viewMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (viewMenuRef.current && !viewMenuRef.current.contains(e.target as Node)) {
+        setViewMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setViewMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [viewMenuOpen]);
+
+  const isActiveSearch = Boolean((searchQuery ?? "").trim());
+  const isUnreadChipActive = parsedSearchDraft
+    ? parsedSearchDraft.is_unread === true
+    : hasOperatorChip(searchInput, "is:unread");
+  const isHasAttachChipActive = parsedSearchDraft
+    ? parsedSearchDraft.has_attachment === true
+    : hasOperatorChip(searchInput, "has:attachment");
+  const isStarredChipActive = parsedSearchDraft
+    ? parsedSearchDraft.is_starred === true
+    : hasOperatorChip(searchInput, "is:starred");
+
+  const activeExtraChips = useMemo(
+    () => (parsedSearchDraft ? buildActiveFilterChips(parsedSearchDraft, t) : []),
+    [parsedSearchDraft, t],
+  );
+  const [chipsExpanded, setChipsExpanded] = useState(
+    () => getPreviewQueryParam("chipsExpanded") === "1",
+  );
+  const [chipsContainerWidth, setChipsContainerWidth] = useState(0);
+  const chipWidthCacheRef = useRef<Map<string, number>>(new Map());
+  const leadingWidthsRef = useRef<number[]>([44, 56, 44, 3]);
+  const clearBtnWidthRef = useRef<number>(40);
+
+  useEffect(() => {
+    if (!isActiveSearch) {
+      setChipsExpanded(false);
+    }
+  }, [isActiveSearch]);
+
+  useLayoutEffect(() => {
+    const el = subbarRef.current;
+    if (!el) return;
+    const measure = () => {
+      const w = Math.floor(el.clientWidth || el.getBoundingClientRect().width);
+      if (w > 0) setChipsContainerWidth(w);
+      const leadingEls = el.querySelectorAll<HTMLElement>("[data-leading-chip]");
+      if (leadingEls.length > 0) {
+        const measuredLeading = Array.from(leadingEls)
+          .map((node) => Math.ceil(node.getBoundingClientRect().width))
+          .filter((n) => n > 0);
+        if (measuredLeading.length === leadingEls.length) {
+          leadingWidthsRef.current = measuredLeading;
+        }
+      }
+      const clearEl = el.querySelector<HTMLElement>("[data-clear-chips-btn]");
+      if (clearEl) {
+        const cw = Math.ceil(clearEl.getBoundingClientRect().width);
+        if (cw > 0) clearBtnWidthRef.current = cw;
+      }
+      const chipEls = el.querySelectorAll<HTMLElement>("[data-extra-chip-key]");
+      chipEls.forEach((node) => {
+        const key = node.dataset.extraChipKey;
+        const cw = Math.ceil(node.getBoundingClientRect().width);
+        if (key && cw > 0) {
+          chipWidthCacheRef.current.set(key, cw);
+        }
+      });
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeExtraChips, chipsExpanded, isDraftsView]);
+
+  const visibleExtraCount = useMemo(() => {
+    if (activeExtraChips.length === 0 || chipsContainerWidth <= 0) {
+      return activeExtraChips.length;
+    }
+    const extraWidths = activeExtraChips.map(
+      (c) => chipWidthCacheRef.current.get(c.key) ?? estimateFilterChipWidth(c.label),
+    );
+    return computeVisibleExtraChipCount(
+      chipsContainerWidth,
+      leadingWidthsRef.current,
+      extraWidths,
+      clearBtnWidthRef.current,
+      36,
+      6,
+      2,
+    );
+  }, [activeExtraChips, chipsContainerWidth]);
+
+  const hiddenExtraCount = Math.max(0, activeExtraChips.length - visibleExtraCount);
+  const displayedExtraChips =
+    chipsExpanded || hiddenExtraCount === 0
+      ? activeExtraChips
+      : activeExtraChips.slice(0, visibleExtraCount);
+  const hasAnyRemovableFilter =
+    activeExtraChips.length > 0 ||
+    isUnreadChipActive ||
+    isHasAttachChipActive ||
+    isStarredChipActive ||
+    Boolean(searchInput.trim());
+
+  const showWarnings = useMemo(() => {
+    if (!isActiveSearch || searchWarnings.length === 0 || searchComposing) return false;
+    if (searchCommitted) return true;
+    if (searchInput !== (searchQuery ?? "")) return false;
+    return !isHalfTypedSearchInput(searchInput);
+  }, [isActiveSearch, searchWarnings.length, searchComposing, searchCommitted, searchInput, searchQuery]);
+
+  const coverageReasons = useMemo(
+    () => (localCoverage?.may_be_incomplete ? formatLocalCoverageReasons(localCoverage, t) : []),
+    [localCoverage, t],
+  );
+
+  useEffect(() => {
+    if (!isActiveSearch) setCoverageDetailsOpen(false);
+  }, [isActiveSearch]);
   const prevInboxViewRef = useRef<{
     viewKey: string;
     count: number;
@@ -414,7 +587,7 @@ export function MailList({
     return rows;
   }, [isDraftsView, drafts, conversationMode, threads, messages, showDateGroups, expandedThreads, t]);
 
-  const rowEstimate = density === "compact" ? 46 : 74;
+  const rowEstimate = density === "compact" ? 52 : 84;
 
   const virtualizer = useVirtualizer({
     count: displayRows.length,
@@ -423,8 +596,8 @@ export function MailList({
     estimateSize: (index) => {
       const row = displayRows[index];
       if (!row) return rowEstimate;
-      if (row.kind === "group") return 26;
-      if (row.kind === "thread_child") return density === "compact" ? 38 : 54;
+      if (row.kind === "group") return 32;
+      if (row.kind === "thread_child") return density === "compact" ? 42 : 58;
       return rowEstimate;
     },
     overscan: 8,
@@ -850,6 +1023,24 @@ export function MailList({
           }
           return;
         }
+        if (e.key === "ArrowRight" && conversationMode && !e.shiftKey && !e.altKey) {
+          const cur = findRowIndex(items, selectedId);
+          const thr = cur >= 0 ? threads[cur] : undefined;
+          if (thr && thr.thread_count > 1 && !expandedThreads[thr.thread_id]) {
+            e.preventDefault();
+            void handleToggleThreadExpand(thr.thread_id, thr.latest_message.account_id);
+          }
+          return;
+        }
+        if (e.key === "ArrowLeft" && conversationMode && !e.shiftKey && !e.altKey) {
+          const cur = findRowIndex(items, selectedId);
+          const thr = cur >= 0 ? threads[cur] : undefined;
+          if (thr && expandedThreads[thr.thread_id]) {
+            e.preventDefault();
+            void handleToggleThreadExpand(thr.thread_id, thr.latest_message.account_id);
+          }
+          return;
+        }
         if (e.key === "Enter" && tgt?.tagName !== "BUTTON") {
           e.preventDefault();
           openActiveMessage();
@@ -877,6 +1068,8 @@ export function MailList({
       conversationMode,
       threads,
       messages,
+      expandedThreads,
+      handleToggleThreadExpand,
       handleRowRangeSelect,
       handleRowPlainClick,
       handleRowToggleCheck,
@@ -943,7 +1136,7 @@ export function MailList({
 
   return (
     <section
-      className="rf-list-pane"
+      className={`rf-list-pane${hasMulti ? " is-multi-select" : ""}`}
       aria-label={t("list.paneAria")}
       onKeyDown={(e) => {
         const tgt = e.target as HTMLElement | null;
@@ -957,91 +1150,216 @@ export function MailList({
       }}
     >
       <div className="rf-list-toolbar">
-        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-          <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+        <div className="rf-list-title-wrap">
+          <h2 className="rf-list-title">
             {activeFolderLabel}
-          </strong>
-          <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", flexShrink: 0 }}>
-            {isDraftsView
-              ? t("list.countDrafts", { count: drafts.length + Math.max(messages.length, totalMessages) })
-              : rawItemCount < totalMessages
-                ? `${rawItemCount}/${totalMessages}`
-                : conversationMode
-                  ? t("list.countThreads", { count: totalMessages })
-                  : t("list.countMessages", { count: totalMessages })}
-          </span>
+          </h2>
+          {hasAccounts && (
+            <span className="rf-list-count-pill tabular">
+              {isDraftsView
+                ? t("list.countDrafts", { count: drafts.length + Math.max(messages.length, totalMessages) })
+                : rawItemCount < totalMessages
+                  ? `${rawItemCount}/${totalMessages}`
+                  : conversationMode
+                    ? t("list.countThreads", { count: totalMessages })
+                    : t("list.countMessages", { count: totalMessages })}
+            </span>
+          )}
         </div>
 
-        {!isDraftsView && (
-          <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            <button
-              type="button"
-              className={`rf-chip${conversationMode ? " active" : ""}`}
-              aria-pressed={conversationMode}
-              onClick={onToggleConversationMode}
-              title={conversationMode ? t("list.convTooltipOn") : t("list.convTooltipOff")}
-              style={{ display: "inline-flex", alignItems: "center", gap: 3, height: 22 }}
-            >
-              <MessagesSquare size={11} />
-              <span>{conversationMode ? t("list.convLabel") : t("list.singleLabel")}</span>
-            </button>
-            <select
-              className="rf-list-sort-select"
-              value={mailSort}
-              onChange={(e) => onSetMailSort(e.target.value as MailSortBy)}
-              aria-label={t("list.sortAria")}
-              title={t("list.sortTitle")}
-            >
-              <option value="date_desc">{t("list.sortDateDesc")}</option>
-              <option value="date_asc">{t("list.sortDateAsc")}</option>
-              <option value="from_asc">{t("list.sortFromAsc")}</option>
-              <option value="subject_asc">{t("list.sortSubjectAsc")}</option>
-              <option value="size_desc">{t("list.sortSizeDesc")}</option>
-            </select>
+        {!isDraftsView && hasAccounts && (
+          <div className="rf-list-toolbar-actions">
+            {!isActiveSearch && (
+              <div className="rf-list-quick-seg" role="group" aria-label={t("list.viewSectionQuickFilter")}>
+                <button
+                  type="button"
+                  className={`rf-list-seg-btn${!isUnreadChipActive ? " active" : ""}`}
+                  aria-pressed={!isUnreadChipActive}
+                  onClick={() => {
+                    if (isUnreadChipActive) onToggleOperatorChip("is:unread");
+                  }}
+                >
+                  {t("list.allShort")}
+                </button>
+                <button
+                  type="button"
+                  className={`rf-list-seg-btn${isUnreadChipActive ? " active" : ""}`}
+                  aria-pressed={isUnreadChipActive}
+                  onClick={() => {
+                    if (!isUnreadChipActive) onToggleOperatorChip("is:unread");
+                  }}
+                >
+                  {t("list.chipUnread")}
+                </button>
+              </div>
+            )}
+            <div ref={viewMenuRef} style={{ position: "relative" }}>
+              <button
+                type="button"
+                className={`rf-icon-btn rf-list-options-btn${viewMenuOpen || conversationMode || mailSort !== "date_desc" ? " has-active" : ""}`}
+                aria-label={t("list.viewOptionsAria")}
+                aria-expanded={viewMenuOpen}
+                aria-haspopup="menu"
+                title={t("list.viewOptionsTitle")}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setViewMenuOpen((v) => !v);
+                }}
+              >
+                <ArrowUpDown size={13} />
+              </button>
+              {viewMenuOpen && (
+                <div
+                  className="rf-popover-menu rf-list-options-menu"
+                  role="menu"
+                  aria-label={t("list.viewOptionsAria")}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="rf-popover-section-label">{t("list.viewSectionMode")}</div>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={!conversationMode}
+                    className={`rf-popover-item${!conversationMode ? " active" : ""}`}
+                    onClick={() => {
+                      if (conversationMode) onToggleConversationMode();
+                      setViewMenuOpen(false);
+                    }}
+                  >
+                    <span>{t("list.singleLabel")}</span>
+                    {!conversationMode && <Check size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={conversationMode}
+                    className={`rf-popover-item${conversationMode ? " active" : ""}`}
+                    onClick={() => {
+                      if (!conversationMode) onToggleConversationMode();
+                      setViewMenuOpen(false);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <MessagesSquare size={12} />
+                      <span>{t("list.convLabel")}</span>
+                    </span>
+                    {conversationMode && <Check size={12} />}
+                  </button>
+                  <div className="rf-popover-sep" />
+                  <div className="rf-popover-section-label">{t("list.viewSectionSort")}</div>
+                  {(
+                    [
+                      ["date_desc", t("list.sortDateDesc")],
+                      ["date_asc", t("list.sortDateAsc")],
+                      ["from_asc", t("list.sortFromAsc")],
+                      ["subject_asc", t("list.sortSubjectAsc")],
+                      ["size_desc", t("list.sortSizeDesc")],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={mailSort === val}
+                      className={`rf-popover-item${mailSort === val ? " active" : ""}`}
+                      onClick={() => {
+                        onSetMailSort(val);
+                        setViewMenuOpen(false);
+                      }}
+                    >
+                      <span>{label}</span>
+                      {mailSort === val && <Check size={12} />}
+                    </button>
+                  ))}
+                  <div className="rf-popover-sep" />
+                  <div className="rf-popover-section-label">{t("list.viewSectionQuickFilter")}</div>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={isUnreadChipActive}
+                    className={`rf-popover-item${isUnreadChipActive ? " active" : ""}`}
+                    onClick={() => {
+                      onToggleOperatorChip("is:unread");
+                      setViewMenuOpen(false);
+                    }}
+                  >
+                    <span>{t("list.chipUnread")}</span>
+                    {isUnreadChipActive && <Check size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={isHasAttachChipActive}
+                    className={`rf-popover-item${isHasAttachChipActive ? " active" : ""}`}
+                    onClick={() => {
+                      onToggleOperatorChip("has:attachment");
+                      setViewMenuOpen(false);
+                    }}
+                  >
+                    <span>{t("list.chipHasAttach")}</span>
+                    {isHasAttachChipActive && <Check size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={isStarredChipActive}
+                    className={`rf-popover-item${isStarredChipActive ? " active" : ""}`}
+                    onClick={() => {
+                      onToggleOperatorChip("is:starred");
+                      setViewMenuOpen(false);
+                    }}
+                  >
+                    <span>{t("list.chipStarred")}</span>
+                    {isStarredChipActive && <Check size={12} />}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </div>
 
-      {!isDraftsView && Boolean((searchQuery ?? "").trim()) && onChangeSearchScope && (
+      {!isDraftsView && isActiveSearch && onChangeSearchScope && (
         <div
           className="rf-search-scope-bar"
           role="radiogroup"
           aria-label={t("list.searchScopeAria")}
         >
-          <span className="rf-search-scope-prefix">{t("list.searchScopePrefix")}</span>
-          {canScopeFolder && (
+          <div className="rf-scope-segmented">
+            {canScopeFolder && (
+              <button
+                type="button"
+                role="radio"
+                aria-checked={searchScope === "folder"}
+                className={`rf-scope-btn${searchScope === "folder" ? " active" : ""}`}
+                onClick={() => onChangeSearchScope("folder")}
+                title={scopeFolderLabel}
+              >
+                {scopeFolderLabel || t("list.searchScopeFolder")}
+              </button>
+            )}
+            {canScopeAccount && (
+              <button
+                type="button"
+                role="radio"
+                aria-checked={searchScope === "account"}
+                className={`rf-scope-btn${searchScope === "account" ? " active" : ""}`}
+                onClick={() => onChangeSearchScope("account")}
+                title={scopeAccountLabel}
+              >
+                {scopeAccountLabel || t("list.searchScopeAccount")}
+              </button>
+            )}
             <button
               type="button"
               role="radio"
-              aria-checked={searchScope === "folder"}
-              className={`rf-scope-btn${searchScope === "folder" ? " active" : ""}`}
-              onClick={() => onChangeSearchScope("folder")}
-              title={scopeFolderLabel}
+              aria-checked={searchScope === "all"}
+              className={`rf-scope-btn${searchScope === "all" ? " active" : ""}`}
+              onClick={() => onChangeSearchScope("all")}
             >
-              {scopeFolderLabel || t("list.searchScopeFolder")}
+              {t("list.searchScopeAll")}
             </button>
-          )}
-          {canScopeAccount && (
-            <button
-              type="button"
-              role="radio"
-              aria-checked={searchScope === "account"}
-              className={`rf-scope-btn${searchScope === "account" ? " active" : ""}`}
-              onClick={() => onChangeSearchScope("account")}
-              title={scopeAccountLabel}
-            >
-              {scopeAccountLabel || t("list.searchScopeAccount")}
-            </button>
-          )}
-          <button
-            type="button"
-            role="radio"
-            aria-checked={searchScope === "all"}
-            className={`rf-scope-btn${searchScope === "all" ? " active" : ""}`}
-            onClick={() => onChangeSearchScope("all")}
-          >
-            {t("list.searchScopeAll")}
-          </button>
+          </div>
         </div>
       )}
 
@@ -1264,36 +1582,107 @@ export function MailList({
             </div>
             </div>
           </div>
-        ) : (
-          <div className="rf-list-subbar rf-filter-chips">
-            <div ref={subbarRef} className="rf-list-subbar-inner rf-filter-chips-inner">
+        ) : (isActiveSearch || activeExtraChips.length > 0 || isHasAttachChipActive || isStarredChipActive) ? (
+          <div
+            className={`rf-list-subbar rf-filter-chips${activeExtraChips.length > 0 ? " has-extra-chips" : ""}${chipsExpanded ? " is-expanded" : ""}`}
+          >
+            <div
+              ref={subbarRef}
+              className={`rf-list-subbar-inner rf-filter-chips-inner${activeExtraChips.length > 0 ? " has-extra-chips" : ""}`}
+            >
             <button
               type="button"
-              className={`rf-chip${hasOperatorChip(searchInput, "is:unread") ? " active" : ""}`}
-              aria-pressed={hasOperatorChip(searchInput, "is:unread")}
+              data-leading-chip="unread"
+              className={`rf-chip${isUnreadChipActive ? " active" : ""}`}
+              aria-pressed={isUnreadChipActive}
               onClick={() => onToggleOperatorChip("is:unread")}
             >
               {t("list.chipUnread")}
             </button>
             <button
               type="button"
-              className={`rf-chip${hasOperatorChip(searchInput, "has:attachment") ? " active" : ""}`}
-              aria-pressed={hasOperatorChip(searchInput, "has:attachment")}
+              data-leading-chip="attach"
+              className={`rf-chip${isHasAttachChipActive ? " active" : ""}`}
+              aria-pressed={isHasAttachChipActive}
               onClick={() => onToggleOperatorChip("has:attachment")}
             >
               {t("list.chipHasAttach")}
             </button>
             <button
               type="button"
-              className={`rf-chip${hasOperatorChip(searchInput, "is:starred") ? " active" : ""}`}
-              aria-pressed={hasOperatorChip(searchInput, "is:starred")}
+              data-leading-chip="starred"
+              className={`rf-chip${isStarredChipActive ? " active" : ""}`}
+              aria-pressed={isStarredChipActive}
               onClick={() => onToggleOperatorChip("is:starred")}
             >
               {t("list.chipStarred")}
             </button>
+            {activeExtraChips.length > 0 && parsedSearchDraft && onApplyFilterDraft && (
+              <>
+                <span data-leading-chip="divider" className="rf-chip-divider" aria-hidden="true" />
+                {displayedExtraChips.map((chip) => (
+                  <span key={chip.key} data-extra-chip-key={chip.key} className="rf-active-filter-chip">
+                    <span className="rf-active-filter-chip-text" title={chip.label}>
+                      {chip.label}
+                    </span>
+                    <button
+                      type="button"
+                      className="rf-active-filter-chip-rm"
+                      aria-label={t("search.removeChipAria", { label: chip.label })}
+                      onClick={() => onApplyFilterDraft(chip.removeFromDraft(parsedSearchDraft))}
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                {!chipsExpanded && hiddenExtraCount > 0 && (
+                  <button
+                    type="button"
+                    className="rf-chip rf-chip-more tabular"
+                    aria-expanded={false}
+                    aria-label={t("search.moreChipsTitle", { count: hiddenExtraCount })}
+                    title={t("search.moreChipsTitle", { count: hiddenExtraCount })}
+                    onClick={() => setChipsExpanded(true)}
+                  >
+                    +{hiddenExtraCount}
+                  </button>
+                )}
+                {chipsExpanded && hiddenExtraCount > 0 && (
+                  <button
+                    type="button"
+                    className="rf-chip rf-chip-clear"
+                    aria-expanded
+                    onClick={() => setChipsExpanded(false)}
+                  >
+                    {t("search.collapseChips")}
+                  </button>
+                )}
+              </>
+            )}
+            {hasAnyRemovableFilter && activeExtraChips.length > 0 && onClearFilters && (
+              <button
+                type="button"
+                data-clear-chips-btn="true"
+                className="rf-chip rf-chip-clear"
+                onClick={onClearFilters}
+              >
+                {t("search.clearAllChips")}
+              </button>
+            )}
             </div>
           </div>
-        ))}
+        ) : null)}
+
+      {!isDraftsView && showWarnings && (
+        <div className="rf-search-warning-bar" role="status" aria-live="polite">
+          <AlertCircle size={13} className="rf-search-warning-icon" />
+          <div className="rf-search-warning-list">
+            {searchWarnings.slice(0, 2).map((w, idx) => (
+              <span key={`${w.kind}:${w.raw}:${idx}`}>{formatSearchWarningMessage(w, t)}</span>
+            ))}
+          </div>
+        </div>
+      )}
 
       {loadingMessages && rawItemCount === 0 ? (
         <div className="rf-empty-state" role="status" aria-live="polite">
@@ -1309,6 +1698,15 @@ export function MailList({
           </button>
         </div>
       ) : rawItemCount === 0 ? (
+        !hasAccounts && !isDraftsView && !hasActiveFilter ? (
+          <div className="rf-empty-state rf-list-empty-no-acct">
+            <div className="rf-empty-icon-box" aria-hidden="true">
+              <Inbox size={20} strokeWidth={1.65} />
+            </div>
+            <div className="rf-list-empty-title">{t("list.noAccountsTitle")}</div>
+            <div className="rf-list-empty-hint">{t("list.noAccountsHint")}</div>
+          </div>
+        ) : (
         <div className="rf-empty-state">
           {inboxZeroClearedKey === (viewKey ?? "") && isInboxView && !isDraftsView && !hasActiveFilter ? (
             <div className="rf-inbox-zero" data-inbox-zero="true">
@@ -1316,7 +1714,7 @@ export function MailList({
               <div className="rf-inbox-zero-title">{t("list.inboxZeroTitle")}</div>
             </div>
           ) : (
-            <div>
+            <div className="rf-list-empty-title">
               {isDraftsView
                 ? t("list.draftsEmpty")
                 : hasActiveFilter
@@ -1324,11 +1722,29 @@ export function MailList({
                   : t("list.emptyView")}
             </div>
           )}
-          <div style={{ display: "flex", gap: 8 }}>
-            {hasActiveFilter && !isDraftsView && onClearFilters ? (
-              <button type="button" className="rf-btn-secondary" onClick={onClearFilters}>
-                {t("list.clearFiltersBtn")}
-              </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+            {hasActiveFilter && !isDraftsView ? (
+              <>
+                {isActiveSearch &&
+                  searchScope !== "all" &&
+                  onChangeSearchScope &&
+                  !searchWarnings.some(
+                    (w) => w.kind === "invalid_value" || w.kind === "unsupported_negation",
+                  ) && (
+                  <button
+                    type="button"
+                    className="rf-btn-primary"
+                    onClick={() => onChangeSearchScope("all")}
+                  >
+                    {t("search.searchAllMailBtn")}
+                  </button>
+                )}
+                {onClearFilters && (
+                  <button type="button" className="rf-btn-secondary" onClick={onClearFilters}>
+                    {t("list.clearFiltersBtn")}
+                  </button>
+                )}
+              </>
             ) : (
               <>
                 <button
@@ -1351,6 +1767,7 @@ export function MailList({
             )}
           </div>
         </div>
+        )
       ) : (
         <div className="rf-list-viewport-wrap">
           {!isDraftsView && newArrivalCount > 0 && (
@@ -1453,7 +1870,9 @@ export function MailList({
                         {t("list.draftTag", { to: d.to_addrs || t("list.noRecipients") })}
                       </span>
                       <div className="rf-mail-time">
-                        <span className="rf-mail-time-text tabular mono">{formatShortDate(d.updated_at)}</span>
+                        <span className="rf-mail-time-text tabular" title={formatFullDateTime(d.updated_at, lang)}>
+                          {formatShortDate(d.updated_at, lang)}
+                        </span>
                         <span className="rf-row-actions" onClick={(e) => e.stopPropagation()}>
                           <button
                             type="button"
@@ -1526,14 +1945,14 @@ export function MailList({
                           {m.from_name || m.from_addr}
                         </span>
                       </div>
-                      <span className="rf-mail-time-text tabular mono">
+                      <span className="rf-mail-time-text tabular" title={formatFullDateTime(m.date_ts, lang)}>
                         {m.sync_state === "headers_only" && (
                           <span title={t("mailList.headersOnlyBadge")} style={{ display: "inline-flex", marginRight: 3, verticalAlign: "middle", color: "var(--ink-tertiary)" }}>
                             <Cloud size={10} />
                           </span>
                         )}
                         {m.has_attachment && <Paperclip size={10} style={{ marginRight: 3 }} />}
-                        {formatShortDate(m.date_ts)}
+                        {formatShortDate(m.date_ts, lang)}
                       </span>
                     </div>
                     <div className="rf-mail-snippet" style={{ fontSize: 11.5 }}>
@@ -1546,7 +1965,12 @@ export function MailList({
               if (row.kind === "thread") {
                 const thr = row.thread;
                 const m = thr.latest_message;
-                const rowKey = m.id;
+                const thrHitCtx = isActiveSearch ? threadMatchContexts[thr.thread_id] : undefined;
+                const matchedId =
+                  thrHitCtx?.matched_message_id && thr.message_ids.includes(thrHitCtx.matched_message_id)
+                    ? thrHitCtx.matched_message_id
+                    : m.id;
+                const rowKey = matchedId;
                 const isSelected = thr.message_ids.includes(selectedId ?? "");
                 const isActiveRow = activeRowKey === rowKey;
                 const isChecked = isRowSelected(checkedIds, { key: rowKey, ids: thr.message_ids });
@@ -1554,6 +1978,21 @@ export function MailList({
                 const isExpanded = Boolean(expandedThreads[thr.thread_id]);
                 const participantsText =
                   thr.participants.length > 0 ? thr.participants.join(", ") : m.from_name || m.from_addr;
+                const thrMatchBadge = thrHitCtx ? matchFieldBadgeLabel(thrHitCtx.matched_field, t) : null;
+                const thrSnippetText = thrHitCtx?.excerpt || m.snippet;
+                const matchedEarlierPos =
+                  thr.thread_count > 1 && thrHitCtx && matchedId !== m.id
+                    ? thr.message_ids.indexOf(matchedId)
+                    : -1;
+                const matchedEarlierLabel =
+                  thr.thread_count > 1 && thrHitCtx && matchedId !== m.id
+                    ? matchedEarlierPos >= 0
+                      ? t("search.threadMatchedPos", {
+                          pos: matchedEarlierPos + 1,
+                          total: thr.thread_count,
+                        })
+                      : t("search.threadMatchedEarlier")
+                    : null;
 
                 const isFreshArrival = thr.message_ids.some((id) => freshArrivalIds.has(id));
                 return (
@@ -1629,16 +2068,16 @@ export function MailList({
                         handleRowToggleCheck(row.itemIndex, thr.message_ids);
                         return;
                       }
-                      handleRowPlainClick(row.itemIndex, m);
+                      handleRowPlainClick(row.itemIndex, matchedId === m.id ? m : { ...m, id: matchedId });
                     }}
-                    onDoubleClick={() => onOpenMessageTab(m.id, m.subject)}
+                    onDoubleClick={() => onOpenMessageTab(matchedId, m.subject)}
                     onMouseDown={(e) => {
                       if (e.button === 1) e.preventDefault();
                     }}
                     onAuxClick={(e) => {
                       if (e.button === 1) {
                         e.preventDefault();
-                        onOpenMessageTab(m.id, m.subject);
+                        onOpenMessageTab(matchedId, m.subject);
                       }
                     }}
                     onContextMenu={(e) => {
@@ -1646,51 +2085,55 @@ export function MailList({
                       onOpenMailContextMenu(m, e.clientX, e.clientY, thr.message_ids);
                     }}
                   >
+                    <div className="rf-avatar-check-slot">
+                      <SenderAvatar
+                        name={m.from_name || participantsText}
+                        email={m.from_addr}
+                        size={density === "compact" ? "sm" : "md"}
+                      />
+                      <span
+                        className="rf-check-hit"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.shiftKey) handleRowRangeSelect(row.itemIndex, thr.message_ids);
+                          else handleRowToggleCheck(row.itemIndex, thr.message_ids);
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          tabIndex={-1}
+                          checked={isChecked}
+                          onChange={() => {}}
+                          aria-label={t("list.selectThreadAria", { subject: m.subject })}
+                        />
+                      </span>
+                    </div>
+                    <div className="rf-mail-body-col">
                     <div className="rf-mail-top">
                       <div className="rf-mail-sender-wrap">
-                        <span
-                          className="rf-check-hit"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (e.shiftKey) handleRowRangeSelect(row.itemIndex, thr.message_ids);
-                            else handleRowToggleCheck(row.itemIndex, thr.message_ids);
-                          }}
-                        >
-                          <input
-                            type="checkbox"
-                            tabIndex={-1}
-                            checked={isChecked}
-                            onChange={() => {}}
-                            aria-label={t("list.selectThreadAria", { subject: m.subject })}
-                          />
-                        </span>
+                        {thr.unread_count > 0 && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
+                        <span className="rf-mail-sender">{participantsText}</span>
                         {thr.thread_count > 1 && (
                           <button
                             type="button"
                             tabIndex={-1}
-                            className="rf-icon-btn"
-                            style={{ width: 16, height: 16 }}
+                            className="rf-thread-count-btn tabular"
+                            aria-expanded={isExpanded}
                             onClick={(e) => {
                               e.stopPropagation();
                               void handleToggleThreadExpand(thr.thread_id, thr.latest_message.account_id);
                             }}
-                            title={isExpanded ? t("list.collapseThread") : t("list.expandThread")}
+                            title={isExpanded ? t("list.collapseThread") : `${t("list.threadCountTitle", { count: thr.thread_count })} · ${t("list.expandThread")}`}
                             aria-label={isExpanded ? t("list.collapseThread") : t("list.expandThread")}
                           >
-                            {isExpanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                            <span>{loadingThreadIds.has(thr.thread_id) ? "…" : thr.thread_count}</span>
+                            {isExpanded ? <ChevronDown size={10} /> : <ChevronRight size={10} />}
                           </button>
-                        )}
-                        {thr.unread_count > 0 && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
-                        <span className="rf-mail-sender">{participantsText}</span>
-                        {thr.thread_count > 1 && (
-                          <span className="rf-thread-count-badge mono tabular" title={t("list.threadCountTitle", { count: thr.thread_count })}>
-                            {loadingThreadIds.has(thr.thread_id) ? "…" : thr.thread_count}
-                          </span>
                         )}
                       </div>
 
                       <div className="rf-mail-time">
-                        <span className="rf-mail-time-text tabular mono">
+                        <span className="rf-mail-time-text tabular" title={formatFullDateTime(m.date_ts, lang)}>
                           {m.sync_state === "headers_only" && (
                             <span title={t("mailList.headersOnlyBadge")} style={{ display: "inline-flex", marginRight: 3, verticalAlign: "middle", color: "var(--ink-tertiary)" }}>
                               <Cloud size={11} />
@@ -1698,7 +2141,7 @@ export function MailList({
                           )}
                           {thr.has_attachment && <Paperclip size={11} style={{ marginRight: 3 }} />}
                           {thr.any_starred && <Star size={11} fill="#d97706" color="#d97706" style={{ marginRight: 3 }} />}
-                          {formatShortDate(m.date_ts)}
+                          {formatShortDate(m.date_ts, lang)}
                         </span>
                         <span className="rf-row-actions" onClick={(e) => e.stopPropagation()}>
                           <button
@@ -1713,7 +2156,11 @@ export function MailList({
                             aria-label={thr.any_starred ? t("ctx.unstar") : t("ctx.star")}
                             title={t("list.starThreadTitle")}
                           >
-                            <Star size={12} fill={thr.any_starred ? "#d97706" : "none"} />
+                            <Star
+                              size={12}
+                              fill={thr.any_starred ? "#d97706" : "none"}
+                              color={thr.any_starred ? "#d97706" : "currentColor"}
+                            />
                           </button>
                           <button
                             type="button"
@@ -1749,14 +2196,25 @@ export function MailList({
                       {msgLabels.slice(0, 2).map((lbl) => (
                         <span
                           key={lbl.id}
-                          className="rf-label-pill"
+                          className="rf-label-pill rf-mail-row-label"
                           style={{ ["--lbl-color" as string]: lbl.color }}
+                          title={lbl.name}
+                          aria-label={lbl.name}
                         >
-                          {lbl.name}
+                          <span className="rf-mail-row-label-text">{lbl.name}</span>
                         </span>
                       ))}
                     </div>
-                    <div className="rf-mail-snippet">{renderHighlighted(m.snippet)}</div>
+                    <div className="rf-mail-snippet">
+                      {matchedEarlierLabel && (
+                        <span className="rf-match-field-pill">{matchedEarlierLabel}</span>
+                      )}
+                      {thrMatchBadge && (
+                        <span className="rf-match-field-pill">{thrMatchBadge}</span>
+                      )}
+                      {renderHighlighted(thrSnippetText)}
+                    </div>
+                    </div>
                   </div>
                 );
               }
@@ -1768,6 +2226,9 @@ export function MailList({
               const isActiveRow = activeRowKey === rowKey;
               const isChecked = checkedIds.has(m.id);
               const msgLabels = labelsByMsg[m.id] ?? [];
+              const msgHitCtx = isActiveSearch ? matchContexts[m.id] : undefined;
+              const msgMatchBadge = msgHitCtx ? matchFieldBadgeLabel(msgHitCtx.matched_field, t) : null;
+              const msgSnippetText = msgHitCtx?.excerpt || m.snippet;
 
               const isFreshArrival = freshArrivalIds.has(m.id);
               return (
@@ -1848,24 +2309,32 @@ export function MailList({
                     onOpenMailContextMenu(m, e.clientX, e.clientY);
                   }}
                 >
+                  <div className="rf-avatar-check-slot">
+                    <SenderAvatar
+                      name={m.from_name}
+                      email={m.from_addr}
+                      size={density === "compact" ? "sm" : "md"}
+                    />
+                    <span
+                      className="rf-check-hit"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (e.shiftKey) handleRowRangeSelect(row.itemIndex, [m.id]);
+                        else handleRowToggleCheck(row.itemIndex, [m.id]);
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        tabIndex={-1}
+                        checked={isChecked}
+                        onChange={() => {}}
+                        aria-label={t("list.selectMsgAria", { subject: m.subject })}
+                      />
+                    </span>
+                  </div>
+                  <div className="rf-mail-body-col">
                   <div className="rf-mail-top">
                     <div className="rf-mail-sender-wrap">
-                      <span
-                        className="rf-check-hit"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (e.shiftKey) handleRowRangeSelect(row.itemIndex, [m.id]);
-                          else handleRowToggleCheck(row.itemIndex, [m.id]);
-                        }}
-                      >
-                        <input
-                          type="checkbox"
-                          tabIndex={-1}
-                          checked={isChecked}
-                          onChange={() => {}}
-                          aria-label={t("list.selectMsgAria", { subject: m.subject })}
-                        />
-                      </span>
                       {!m.is_read && <span className="rf-unread-dot" aria-label={t("list.unreadAria")} />}
                       {isDraftsView && (
                         <span
@@ -1889,7 +2358,7 @@ export function MailList({
                     </div>
 
                     <div className="rf-mail-time">
-                      <span className="rf-mail-time-text tabular mono">
+                      <span className="rf-mail-time-text tabular" title={formatFullDateTime(m.date_ts, lang)}>
                         {m.sync_state === "headers_only" && (
                           <span title={t("mailList.headersOnlyBadge")} style={{ display: "inline-flex", marginRight: 3, verticalAlign: "middle", color: "var(--ink-tertiary)" }}>
                             <Cloud size={11} />
@@ -1897,7 +2366,7 @@ export function MailList({
                         )}
                         {m.has_attachment && <Paperclip size={11} style={{ marginRight: 3 }} />}
                         {m.is_starred && <Star size={11} fill="#d97706" color="#d97706" style={{ marginRight: 3 }} />}
-                        {formatShortDate(m.date_ts)}
+                        {formatShortDate(m.date_ts, lang)}
                       </span>
                       <span className="rf-row-actions" onClick={(e) => e.stopPropagation()}>
                         <button
@@ -1912,7 +2381,11 @@ export function MailList({
                           aria-label={m.is_starred ? t("ctx.unstar") : t("ctx.star")}
                           title={t("list.starKeyTip")}
                         >
-                          <Star size={12} fill={m.is_starred ? "#d97706" : "none"} />
+                          <Star
+                            size={12}
+                            fill={m.is_starred ? "#d97706" : "none"}
+                            color={m.is_starred ? "#d97706" : "currentColor"}
+                          />
                         </button>
                         <button
                           type="button"
@@ -1948,14 +2421,22 @@ export function MailList({
                     {msgLabels.slice(0, 2).map((lbl) => (
                       <span
                         key={lbl.id}
-                        className="rf-label-pill"
+                        className="rf-label-pill rf-mail-row-label"
                         style={{ ["--lbl-color" as string]: lbl.color }}
+                        title={lbl.name}
+                        aria-label={lbl.name}
                       >
-                        {lbl.name}
+                        <span className="rf-mail-row-label-text">{lbl.name}</span>
                       </span>
                     ))}
                   </div>
-                  <div className="rf-mail-snippet">{renderHighlighted(m.snippet)}</div>
+                  <div className="rf-mail-snippet">
+                    {msgMatchBadge && (
+                      <span className="rf-match-field-pill">{msgMatchBadge}</span>
+                    )}
+                    {renderHighlighted(msgSnippetText)}
+                  </div>
+                  </div>
                 </div>
               );
             })}
@@ -1981,7 +2462,7 @@ export function MailList({
             <div style={{ display: "flex", justifyContent: "center", padding: "6px 0 12px" }}>
               <button
                 type="button"
-                className="rf-btn-secondary"
+                className="rf-btn-ghost"
                 disabled={loadingOlder}
                 onClick={() => void onLoadOlder()}
               >
@@ -1991,6 +2472,49 @@ export function MailList({
             </div>
           )}
         </div>
+        </div>
+      )}
+
+      {!isDraftsView && isActiveSearch && (
+        <div className="rf-search-local-footer" role="note">
+          {localCoverage?.may_be_incomplete ? (
+            <>
+              <button
+                type="button"
+                className="rf-search-local-toggle"
+                aria-expanded={coverageDetailsOpen}
+                aria-label={t("search.localCoverageToggleAria")}
+                onClick={() => setCoverageDetailsOpen((v) => !v)}
+              >
+                <Info size={11} style={{ flexShrink: 0 }} />
+                <span className="rf-search-local-text">
+                  {t("search.localMaybeIncomplete")}
+                  {coverageReasons[0] ? ` · ${coverageReasons[0]}` : ""}
+                </span>
+                {coverageReasons.length > 1 && (
+                  <ChevronDown
+                    size={11}
+                    style={{
+                      flexShrink: 0,
+                      transform: coverageDetailsOpen ? "rotate(180deg)" : undefined,
+                    }}
+                  />
+                )}
+              </button>
+              {coverageDetailsOpen && coverageReasons.length > 0 && (
+                <ul className="rf-search-local-reasons">
+                  {coverageReasons.map((reason, idx) => (
+                    <li key={idx}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+            </>
+          ) : (
+            <span className="rf-search-local-muted">
+              <Info size={11} style={{ flexShrink: 0 }} />
+              <span>{t("search.localOnlyHint")}</span>
+            </span>
+          )}
         </div>
       )}
 

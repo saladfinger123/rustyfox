@@ -76,21 +76,35 @@ pub(super) fn dispatch_sync_tool(
                 super::audit(&store, ctx, name, None, args, false, "denied", "allow_read=false")?;
                 return Ok(super::tool_err("Policy denied: allow_read is disabled"));
             }
-            let (query, limit_raw) = match serde_json::from_value::<SearchMessagesInput>(args.clone()) {
-                Ok(v) => (v.query, v.limit),
-                Err(_) => (
-                    args.get("query").and_then(Value::as_str).unwrap_or("").to_string(),
-                    args.get("limit").and_then(Value::as_u64).unwrap_or(50),
-                ),
-            };
+            let (query, limit_raw, include_match_contexts) =
+                match serde_json::from_value::<SearchMessagesInput>(args.clone()) {
+                    Ok(v) => (v.query, v.limit, v.include_match_contexts),
+                    Err(_) => (
+                        args.get("query").and_then(Value::as_str).unwrap_or("").to_string(),
+                        args.get("limit").and_then(Value::as_u64).unwrap_or(50),
+                        args.get("include_match_contexts")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    ),
+                };
             let limit = limit_raw.clamp(1, 500) as usize;
+            let parsed = rustyfox_core::search::parse_search_query(&query);
             let hits = store
                 .search_messages_for_accounts(&query, &policy.limits.allowed_accounts, limit)
                 .map_err(|e| (-32000, e.to_string()))?;
+            let match_contexts = if include_match_contexts {
+                store
+                    .compute_match_contexts_for_messages(&query, &hits)
+                    .map_err(|e| (-32000, e.to_string()))?
+            } else {
+                std::collections::HashMap::new()
+            };
             super::audit(&store, ctx, name, None, args, true, "ok", "")?;
             Ok(ok(to_tool_payload(SearchMessagesOutput {
                 count: hits.len(),
                 messages: hits,
+                warnings: parsed.warnings,
+                match_contexts,
             })?))
         }
         "get_message" => {

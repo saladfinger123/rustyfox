@@ -358,7 +358,7 @@ describe("C2 List Motion", () => {
     const row2Anim = waapi.records.find((r) => r.el === row2);
     expect(row2Anim).toBeTruthy();
     const row2Kfs = row2Anim!.keyframes as Keyframe[];
-    expect(row2Kfs[0].translate).toBe("0px 74px");
+    expect(row2Kfs[0].translate).toBe("0px 84px");
     expect(row2Kfs[1].translate).toBe("0px 0px");
     expect(row2Kfs[0].transform).toBeUndefined();
 
@@ -507,8 +507,8 @@ describe("C2 List Motion", () => {
         intent={{ kind: "new_arrival", ids: ["m101", "m102"], seq: 2 }}
       />,
     );
-    // Viewport compensated by 2 * 74px so reading position does not jump
-    expect(scrollEl.scrollTop).toBe(200 + 2 * 74);
+    // Viewport compensated by 2 * 84px so reading position does not jump
+    expect(scrollEl.scrollTop).toBe(200 + 2 * 84);
     const banner = screen.getByRole("button", { name: /跳转到顶部查看 2 封新邮件/ });
     expect(banner.textContent).toContain("2 封新邮件");
 

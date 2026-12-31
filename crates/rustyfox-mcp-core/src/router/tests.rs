@@ -1317,3 +1317,113 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn search_messages_supports_stage1_features_warnings_contexts_and_enforces_allowed_accounts() {
+        use rustyfox_core::model::{AttachmentMeta, MessageDetail, MessageHeader, MessageSyncState};
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_s1_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        seed_two_accounts(&ctx);
+
+        let mut policy = McpPolicy::default();
+        policy.permissions.allow_read = true;
+        policy.limits.allowed_accounts = vec!["acc1".to_string()];
+        crate::policy::save_policy(&policy_path, &policy).unwrap();
+
+        {
+            let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+            for (aid, fid, mid, cc, subj, fname) in [
+                ("acc1", "fld_acc1_inbox", "m_s1_1", "Carol <carol@example.com>", "PKG-3 Kickoff", "Datasheet_PKG-3.pdf"),
+                ("acc2", "fld_acc2_inbox", "m_s1_2", "Carol <carol@example.com>", "PKG-3 Secret", "Datasheet_Secret.pdf"),
+            ] {
+                store
+                    .insert_message(&MessageDetail {
+                        header: MessageHeader {
+                            id: mid.into(),
+                            account_id: aid.into(),
+                            folder_id: fid.into(),
+                            imap_uid: Some(50),
+                            rfc_message_id: Some(format!("<{mid}@example.com>")),
+                            in_reply_to: None,
+                            references: vec![],
+                            thread_id: format!("thr_{mid}"),
+                            subject: subj.into(),
+                            from_name: Some("Alan".into()),
+                            from_addr: "alan@example.com".into(),
+                            to_addrs: "bob@example.com".into(),
+                            cc_addrs: cc.into(),
+                            date_ts: Utc::now().timestamp() - 3600,
+                            snippet: "Kickoff summary".into(),
+                            is_read: false,
+                            is_starred: false,
+                            has_attachment: true,
+                            size_bytes: 2 * 1024 * 1024,
+                            eml_rel_path: String::new(),
+                            content_sha256: format!("sha_{mid}"),
+                            sync_state: MessageSyncState::Full,
+                            sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                        },
+                        text_body: "Please check QX-042 valve and PKG-3 specs.".into(),
+                        html_body: None,
+                        attachments: vec![AttachmentMeta {
+                            id: format!("att_{mid}"),
+                            message_id: mid.into(),
+                            filename: fname.into(),
+                            content_type: "application/pdf".into(),
+                            size_bytes: 1024,
+                            content_id: None,
+                            part_index: 0,
+                            imap_section: None,
+                            is_cached: true,
+                            is_inline: false,
+                        }],
+                    })
+                    .unwrap();
+            }
+        }
+
+        // 1. CC direct search, code variant, filename/filetype/size, allowed_accounts strictly restricts to acc1
+        for q in ["Carol", "PKG3", "QX042", "filename:Datasheet filetype:pdf larger:1M after:7d"] {
+            let res = call_tool(&ctx, 1, "search_messages", json!({ "query": q, "limit": 20 })).await;
+            let payload: Value = serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(payload["count"], 1, "query `{q}` must return only allowed acc1");
+            assert_eq!(payload["messages"][0]["account_id"], "acc1");
+            assert!(payload.get("warnings").is_none());
+            assert!(payload.get("match_contexts").is_none());
+        }
+
+        // 2. Opt-in include_match_contexts returns body excerpt
+        let res_ctx = call_tool(
+            &ctx,
+            2,
+            "search_messages",
+            json!({ "query": "QX042", "limit": 10, "include_match_contexts": true }),
+        )
+        .await;
+        let payload_ctx: Value =
+            serde_json::from_str(res_ctx["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload_ctx["match_contexts"]["m_s1_1"]["matched_field"], "body");
+        assert!(payload_ctx["match_contexts"]["m_s1_1"]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains("QX-042"));
+
+        // 3. Invalid date fails closed (0 results) and surfaces structured warnings
+        let res_bad = call_tool(
+            &ctx,
+            3,
+            "search_messages",
+            json!({ "query": "PKG3 after:2026-13-40", "limit": 10 }),
+        )
+        .await;
+        let payload_bad: Value =
+            serde_json::from_str(res_bad["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload_bad["count"], 0);
+        assert_eq!(payload_bad["warnings"][0]["kind"], "invalid_value");
+        assert_eq!(payload_bad["warnings"][0]["operator"], "after");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

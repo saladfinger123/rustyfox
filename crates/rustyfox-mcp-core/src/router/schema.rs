@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use rmcp::model::{JsonObject, Resource, ResourceTemplate, Tool, ToolAnnotations};
 use rustyfox_core::{
     filters::FilterRule,
     model::{Account, Draft, Folder, LabelWithCounts, MessageHeader},
+    search::{SearchMatchContext, SearchWarning},
 };
 use rustyfox_proto::sync::SyncSummary;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ pub struct SearchMessagesInput {
     pub query: String,
     #[serde(default = "default_search_limit")]
     pub limit: u64,
+    #[serde(default)]
+    pub include_match_contexts: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -185,6 +188,10 @@ pub struct ListFoldersOutput {
 pub struct SearchMessagesOutput {
     pub count: usize,
     pub messages: Vec<MessageHeader>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<SearchWarning>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub match_contexts: HashMap<String, SearchMatchContext>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -322,7 +329,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_with::<SearchMessagesInput, SearchMessagesOutput>(
             "search_messages",
-            "Search messages with RustyFox query syntax (from:, label:, has:attachment, is:unread, 1-2 char CJK & 3+ char FTS5).",
+            "Search local messages with RustyFox query syntax (from:, to:, cc:, subject:, folder:, label:, has:attachment, is:unread/read/starred, after:/before: YYYY-MM-DD|YYYY/M/D|7d|2w|3m|1y, filename:, filetype:, larger:/smaller: K|M|G, CC direct search, code-variant matching, 1-2 char CJK & 3+ char FTS5).",
             read_only.clone(),
         ),
         tool_with::<GetMessageInput, UntrustedMessageOutput>(

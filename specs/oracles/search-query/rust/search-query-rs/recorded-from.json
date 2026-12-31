@@ -1,11 +1,16 @@
 {
   "unit": "src/search_query.ts",
   "files": 1,
-  "fingerprint": "a2d2d05af73a5a89",
+  "fingerprint": "91ea9e8b97c3a2a5",
   "file_sha256": {
-    "src/search_query.ts": "be18d4a68d86848b7f31248792452106ba6b958fefdbab19599a0261f36e7661"
+    "src/search_query.ts": "1e9c347a98e5d57d8813bdbae15fa0bb3f9808cf9093d945cd4388ebb1af23fa"
   },
   "closure": 2,
+  "producer": {
+    "version": "6.4.1",
+    "sha256": "9ba15e4acd287bd1e8da241ed0f215b191c53a3a332d194dc6cd8eee4cc5aad4",
+    "target": "aarch64-windows"
+  },
   "loosened": {
     "float_tolerance": null,
     "ignore_key_order": false,
@@ -21,21 +26,21 @@
     "LC_MESSAGES": null,
     "LANG": null
   },
-  "cases": 327,
-  "cases_hash": "78a9befdd101950d",
+  "cases": 949,
+  "cases_hash": "a26e163600fd8dce",
   "coverage": {
-    "lines": 174,
-    "reached": 168,
+    "lines": 508,
+    "reached": 446,
     "files": [
       {
         "file": "src/search_query.ts",
-        "lines": 174,
-        "reached": 168,
-        "missed": "105-107, 109-111"
+        "lines": 508,
+        "reached": 446,
+        "missed": "140-144, 147-148, 164-165, 195-196, 201, 214-215, 223-227, 352, 366-374, 378-383, 385-390, 393-394, 407-408, 416-418, 428-430, 433-434, 447-448, 454-455, 461-463, 467-468"
       }
     ]
   },
-  "generated": 327,
+  "generated": 949,
   "dropped": 0,
   "inapplicable": 0,
   "explored": [],
@@ -43,10 +48,21 @@
   "ran": [
     "src/search_query.ts"
   ],
+  "reach": {
+    "outcomes": 0,
+    "reached": 0,
+    "unreached": [],
+    "never_evaluated": [],
+    "unread": [
+      "src/search_query.ts"
+    ],
+    "tried": 360,
+    "kept": 0
+  },
   "runtime": {
     "program": "node",
-    "version": "v26.15.0",
-    "v8": "14.6.202.34-node.58",
+    "version": "v26.15.1",
+    "v8": "14.6.202.34-node.59",
     "icu": "78.3",
     "unicode": "17.0",
     "tz": "2026e",
@@ -56,12 +72,10 @@
   "invocation": {
     "args": [
       "record",
-      "specs/oracles/search-query/rust/search-query-rs",
+      ".",
       "--inputs",
-      "specs/oracles/search-query/inputs.jsonl",
-      "--count",
-      "100"
+      "..\\..\\inputs.jsonl"
     ],
-    "cwd": "../../../../.."
+    "cwd": "."
   }
 }

@@ -79,6 +79,22 @@ export function readMarkReadDelayMs(): MarkReadDelayMs {
   return 2000;
 }
 
+function readDefaultAccent(): AccentMode {
+  const qp = getPreviewQueryParam("accent");
+  if (qp === "blue" || qp === "copper") return qp;
+  try {
+    const stored = localStorage.getItem("rf.accent");
+    if (stored === "blue" || stored === "copper") return stored;
+    // Existing users upgrading from builds before Direction B keep their previous blue default.
+    if (localStorage.getItem("rf.themePref") !== null) {
+      return "blue";
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return "copper";
+}
+
 function readUndoSendSecs(): UndoSendSecs {
   try {
     const raw = localStorage.getItem("rf.undoSendSecs");
@@ -265,11 +281,7 @@ export function useSettings() {
   );
   const resolvedMotion: ResolvedMotion = resolveMotionMode(motionPref, systemReducedMotion);
 
-  const [accent, setAccent] = useState<AccentMode>(() => {
-    const qp = getPreviewQueryParam("accent");
-    if (qp === "blue" || qp === "copper") return qp;
-    return readStored("rf.accent", ["blue", "copper"] as const, "blue");
-  });
+  const [accent, setAccent] = useState<AccentMode>(readDefaultAccent);
   const [density, setDensity] = useState<DensityMode>(() => {
     const qp = getPreviewQueryParam("density");
     if (qp === "compact" || qp === "comfortable") return qp;
@@ -301,9 +313,12 @@ export function useSettings() {
   const [composeAutoSaveSecs, setComposeAutoSaveSecs] = useState<ComposeAutoSaveSecs>(readAutoSaveSecs);
   const [undoSendSecs, setUndoSendSecs] = useState<UndoSendSecs>(readUndoSendSecs);
   const [defaultSendAccountId, setDefaultSendAccountId] = useState<string | null>(readDefaultSendAccountId);
-  const [conversationMode, setConversationMode] = useState<boolean>(() =>
-    readBooleanStored("rf.conversationMode", false),
-  );
+  const [conversationMode, setConversationMode] = useState<boolean>(() => {
+    const qp = getPreviewQueryParam("conv");
+    if (qp === "1" || qp === "true") return true;
+    if (qp === "0" || qp === "false") return false;
+    return readBooleanStored("rf.conversationMode", false);
+  });
   const [mailSort, setMailSort] = useState<MailSortBy>(() =>
     readStored("rf.mailSort", ["date_desc", "date_asc", "from_asc", "subject_asc", "size_desc"] as const, "date_desc"),
   );
@@ -330,9 +345,12 @@ export function useSettings() {
   const [labelsCollapsed, setLabelsCollapsed] = useState<boolean>(() =>
     readBooleanStored("rf.labelsCollapsed", false),
   );
-  const [footerExpanded, setFooterExpanded] = useState<boolean>(() =>
-    readBooleanStored("rf.footerExpanded", false),
-  );
+  const [footerExpanded, setFooterExpanded] = useState<boolean>(() => {
+    const qp = getPreviewQueryParam("footerExpanded");
+    if (qp === "1" || qp === "true") return true;
+    if (qp === "0" || qp === "false") return false;
+    return readBooleanStored("rf.footerExpanded", false);
+  });
   const [accountOrder, setAccountOrder] = useState<string[]>(() =>
     readStringArray("rf.accountOrder"),
   );
@@ -398,7 +416,9 @@ export function useSettings() {
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
       localStorage.setItem("rf.undoSendSecs", String(undoSendSecs));
-      localStorage.setItem("rf.conversationMode", String(conversationMode));
+      if (!getPreviewQueryParam("conv")) {
+        localStorage.setItem("rf.conversationMode", String(conversationMode));
+      }
       localStorage.setItem("rf.mailSort", mailSort);
       localStorage.setItem("rf.folderSortMode", folderSortMode);
       localStorage.setItem("rf.folderManualOrders", JSON.stringify(folderManualOrders));
@@ -406,7 +426,9 @@ export function useSettings() {
       localStorage.setItem("rf.collapsedParents", JSON.stringify(collapsedParents));
       localStorage.setItem("rf.viewsCollapsed", String(viewsCollapsed));
       localStorage.setItem("rf.labelsCollapsed", String(labelsCollapsed));
-      localStorage.setItem("rf.footerExpanded", String(footerExpanded));
+      if (!getPreviewQueryParam("footerExpanded")) {
+        localStorage.setItem("rf.footerExpanded", String(footerExpanded));
+      }
       localStorage.setItem("rf.accountOrder", JSON.stringify(accountOrder));
       localStorage.setItem("rf.accountColors", JSON.stringify(accountColors));
       localStorage.setItem("rf.hiddenFolderIds", JSON.stringify(hiddenFolderIds));
@@ -624,7 +646,7 @@ export function useSettings() {
     setLanguagePref("system");
     setThemePref("system");
     setMotionPref("system");
-    setAccent("blue");
+    setAccent("copper");
     setDensity("comfortable");
     setLayout("right");
     setShortcutScheme("default");
@@ -657,9 +679,12 @@ export function useSettings() {
     setDefaultSendAccountId(null);
   }, []);
 
-  const [railCollapsed, setRailCollapsedState] = useState<boolean>(() =>
-    readBooleanStored("rf.railCollapsed", false),
-  );
+  const [railCollapsed, setRailCollapsedState] = useState<boolean>(() => {
+    const qp = getPreviewQueryParam("sidebarCollapsed");
+    if (qp === "1" || qp === "true") return true;
+    if (qp === "0" || qp === "false") return false;
+    return readBooleanStored("rf.railCollapsed", false);
+  });
   const setRailCollapsed = useCallback((next: boolean | ((prev: boolean) => boolean)) => {
     setRailCollapsedState((prev) => {
       const val = typeof next === "function" ? next(prev) : next;

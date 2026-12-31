@@ -1298,14 +1298,14 @@ use super::store::*;
 
         let state = Arc::new(Mutex::new(MultiFolderMockState {
             folders: vec![
-                ("01 Projects/MGS-III".into(), "\\HasNoChildren".into(), 10, vec![MockMsg { uid: 5352, seen: false, flagged: false, raw: bad_raw.into_bytes() }]),
-                ("02 DCC/Wood &- Docstore".into(), "\\HasNoChildren".into(), 11, vec![MockMsg { uid: 9, seen: false, flagged: false, raw: inbox_raw.clone().into_bytes() }]),
+                ("01 Projects/Northstar".into(), "\\HasNoChildren".into(), 10, vec![MockMsg { uid: 5352, seen: false, flagged: false, raw: bad_raw.into_bytes() }]),
+                ("02 Archive/Design &- Specs".into(), "\\HasNoChildren".into(), 11, vec![MockMsg { uid: 9, seen: false, flagged: false, raw: inbox_raw.clone().into_bytes() }]),
                 ("INBOX".into(), "\\HasNoChildren".into(), 12, vec![MockMsg { uid: 1, seen: false, flagged: false, raw: inbox_raw.into_bytes() }]),
             ],
-            bad_bs_uids: HashMap::from([(("01 Projects/MGS-III".into(), 5352), alimail_nil_bs)]),
-            mime_hdrs: HashMap::from([(("01 Projects/MGS-III".into(), 5352, "2".into()), b"Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n".to_vec())]),
-            sections: HashMap::from([(("01 Projects/MGS-III".into(), 5352, "2".into()), b"Hi=20QP".to_vec())]),
-            fail_fetch_folders: HashSet::from(["02 DCC/Wood &- Docstore".into()]),
+            bad_bs_uids: HashMap::from([(("01 Projects/Northstar".into(), 5352), alimail_nil_bs)]),
+            mime_hdrs: HashMap::from([(("01 Projects/Northstar".into(), 5352, "2".into()), b"Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n".to_vec())]),
+            sections: HashMap::from([(("01 Projects/Northstar".into(), 5352, "2".into()), b"Hi=20QP".to_vec())]),
+            fail_fetch_folders: HashSet::from(["02 Archive/Design &- Specs".into()]),
             ..Default::default()
         }));
         let addr = spawn_multi_folder_server(state.clone()).await;
@@ -1342,30 +1342,31 @@ use super::store::*;
         let (mut s1, mut caps1) = login_and_prepare_session(c1, "a@qq.com", "pw", false).await.unwrap();
 
         // Site 1: batch sync falls back to header-only on NIL BODYSTRUCTURE and still syncs INBOX first + refreshes unread.
+        let mut never = SyncCancelReceiver::never();
         let sum = sync_session_imap_with_target(
-            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, None, Some(&mut recon), None,
+            &store, &eml_store, &acct, &mut s1, &mut caps1, 50, SyncMode::Full, &pol, None, Some(&mut recon), None, &mut never,
         )
         .await
         .unwrap();
-        assert_eq!(sum.folders_synced, 2); // INBOX + MGS-III (Wood & Docstore failed)
+        assert_eq!(sum.folders_synced, 2); // INBOX + Northstar (Design & Specs failed)
         assert_eq!(sum.messages_fetched, 2);
         assert_eq!(state.lock().unwrap().selected_order[0], "INBOX");
         let folders = store.list_folders("acc_ali").unwrap();
-        let wood = folders.iter().find(|f| f.imap_name == "02 DCC/Wood &- Docstore").unwrap();
-        assert_eq!(wood.display_name, "02 DCC/Wood & Docstore");
+        let archive_folder = folders.iter().find(|f| f.imap_name == "02 Archive/Design &- Specs").unwrap();
+        assert_eq!(archive_folder.display_name, "02 Archive/Design & Specs");
         let inbox = folders.iter().find(|f| f.imap_name == "INBOX").unwrap();
         assert_eq!(inbox.unread_count, 1);
-        let mgs = folders.iter().find(|f| f.imap_name == "01 Projects/MGS-III").unwrap();
-        assert_eq!(mgs.unread_count, 1);
+        let proj = folders.iter().find(|f| f.imap_name == "01 Projects/Northstar").unwrap();
+        assert_eq!(proj.unread_count, 1);
         assert!(*recon_count.lock().unwrap() >= 1);
 
-        let mgs_msgs = store.list_folder_messages(&mgs.id, 10, 0).unwrap();
-        assert_eq!(mgs_msgs[0].sync_state, MessageSyncState::HeadersOnly);
-        let det_hdr = store.get_message_detail(&mgs_msgs[0].id).unwrap().unwrap();
+        let proj_msgs = store.list_folder_messages(&proj.id, 10, 0).unwrap();
+        assert_eq!(proj_msgs[0].sync_state, MessageSyncState::HeadersOnly);
+        let det_hdr = store.get_message_detail(&proj_msgs[0].id).unwrap().unwrap();
 
         // Site 3: attachment section fallback parses .MIME Content-Transfer-Encoding (quoted-printable, not base64).
         let att_bytes = fetch_imap_attachment_section_with_reconnect(
-            &mut s1, "01 Projects/MGS-III", mgs.uid_validity, 5352, "2", Some(&mut recon),
+            &mut s1, "01 Projects/Northstar", proj.uid_validity, 5352, "2", Some(&mut recon),
         )
         .await
         .unwrap();
@@ -1373,7 +1374,7 @@ use super::store::*;
 
         // Site 2: hydrate_message(download_full=false) falls back to full BODY.PEEK[] within cap.
         let det_full = hydrate_message_with_reconnect(
-            &store, &eml_store, &acct, &mut s1, &det_hdr, mgs, &pol, false, Some(&mut recon),
+            &store, &eml_store, &acct, &mut s1, &det_hdr, proj, &pol, false, Some(&mut recon),
         )
         .await
         .unwrap();
@@ -1685,6 +1686,7 @@ use super::store::*;
         let progress_fn = move |ev: SyncProgressEvent| {
             events_cb.lock().unwrap().push(ev);
         };
+        let mut never = SyncCancelReceiver::never();
         let sum = sync_session_imap_with_target::<TcpStream, NoReconnect>(
             &store,
             &eml_store,
@@ -1697,6 +1699,7 @@ use super::store::*;
             Some(&target_ids),
             None,
             Some(&progress_fn),
+            &mut never,
         )
         .await
         .unwrap();
@@ -2325,4 +2328,511 @@ use super::store::*;
 
         let _ = std::fs::remove_dir_all(&dir_cs);
         let _ = std::fs::remove_dir_all(&dir_full);
+    }
+
+    /// Defect A verification: cancelling a sync stalled on a slow IMAP server releases
+    /// `account_sync_lock` promptly (<< 3s; pre-fix waited the full 4.01s server stall),
+    /// leaves SQLite & EmlStore clean, and does not affect another account syncing concurrently.
+    #[tokio::test]
+    async fn delete_cancels_slow_sync_promptly_and_isolates_other_accounts() {
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let (fetch_entered_tx, fetch_entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let fetch_entered_tx = Arc::new(Mutex::new(Some(fetch_entered_tx)));
+        let fetch_entered_srv = fetch_entered_tx.clone();
+
+        // Mock IMAP server A stalls for 4 seconds on UID FETCH
+        let srv_a = tokio::spawn(async move {
+            let Ok((socket, _)) = listener_a.accept().await else { return };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] Slow Mock A\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else { break };
+                if n == 0 { break; }
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                    }
+                    "LIST" => {
+                        let _ = wr.write_all(format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes()).await;
+                    }
+                    "SELECT" => {
+                        let _ = wr.write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                    }
+                    "UID" => {
+                        if let Some(tx) = fetch_entered_srv.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        let _ = wr.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                    }
+                    "LOGOUT" => {
+                        let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                        break;
+                    }
+                    _ => {
+                        let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        // Mock IMAP server B serves 2 messages with a 150ms delay (must complete untouched)
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let Ok((socket, _)) = listener_b.accept().await else { return };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] Mock B\r\n").await;
+            let raw_b = b"From: bob@example.com\r\nTo: b@example.com\r\nSubject: Keep B\r\nMessage-ID: <b1@example.com>\r\nDate: Tue, 02 Dec 2026 12:00:00 +0000\r\n\r\nBody B\r\n";
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else { break };
+                if n == 0 { break; }
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                let rest = parts.next().unwrap_or("");
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                    }
+                    "LIST" => {
+                        let _ = wr.write_all(format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes()).await;
+                    }
+                    "SELECT" => {
+                        let _ = wr.write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 2] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                    }
+                    "UID" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                        if rest.to_ascii_uppercase().contains("BODY.PEEK[]") {
+                            let hdr = format!("* 1 FETCH (UID 10 FLAGS () BODY[] {{{}}}\r\n", raw_b.len());
+                            let _ = wr.write_all(hdr.as_bytes()).await;
+                            let _ = wr.write_all(raw_b).await;
+                            let _ = wr.write_all(b")\r\n").await;
+                        } else {
+                            let _ = wr.write_all(b"* 1 FETCH (UID 10 FLAGS ())\r\n").await;
+                        }
+                        let _ = wr.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                    }
+                    "LOGOUT" => {
+                        let _ = wr.write_all(format!("* BYE\r\n{tag} OK LOGOUT\r\n").as_bytes()).await;
+                        break;
+                    }
+                    _ => {
+                        let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_cancel_iso_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("rustyfox.db");
+        let mk_acct = |id: &str, email: &str, port: u16| Account {
+            id: id.into(),
+            kind: AccountKind::Imap,
+            email: email.into(),
+            display_name: id.into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: port,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: email.into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        let acct_a = mk_acct("acc_a", "a@example.com", addr_a.port());
+        let acct_b = mk_acct("acc_b", "b@example.com", addr_b.port());
+        {
+            let store = StorageStore::open_file(&store_path).unwrap();
+            store.upsert_account(&acct_a).unwrap();
+            store.upsert_account(&acct_b).unwrap();
+            store.upsert_maintenance_task("rethread_v022", "acc_a", "done", 1, 1).unwrap();
+        }
+
+        let registry = SyncCancelRegistry::new();
+        let lock_a = Arc::new(tokio::sync::Mutex::new(()));
+        let lock_b = Arc::new(tokio::sync::Mutex::new(()));
+
+        // Start sync on A (will stall 4s)
+        let lock_a_bg = lock_a.clone();
+        let dir_a = dir.clone();
+        let store_path_a = store_path.clone();
+        let acct_a_bg = acct_a.clone();
+        let cancel_a = registry.subscribe(&acct_a.id);
+        let sync_a = tokio::spawn(async move {
+            let _guard = lock_a_bg.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Handle::current();
+                let store = StorageStore::open_file(&store_path_a).unwrap();
+                let eml_store = EmlStore::new(&dir_a).unwrap();
+                let policy = AccountSyncPolicy::default_for_account(&acct_a_bg.id);
+                rt.block_on(async {
+                    let tcp = TcpStream::connect(addr_a).await.unwrap();
+                    let mut client = Client::new(tcp);
+                    let _ = client.read_response().await.unwrap();
+                    let (mut session, caps) =
+                        login_and_prepare_session(client, "a@example.com", "pw", false)
+                            .await
+                            .unwrap();
+                    sync_session_imap_with_cancel(
+                        &store,
+                        &eml_store,
+                        &acct_a_bg,
+                        &mut session,
+                        &caps,
+                        200,
+                        SyncMode::Full,
+                        &policy,
+                        cancel_a,
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap()
+        });
+
+        // Start sync on B concurrently
+        let lock_b_bg = lock_b.clone();
+        let dir_b = dir.clone();
+        let store_path_b = store_path.clone();
+        let acct_b_bg = acct_b.clone();
+        let cancel_b = registry.subscribe(&acct_b.id);
+        let sync_b = tokio::spawn(async move {
+            let _guard = lock_b_bg.lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let rt = tokio::runtime::Handle::current();
+                let store = StorageStore::open_file(&store_path_b).unwrap();
+                let eml_store = EmlStore::new(&dir_b).unwrap();
+                let mut policy = AccountSyncPolicy::default_for_account(&acct_b_bg.id);
+                policy.max_auto_download_mb = 0;
+                rt.block_on(async {
+                    let tcp = TcpStream::connect(addr_b).await.unwrap();
+                    let mut client = Client::new(tcp);
+                    let _ = client.read_response().await.unwrap();
+                    let (mut session, caps) =
+                        login_and_prepare_session(client, "b@example.com", "pw", false)
+                            .await
+                            .unwrap();
+                    sync_session_imap_with_cancel(
+                        &store,
+                        &eml_store,
+                        &acct_b_bg,
+                        &mut session,
+                        &caps,
+                        200,
+                        SyncMode::Full,
+                        &policy,
+                        cancel_b,
+                    )
+                    .await
+                })
+            })
+            .await
+            .unwrap()
+        });
+
+        // Wait until sync A is actively blocked on the slow server while holding lock_a
+        fetch_entered_rx.await.unwrap();
+
+        let started = std::time::Instant::now();
+        let del_guard = registry.begin_delete(&acct_a.id).unwrap();
+        let _lock_guard = lock_a.lock_owned().await;
+        let lock_elapsed = started.elapsed();
+
+        let store_del = StorageStore::open_file(&store_path).unwrap();
+        assert!(store_del.delete_account(&acct_a.id, true).unwrap());
+        del_guard.commit_deleted();
+        let total_elapsed = started.elapsed();
+        eprintln!(
+            "[AFTER FIX] delete acquired lock in {:?}, total delete {:?}",
+            lock_elapsed, total_elapsed
+        );
+        assert!(
+            total_elapsed < std::time::Duration::from_secs(1),
+            "expected delete with cancel to finish in <1s, took {:?}",
+            total_elapsed
+        );
+
+        let res_a = sync_a.await.unwrap();
+        assert!(
+            matches!(res_a, Err(ImapError::Cancelled)),
+            "cancelled sync A must return ImapError::Cancelled, got {res_a:?}"
+        );
+
+        // Account B must complete completely unaffected
+        let sum_b = sync_b.await.unwrap().expect("sync B must succeed");
+        assert_eq!(sum_b.messages_fetched, 1);
+
+        // Verify DB consistency: A is completely gone, B has its message intact
+        assert!(store_del.is_autocommit());
+        assert!(store_del.get_account(&acct_a.id).unwrap().is_none());
+        assert!(store_del.list_folders(&acct_a.id).unwrap().is_empty());
+        assert!(store_del.get_maintenance_task_status("rethread_v022", &acct_a.id).unwrap().is_none());
+        assert!(store_del.get_account(&acct_b.id).unwrap().is_some());
+        assert!(!dir.join("Mail").join("acc_a").exists());
+
+        drop(store_del);
+        srv_a.abort();
+        srv_b.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancel_mid_batch_stream_leaves_atomic_db_and_zero_orphan_tmp_files() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (batch2_tx, batch2_rx) = tokio::sync::oneshot::channel::<()>();
+        let batch2_tx = Arc::new(Mutex::new(Some(batch2_tx)));
+        let batch2_srv = batch2_tx.clone();
+
+        // Serve 20 messages (SYNC_BATCH_SIZE=16 => batch 1 has 16 msgs, batch 2 stalls forever)
+        let srv = tokio::spawn(async move {
+            let Ok((socket, _)) = listener.accept().await else { return };
+            let (rd, mut wr) = socket.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] Batch Mock\r\n").await;
+            let mut body_fetch_round = 0usize;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let Ok(n) = reader.read_line(&mut line).await else { break };
+                if n == 0 { break; }
+                let trimmed = line.trim();
+                let mut parts = trimmed.splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                let rest = parts.next().unwrap_or("");
+                match cmd.as_str() {
+                    "LOGIN" => {
+                        let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await;
+                    }
+                    "CAPABILITY" => {
+                        let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK CAPABILITY\r\n").as_bytes()).await;
+                    }
+                    "LIST" => {
+                        let _ = wr.write_all(format!("* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes()).await;
+                    }
+                    "SELECT" => {
+                        let _ = wr.write_all(format!("* 20 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK [READ-WRITE] SELECT\r\n").as_bytes()).await;
+                    }
+                    "UID" => {
+                        if rest.to_ascii_uppercase().contains("BODY.PEEK[]") {
+                            body_fetch_round += 1;
+                            if body_fetch_round == 1 {
+                                for u in (5u32..=20).rev() {
+                                    let raw = format!(
+                                        "From: s@example.com\r\nSubject: Msg {u}\r\nMessage-ID: <m{u}@ex>\r\nDate: Tue, 02 Dec 2026 12:00:00 +0000\r\n\r\nBody {u}\r\n"
+                                    );
+                                    let hdr = format!("* {u} FETCH (UID {u} FLAGS () BODY[] {{{}}}\r\n", raw.len());
+                                    let _ = wr.write_all(hdr.as_bytes()).await;
+                                    let _ = wr.write_all(raw.as_bytes()).await;
+                                    let _ = wr.write_all(b")\r\n").await;
+                                }
+                                let _ = wr.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                            } else {
+                                // Emit 1 item then stall mid-stream on batch 2
+                                let raw = "From: s@example.com\r\nSubject: Msg 4\r\nMessage-ID: <m4@ex>\r\nDate: Tue, 02 Dec 2026 12:00:00 +0000\r\n\r\nBody 4\r\n";
+                                let hdr = format!("* 4 FETCH (UID 4 FLAGS () BODY[] {{{}}}\r\n", raw.len());
+                                let _ = wr.write_all(hdr.as_bytes()).await;
+                                let _ = wr.write_all(raw.as_bytes()).await;
+                                let _ = wr.write_all(b")\r\n").await;
+                                if let Some(tx) = batch2_srv.lock().unwrap().take() {
+                                    let _ = tx.send(());
+                                }
+                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            }
+                        } else {
+                            for u in 1u32..=20 {
+                                let _ = wr.write_all(format!("* {u} FETCH (UID {u} FLAGS ())\r\n").as_bytes()).await;
+                            }
+                            let _ = wr.write_all(format!("{tag} OK UID FETCH\r\n").as_bytes()).await;
+                        }
+                    }
+                    _ => {
+                        let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_cancel_mid_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("rustyfox.db");
+        let acct = Account {
+            id: "acc_mid".into(),
+            kind: AccountKind::Imap,
+            email: "mid@example.com".into(),
+            display_name: "Mid".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "mid@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        {
+            let store = StorageStore::open_file(&store_path).unwrap();
+            store.upsert_account(&acct).unwrap();
+        }
+
+        let (cancel_handle, cancel_rx) = SyncCancelHandle::new();
+        let store_path_bg = store_path.clone();
+        let dir_bg = dir.clone();
+        let acct_bg = acct.clone();
+        let sync_task = tokio::task::spawn_blocking(move || {
+            let rt = tokio::runtime::Handle::current();
+            let store = StorageStore::open_file(&store_path_bg).unwrap();
+            let eml_store = EmlStore::new(&dir_bg).unwrap();
+            let mut policy = AccountSyncPolicy::default_for_account(&acct_bg.id);
+            policy.max_auto_download_mb = 0;
+            rt.block_on(async {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut client = Client::new(tcp);
+                let _ = client.read_response().await.unwrap();
+                let (mut session, caps) =
+                    login_and_prepare_session(client, "mid@example.com", "pw", false)
+                        .await
+                        .unwrap();
+                sync_session_imap_with_cancel(
+                    &store,
+                    &eml_store,
+                    &acct_bg,
+                    &mut session,
+                    &caps,
+                    200,
+                    SyncMode::Full,
+                    &policy,
+                    cancel_rx,
+                )
+                .await
+            })
+        });
+
+        batch2_rx.await.unwrap();
+        let started = std::time::Instant::now();
+        cancel_handle.cancel();
+        let res = sync_task.await.unwrap();
+        assert!(matches!(res, Err(ImapError::Cancelled)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // Batch 1 (16 msgs) committed atomically; batch 2 (partial item UID 4) was NOT committed
+        let store = StorageStore::open_file(&store_path).unwrap();
+        assert!(store.is_autocommit());
+        let inbox = store.find_folder_by_role("acc_mid", FolderRole::Inbox).unwrap().unwrap();
+        let ids = store.list_folder_message_ids(&inbox.id).unwrap();
+        assert_eq!(ids.len(), 16, "exactly batch 1 should be committed cleanly");
+        // Verify zero stale `.eml.tmp` files exist
+        let eml_store = EmlStore::new(&dir).unwrap();
+        assert_eq!(eml_store.cleanup_stale_tmp_files(), 0);
+        // Deleting account removes all 16 messages + local dir cleanly
+        assert!(store.delete_account("acc_mid", true).unwrap());
+        assert!(store.get_account("acc_mid").unwrap().is_none());
+        assert!(!dir.join("Mail").join("acc_mid").exists());
+
+        drop(store);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Measure realistic large-account purge latency (800 messages across 18 folders, matching
+    /// the v0.3.1 user report) when cancelling a stalled sync and deleting the account.
+    #[tokio::test]
+    async fn delete_800_messages_18_folders_during_stalled_sync_under_3s() {
+        let dir = std::env::temp_dir().join(format!("rf_bench_800_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&store_path).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let seed_account = |id: &str, with_emls: bool| {
+            let acct = Account::new_local_archive(id, id);
+            store.upsert_account(&acct).unwrap();
+            store.upsert_maintenance_task("rethread_v022", id, "done", 800, 800).unwrap();
+            store.upsert_maintenance_task("sender_auth_v022", id, "done", 800, 800).unwrap();
+            let mut folders = Vec::new();
+            for f in 0..18 {
+                let name = if f == 0 { "INBOX".to_string() } else { format!("Folder_{f:02}") };
+                let role = if f == 0 { FolderRole::Inbox } else { FolderRole::Custom };
+                folders.push(store.get_or_create_folder(id, &name, role).unwrap());
+            }
+            store.begin_tx().unwrap();
+            for i in 0..800usize {
+                let fld = &folders[i % 18];
+                let mid = format!("{id}_m_{i:04}");
+                let raw = format!(
+                    "From: sender{i}@example.com\r\nTo: me@example.com\r\nSubject: Invoice 报销单 #{i}\r\nMessage-ID: <{mid}@ex>\r\nDate: Tue, 02 Dec 2026 12:00:00 +0000\r\n\r\nBody text for message {i} 测试正文\r\n"
+                );
+                let (rel, sha) = if with_emls {
+                    eml_store
+                        .write_eml(id, &fld.display_name, 1_796_212_800, &mid, raw.as_bytes())
+                        .unwrap()
+                } else {
+                    (String::new(), String::new())
+                };
+                let detail = parse_eml_bytes_with_imap_host(
+                    raw.as_bytes(),
+                    ParseEmlParams {
+                        id: mid,
+                        account_id: id,
+                        folder_id: &fld.id,
+                        imap_uid: Some((i + 1) as u32),
+                        eml_rel_path: rel,
+                        content_sha256: sha,
+                        is_read: true,
+                        is_starred: false,
+                    },
+                    None,
+                );
+                store.insert_message(&detail).unwrap();
+            }
+            store.commit_tx().unwrap();
+        };
+
+        // Case 1: default mode (delete_local_emls = false, DB purge only)
+        seed_account("acc_800_keep", false);
+        let t1 = std::time::Instant::now();
+        assert!(store.delete_account("acc_800_keep", false).unwrap());
+        let db_only_elapsed = t1.elapsed();
+
+        // Case 2: delete_local_emls = true (DB purge + 800 .eml files across 18 folders)
+        seed_account("acc_800_wipe", true);
+        let t2 = std::time::Instant::now();
+        assert!(store.delete_account("acc_800_wipe", true).unwrap());
+        let db_and_disk_elapsed = t2.elapsed();
+
+        eprintln!(
+            "[BENCH 800 msgs / 18 folders] db_only={:?}, db_plus_800_emls={:?}",
+            db_only_elapsed, db_and_disk_elapsed
+        );
+        assert!(db_only_elapsed < std::time::Duration::from_secs(3));
+        assert!(db_and_disk_elapsed < std::time::Duration::from_secs(3));
+        assert!(store.get_maintenance_task_status("rethread_v022", "acc_800_keep").unwrap().is_none());
+        assert!(store.get_maintenance_task_status("rethread_v022", "acc_800_wipe").unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }

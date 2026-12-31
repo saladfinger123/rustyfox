@@ -1,7 +1,7 @@
 import DOMPurify from "dompurify";
 import { translate } from "../i18n";
 import type { AttachmentMeta, ResolvedLanguage } from "../types";
-import { extractHighlightTerms } from "./mail";
+import { buildHighlightPattern, extractHighlightTerms } from "./mail";
 
 export { extractHighlightTerms };
 
@@ -16,7 +16,7 @@ export function applyTextNodeHighlights(html: string, terms: string[]): string {
   if (terms.length === 0) return html;
   try {
     const doc = new DOMParser().parseFromString(html, "text/html");
-    const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const escaped = terms.map((t) => buildHighlightPattern(t));
     const regex = new RegExp(`(${escaped.join("|")})`, "gi");
     const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
     const textNodes: Text[] = [];
@@ -163,17 +163,17 @@ export function adaptHtmlForDarkPaper(doc: Document): void {
       const chroma = (Math.max(parsedBg.r, parsedBg.g, parsedBg.b) - Math.min(parsedBg.r, parsedBg.g, parsedBg.b)) / 255;
       if (lum > 0.72 && (sat < 0.25 || chroma < 0.12)) {
         // Remap bright white/light neutral container surfaces to dark paper
-        el.style.backgroundColor = lum > 0.9 ? "#191919" : "#222222";
+        el.style.backgroundColor = lum > 0.9 ? "#1d1d20" : "#26262a";
         if (el.hasAttribute("bgcolor")) el.removeAttribute("bgcolor");
         childPreserved = false;
       } else if (lum > 0.55 || sat >= 0.25) {
         // Keep brand CTA button / colored alert background and ensure light preserved surfaces don't inherit white dark-paper ink
         if (lum > 0.55 && !el.style.color && !(el.tagName === "FONT" && el.hasAttribute("color"))) {
-          el.style.color = "#161616";
+          el.style.color = "#171719";
         }
         childPreserved = true;
       } else if (lum < 0.12 && sat < 0.2) {
-        el.style.backgroundColor = "#1f1f1f";
+        el.style.backgroundColor = "#222226";
         if (el.hasAttribute("bgcolor")) el.removeAttribute("bgcolor");
         childPreserved = false;
       }
@@ -286,6 +286,7 @@ export function buildSandboxedSrcDoc(
   collapseQuotes: boolean,
   highlightTerms: string[] = [],
   lang: ResolvedLanguage = "zh-CN",
+  compactPadding = false,
 ): string {
   let clean = DOMPurify.sanitize(bodyHtml, {
     USE_PROFILES: { html: true },
@@ -304,25 +305,33 @@ export function buildSandboxedSrcDoc(
   if (highlightTerms.length > 0) {
     clean = applyTextNodeHighlights(clean, highlightTerms);
   }
-  const bg = darkPaper ? "#191919" : "#ffffff";
-  const fg = darkPaper ? "#eaeaea" : "#161616";
-  const muted = darkPaper ? "#adadad" : "#666666";
-  const border = darkPaper ? "#2c2c2c" : "#e4e4e4";
-  const quoteBorder = darkPaper ? "#464646" : "#e4e4e4";
-  const linkColor = darkPaper ? "#78a6f2" : "#2e64c5";
+  const bg = darkPaper ? "#1d1d20" : "#ffffff";
+  const fg = darkPaper ? "#e6e6ea" : "#171719";
+  const muted = darkPaper ? "#9e9da6" : "#595962";
+  const border = darkPaper ? "#2c2c31" : "#e4e4e1";
+  const quoteBorder = darkPaper ? "#3e3e44" : "#dadad6";
+  const linkColor = darkPaper ? "#74a8fa" : "#0b63a8";
   const markBg = darkPaper ? "#664d03" : "#fef08a";
-  const markFg = darkPaper ? "#fff8dc" : "#161616";
+  const markFg = darkPaper ? "#fff8dc" : "#171719";
   const quoteCollapseCss = collapseQuotes
     ? `.rf-quote-wrap, .rf-quote, .rf-quote-divider, .gmail_quote, .yahoo_quoted, blockquote[type="cite"], #divRplyFwdMsg { display: none; }`
     : "";
   const darkBaseCss = darkPaper
     ? `html { color-scheme: dark; }
-  th { background-color: #242424; font-weight: 600; }
+  th { background-color: #26262a; font-weight: 600; }
   table, th, td { border-color: ${border} !important; }
   .rf-quote-meta, .rf-quote-divider { color: ${muted} !important; }
   blockquote.rf-quote { border-left-color: ${quoteBorder} !important; }`
     : `html { color-scheme: light; }
-  .rf-quote-meta { color: #57534e; }`;
+  .rf-quote-meta { color: #595962; }`;
+
+  const bodyLayoutCss = compactPadding
+    ? `body { padding: 4px 0 6px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.7; word-break: break-word; overflow-wrap: anywhere; }
+  body > :first-child, body > div > :first-child { margin-top: 0; }
+  body > :last-child, body > div > :last-child { margin-bottom: 0; }`
+    : `body { max-width: 860px; margin: 0 auto; padding: 14px 36px 28px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.7; word-break: break-word; overflow-wrap: anywhere; }
+  body > :first-child, body > div > :first-child { margin-top: 0; }
+  @media (max-width: 680px) { body { padding: 12px 20px 24px; } }`;
 
   return `<!doctype html>
 <html lang="${lang}">
@@ -333,12 +342,12 @@ export function buildSandboxedSrcDoc(
   *, *::before, *::after { box-sizing: border-box; }
   ${darkBaseCss}
   html, body { margin: 0; padding: 0; background: ${bg}; color: ${fg}; }
-  body { padding: 16px 20px; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif; font-size: ${fontSize}px; line-height: 1.65; word-break: break-word; overflow-wrap: anywhere; }
-  a { color: ${linkColor}; text-decoration: underline; }
+  ${bodyLayoutCss}
+  a { color: ${linkColor}; text-decoration: underline; text-underline-offset: 2px; }
   img { max-width: 100%; height: auto; }
   img[data-rf-blocked="1"] { display: inline-block; padding: 2px 6px; border: 1px dashed ${border}; border-radius: 4px; font-size: 11px; color: ${muted}; }
   table { max-width: 100%; border-color: ${border}; border-collapse: collapse; }
-  pre { overflow-x: auto; max-width: 100%; white-space: pre-wrap; padding: 10px 12px; border-radius: 4px; background: ${darkPaper ? "#242424" : "#f5f5f5"}; border: 1px solid ${border}; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.9em; }
+  pre { overflow-x: auto; max-width: 100%; white-space: pre-wrap; padding: 10px 12px; border-radius: 6px; background: ${darkPaper ? "#26262a" : "#f3f3f2"}; border: 1px solid ${border}; font-family: "Cascadia Mono", Consolas, monospace; font-size: 0.9em; }
   hr { border: 0; border-top: 1px solid ${border}; margin: 14px 0; }
   .rf-plain-body { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 78ch; }
   blockquote { margin: 12px 0; padding: 6px 12px; border-left: 2px solid ${quoteBorder}; color: ${muted}; }

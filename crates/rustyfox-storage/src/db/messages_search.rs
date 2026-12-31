@@ -1,19 +1,89 @@
 use std::collections::HashMap;
 
+use chrono::{Local, Utc};
 use rusqlite::{OptionalExtension, params, types::Value};
 use rustyfox_core::{
     model::{
-        AttachmentCenterItem, AttachmentCenterPage, AttachmentMeta, MessageDetail, MessageHeader,
-        MessageSortBy, RetentionPolicy, ThreadSummary,
+        AccountKind, AttachmentCenterItem, AttachmentCenterPage, AttachmentMeta, FolderRole,
+        MessageDetail, MessageHeader, MessageSortBy, RetentionPolicy, SyncDownloadScope,
+        SyncTimeWindow, ThreadSummary,
     },
-    search::{compile_fts5_trigram_match, parse_search_query},
+    search::{
+        LocalCoverageReason, MatchContextInput, SavedSearch, SavedSearchScopeStatus,
+        SearchLocalCoverage, SearchMatchContext, SearchQuery, build_search_match_context,
+        compile_fts5_trigram_match_with_codes, format_code_tokens_column,
+        normalize_fullwidth_alnum, parse_query_code_canonical, parse_search_query,
+    },
     threading::parse_subject_threading,
 };
+use uuid::Uuid;
 
 use super::{
-    StorageError, StorageStore, iso_date_end_ts, iso_date_start_ts, like_contains,
-    row_to_message_header, sender_auth_to_str, sync_state_to_str,
+    StorageError, StorageStore, like_contains, like_suffix, resolve_after_date_ts,
+    resolve_before_date_ts, row_to_message_header, sender_auth_to_str, sync_state_to_str,
 };
+
+const ATT_PDF_COND: &str =
+    "(LOWER(a.content_type) LIKE '%pdf%' OR LOWER(a.filename) LIKE '%.pdf')";
+const ATT_WORD_COND: &str = "(LOWER(a.filename) LIKE '%.doc' OR LOWER(a.filename) LIKE '%.docx' OR LOWER(a.filename) LIKE '%.odt' OR LOWER(a.filename) LIKE '%.rtf' OR LOWER(a.content_type) LIKE '%word%' OR LOWER(a.content_type) LIKE '%msword%' OR LOWER(a.content_type) LIKE '%wordprocessingml%')";
+const ATT_TEXT_COND: &str = "(LOWER(a.filename) LIKE '%.txt' OR LOWER(a.filename) LIKE '%.md')";
+const ATT_PPT_COND: &str = "(LOWER(a.filename) LIKE '%.ppt' OR LOWER(a.filename) LIKE '%.pptx' OR LOWER(a.filename) LIKE '%.odp' OR LOWER(a.filename) LIKE '%.key' OR LOWER(a.content_type) LIKE '%presentation%' OR LOWER(a.content_type) LIKE '%powerpoint%')";
+const ATT_EXCEL_COND: &str = "(LOWER(a.filename) LIKE '%.xls' OR LOWER(a.filename) LIKE '%.xlsx' OR LOWER(a.filename) LIKE '%.csv' OR LOWER(a.filename) LIKE '%.ods' OR LOWER(a.content_type) LIKE '%excel%' OR LOWER(a.content_type) LIKE '%spreadsheet%' OR LOWER(a.content_type) LIKE '%text/csv%')";
+const ATT_IMAGE_COND: &str = "(LOWER(a.content_type) LIKE 'image/%' OR LOWER(a.filename) LIKE '%.png' OR LOWER(a.filename) LIKE '%.jpg' OR LOWER(a.filename) LIKE '%.jpeg' OR LOWER(a.filename) LIKE '%.gif' OR LOWER(a.filename) LIKE '%.webp' OR LOWER(a.filename) LIKE '%.bmp' OR LOWER(a.filename) LIKE '%.svg' OR LOWER(a.filename) LIKE '%.tif' OR LOWER(a.filename) LIKE '%.tiff' OR LOWER(a.filename) LIKE '%.heic' OR LOWER(a.filename) LIKE '%.avif')";
+const ATT_ARCHIVE_COND: &str = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
+
+fn non_inline_attachment_sql() -> String {
+    format!(
+        "a.is_inline = 0 AND (a.content_id IS NULL OR TRIM(a.content_id) = '' OR NOT {ATT_IMAGE_COND})"
+    )
+}
+
+fn doc_center_cond_sql() -> String {
+    format!("({ATT_WORD_COND} OR {ATT_TEXT_COND} OR {ATT_PPT_COND})")
+}
+
+fn filetype_sql_predicate(ft: &str, args: &mut Vec<Value>) -> String {
+    match ft {
+        "pdf" => ATT_PDF_COND.to_string(),
+        "word" => ATT_WORD_COND.to_string(),
+        "excel" => ATT_EXCEL_COND.to_string(),
+        "ppt" => ATT_PPT_COND.to_string(),
+        "image" => ATT_IMAGE_COND.to_string(),
+        "archive" => ATT_ARCHIVE_COND.to_string(),
+        "document" => doc_center_cond_sql(),
+        ext => {
+            args.push(Value::Text(like_suffix(ext)));
+            format!("LOWER(rf_norm_fw(a.filename)) LIKE ?{} ESCAPE '\\'", args.len())
+        }
+    }
+}
+
+fn filename_sql_predicate(fname: &str, args: &mut Vec<Value>) -> String {
+    args.push(Value::Text(like_contains(fname)));
+    let like_idx = args.len();
+    if let Some(canon) = parse_query_code_canonical(fname) {
+        args.push(Value::Text(canon));
+        let code_idx = args.len();
+        format!(
+            "(LOWER(rf_norm_fw(a.filename)) LIKE ?{like_idx} ESCAPE '\\' OR rf_has_code(a.filename, ?{code_idx}) = 1)"
+        )
+    } else {
+        format!("LOWER(rf_norm_fw(a.filename)) LIKE ?{like_idx} ESCAPE '\\'")
+    }
+}
+
+fn time_window_rank(w: SyncTimeWindow) -> u8 {
+    match w {
+        SyncTimeWindow::NewOnly => 1,
+        SyncTimeWindow::Days7 => 2,
+        SyncTimeWindow::Days30 => 3,
+        SyncTimeWindow::Days90 => 4,
+        SyncTimeWindow::Days180 => 5,
+        SyncTimeWindow::Days365 => 6,
+        SyncTimeWindow::SinceDate => 7,
+        SyncTimeWindow::All => 255,
+    }
+}
 
 fn append_date_bounds(
     mut where_clause: String,
@@ -625,7 +695,7 @@ impl StorageStore {
             .map(|a| a.filename.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let search_norm = format!(
+        let search_norm = normalize_fullwidth_alnum(&format!(
             "{}\n{}\n{}\n{}\n{}\n{}\n{}",
             h.subject,
             h.from_name.as_deref().unwrap_or(""),
@@ -634,7 +704,7 @@ impl StorageStore {
             h.cc_addrs,
             detail.text_body,
             att_names
-        )
+        ))
         .to_lowercase();
 
         // If another message row occupies the same (folder_id, imap_uid), clean up its FTS5 + row explicitly
@@ -793,19 +863,23 @@ impl StorageStore {
             Some(n) if !n.is_empty() => format!("{n} {}", h.from_addr),
             _ => h.from_addr.clone(),
         };
+        let code_tokens = format_code_tokens_column(&[&h.subject, &detail.text_body, &att_names]);
         {
             let mut ins_fts = self.conn.prepare_cached(
-                "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO messages_fts (
+                    rowid, message_id, subject, from_addr, to_addrs, cc_addrs, text_body, attachment_names, code_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             ins_fts.execute(params![
                 msg_rowid,
                 h.id,
-                h.subject,
-                from_combined,
-                h.to_addrs,
-                detail.text_body,
-                att_names
+                normalize_fullwidth_alnum(&h.subject),
+                normalize_fullwidth_alnum(&from_combined),
+                normalize_fullwidth_alnum(&h.to_addrs),
+                normalize_fullwidth_alnum(&h.cc_addrs),
+                normalize_fullwidth_alnum(&detail.text_body),
+                normalize_fullwidth_alnum(&att_names),
+                code_tokens
             ])?;
         }
 
@@ -1077,9 +1151,24 @@ impl StorageStore {
         folder_id: Option<&str>,
     ) -> (String, String, Vec<Value>) {
         let q = parse_search_query(raw_query);
+        Self::build_search_filter_from_parsed(&q, account_id, allowed_accounts, folder_id)
+    }
+
+    fn build_search_filter_from_parsed(
+        q: &SearchQuery,
+        account_id: Option<&str>,
+        allowed_accounts: Option<&[String]>,
+        folder_id: Option<&str>,
+    ) -> (String, String, Vec<Value>) {
         let mut joins = String::new();
         let mut wheres: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
+
+        if q.has_blocking_error {
+            // Fail closed on malformed/unsupported-negated conditions so we never silently drop
+            // a filter and return misleadingly broad results.
+            return (String::new(), " WHERE 1 = 0".to_string(), Vec::new());
+        }
 
         if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
             args.push(Value::Text(aid.to_string()));
@@ -1098,7 +1187,7 @@ impl StorageStore {
             wheres.push(format!("m.folder_id = ?{}", args.len()));
         }
 
-        let fts_expr = compile_fts5_trigram_match(&q.fts_terms);
+        let fts_expr = compile_fts5_trigram_match_with_codes(&q.fts_terms);
         if !fts_expr.is_empty() {
             joins.push_str(" INNER JOIN messages_fts f ON f.rowid = m.rowid");
             args.push(Value::Text(fts_expr));
@@ -1125,18 +1214,36 @@ impl StorageStore {
 
         for term in &q.short_terms {
             args.push(Value::Text(like_contains(term)));
-            wheres.push(format!("m.search_norm LIKE ?{} ESCAPE '\\'", args.len()));
+            let like_idx = args.len();
+            if let Some(canon) = parse_query_code_canonical(term) {
+                args.push(Value::Text(format!("code_tokens : \"|{canon}|\"")));
+                let fts_idx = args.len();
+                wheres.push(format!(
+                    "(m.search_norm LIKE ?{like_idx} ESCAPE '\\' OR m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{fts_idx}))"
+                ));
+            } else {
+                wheres.push(format!("m.search_norm LIKE ?{like_idx} ESCAPE '\\'"));
+            }
         }
 
         for term in &q.exclude_terms {
             args.push(Value::Text(like_contains(term)));
-            wheres.push(format!("m.search_norm NOT LIKE ?{} ESCAPE '\\'", args.len()));
+            let like_idx = args.len();
+            if let Some(canon) = parse_query_code_canonical(term) {
+                args.push(Value::Text(format!("code_tokens : \"|{canon}|\"")));
+                let fts_idx = args.len();
+                wheres.push(format!(
+                    "(m.search_norm NOT LIKE ?{like_idx} ESCAPE '\\' AND m.rowid NOT IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{fts_idx}))"
+                ));
+            } else {
+                wheres.push(format!("m.search_norm NOT LIKE ?{like_idx} ESCAPE '\\'"));
+            }
         }
 
         for from in &q.from {
             args.push(Value::Text(like_contains(from)));
             wheres.push(format!(
-                "(LOWER(m.from_addr) LIKE ?{n} ESCAPE '\\' OR LOWER(COALESCE(m.from_name, '')) LIKE ?{n} ESCAPE '\\')",
+                "(LOWER(rf_norm_fw(m.from_addr)) LIKE ?{n} ESCAPE '\\' OR LOWER(rf_norm_fw(COALESCE(m.from_name, ''))) LIKE ?{n} ESCAPE '\\')",
                 n = args.len()
             ));
         }
@@ -1144,24 +1251,41 @@ impl StorageStore {
         for ex_from in &q.exclude_from {
             args.push(Value::Text(like_contains(ex_from)));
             wheres.push(format!(
-                "LOWER(m.from_addr) NOT LIKE ?{} ESCAPE '\\'",
+                "LOWER(rf_norm_fw(m.from_addr)) NOT LIKE ?{} ESCAPE '\\'",
                 args.len()
             ));
         }
 
         for to in &q.to {
             args.push(Value::Text(like_contains(to)));
-            wheres.push(format!("LOWER(m.to_addrs) LIKE ?{} ESCAPE '\\'", args.len()));
+            wheres.push(format!(
+                "LOWER(rf_norm_fw(m.to_addrs)) LIKE ?{} ESCAPE '\\'",
+                args.len()
+            ));
         }
 
         for cc in &q.cc {
             args.push(Value::Text(like_contains(cc)));
-            wheres.push(format!("LOWER(m.cc_addrs) LIKE ?{} ESCAPE '\\'", args.len()));
+            wheres.push(format!(
+                "LOWER(rf_norm_fw(m.cc_addrs)) LIKE ?{} ESCAPE '\\'",
+                args.len()
+            ));
         }
 
         for subj in &q.subject {
             args.push(Value::Text(like_contains(subj)));
-            wheres.push(format!("LOWER(m.subject) LIKE ?{} ESCAPE '\\'", args.len()));
+            let like_idx = args.len();
+            if let Some(canon) = parse_query_code_canonical(subj) {
+                args.push(Value::Text(canon));
+                let code_idx = args.len();
+                wheres.push(format!(
+                    "(LOWER(rf_norm_fw(m.subject)) LIKE ?{like_idx} ESCAPE '\\' OR rf_has_code(m.subject, ?{code_idx}) = 1)"
+                ));
+            } else {
+                wheres.push(format!(
+                    "LOWER(rf_norm_fw(m.subject)) LIKE ?{like_idx} ESCAPE '\\'"
+                ));
+            }
         }
 
         if let Some(has_att) = q.has_attachment {
@@ -1179,18 +1303,66 @@ impl StorageStore {
             wheres.push(format!("m.is_starred = ?{}", args.len()));
         }
 
+        // Attachment filename: and filetype: filters (strictly excluding inline body/signature images).
+        // Rule: when filename: and a single filetype: appear together, both must be satisfied by the
+        // SAME non-inline attachment. When multiple distinct filetype: filters appear (e.g. `filetype:pdf filetype:excel`),
+        // each filetype: is checked independently so messages carrying both types match.
+        let non_inline = non_inline_attachment_sql();
+        if !q.filenames.is_empty() && q.filetypes.len() <= 1 {
+            let mut att_conds = vec![non_inline.clone()];
+            for fname in &q.filenames {
+                att_conds.push(filename_sql_predicate(fname, &mut args));
+            }
+            if let Some(ft) = q.filetypes.first() {
+                att_conds.push(filetype_sql_predicate(ft, &mut args));
+            }
+            wheres.push(format!(
+                "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND {})",
+                att_conds.join(" AND ")
+            ));
+        } else {
+            if !q.filenames.is_empty() {
+                let mut att_conds = vec![non_inline.clone()];
+                for fname in &q.filenames {
+                    att_conds.push(filename_sql_predicate(fname, &mut args));
+                }
+                wheres.push(format!(
+                    "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND {})",
+                    att_conds.join(" AND ")
+                ));
+            }
+            for ft in &q.filetypes {
+                let ft_pred = filetype_sql_predicate(ft, &mut args);
+                wheres.push(format!(
+                    "EXISTS (SELECT 1 FROM attachments a WHERE a.message_id = m.id AND {non_inline} AND {ft_pred})"
+                ));
+            }
+        }
+
+        if let Some(min_bytes) = q.larger_bytes {
+            args.push(Value::Integer(min_bytes.min(i64::MAX as u64) as i64));
+            wheres.push(format!("m.size_bytes > ?{}", args.len()));
+        }
+
+        if let Some(max_bytes) = q.smaller_bytes {
+            args.push(Value::Integer(max_bytes.min(i64::MAX as u64) as i64));
+            wheres.push(format!("m.size_bytes < ?{}", args.len()));
+        }
+
+        let now_local = Local::now();
         if let Some(ref after) = q.after
-            && let Some(ts) = iso_date_start_ts(after)
+            && let Some(ts) = resolve_after_date_ts(after, now_local)
         {
             args.push(Value::Integer(ts));
             wheres.push(format!("m.date_ts >= ?{}", args.len()));
         }
 
         if let Some(ref before) = q.before
-            && let Some(ts) = iso_date_end_ts(before)
+            && let Some((ts, inclusive)) = resolve_before_date_ts(before, now_local)
         {
             args.push(Value::Integer(ts));
-            wheres.push(format!("m.date_ts <= ?{}", args.len()));
+            let op = if inclusive { "<=" } else { "<" };
+            wheres.push(format!("m.date_ts {op} ?{}", args.len()));
         }
 
         let where_clause = if wheres.is_empty() {
@@ -1640,17 +1812,15 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<AttachmentCenterPage, StorageError> {
-        let pdf_cond = "(LOWER(a.content_type) LIKE '%pdf%' OR LOWER(a.filename) LIKE '%.pdf')";
-        let doc_cond = "(LOWER(a.filename) LIKE '%.doc' OR LOWER(a.filename) LIKE '%.docx' OR LOWER(a.filename) LIKE '%.odt' OR LOWER(a.filename) LIKE '%.rtf' OR LOWER(a.filename) LIKE '%.txt' OR LOWER(a.filename) LIKE '%.md' OR LOWER(a.filename) LIKE '%.ppt' OR LOWER(a.filename) LIKE '%.pptx' OR LOWER(a.content_type) LIKE '%word%' OR LOWER(a.content_type) LIKE '%presentation%')";
-        let sheet_cond = "(LOWER(a.filename) LIKE '%.xls' OR LOWER(a.filename) LIKE '%.xlsx' OR LOWER(a.filename) LIKE '%.csv' OR LOWER(a.filename) LIKE '%.ods' OR LOWER(a.content_type) LIKE '%excel%' OR LOWER(a.content_type) LIKE '%spreadsheet%')";
-        let image_cond = "(LOWER(a.content_type) LIKE 'image/%' OR LOWER(a.filename) LIKE '%.png' OR LOWER(a.filename) LIKE '%.jpg' OR LOWER(a.filename) LIKE '%.jpeg' OR LOWER(a.filename) LIKE '%.gif' OR LOWER(a.filename) LIKE '%.webp' OR LOWER(a.filename) LIKE '%.bmp')";
-        let archive_cond = "(LOWER(a.filename) LIKE '%.zip' OR LOWER(a.filename) LIKE '%.rar' OR LOWER(a.filename) LIKE '%.7z' OR LOWER(a.filename) LIKE '%.tar' OR LOWER(a.filename) LIKE '%.gz' OR LOWER(a.filename) LIKE '%.tgz' OR LOWER(a.content_type) LIKE '%zip%' OR LOWER(a.content_type) LIKE '%compressed%')";
+        let pdf_cond = ATT_PDF_COND;
+        let doc_cond = doc_center_cond_sql();
+        let sheet_cond = ATT_EXCEL_COND;
+        let image_cond = ATT_IMAGE_COND;
+        let archive_cond = ATT_ARCHIVE_COND;
 
         let mut wheres: Vec<String> = vec![
             // Exclude inline body/signature images regardless of size while keeping regular attachments.
-            format!(
-                "a.is_inline = 0 AND (a.content_id IS NULL OR TRIM(a.content_id) = '' OR NOT {image_cond})"
-            ),
+            non_inline_attachment_sql(),
         ];
         let mut args: Vec<Value> = Vec::new();
 
@@ -1855,7 +2025,7 @@ impl StorageStore {
                 .map(|a| a.filename)
                 .collect::<Vec<_>>()
                 .join(" ");
-            let search_norm = format!(
+            let search_norm = normalize_fullwidth_alnum(&format!(
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 subject,
                 from_name.as_deref().unwrap_or(""),
@@ -1864,7 +2034,7 @@ impl StorageStore {
                 cc_addrs,
                 text_body,
                 att_names
-            )
+            ))
             .to_lowercase();
             if let Some(has_att) = updated_has_attachment {
                 self.conn.execute(
@@ -1885,14 +2055,26 @@ impl StorageStore {
                 Some(n) if !n.is_empty() => format!("{n} {from_addr}"),
                 _ => from_addr,
             };
+            let code_tokens = format_code_tokens_column(&[&subject, text_body, &att_names]);
             self.conn
                 .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
                 .execute(params![msg_rowid])?;
             self.conn.prepare_cached(
-                "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO messages_fts (
+                    rowid, message_id, subject, from_addr, to_addrs, cc_addrs, text_body, attachment_names, code_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
-            .execute(params![msg_rowid, message_id, subject, from_combined, to_addrs, text_body, att_names])?;
+            .execute(params![
+                msg_rowid,
+                message_id,
+                normalize_fullwidth_alnum(&subject),
+                normalize_fullwidth_alnum(&from_combined),
+                normalize_fullwidth_alnum(&to_addrs),
+                normalize_fullwidth_alnum(&cc_addrs),
+                normalize_fullwidth_alnum(text_body),
+                normalize_fullwidth_alnum(&att_names),
+                code_tokens
+            ])?;
             Ok(())
         })();
         match op {
@@ -1940,7 +2122,7 @@ impl StorageStore {
                 .map(|a| a.filename.as_str())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let search_norm = format!(
+            let search_norm = normalize_fullwidth_alnum(&format!(
                 "{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 h.subject,
                 h.from_name.as_deref().unwrap_or(""),
@@ -1949,7 +2131,7 @@ impl StorageStore {
                 h.cc_addrs,
                 detail.text_body,
                 att_names
-            )
+            ))
             .to_lowercase();
             let (norm_raw, subject_is_reply) = parse_subject_threading(&h.subject);
             let norm_subject = norm_raw.to_lowercase();
@@ -2019,21 +2201,25 @@ impl StorageStore {
                 Some(n) if !n.is_empty() => format!("{n} {}", h.from_addr),
                 _ => h.from_addr.clone(),
             };
+            let code_tokens = format_code_tokens_column(&[&h.subject, &detail.text_body, &att_names]);
             self.conn
                 .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
                 .execute(params![msg_rowid])?;
             self.conn.prepare_cached(
-                "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO messages_fts (
+                    rowid, message_id, subject, from_addr, to_addrs, cc_addrs, text_body, attachment_names, code_tokens
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?
             .execute(params![
                 msg_rowid,
                 message_id,
-                h.subject,
-                from_combined,
-                h.to_addrs,
-                detail.text_body,
-                att_names
+                normalize_fullwidth_alnum(&h.subject),
+                normalize_fullwidth_alnum(&from_combined),
+                normalize_fullwidth_alnum(&h.to_addrs),
+                normalize_fullwidth_alnum(&h.cc_addrs),
+                normalize_fullwidth_alnum(&detail.text_body),
+                normalize_fullwidth_alnum(&att_names),
+                code_tokens
             ])?;
             Ok(())
         })();
@@ -2160,14 +2346,14 @@ impl StorageStore {
                         if !eml_rel.is_empty() {
                             emls_to_unlink.push(eml_rel);
                         }
-                        let search_norm = format!(
+                        let search_norm = normalize_fullwidth_alnum(&format!(
                             "{}\n{}\n{}\n{}\n{}",
                             subject,
                             from_name.as_deref().unwrap_or(""),
                             from_addr,
                             to_addrs,
                             cc_addrs
-                        )
+                        ))
                         .to_lowercase();
                         self.conn.execute(
                             "UPDATE messages
@@ -2181,11 +2367,21 @@ impl StorageStore {
                             Some(n) if !n.is_empty() => format!("{n} {from_addr}"),
                             _ => from_addr,
                         };
+                        let code_tokens = format_code_tokens_column(&[&subject]);
                         self.conn.execute("DELETE FROM messages_fts WHERE rowid = ?1", params![rowid])?;
                         self.conn.execute(
-                            "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
-                             VALUES (?1, ?2, ?3, ?4, ?5, '', '')",
-                            params![rowid, id, subject, from_combined, to_addrs],
+                            "INSERT INTO messages_fts (
+                                rowid, message_id, subject, from_addr, to_addrs, cc_addrs, text_body, attachment_names, code_tokens
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', ?7)",
+                            params![
+                                rowid,
+                                id,
+                                normalize_fullwidth_alnum(&subject),
+                                normalize_fullwidth_alnum(&from_combined),
+                                normalize_fullwidth_alnum(&to_addrs),
+                                normalize_fullwidth_alnum(&cc_addrs),
+                                code_tokens
+                            ],
                         )?;
                     }
                 }
@@ -2328,5 +2524,634 @@ impl StorageStore {
                 Err(e)
             }
         }
+    }
+
+    fn fetch_bodies_for_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, (String, Option<String>)>, StorageError> {
+        let mut bodies = HashMap::new();
+        if ids.is_empty() {
+            return Ok(bodies);
+        }
+        let phs = (1..=ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT message_id, text_body, html_body FROM message_bodies WHERE message_id IN ({phs})"
+        );
+        let args: Vec<Value> = ids.iter().cloned().map(Value::Text).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (mid, text_body, html_body) = row?;
+            bodies.insert(mid, (text_body, html_body));
+        }
+        Ok(bodies)
+    }
+
+    fn fetch_non_inline_attachment_names_for_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>, StorageError> {
+        let mut out: HashMap<String, Vec<String>> = HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let phs = (1..=ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let non_inline = non_inline_attachment_sql();
+        let sql = format!(
+            "SELECT a.message_id, a.filename
+             FROM attachments a
+             WHERE a.message_id IN ({phs}) AND {non_inline}
+             ORDER BY a.part_index ASC"
+        );
+        let args: Vec<Value> = ids.iter().cloned().map(Value::Text).collect();
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (mid, fname) = row?;
+            out.entry(mid).or_default().push(fname);
+        }
+        Ok(out)
+    }
+
+    /// Compute plain-text hit excerpts and matched field metadata ONLY for the current page's
+    /// messages (zero work on empty/non-text queries and zero scanning outside the current page).
+    pub fn compute_match_contexts_for_messages(
+        &self,
+        raw_query: &str,
+        messages: &[MessageHeader],
+    ) -> Result<HashMap<String, SearchMatchContext>, StorageError> {
+        let q = parse_search_query(raw_query);
+        if q.has_blocking_error || !q.has_text_match_criteria() || messages.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        let bodies = self.fetch_bodies_for_ids(&ids)?;
+        let att_ids: Vec<String> = messages
+            .iter()
+            .filter(|m| m.has_attachment)
+            .map(|m| m.id.clone())
+            .collect();
+        let att_map = self.fetch_non_inline_attachment_names_for_ids(&att_ids)?;
+
+        let mut out = HashMap::with_capacity(messages.len());
+        for m in messages {
+            let (text_body, html_body) = bodies
+                .get(&m.id)
+                .map(|(t, h)| (t.as_str(), h.as_deref()))
+                .unwrap_or(("", None));
+            let att_names = att_map.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(ctx) = build_search_match_context(
+                &q,
+                &MatchContextInput {
+                    message_id: &m.id,
+                    subject: &m.subject,
+                    from_name: m.from_name.as_deref(),
+                    from_addr: &m.from_addr,
+                    to_addrs: &m.to_addrs,
+                    cc_addrs: &m.cc_addrs,
+                    snippet: &m.snippet,
+                    text_body,
+                    html_body,
+                    attachment_names: att_names,
+                },
+            ) {
+                out.insert(m.id.clone(), ctx);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Compute plain-text hit excerpts and matched field metadata for Conversation Mode threads
+    /// on the current page. When a multi-message thread matched on an earlier (non-latest) message,
+    /// locates that newest matching member so the excerpt reflects the actual search hit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_match_contexts_for_threads(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+        min_date_ts: Option<i64>,
+        max_date_ts: Option<i64>,
+        threads: &[ThreadSummary],
+    ) -> Result<HashMap<String, SearchMatchContext>, StorageError> {
+        let q = parse_search_query(raw_query);
+        if q.has_blocking_error || !q.has_text_match_criteria() || threads.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        // Map (account_id, thread_id) -> newest matching MessageHeader on this page.
+        let mut matched_by_thread: HashMap<(String, String), MessageHeader> =
+            HashMap::with_capacity(threads.len());
+        let mut multi_keys: Vec<(String, String)> = Vec::new();
+        for t in threads {
+            if t.thread_count <= 1 {
+                matched_by_thread.insert(
+                    (t.latest_message.account_id.clone(), t.thread_id.clone()),
+                    t.latest_message.clone(),
+                );
+            } else {
+                multi_keys.push((t.latest_message.account_id.clone(), t.thread_id.clone()));
+            }
+        }
+
+        if !multi_keys.is_empty() {
+            let (joins, where_clause, mut args) =
+                Self::build_search_filter_from_parsed(&q, account_id, None, folder_id);
+            let where_clause = append_date_bounds(where_clause, &mut args, min_date_ts, max_date_ts);
+            let where_clause = append_folder_role_filter(where_clause, &mut args, folder_role);
+
+            let mut tuple_parts = Vec::with_capacity(multi_keys.len());
+            for (aid, tid) in &multi_keys {
+                args.push(Value::Text(aid.clone()));
+                let a_idx = args.len();
+                args.push(Value::Text(tid.clone()));
+                let t_idx = args.len();
+                tuple_parts.push(format!("(m.account_id = ?{a_idx} AND m.thread_id = ?{t_idx})"));
+            }
+            let tuple_filter = format!("({})", tuple_parts.join(" OR "));
+            let full_where = if where_clause.is_empty() {
+                format!(" WHERE {tuple_filter}")
+            } else {
+                format!("{where_clause} AND {tuple_filter}")
+            };
+            let sql = format!(
+                "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
+                        m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
+                        m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
+                        m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
+                 FROM messages m{joins}{full_where}
+                 ORDER BY m.date_ts DESC, m.id DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args), row_to_message_header)?
+                .collect::<Result<Vec<_>, _>>()?;
+            for hdr in rows {
+                matched_by_thread
+                    .entry((hdr.account_id.clone(), hdr.thread_id.clone()))
+                    .or_insert(hdr);
+            }
+        }
+
+        // Fallback to latest_message if any thread wasn't populated (defensive).
+        let mut rep_headers: Vec<(String, MessageHeader)> = Vec::with_capacity(threads.len());
+        for t in threads {
+            let key = (t.latest_message.account_id.clone(), t.thread_id.clone());
+            let hdr = matched_by_thread
+                .remove(&key)
+                .unwrap_or_else(|| t.latest_message.clone());
+            rep_headers.push((t.thread_id.clone(), hdr));
+        }
+
+        let rep_ids: Vec<String> = rep_headers.iter().map(|(_, h)| h.id.clone()).collect();
+        let bodies = self.fetch_bodies_for_ids(&rep_ids)?;
+        let att_ids: Vec<String> = rep_headers
+            .iter()
+            .filter(|(_, h)| h.has_attachment)
+            .map(|(_, h)| h.id.clone())
+            .collect();
+        let att_map = self.fetch_non_inline_attachment_names_for_ids(&att_ids)?;
+
+        let mut out = HashMap::with_capacity(rep_headers.len());
+        for (tid, h) in rep_headers {
+            let (text_body, html_body) = bodies
+                .get(&h.id)
+                .map(|(tb, hb)| (tb.as_str(), hb.as_deref()))
+                .unwrap_or(("", None));
+            let att_names = att_map.get(&h.id).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(ctx) = build_search_match_context(
+                &q,
+                &MatchContextInput {
+                    message_id: &h.id,
+                    subject: &h.subject,
+                    from_name: h.from_name.as_deref(),
+                    from_addr: &h.from_addr,
+                    to_addrs: &h.to_addrs,
+                    cc_addrs: &h.cc_addrs,
+                    snippet: &h.snippet,
+                    text_body,
+                    html_body,
+                    attachment_names: att_names,
+                },
+            ) {
+                out.insert(tid, ctx);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluate whether local indexed mail in the given scope may be incomplete compared
+    /// to remote IMAP servers (using existing account sync policies, folder sync snapshots,
+    /// and partial-indexed `headers_only` counts).
+    pub fn get_search_local_coverage(
+        &self,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_role: Option<&str>,
+    ) -> Result<SearchLocalCoverage, StorageError> {
+        let mut cov = SearchLocalCoverage::default();
+        let push_reason = |reasons: &mut Vec<LocalCoverageReason>, r: LocalCoverageReason| {
+            if !reasons.contains(&r) {
+                reasons.push(r);
+            }
+        };
+
+        let scoped_folder = if let Some(fid) = folder_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.get_folder(fid)?
+        } else {
+            None
+        };
+
+        let effective_acct_id = scoped_folder
+            .as_ref()
+            .map(|f| f.account_id.as_str())
+            .or_else(|| account_id.map(str::trim).filter(|s| !s.is_empty()));
+
+        let imap_accounts = if let Some(aid) = effective_acct_id {
+            match self.get_account(aid)? {
+                Some(a) if a.kind == AccountKind::Imap => vec![a],
+                _ => Vec::new(),
+            }
+        } else {
+            self.list_accounts()?
+                .into_iter()
+                .filter(|a| a.kind == AccountKind::Imap)
+                .collect()
+        };
+
+        if imap_accounts.is_empty() {
+            return Ok(cov);
+        }
+        cov.has_imap_accounts = true;
+
+        let role_filter = folder_role
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+
+        for acct in &imap_accounts {
+            let policy = self.get_account_sync_policy(&acct.id)?;
+
+            if policy.time_window != SyncTimeWindow::All {
+                push_reason(&mut cov.reasons, LocalCoverageReason::TimeWindowLimited);
+                let replace = cov
+                    .limited_time_window
+                    .is_none_or(|cur| time_window_rank(policy.time_window) < time_window_rank(cur));
+                if replace {
+                    cov.limited_time_window = Some(policy.time_window);
+                }
+            }
+
+            if policy.download_scope == SyncDownloadScope::HeadersOnly {
+                push_reason(&mut cov.reasons, LocalCoverageReason::HeadersOnlyMessages);
+            }
+
+            if policy.retention_policy != RetentionPolicy::KeepLocal {
+                push_reason(&mut cov.reasons, LocalCoverageReason::RetentionPruning);
+            }
+
+            let is_excluded_folder = |imap_name: &str, display_name: &str, role: FolderRole| -> bool {
+                if !policy.sync_junk_and_trash && matches!(role, FolderRole::Junk | FolderRole::Trash) {
+                    return true;
+                }
+                policy.excluded_folders.iter().any(|ex| {
+                    let e = ex.trim();
+                    !e.is_empty()
+                        && (e.eq_ignore_ascii_case(imap_name) || e.eq_ignore_ascii_case(display_name))
+                })
+            };
+
+            if scoped_folder.is_none()
+                && role_filter.is_none()
+                && (!policy.sync_junk_and_trash || !policy.excluded_folders.is_empty())
+            {
+                push_reason(&mut cov.reasons, LocalCoverageReason::ExcludedFolders);
+            }
+
+            struct FolderSyncRow {
+                id: String,
+                imap_name: String,
+                display_name: String,
+                role: FolderRole,
+                sync_initialized: bool,
+                sync_complete: bool,
+            }
+
+            let mut folder_rows: Vec<FolderSyncRow> = Vec::new();
+            {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT id, imap_name, display_name, role, sync_initialized, sync_complete
+                     FROM folders
+                     WHERE account_id = ?1",
+                )?;
+                let mapped = stmt.query_map(params![acct.id], |r| {
+                    let role_str: String = r.get(3)?;
+                    Ok(FolderSyncRow {
+                        id: r.get(0)?,
+                        imap_name: r.get(1)?,
+                        display_name: r.get(2)?,
+                        role: super::str_to_role(&role_str),
+                        sync_initialized: r.get::<_, i64>(4)? != 0,
+                        sync_complete: r.get::<_, i64>(5)? != 0,
+                    })
+                })?;
+                for row in mapped {
+                    folder_rows.push(row?);
+                }
+            }
+
+            if let Some(ref target_fld) = scoped_folder {
+                if let Some(fr) = folder_rows.iter().find(|f| f.id == target_fld.id) {
+                    if is_excluded_folder(&fr.imap_name, &fr.display_name, fr.role) {
+                        push_reason(&mut cov.reasons, LocalCoverageReason::ExcludedFolders);
+                    }
+                    if !fr.sync_initialized {
+                        cov.incomplete_folder_count += 1;
+                        push_reason(&mut cov.reasons, LocalCoverageReason::NeverSynced);
+                    } else if !fr.sync_complete {
+                        cov.incomplete_folder_count += 1;
+                        push_reason(&mut cov.reasons, LocalCoverageReason::IncompleteFolderSync);
+                    }
+                } else {
+                    cov.incomplete_folder_count += 1;
+                    push_reason(&mut cov.reasons, LocalCoverageReason::NeverSynced);
+                }
+            } else {
+                let in_scope: Vec<&FolderSyncRow> = folder_rows
+                    .iter()
+                    .filter(|fr| {
+                        if let Some(ref want_role) = role_filter {
+                            super::role_to_str(fr.role) == want_role.as_str()
+                        } else {
+                            !is_excluded_folder(&fr.imap_name, &fr.display_name, fr.role)
+                        }
+                    })
+                    .collect();
+
+                if in_scope.is_empty() {
+                    if folder_rows.is_empty() {
+                        push_reason(&mut cov.reasons, LocalCoverageReason::NeverSynced);
+                    }
+                } else if in_scope.iter().all(|fr| !fr.sync_initialized) {
+                    cov.incomplete_folder_count += in_scope.len();
+                    push_reason(&mut cov.reasons, LocalCoverageReason::NeverSynced);
+                } else {
+                    let mut acct_incomplete = 0usize;
+                    for fr in &in_scope {
+                        if !fr.sync_initialized || !fr.sync_complete {
+                            acct_incomplete += 1;
+                        }
+                    }
+                    if acct_incomplete > 0 {
+                        cov.incomplete_folder_count += acct_incomplete;
+                        push_reason(&mut cov.reasons, LocalCoverageReason::IncompleteFolderSync);
+                    }
+                }
+            }
+        }
+
+        // Fast count of `headers_only` messages in scope using partial index `idx_messages_headers_only`.
+        let mut hdr_wheres = vec!["m.sync_state = 'headers_only'".to_string()];
+        let mut hdr_args: Vec<Value> = Vec::new();
+        if let Some(aid) = effective_acct_id {
+            hdr_args.push(Value::Text(aid.to_string()));
+            hdr_wheres.push(format!("m.account_id = ?{}", hdr_args.len()));
+        } else {
+            let phs: Vec<String> = imap_accounts
+                .iter()
+                .map(|a| {
+                    hdr_args.push(Value::Text(a.id.clone()));
+                    format!("?{}", hdr_args.len())
+                })
+                .collect();
+            hdr_wheres.push(format!("m.account_id IN ({})", phs.join(", ")));
+        }
+        if let Some(ref fld) = scoped_folder {
+            hdr_args.push(Value::Text(fld.id.clone()));
+            hdr_wheres.push(format!("m.folder_id = ?{}", hdr_args.len()));
+        }
+        if let Some(ref role) = role_filter {
+            hdr_args.push(Value::Text(role.clone()));
+            hdr_wheres.push(format!(
+                "EXISTS (SELECT 1 FROM folders f_r WHERE f_r.id = m.folder_id AND LOWER(f_r.role) = ?{})",
+                hdr_args.len()
+            ));
+        }
+        let hdr_sql = format!(
+            "SELECT COUNT(*) FROM messages m WHERE {}",
+            hdr_wheres.join(" AND ")
+        );
+        let hdr_count: i64 = self
+            .conn
+            .prepare_cached(&hdr_sql)?
+            .query_row(rusqlite::params_from_iter(hdr_args), |r| r.get(0))?;
+        cov.headers_only_count = hdr_count.max(0) as usize;
+        if cov.headers_only_count > 0 {
+            push_reason(&mut cov.reasons, LocalCoverageReason::HeadersOnlyMessages);
+        }
+
+        cov.may_be_incomplete = !cov.reasons.is_empty();
+        Ok(cov)
+    }
+
+    pub fn list_saved_searches(&self) -> Result<Vec<SavedSearch>, StorageError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT s.id, s.name, s.query, s.account_id, s.folder_id,
+                    s.account_label, s.folder_label, s.sort_order, s.created_at, s.updated_at,
+                    a.display_name, f.display_name
+             FROM saved_searches s
+             LEFT JOIN accounts a ON a.id = s.account_id
+             LEFT JOIN folders f ON f.id = s.folder_id
+             ORDER BY s.sort_order ASC, s.created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let account_id: Option<String> = r.get(3)?;
+                let folder_id: Option<String> = r.get(4)?;
+                let stored_acct_label: String = r.get(5)?;
+                let stored_fld_label: String = r.get(6)?;
+                let live_acct_name: Option<String> = r.get(10)?;
+                let live_fld_name: Option<String> = r.get(11)?;
+
+                let scope_status = if account_id.is_some() && live_acct_name.is_none() {
+                    SavedSearchScopeStatus::MissingAccount
+                } else if folder_id.is_some() && live_fld_name.is_none() {
+                    SavedSearchScopeStatus::MissingFolder
+                } else {
+                    SavedSearchScopeStatus::Valid
+                };
+
+                let account_label = live_acct_name.unwrap_or(stored_acct_label);
+                let folder_label = live_fld_name.unwrap_or(stored_fld_label);
+
+                Ok(SavedSearch {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    query: r.get(2)?,
+                    account_id,
+                    folder_id,
+                    account_label,
+                    folder_label,
+                    scope_status,
+                    sort_order: r.get(7)?,
+                    created_at: r.get(8)?,
+                    updated_at: r.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_saved_search(
+        &self,
+        id: Option<&str>,
+        name: &str,
+        query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> Result<SavedSearch, StorageError> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err(StorageError::InvalidInput("Saved search name cannot be empty".into()));
+        }
+        let clean_name: String = clean_name.chars().take(80).collect();
+        let clean_query = query.trim().to_string();
+
+        let clean_folder_id = folder_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let mut clean_account_id = account_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+        let mut folder_label = String::new();
+        if let Some(ref fid) = clean_folder_id
+            && let Some(fld) = self.get_folder(fid)?
+        {
+            folder_label = if !fld.display_name.trim().is_empty() {
+                fld.display_name
+            } else {
+                fld.imap_name
+            };
+            if clean_account_id.is_none() {
+                clean_account_id = Some(fld.account_id);
+            }
+        }
+
+        let mut account_label = String::new();
+        if let Some(ref aid) = clean_account_id
+            && let Some(acct) = self.get_account(aid)?
+        {
+            account_label = if !acct.display_name.trim().is_empty() {
+                acct.display_name
+            } else {
+                acct.email
+            };
+        }
+
+        if clean_query.is_empty() && clean_account_id.is_none() && clean_folder_id.is_none() {
+            return Err(StorageError::InvalidInput(
+                "Saved search requires a query or folder/account scope".into(),
+            ));
+        }
+
+        let now = Utc::now().timestamp();
+        let target_id = id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("srch_{}", Uuid::new_v4().simple()));
+
+        let existing: Option<(i32, i64)> = self
+            .conn
+            .prepare_cached("SELECT sort_order, created_at FROM saved_searches WHERE id = ?1")?
+            .query_row(params![target_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+
+        let (sort_order, created_at) = match existing {
+            Some(pair) => pair,
+            None => {
+                let next_ord: i32 = self
+                    .conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM saved_searches",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                (next_ord, now)
+            }
+        };
+
+        self.conn.execute(
+            "INSERT INTO saved_searches (
+                id, name, query, account_id, folder_id, account_label, folder_label,
+                sort_order, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                query = excluded.query,
+                account_id = excluded.account_id,
+                folder_id = excluded.folder_id,
+                account_label = excluded.account_label,
+                folder_label = excluded.folder_label,
+                updated_at = excluded.updated_at",
+            params![
+                target_id,
+                clean_name,
+                clean_query,
+                clean_account_id,
+                clean_folder_id,
+                account_label,
+                folder_label,
+                sort_order,
+                created_at,
+                now
+            ],
+        )?;
+
+        self.list_saved_searches()?
+            .into_iter()
+            .find(|s| s.id == target_id)
+            .ok_or_else(|| StorageError::InvalidInput("Saved search not found after upsert".into()))
+    }
+
+    pub fn rename_saved_search(
+        &self,
+        id: &str,
+        new_name: &str,
+    ) -> Result<Option<SavedSearch>, StorageError> {
+        let clean_name = new_name.trim();
+        if clean_name.is_empty() {
+            return Err(StorageError::InvalidInput("Saved search name cannot be empty".into()));
+        }
+        let clean_name: String = clean_name.chars().take(80).collect();
+        let now = Utc::now().timestamp();
+        let n = self.conn.execute(
+            "UPDATE saved_searches SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![clean_name, now, id],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        Ok(self.list_saved_searches()?.into_iter().find(|s| s.id == id))
+    }
+
+    pub fn delete_saved_search(&self, id: &str) -> Result<bool, StorageError> {
+        let n = self
+            .conn
+            .execute("DELETE FROM saved_searches WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 }

@@ -14,7 +14,7 @@ use rustyfox_core::{
         is_tnef_attachment, list_tnef_attachments as parse_tnef_listing,
     },
 };
-use rustyfox_proto::sync::fetch_imap_attachment_section;
+use rustyfox_proto::sync::fetch_imap_attachment_section_cancellable;
 use rustyfox_storage::{WindowsCredentialStore, eml_store::safe_id_dir_segment};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
@@ -486,18 +486,26 @@ pub(crate) async fn resolve_attachment_bytes(
                         state.tr("未找到 IMAP 授权码", "IMAP password not found in Credential Manager")
                     )
                 })?;
+            let cancel_rx = state.subscribe_sync_cancel(&acct.id);
+            if cancel_rx.is_cancelled() {
+                return Err(state.tr("操作已取消", "Operation cancelled").to_string());
+            }
             let _global_guard = state.global_storage_lock.read().await;
             let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
-            let bytes = fetch_imap_attachment_section(
+            if cancel_rx.is_cancelled() {
+                return Err(state.tr("操作已取消", "Operation cancelled").to_string());
+            }
+            let bytes = fetch_imap_attachment_section_cancellable(
                 &acct,
                 &password,
                 &folder_imap,
                 uid_validity,
                 uid,
                 &section,
+                cancel_rx,
             )
-                .await
-                .map_err(|e| e.to_string())?;
+            .await
+            .map_err(|e| e.to_string())?;
             Ok((filename, content_type, bytes))
         }
         LocalResolution::NeedsFullHydrate => {

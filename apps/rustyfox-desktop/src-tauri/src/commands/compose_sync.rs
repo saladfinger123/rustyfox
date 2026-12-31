@@ -9,7 +9,7 @@ use rustyfox_core::{
 };
 use rustyfox_proto::{
     idle::is_auth_error_msg,
-    imap::{flush_pending_imap_ops, imap_append_message_dedup},
+    imap::{ImapError, flush_pending_imap_ops_cancellable, imap_append_message_dedup},
     outbox::{
         OutboxError, enqueue_outgoing_to_outbox, finalize_outbox_append,
         finalize_outbox_smtp_outcome, prepare_outbox_append, prepare_outbox_send,
@@ -17,9 +17,9 @@ use rustyfox_proto::{
     },
     smtp::{OutgoingAttachment, OutgoingEmail},
     sync::{
-        SyncMode, SyncProgressEvent, SyncSummary, sync_account_imap_with_mode,
-        sync_account_imap_with_progress, sync_folder_older_messages,
-        sync_folders_imap_with_progress,
+        SyncMode, SyncProgressEvent, SyncSummary, sync_account_imap_with_cancel,
+        sync_account_imap_with_progress_and_cancel, sync_folder_older_messages_cancellable,
+        sync_folders_imap_with_progress_and_cancel,
     },
 };
 use rustyfox_storage::{
@@ -630,6 +630,7 @@ async fn deliver_outbox_id_desktop(
     if report.needs_background_append {
         let global_lock = state.global_storage_lock.clone();
         let sync_lock = state.account_sync_lock(&account.id);
+        let mut cancel_rx = state.subscribe_sync_cancel(&account.id);
         let bg_pool = state.db_pool.clone();
         let bg_dir = state.data_dir.clone();
         let bg_account = account.clone();
@@ -637,8 +638,14 @@ async fn deliver_outbox_id_desktop(
         let bg_oid = report.outbox_id.clone();
         let app_bg = app.clone();
         tokio::spawn(async move {
+            if cancel_rx.is_cancelled() {
+                return;
+            }
             let _global_guard = global_lock.read().await;
             let _sync_guard = sync_lock.lock_owned().await;
+            if cancel_rx.is_cancelled() {
+                return;
+            }
             let pool1 = bg_pool.clone();
             let dir1 = bg_dir.clone();
             let acct1 = bg_account.clone();
@@ -652,15 +659,19 @@ async fn deliver_outbox_id_desktop(
             .ok()
             .flatten();
             if let Some(pa) = prep_append {
-                let append_res = imap_append_message_dedup(
-                    &bg_account,
-                    &bg_pw,
-                    &pa.target_folder,
-                    &pa.rfc_message_id,
-                    &pa.raw_eml,
-                    true,
-                )
-                .await;
+                let append_res = cancel_rx
+                    .run(imap_append_message_dedup(
+                        &bg_account,
+                        &bg_pw,
+                        &pa.target_folder,
+                        &pa.rfc_message_id,
+                        &pa.raw_eml,
+                        true,
+                    ))
+                    .await;
+                if matches!(append_res, Err(ImapError::Cancelled)) {
+                    return;
+                }
                 let ok = append_res.is_ok();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let (Ok(store), Ok(eml_store)) = (bg_pool.get(), EmlStore::new(&bg_dir)) {
@@ -1068,8 +1079,33 @@ pub(crate) async fn sync_account_ui(
             newly_fetched_inbox_ids: Vec::new(),
         });
     }
+    let cancel_rx = state.subscribe_sync_cancel(&account.id);
+    if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+        return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
+    if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+        return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+    }
+    let max_per_folder = {
+        let store = state.open_store()?;
+        if store
+            .get_account(&account.id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "{}: {}",
+                state.tr("找不到账户", "Account not found"),
+                account.id
+            ));
+        }
+        store
+            .get_account_sync_policy(&account.id)
+            .map(|p| p.max_messages_per_folder as usize)
+            .unwrap_or(200)
+    };
     state.begin_account_sync(&app, &account.id);
     let password = match WindowsCredentialStore.get(&format!("account:{}", account.id)) {
         Ok(pw) => pw,
@@ -1082,33 +1118,21 @@ pub(crate) async fn sync_account_ui(
             return Err(msg);
         }
     };
-    let max_per_folder = {
-        let store = match state.open_store() {
-            Ok(s) => s,
-            Err(e) => {
-                state.finish_account_sync(&app, &account.id, None, Some(("error", e.clone())));
-                return Err(e);
-            }
-        };
-        store
-            .get_account_sync_policy(&account.id)
-            .map(|p| p.max_messages_per_folder as usize)
-            .unwrap_or(200)
-    };
     let data_dir = state.data_dir.clone();
     let dir_after = data_dir.clone();
     let pool = state.db_pool.clone();
     let acct_for_sync = account.clone();
     let pw_for_sync = password.clone();
     let app_prog = app.clone();
+    let cancel_sync = cancel_rx.clone();
     let sync_res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| ImapError::Protocol(e.to_string()))?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| ImapError::Protocol(e.to_string()))?;
         let on_progress = |ev: SyncProgressEvent| {
             let _ = app_prog.emit("sync-progress", ev);
         };
-        rt.block_on(sync_account_imap_with_progress(
+        rt.block_on(sync_account_imap_with_progress_and_cancel(
             &store,
             &eml_store,
             &acct_for_sync,
@@ -1116,15 +1140,28 @@ pub(crate) async fn sync_account_ui(
             max_per_folder,
             SyncMode::ManualFull,
             Some(&on_progress),
+            cancel_sync,
         ))
-        .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| ImapError::Protocol(e.to_string()))
     .and_then(|inner| inner);
     let mut summary = match sync_res {
         Ok(s) => s,
-        Err(err) => {
+        Err(ImapError::Cancelled) => {
+            state.finish_account_sync(&app, &account.id, None, None);
+            let _ = app.emit(
+                "sync-progress",
+                SyncProgressEvent {
+                    account_id: account.id.clone(),
+                    stage: "cancelled".to_string(),
+                    ..SyncProgressEvent::default()
+                },
+            );
+            return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+        }
+        Err(raw_err) => {
+            let err = raw_err.to_string();
             let next_st = if is_auth_error_msg(&err) {
                 "auth_error"
             } else {
@@ -1146,6 +1183,9 @@ pub(crate) async fn sync_account_ui(
     state.record_full_reconcile(&account.id);
 
     for _ in 0..crate::tray_idle::MAX_DIRTY_RERUNS {
+        if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+            break;
+        }
         if !state.take_sync_dirty(&account.id) {
             break;
         }
@@ -1153,17 +1193,19 @@ pub(crate) async fn sync_account_ui(
         let pool_dirty = state.db_pool.clone();
         let acct_dirty = account.clone();
         let pw_dirty = password.clone();
+        let cancel_dirty = cancel_rx.clone();
         if let Ok(Ok(extra)) = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Handle::current();
             let store = pool_dirty.get().map_err(|e| e.to_string())?;
             let eml_store = EmlStore::new(&dir_dirty).map_err(|e| e.to_string())?;
-            rt.block_on(sync_account_imap_with_mode(
+            rt.block_on(sync_account_imap_with_cancel(
                 &store,
                 &eml_store,
                 &acct_dirty,
                 &pw_dirty,
                 max_per_folder,
                 SyncMode::IncrementalInbox,
+                cancel_dirty,
             ))
             .map_err(|e| e.to_string())
         })
@@ -1251,8 +1293,29 @@ pub(crate) async fn sync_folder_ui(
         });
     }
 
+    let cancel_rx = state.subscribe_sync_cancel(&account.id);
+    if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+        return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
+    if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+        return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+    }
+    {
+        let store = state.open_store()?;
+        if store
+            .get_account(&account.id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "{}: {}",
+                state.tr("找不到账户", "Account not found"),
+                account.id
+            ));
+        }
+    }
     state.begin_account_sync(&app, &account.id);
 
     let password = match WindowsCredentialStore.get(&format!("account:{}", account.id)) {
@@ -1273,12 +1336,12 @@ pub(crate) async fn sync_folder_ui(
     let app_prog = app.clone();
     let sync_res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+        let store = pool.get().map_err(|e| ImapError::Protocol(e.to_string()))?;
+        let eml_store = EmlStore::new(&data_dir).map_err(|e| ImapError::Protocol(e.to_string()))?;
         let on_progress = |ev: SyncProgressEvent| {
             let _ = app_prog.emit("sync-progress", ev);
         };
-        rt.block_on(sync_folders_imap_with_progress(
+        rt.block_on(sync_folders_imap_with_progress_and_cancel(
             &store,
             &eml_store,
             &acct_c,
@@ -1286,11 +1349,11 @@ pub(crate) async fn sync_folder_ui(
             max_per_folder,
             &target_ids,
             Some(&on_progress),
+            cancel_rx,
         ))
-        .map_err(|e| e.to_string())
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| ImapError::Protocol(e.to_string()))
     .and_then(|inner| inner);
 
     let summary = match sync_res {
@@ -1310,7 +1373,20 @@ pub(crate) async fn sync_folder_ui(
             );
             s
         }
-        Err(err) => {
+        Err(ImapError::Cancelled) => {
+            state.finish_account_sync(&app, &account.id, None, None);
+            let _ = app.emit(
+                "sync-progress",
+                SyncProgressEvent {
+                    account_id: account.id.clone(),
+                    stage: "cancelled".to_string(),
+                    ..SyncProgressEvent::default()
+                },
+            );
+            return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+        }
+        Err(raw_err) => {
+            let err = raw_err.to_string();
             let next_st = if is_auth_error_msg(&err) {
                 "auth_error"
             } else {
@@ -1369,8 +1445,29 @@ pub(crate) async fn sync_folder_older_ui(
             newly_fetched_inbox_ids: Vec::new(),
         });
     }
+    let cancel_rx = state.subscribe_sync_cancel(&account.id);
+    if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+        return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&account.id).lock_owned().await;
+    if cancel_rx.is_cancelled() || state.is_account_deleting(&account.id) {
+        return Err(state.tr("同步已取消", "Sync cancelled").to_string());
+    }
+    {
+        let store = state.open_store()?;
+        if store
+            .get_account(&account.id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!(
+                "{}: {}",
+                state.tr("找不到账户", "Account not found"),
+                account.id
+            ));
+        }
+    }
     let password = WindowsCredentialStore
         .get(&format!("account:{}", account.id))
         .map_err(|e| {
@@ -1388,13 +1485,14 @@ pub(crate) async fn sync_folder_older_ui(
         let rt = tokio::runtime::Handle::current();
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        rt.block_on(sync_folder_older_messages(
+        rt.block_on(sync_folder_older_messages_cancellable(
             &store,
             &eml_store,
             &acct_c,
             &password,
             &fid_c,
             batch_limit,
+            cancel_rx,
         ))
         .map_err(|e| e.to_string())
     })
@@ -1586,8 +1684,18 @@ pub(crate) async fn retry_pending_imap_ops(
     let mut total_flushed = 0usize;
     let mut last_err: Option<String> = None;
     for acct in affected_accounts {
+        let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
+        if cancel_rx.is_cancelled() || state.is_account_deleting(&acct.id) {
+            continue;
+        }
         let _global_guard = state.global_storage_lock.read().await;
         let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+        if cancel_rx.is_cancelled() || state.is_account_deleting(&acct.id) {
+            continue;
+        }
+        if !matches!(state.open_store().and_then(|s| s.get_account(&acct.id).map_err(|e| e.to_string())), Ok(Some(_))) {
+            continue;
+        }
         let pw = match WindowsCredentialStore.get(&format!("account:{}", acct.id)) {
             Ok(p) if !p.trim().is_empty() => p,
             _ => {
@@ -1602,17 +1710,22 @@ pub(crate) async fn retry_pending_imap_ops(
         let pool_bg = state.db_pool.clone();
         let acct_bg = acct.clone();
         let res = tokio::task::spawn_blocking(move || {
-            let store = pool_bg.get().map_err(|e| e.to_string())?;
+            let store = pool_bg.get().map_err(|e| ImapError::Protocol(e.to_string()))?;
             let rt = tokio::runtime::Handle::current();
-            rt.block_on(flush_pending_imap_ops(&store, &acct_bg, &pw))
-                .map_err(|e| e.to_string())
+            rt.block_on(flush_pending_imap_ops_cancellable(
+                &store,
+                &acct_bg,
+                &pw,
+                &mut cancel_rx,
+            ))
         })
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| ImapError::Protocol(e.to_string()))
         .and_then(|inner| inner);
         match res {
             Ok(flushed) => total_flushed += flushed,
-            Err(e) => last_err = Some(e),
+            Err(ImapError::Cancelled) => {}
+            Err(e) => last_err = Some(e.to_string()),
         }
     }
 

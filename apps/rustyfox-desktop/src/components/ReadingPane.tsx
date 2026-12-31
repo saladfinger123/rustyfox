@@ -28,6 +28,7 @@ import {
   Reply,
   ReplyAll,
   Search,
+  Server,
   ShieldAlert,
   Star,
   Sun,
@@ -66,7 +67,9 @@ import {
   formatSize,
 } from "../utils/mail";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
+import { BrandMark } from "./BrandMark";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { SenderAvatar } from "./SenderAvatar";
 import {
   MessageHeaderMeta,
   SubjectContextMenu,
@@ -138,6 +141,8 @@ interface ReadingPaneProps {
   onBulkMoveRole?: (role: "archive" | "junk" | "trash") => void;
   onBulkMoveToFolder?: () => void;
   onBulkApplyLabel?: (labelName: string) => void;
+  onOpenAddAccount?: () => void;
+  onOpenImportArchive?: () => void;
 }
 
 import {
@@ -227,6 +232,8 @@ export function ReadingPane({
   onBulkMoveRole,
   onBulkMoveToFolder,
   onBulkApplyLabel,
+  onOpenAddAccount,
+  onOpenImportArchive,
 }: ReadingPaneProps) {
   const { t, lang } = useI18n();
   const [localDarkSafePaper, setLocalDarkSafePaper] = useState(false);
@@ -258,6 +265,7 @@ export function ReadingPane({
   const findMarksRef = useRef<HTMLElement[]>([]);
   const paneRef = useRef<HTMLElement | null>(null);
   const [quickReply, setQuickReply] = useState("");
+  const [quickReplyFocused, setQuickReplyFocused] = useState(false);
   const [sendingQuick, setSendingQuick] = useState(false);
   const [confirmQuickSendOpen, setConfirmQuickSendOpen] = useState(false);
   const [quickOutgoingWarnDialog, setQuickOutgoingWarnDialog] = useState<{
@@ -268,6 +276,7 @@ export function ReadingPane({
 
   useEffect(() => {
     setQuickOutgoingWarnDialog(null);
+    setQuickReplyFocused(false);
   }, [detail?.header.id]);
   const [allowRemoteForMsgId, setAllowRemoteForMsgId] = useState<string | null>(null);
   const allowRemoteForMsg = Boolean(detail && allowRemoteForMsgId === detail.header.id);
@@ -567,6 +576,20 @@ export function ReadingPane({
     setExpandedCards(next);
     for (const item of toLoad) {
       void ensureItemLoaded(item);
+    }
+    // When opening a thread on a non-latest message (e.g. search hit in an earlier reply),
+    // smoothly scroll that matched message card into view.
+    if (
+      detail.thread.length > 1 &&
+      detail.header.id !== detail.thread[detail.thread.length - 1].header.id
+    ) {
+      const targetId = detail.header.id;
+      window.setTimeout(() => {
+        const el = document.querySelector(`[data-thread-card-id="${CSS.escape(targetId)}"]`);
+        if (el instanceof HTMLElement && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }, 60);
     }
   }, [detail, conversationMode, ensureItemLoaded]);
 
@@ -888,8 +911,12 @@ export function ReadingPane({
 
       if (autoResize) {
         const updateHeight = () => {
-          const h = Math.max(doc.documentElement?.scrollHeight ?? 0, doc.body?.scrollHeight ?? 0, 90);
-          const next = `${Math.min(h + 12, 20000)}px`;
+          const body = doc.body;
+          if (!body) return;
+          // Measure intrinsic body content height (not documentElement.scrollHeight, which ratchets with viewport height).
+          const rectH = Math.ceil(body.getBoundingClientRect().height);
+          const h = Math.max(body.scrollHeight, rectH, 40);
+          const next = `${Math.min(h + 4, 20000)}px`;
           if (iframe.style.height !== next) {
             iframe.style.height = next;
           }
@@ -1441,12 +1468,102 @@ export function ReadingPane({
   }
 
   if (!detail) {
+    if (accounts.length === 0 && !isStandaloneTab) {
+      return (
+        <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
+          <div className="rf-welcome-stage">
+            <div className="rf-welcome-inner">
+              <div className="rf-welcome-mark" aria-hidden="true">
+                <BrandMark size={44} />
+              </div>
+
+              <div className="rf-welcome-copy">
+                <h1 className="rf-welcome-title">{t("reading.welcomeTitle")}</h1>
+                <p className="rf-welcome-subtitle">{t("reading.welcomeSubtitle")}</p>
+              </div>
+
+              <div className="rf-welcome-actions">
+                {onOpenAddAccount && (
+                  <button
+                    type="button"
+                    className="rf-btn-primary rf-btn-lg"
+                    onClick={onOpenAddAccount}
+                  >
+                    <Server size={14} strokeWidth={1.8} />
+                    <span>{t("list.addAccount")}</span>
+                  </button>
+                )}
+                {onOpenImportArchive && (
+                  <button
+                    type="button"
+                    className="rf-btn-secondary rf-btn-lg"
+                    onClick={onOpenImportArchive}
+                  >
+                    <FolderInput size={14} strokeWidth={1.8} />
+                    <span>{t("list.importArchive")}</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="rf-welcome-specs">
+                <div className="rf-welcome-spec">
+                  <span className="rf-welcome-spec-k">{t("reading.welcomeSpecProtoKey")}</span>
+                  <span className="rf-welcome-spec-v">{t("reading.welcomeSpecProtoVal")}</span>
+                </div>
+                <div className="rf-welcome-spec">
+                  <span className="rf-welcome-spec-k">{t("reading.welcomeSpecStorageKey")}</span>
+                  <span className="rf-welcome-spec-v">{t("reading.welcomeSpecStorageVal")}</span>
+                </div>
+                <div className="rf-welcome-spec">
+                  <span className="rf-welcome-spec-k">{t("reading.welcomeSpecMcpKey")}</span>
+                  <span className="rf-welcome-spec-v">{t("reading.welcomeSpecMcpVal")}</span>
+                </div>
+              </div>
+
+              <div className="rf-welcome-shortcuts">
+                <span className="rf-kbd-group">
+                  <kbd className="rf-kbd">Ctrl+K</kbd>
+                  <span>{t("reading.welcomeShortcutCmdk")}</span>
+                </span>
+                <span className="rf-kbd-group">
+                  <kbd className="rf-kbd">Ctrl+,</kbd>
+                  <span>{t("reading.welcomeShortcutSettings")}</span>
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+      );
+    }
+
     return (
       <section className="rf-reading-pane" aria-label={t("reading.paneAria")}>
-        <div className="rf-empty-state">
-          <div>{t("reading.emptyPrompt")}</div>
-          <div className="mono" style={{ fontSize: 11 }}>
-            {t("reading.emptyShortcuts")}
+        <div className="rf-empty-state rf-reading-idle">
+          <div className="rf-reading-idle-mark" aria-hidden="true">
+            <BrandMark size={28} />
+          </div>
+          <div className="rf-reading-idle-prompt">{t("reading.emptyPrompt")}</div>
+          <div className="rf-reading-idle-shortcuts">
+            <span className="rf-kbd-group">
+              <kbd className="rf-kbd">Ctrl+K</kbd>
+              <span>{t("reading.shortcutCmdk")}</span>
+            </span>
+            <span className="rf-kbd-group">
+              <kbd className="rf-kbd">Ctrl+N</kbd>
+              <span>{t("reading.shortcutCompose")}</span>
+            </span>
+            <span className="rf-kbd-group">
+              <kbd className="rf-kbd">L</kbd>
+              <span>{t("reading.shortcutLabel")}</span>
+            </span>
+            <span className="rf-kbd-group">
+              <kbd className="rf-kbd">S</kbd>
+              <span>{t("reading.shortcutStar")}</span>
+            </span>
+            <span className="rf-kbd-group">
+              <kbd className="rf-kbd">Ctrl+W</kbd>
+              <span>{t("reading.shortcutCloseTab")}</span>
+            </span>
           </div>
         </div>
       </section>
@@ -1520,7 +1637,7 @@ export function ReadingPane({
           </button>
           <button
             type="button"
-            className="rf-btn-secondary"
+            className="rf-btn-ghost"
             aria-label={t("reading.replyAll")}
             title={t("reading.replyAll")}
             onClick={() => onReply("reply_all", detail)}
@@ -1530,7 +1647,7 @@ export function ReadingPane({
           </button>
           <button
             type="button"
-            className="rf-btn-secondary"
+            className="rf-btn-ghost"
             aria-label={t("reading.forward")}
             title={t("reading.forward")}
             onClick={() => onReply("forward", detail)}
@@ -1538,6 +1655,7 @@ export function ReadingPane({
             <Forward size={13} strokeWidth={strokeW} />
             <span className="rf-toolbar-label">{t("reading.forward")}</span>
           </button>
+          <span className="rf-toolbar-sep" aria-hidden="true" />
           <button
             type="button"
             className="rf-icon-btn"
@@ -1551,7 +1669,7 @@ export function ReadingPane({
             <Star
               size={14}
               strokeWidth={strokeW}
-              fill={detail.header.is_starred ? "currentColor" : "none"}
+              fill={detail.header.is_starred ? "#d97706" : "none"}
               color={detail.header.is_starred ? "#d97706" : "currentColor"}
             />
           </button>
@@ -1574,7 +1692,7 @@ export function ReadingPane({
             <button
               ref={labelPopover.triggerRef}
               type="button"
-              className={`rf-btn-secondary${labelMenuOpen ? " active" : ""}`}
+              className={`rf-btn-ghost${labelMenuOpen ? " active" : ""}`}
               aria-label={t("reading.labelBtn")}
               aria-haspopup="menu"
               aria-expanded={labelMenuOpen}
@@ -1967,7 +2085,8 @@ export function ReadingPane({
       )}
 
       <div className="rf-reading-head">
-        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+        <div className="rf-reading-measure">
+        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
           <h1
             className="rf-reading-subject"
             onContextMenu={(e) => {
@@ -1978,7 +2097,7 @@ export function ReadingPane({
           >
             {detail.header.subject}
             {isStackedConv && (
-              <span className="rf-thread-count-badge mono tabular" style={{ marginLeft: 8, verticalAlign: "middle" }}>
+              <span className="rf-thread-count-badge tabular" style={{ marginLeft: 8, verticalAlign: "middle" }}>
                 {t("reading.threadBadge", { count: detail.thread.length })}
               </span>
             )}
@@ -2017,28 +2136,38 @@ export function ReadingPane({
 
         {!isStackedConv && (
           <>
-            <MessageHeaderMeta
-              header={detail.header}
-              replyTo={detail.reply_to}
-              warnings={detail.warnings}
-              variant="main"
-              expanded={headerExpanded}
-              onToggleExpanded={toggleHeaderExpanded}
-              accounts={accounts}
-              folders={folders}
-              trustedSenders={trustedSenders}
-              strokeW={strokeW}
-              onMailto={(to) => onMailto(to)}
-              onReplyOnly={
-                onReplyToAddress ? (addr) => onReplyToAddress(detail, addr) : undefined
-              }
-              onSearchAddress={onSearchAddress}
-              onOpenContacts={onOpenContacts}
-              onTrustSender={onTrustSender}
-              onUntrustSender={onUntrustSender}
-              onRejectSender={onRejectSender}
-              onSelectFolder={onSelectFolder}
-            />
+            <div className="rf-reading-meta-row">
+              <SenderAvatar
+                name={detail.header.from_name}
+                email={detail.header.from_addr}
+                size="lg"
+                className="rf-reading-avatar"
+              />
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <MessageHeaderMeta
+                  header={detail.header}
+                  replyTo={detail.reply_to}
+                  warnings={detail.warnings}
+                  variant="main"
+                  expanded={headerExpanded}
+                  onToggleExpanded={toggleHeaderExpanded}
+                  accounts={accounts}
+                  folders={folders}
+                  trustedSenders={trustedSenders}
+                  strokeW={strokeW}
+                  onMailto={(to) => onMailto(to)}
+                  onReplyOnly={
+                    onReplyToAddress ? (addr) => onReplyToAddress(detail, addr) : undefined
+                  }
+                  onSearchAddress={onSearchAddress}
+                  onOpenContacts={onOpenContacts}
+                  onTrustSender={onTrustSender}
+                  onUntrustSender={onUntrustSender}
+                  onRejectSender={onRejectSender}
+                  onSelectFolder={onSelectFolder}
+                />
+              </div>
+            </div>
 
             <AttachmentStrip
               messageId={detail.header.id}
@@ -2056,6 +2185,7 @@ export function ReadingPane({
             />
           </>
         )}
+        </div>
       </div>
 
       {!isStackedConv && detail.thread.length > 1 && (
@@ -2082,7 +2212,7 @@ export function ReadingPane({
               >
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
                   <strong>{item.header.from_name || item.header.from_addr}</strong>
-                  <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                  <span className="tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
                     {formatDateTime(item.header.date_ts)}
                   </span>
                 </div>
@@ -2353,6 +2483,10 @@ export function ReadingPane({
               expanded={Boolean(expandedCards[item.header.id])}
               loadingBody={Boolean(loadingItemIds[item.header.id])}
               isCurrent={item.header.id === detail.header.id}
+              isSearchMatch={
+                item.header.id === detail.header.id &&
+                Boolean(highlightQuery.trim())
+              }
               fontSize={fontSize}
               darkPaper={effectiveDarkPaper}
               collapseQuotes={collapseQuotes}
@@ -2469,58 +2603,81 @@ export function ReadingPane({
         )}
       </div>
 
-      <div className="rf-quick-reply">
-        <input
-          value={quickReply}
-          onChange={(e) => {
-            quickEditedRef.current = true;
-            setQuickReply(e.target.value);
-          }}
-          onKeyDown={(e) => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-              e.preventDefault();
-              if (confirmShortcutSend && quickReply.trim().length > 0 && !sendingQuick) {
-                setConfirmQuickSendOpen(true);
-              } else {
-                void handleQuickReplySubmit();
-              }
-            }
-          }}
-          placeholder={t("reading.quickReplyPlaceholder", {
-            name:
-              detail.reply_to?.trim() &&
-              detail.reply_to.trim().toLowerCase() !== detail.header.from_addr.trim().toLowerCase()
-                ? detail.reply_to.trim()
-                : detail.header.from_name || detail.header.from_addr,
-          })}
-        />
-        {onPopOutQuickReply && (
-          <button
-            type="button"
-            className="rf-btn-secondary"
-            title={t("reading.popOutTip")}
-            onClick={() => {
-              const draftText = quickReply;
-              hadQuickDraftRef.current = false;
-              quickEditedRef.current = false;
-              setQuickReply("");
-              void api.deleteDraft(`qr_${detail.header.id}`).catch(() => {});
-              onPopOutQuickReply(detail, draftText);
+      <div
+        className={`rf-quick-reply${quickReplyFocused || quickReply.length > 0 ? " is-expanded" : ""}`}
+        onBlur={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null) && quickReply.trim().length === 0) {
+            setQuickReplyFocused(false);
+          }
+        }}
+      >
+        <div className="rf-quick-reply-inner">
+        <div className="rf-quick-reply-field">
+          <Reply size={13} strokeWidth={strokeW} className="rf-quick-reply-icon" aria-hidden="true" />
+          <input
+            value={quickReply}
+            onFocus={() => setQuickReplyFocused(true)}
+            onChange={(e) => {
+              quickEditedRef.current = true;
+              setQuickReply(e.target.value);
             }}
-          >
-            <Maximize2 size={12} strokeWidth={strokeW} />
-            <span>{t("reading.popOutBtn")}</span>
-          </button>
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape" && quickReply.trim().length === 0) {
+                setQuickReplyFocused(false);
+                e.currentTarget.blur();
+                return;
+              }
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                e.preventDefault();
+                if (confirmShortcutSend && quickReply.trim().length > 0 && !sendingQuick) {
+                  setConfirmQuickSendOpen(true);
+                } else {
+                  void handleQuickReplySubmit();
+                }
+              }
+            }}
+            placeholder={t("reading.quickReplyPlaceholder", {
+              name:
+                detail.reply_to?.trim() &&
+                detail.reply_to.trim().toLowerCase() !== detail.header.from_addr.trim().toLowerCase()
+                  ? detail.reply_to.trim()
+                  : detail.header.from_name || detail.header.from_addr,
+            })}
+          />
+        </div>
+        {(quickReplyFocused || quickReply.length > 0) && (
+          <div className="rf-quick-reply-actions">
+            {onPopOutQuickReply && (
+              <button
+                type="button"
+                className="rf-btn-ghost"
+                title={t("reading.popOutTip")}
+                onClick={() => {
+                  const draftText = quickReply;
+                  hadQuickDraftRef.current = false;
+                  quickEditedRef.current = false;
+                  setQuickReply("");
+                  setQuickReplyFocused(false);
+                  void api.deleteDraft(`qr_${detail.header.id}`).catch(() => {});
+                  onPopOutQuickReply(detail, draftText);
+                }}
+              >
+                <Maximize2 size={12} strokeWidth={strokeW} />
+                <span>{t("reading.popOutBtn")}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="rf-btn-primary"
+              disabled={quickReply.trim().length === 0 || sendingQuick}
+              onClick={() => void handleQuickReplySubmit()}
+            >
+              {sendingQuick ? t("reading.sending") : t("reading.sendBtn")}
+            </button>
+          </div>
         )}
-        <button
-          type="button"
-          className="rf-btn-primary"
-          disabled={quickReply.trim().length === 0 || sendingQuick}
-          onClick={() => void handleQuickReplySubmit()}
-        >
-          {sendingQuick ? t("reading.sending") : t("reading.sendBtn")}
-        </button>
+        </div>
       </div>
 
       <ConfirmDialog

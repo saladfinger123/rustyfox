@@ -34,6 +34,13 @@ export const commands = {
 	getFolderStats: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderStats>("get_folder_stats", { folderId }, options),
 	openFolderDir: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_folder_dir", { folderId }, options),
 	searchMessages: (query: string, accountId: string | null, folderId: string | null, specialView: string | null, sortBy: string | null, groupByThread: boolean | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<MessageListPage_Serialize>("search_messages", { query, accountId, folderId, specialView, sortBy, groupByThread, limit, offset }, options),
+	parseSearchQuery: (query: string, options?: InvokeOptions) => __TAURI_INVOKE<ParsedSearchQueryResult_Serialize>("parse_search_query", { query }, options),
+	formatSearchQuery: (draft: SearchFilterDraft_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<string>("format_search_query", { draft }, options),
+	getSearchLocalCoverage: (accountId: string | null, folderId: string | null, specialView: string | null, options?: InvokeOptions) => __TAURI_INVOKE<SearchLocalCoverage_Serialize>("get_search_local_coverage", { accountId, folderId, specialView }, options),
+	listSavedSearches: (options?: InvokeOptions) => __TAURI_INVOKE<SavedSearch_Serialize[]>("list_saved_searches", undefined, options),
+	saveSearchPreset: (id: string | null, name: string, query: string, accountId: string | null, folderId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<SavedSearch_Serialize>("save_search_preset", { id, name, query, accountId, folderId }, options),
+	renameSavedSearch: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<SavedSearch_Serialize | null>("rename_saved_search", { id, name }, options),
+	deleteSavedSearch: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_saved_search", { id }, options),
 	listThreadHeaders: (threadId: string, accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MessageHeader_Serialize[]>("list_thread_headers", { threadId, accountId }, options),
 	listAttachmentsCenter: (query: string | null, kind: string | null, accountId: string | null, sortBy: string | null, limit: number | null, offset: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentCenterPage_Serialize>("list_attachments_center", { query, kind, accountId, sortBy, limit, offset }, options),
 	getMessageDetail: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<RenderedMessage_Serialize | null>("get_message_detail", { messageId }, options),
@@ -852,6 +859,20 @@ export type LabelWithCounts = {
 	unread_count: number,
 };
 
+export type LocalCoverageReason = 
+/**  Account has a non-All sync time window (e.g. last 30 days, since date, or new only). */
+"time_window_limited" | 
+/**  Account download scope is headers_only or messages with sync_state='headers_only' exist. */
+"headers_only_messages" | 
+/**  One or more IMAP folders have not completed a full sync or were truncated (e.g. max_messages_per_folder). */
+"incomplete_folder_sync" | 
+/**  Some folders are excluded from sync (excluded_folders or sync_junk_and_trash=false). */
+"excluded_folders" | 
+/**  Retention policy prunes old local messages or bodies. */
+"retention_pruning" | 
+/**  Account or folder has never completed an initial sync. */
+"never_synced";
+
 export type MailtoPayload = {
 	to: string,
 	cc: string,
@@ -1042,6 +1063,14 @@ export type MessageListPage_Deserialize = {
 	total: number,
 	offset: number,
 	has_more: boolean,
+	/**  Structured warnings from parsing the user's search query (empty when valid or no query). */
+	warnings: SearchWarning_Deserialize[],
+	/**  Per-message hit excerpts & match locations for the current page (single-message mode). */
+	match_contexts: { [key in string]: SearchMatchContext },
+	/**  Per-thread hit excerpts & match locations for the current page (conversation mode). */
+	thread_match_contexts: { [key in string]: SearchMatchContext },
+	/**  Local index completeness metadata for the active search scope (populated when query is non-empty). */
+	local_coverage?: SearchLocalCoverage_Deserialize | null,
 };
 
 export type MessageListPage_Serialize = {
@@ -1050,6 +1079,14 @@ export type MessageListPage_Serialize = {
 	total: number,
 	offset: number,
 	has_more: boolean,
+	/**  Structured warnings from parsing the user's search query (empty when valid or no query). */
+	warnings: SearchWarning_Serialize[],
+	/**  Per-message hit excerpts & match locations for the current page (single-message mode). */
+	match_contexts: { [key in string]: SearchMatchContext },
+	/**  Per-thread hit excerpts & match locations for the current page (conversation mode). */
+	thread_match_contexts: { [key in string]: SearchMatchContext },
+	/**  Local index completeness metadata for the active search scope (populated when query is non-empty). */
+	local_coverage: SearchLocalCoverage_Serialize | null,
 };
 
 export type MessageSyncState = "headers_only" | "body_only" | "full";
@@ -1142,6 +1179,23 @@ export type OutgoingWarning_Serialize = {
 	external_domain_count: number | null,
 };
 
+/**  IPC payload returned by backend `parse_search_query` for the Stage 2 filter panel. */
+export type ParsedSearchQueryResult = ParsedSearchQueryResult_Serialize | ParsedSearchQueryResult_Deserialize;
+
+/**  IPC payload returned by backend `parse_search_query` for the Stage 2 filter panel. */
+export type ParsedSearchQueryResult_Deserialize = {
+	draft: SearchFilterDraft_Deserialize,
+	warnings: SearchWarning_Deserialize[],
+	has_blocking_error: boolean,
+};
+
+/**  IPC payload returned by backend `parse_search_query` for the Stage 2 filter panel. */
+export type ParsedSearchQueryResult_Serialize = {
+	draft: SearchFilterDraft_Serialize,
+	warnings: SearchWarning_Serialize[],
+	has_blocking_error: boolean,
+};
+
 export type PendingImapOp = PendingImapOp_Serialize | PendingImapOp_Deserialize;
 
 export type PendingImapOp_Deserialize = {
@@ -1222,10 +1276,164 @@ export type RestoreFolderItem = {
 
 export type RetentionPolicy = "keep_local" | "prune_to_headers" | "prune_local";
 
+export type SavedSearch = SavedSearch_Serialize | SavedSearch_Deserialize;
+
+export type SavedSearchScopeStatus = "valid" | "missing_account" | "missing_folder";
+
+export type SavedSearch_Deserialize = {
+	id: string,
+	name: string,
+	query: string,
+	account_id?: string | null,
+	folder_id?: string | null,
+	account_label: string,
+	folder_label: string,
+	scope_status: SavedSearchScopeStatus,
+	sort_order: number,
+	created_at: number,
+	updated_at: number,
+};
+
+export type SavedSearch_Serialize = {
+	id: string,
+	name: string,
+	query: string,
+	account_id: string | null,
+	folder_id: string | null,
+	account_label: string,
+	folder_label: string,
+	scope_status: SavedSearchScopeStatus,
+	sort_order: number,
+	created_at: number,
+	updated_at: number,
+};
+
 export type ScheduledSendOutput = {
 	outbox_id: string,
 	not_before: number,
 	mode: string,
+};
+
+/**  Structured representation for the Stage 2 filter panel <-> search query text round-trip. */
+export type SearchFilterDraft = SearchFilterDraft_Serialize | SearchFilterDraft_Deserialize;
+
+/**  Structured representation for the Stage 2 filter panel <-> search query text round-trip. */
+export type SearchFilterDraft_Deserialize = {
+	from?: string[],
+	exclude_from?: string[],
+	to?: string[],
+	cc?: string[],
+	subject?: string[],
+	keywords?: string[],
+	exclude_terms?: string[],
+	after?: string | null,
+	before?: string | null,
+	folder?: string | null,
+	label?: string | null,
+	is_unread?: boolean | null,
+	is_starred?: boolean | null,
+	has_attachment?: boolean | null,
+	filenames?: string[],
+	filetypes?: string[],
+	larger?: string | null,
+	smaller?: string | null,
+};
+
+/**  Structured representation for the Stage 2 filter panel <-> search query text round-trip. */
+export type SearchFilterDraft_Serialize = {
+	from: string[],
+	exclude_from: string[],
+	to: string[],
+	cc: string[],
+	subject: string[],
+	keywords: string[],
+	exclude_terms: string[],
+	after: string | null,
+	before: string | null,
+	folder: string | null,
+	label: string | null,
+	is_unread: boolean | null,
+	is_starred: boolean | null,
+	has_attachment: boolean | null,
+	filenames: string[],
+	filetypes: string[],
+	larger: string | null,
+	smaller: string | null,
+};
+
+export type SearchLocalCoverage = SearchLocalCoverage_Serialize | SearchLocalCoverage_Deserialize;
+
+export type SearchLocalCoverage_Deserialize = {
+	/**  True if any IMAP account/folder in the current search scope may be missing remote messages or bodies locally. */
+	may_be_incomplete: boolean,
+	/**  True if the current search scope contains at least one online IMAP account (vs pure LocalArchive). */
+	has_imap_accounts: boolean,
+	/**  Structured reasons explaining why local coverage may be incomplete. */
+	reasons: LocalCoverageReason[],
+	/**  Number of messages in scope currently stored as `headers_only` (body not searchable locally). */
+	headers_only_count: number,
+	/**  Number of IMAP folders in scope that are not completely synced (`sync_complete = 0` or `sync_initialized = 0`). */
+	incomplete_folder_count: number,
+	/**  Most restrictive non-All sync time window in scope, if any. */
+	limited_time_window?: SyncTimeWindow | null,
+};
+
+export type SearchLocalCoverage_Serialize = {
+	/**  True if any IMAP account/folder in the current search scope may be missing remote messages or bodies locally. */
+	may_be_incomplete: boolean,
+	/**  True if the current search scope contains at least one online IMAP account (vs pure LocalArchive). */
+	has_imap_accounts: boolean,
+	/**  Structured reasons explaining why local coverage may be incomplete. */
+	reasons: LocalCoverageReason[],
+	/**  Number of messages in scope currently stored as `headers_only` (body not searchable locally). */
+	headers_only_count: number,
+	/**  Number of IMAP folders in scope that are not completely synced (`sync_complete = 0` or `sync_initialized = 0`). */
+	incomplete_folder_count: number,
+	/**  Most restrictive non-All sync time window in scope, if any. */
+	limited_time_window: SyncTimeWindow | null,
+};
+
+export type SearchMatchContext = {
+	/**  Primary match location (`Body` when a body excerpt was extracted; otherwise highest-priority metadata field). */
+	matched_field: SearchMatchField,
+	/**  Plain-text excerpt around the matched hit in the body, or cleaned fallback snippet when matched only in metadata. */
+	excerpt: string,
+	/**  All fields where any positive query criterion matched. */
+	matched_fields: SearchMatchField[],
+	/**  The specific message ID that matched (for thread mode, the newest matching member in the thread). */
+	matched_message_id: string,
+};
+
+export type SearchMatchField = "body" | "subject" | "from" | "to" | "cc" | "attachment";
+
+export type SearchWarning = SearchWarning_Serialize | SearchWarning_Deserialize;
+
+export type SearchWarningKind = 
+/**  Known operator with missing or malformed value (e.g. `after:2026-13-40`, `larger:abc`, `is:unknown`, `from:`). */
+"invalid_value" | 
+/**  Known operator used with `-` negation where negation is unsupported (e.g. `-after:7d`, `-folder:INBOX`). */
+"unsupported_negation" | 
+/**  Suspected operator syntax whose keyword is not supported (e.g. `bcc:carol`, `size:5M`, `category:work`). */
+"unsupported_operator";
+
+export type SearchWarning_Deserialize = {
+	kind: SearchWarningKind,
+	/**  Original raw token fragment from the user's query. */
+	raw: string,
+	/**  Normalized operator name if applicable (e.g. `"after"`, `"bcc"`). */
+	operator?: string | null,
+	/**  Value portion of the token if present. */
+	value?: string | null,
+};
+
+export type SearchWarning_Serialize = {
+	kind: SearchWarningKind,
+	/**  Original raw token fragment from the user's query. */
+	raw: string,
+	/**  Normalized operator name if applicable (e.g. `"after"`, `"bcc"`). */
+	operator: string | null,
+	/**  Value portion of the token if present. */
+	value: string | null,
 };
 
 export type SendAttachmentInput = SendAttachmentInput_Serialize | SendAttachmentInput_Deserialize;

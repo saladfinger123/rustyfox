@@ -1,60 +1,79 @@
 # RustyFox Design System (`DESIGN.md`)
 
 > Desktop-native, operate-mode email client for Windows 11 ARM64.
-> Visual direction: Inspired by macro-inc/macro's crisp 5-tier neutral surface/content ladder, ultra-clean structural chrome, optical icon weight compensation, and keyboard-first speed — adapted for a Thunderbird-style multi-tab email workbench with strict anti-AI-slop hygiene.
+> Visual direction: Architectural Calm Studio Craft (v4, 2026-12) — unified outer shell (`--surface-0`) carrying floating rounded content surfaces (`12px` radius, `8px` breathing gutters, zero full-height vertical grid lines), decisive 6-level Windows 11 native typographic hierarchy, inset rounded list selections without horizontal row dividers, flat Mimestream-style conversation stream, file-type attachment cards, collapsible quick-reply, auto-quiet status bar, surgical Rust-Fox Copper / Macro Blue accents, and strict anti-AI-slop hygiene.
 
 ## 1. Visual Identity & Anti-AI-Slop Rules
 
 1. **No gradients**: Zero `linear-gradient`, `radial-gradient`, or `conic-gradient` on buttons, cards, badges, or backgrounds.
 2. **No purple/indigo AI palettes**: Never use violet/indigo accent hues or neon dark templates.
 3. **No fake glass inside content**: Windows 11 native Mica (`window-vibrancy`) applies strictly to the outer window frame/sidebar rail. Message list, reading pane, compose, and management tabs use solid opaque surfaces (`backdrop-filter: none`).
-4. **No AI cliché iconography or copy**: Never use `Sparkles`, `Wand2`, `Bot`, or `Brain` icons; never display promotional AI slogans. The MCP control uses quiet factual monospace status (`MCP · RO` / `RW` / `OFF`, with local endpoint `:47291` in tooltip).
-5. **1px crisp edge-to-edge splitters**: Flat structural hairlines (`1px solid var(--edge)`) separate panes — no nested card-in-card containers or heavy drop shadows (`shadow-xl`/`2xl`).
-6. **Clean desktop geometry**: Controls `4px`, sidebar & list rows `6px`, dialogs/menus/tabs `6–8px`, pill counters `9999px`.
+4. **No AI cliché iconography or copy**: Never use `Sparkles`, `Wand2`, `Bot`, or `Brain` icons; never display promotional AI slogans. The MCP control uses quiet factual monospace status (`MCP · RO` / `RW` / `OFF` / `ERR`, with local endpoint `:47291` in tooltip), always 1-click accessible at the bottom of the Sidebar even while the bottom StatusBar auto-hides in idle state.
+5. **Unified shell & zero grid clutter**: TitleBar (`44px`) and Sidebar share `--surface-0` with zero dividing border lines; MailList (`--surface-1`) and ReadingPane / singleton tabs (`--surface-2`) float as `12px`-rounded content surfaces separated by an `8px` shell gutter (with a whisper centered drag pill on hover) instead of full-height hairlines. List rows have zero horizontal dividers and use inset rounded pill selection (`9px` radius). Never nest cards inside cards (conversations render as a flat stream directly on `--surface-2`).
+6. **Refined desktop geometry**: Floating content panes `12px` (`--radius-canvas`), inset list rows & file cards `9px–10px`, controls `6px–8px`, capsule pills `9999px` (strictly forbidding oversized `rounded-2xl`/`3xl` and heavy `shadow-xl`/`2xl`).
 
-## 2. Macro-Inspired 5-Tier Color System (Light / Dark / System)
+## 2. Architectural Neutral 5-Tier Color System (Light / Dark / System)
 
 Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted in `localStorage` and synced to Windows native titlebar / Mica via Tauri `set_window_theme`.
 
-### Macro Light (`data-theme="light"`)
-- `--surface-0`: `#F5F5F5` (outer chrome, tabbar, left sidebar rail)
-- `--surface-1`: `#FCFCFC` (message list & secondary workspace panels)
-- `--surface-2`: `#FFFFFF` (reading paper, compose editor, controls, menus, command palette)
-- `--content-0`..`--content-4`: `#161616` / `#2E2E2E` / `#545454` / `#6E6E6E` / `#8C8C8C`
-- `--edge`: `#E4E4E4` | `--edge-muted`: `#EDEDED`
-- Interactive tints: hover `4%`, active `7%`, selected `9%` accent tint (`color-mix(in oklch, ...)`)
+> **v4 Rationale**: Removing full-height vertical grid lines and redundant chrome bars shifts structural clarity onto surface elevation steps, 12px rounded content planes, and a wide 6-level type scale. Each viewport keeps at most one primary accent CTA (`写邮件` on Mail, `发送` on Compose, `添加邮箱账户` on Welcome), with WCAG AA (`>= 4.5:1`) verified contrast across all five surface tiers.
 
-### Macro Dark (`data-theme="dark"`)
-- `--surface-0`: `#0E0E0E` (outer chrome, tabbar, left sidebar rail)
-- `--surface-1`: `#121212` (message list & secondary workspace panels)
-- `--surface-2`: `color-mix(in oklch, #0E0E0E 95%, white)` (~`#191919`, reading paper, controls, menus)
-- `--surface-3`: `color-mix(in oklch, #0E0E0E 93%, white)` (~`#1D1D1D`)
-- `--surface-4`: `color-mix(in oklch, #0E0E0E 91%, white)` (~`#222222`)
-- `--edge`: `#2C2C2C` | `--edge-muted`: `#1F1F1F`
-- `--content-0`..`--content-4`: `#FFFFFF` / `#CACACA` / `#ADADAD` / `#888888` / `#707070`
-- Interactive tints: hover `4%`, active `8%`, selected `13%` accent tint
+### Crisp Alabaster Light (`data-theme="light"`)
+- `--surface-0`: `#ECECE9` (unified outer shell: frameless titlebar, left sidebar rail, `8px` pane gutters)
+- `--surface-1`: `#F5F5F3` (floating message list surface)
+- `--surface-2`: `#FFFFFF` (primary reading canvas, compose editor, settings/workspace sheets, active light pills)
+- `--surface-3`: `#E5E5E1` (tonal borderless controls, capsule search bar, `<kbd>`)
+- `--surface-4`: `#DCDCD7` (tonal hover fills, recessed wells)
+- `--content-0`..`--content-4`: `#171719` / `#2C2C30` / `#4B4B52` / `#595962` / `#62626B` (all `>= 4.65:1` across `--surface-0..4`)
+- `--edge`: `#E2E2DE` | `--edge-muted`: `#ECECE8` | `--edge-canvas`: `rgba(23, 23, 25, 0.065)` | `--border-strong`: `#CACAC5`
 
-### Restrained Accent Options (User-Selectable, Persisted)
-- **Macro Blue (Default)**: Light `oklch(0.51 0.14 250deg)` (`#0B68B2`) / Dark `oklch(0.70 0.12 250deg)` (`#6C9BE8`)
-- **Rust-Fox Copper (Optional)**: Light `#C2410C` / Dark `#EA580C`
+### Carbon Graphite Dark (`data-theme="dark"`)
+- `--surface-0`: `#0D0D0F` (unified outer shell: frameless titlebar, left sidebar rail, `8px` pane gutters)
+- `--surface-1`: `#151517` (floating message list surface)
+- `--surface-2`: `#1D1D20` (primary reading canvas, compose editor, settings/workspace sheets, menus, modals)
+- `--surface-3`: `#26262B` (tonal borderless controls, capsule search bar, `<kbd>`)
+- `--surface-4`: `#303036` (tonal hover fills, recessed wells)
+- `--edge`: `#27272B` | `--edge-muted`: `#202024` | `--edge-canvas`: `rgba(255, 255, 255, 0.055)` | `--border-strong`: `#3E3E44`
+- `--content-0`..`--content-4`: `#ECECEE` (~92% off-white, zero halation) / `#D0D0D5` / `#ACABB3` / `#9E9DA6` / `#9897A0` (all `>= 4.55:1` across `--surface-0..4`)
+
+### Restrained Surgical Accent Options (User-Selectable, Persisted)
+- **Rust-Fox Copper (Default for new installs)**: Light `#B43A0A` (`#FFFFFF` ink, `5.92:1`) / Dark `#F0723A` (`#111113` ink, `6.44:1`). Strictly limited to a single primary CTA per screen, unread indicator dots, BrandMark ear fold, and active sidebar icon. Existing users' persisted `rf.accent` (and legacy pre-accent profiles with `rf.themePref` set) remain preserved as Blue unless changed.
+- **Macro Blue (Selectable)**: Light `#0B63A8` (`#FFFFFF` ink, `6.24:1`) / Dark `#74A8FA` (`#111113` ink, `7.84:1`)
 
 ### Colored Label Badges (Macro `color-mix` Formula)
-- Background: `color-mix(in oklch, var(--label-color) 15%, transparent)`
-- Border: `color-mix(in oklch, var(--label-color) 32%, transparent)`
-- Text: `color-mix(in oklch, var(--label-color) 72%, var(--content-0))` (guarantees legible contrast on both light and dark surfaces)
+- Borderless pill (`border-radius: 9999px`):
+  - Background: `color-mix(in oklch, var(--label-color) 14%, transparent)`
+  - Text: `color-mix(in oklch, var(--label-color) 72%, var(--content-0))` (guarantees legible contrast on both light and dark surfaces)
 
-## 3. Typography, Sidebar Geometry & Density
+## 3. Six-Level Type Scale, 4px Spacing System & Pane Geometry
 
-- **UI Font**: `"Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif`
-- **Monospace Font**: `"Cascadia Mono", Consolas, monospace`
-- **Sidebar Geometry** (from Macro): row height `32px`, row gap `2px`, icon slot `20px`, icon size `15–16px` (strokeWidth 1.65 light / 1.8 dark).
-- **Message List Density**:
-  - **Compact (`46px` row)**: High-density 2-line scan (sender + time + subject + colored label dots).
-  - **Comfortable (`74px` row)**: Spacious 3-line scan (sender + subject + snippet + colored label pills).
+- **Fonts (Windows 11 Native — zero bundled font files)**:
+  - Display: `"Segoe UI Variable Display", "Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif`
+  - UI & Prose: `"Segoe UI Variable Text", "Microsoft YaHei UI", system-ui, sans-serif`
+  - Monospace (strictly for shortcuts, Message-IDs, email addresses, MCP status): `"Cascadia Mono", Consolas, monospace`
+- **6-Level Type Scale**:
+  1. **Display (`26px / 600 / -0.025em / lh 1.25`)**: First-run Welcome hero title.
+  2. **Subject & Page Title (`20px–22px / 600 / -0.025em / lh 1.28`)**: Reading pane email subject (`22px`), Workspace/Settings page title (`20px`), List view heading (`19px`), Compose subject (`18px`).
+  3. **Prose (`14px–14.5px / 400 / lh 1.7`)**: Email reading body & Compose editor text.
+  4. **Primary UI (`13px–13.5px / 500–600 / lh 1.35`)**: Unread sender (`13.5px / 600`), read sender (`13px / 500`), sidebar navigation (`13px`), compose header fields.
+  5. **Secondary UI (`12px–12.5px / 400–500 / lh 1.4`)**: Read subject (`12.5px`), list snippet (`12px`), attachment card title (`12.5px`), filter controls.
+  6. **Meta & Micro (`10.5px–11.5px / 400–600 / lh 1.3`)**: Relative human dates (`今天 14:20` / `昨天` / `周三` / `12月20日`, UI sans `tabular-nums`, full timestamp on hover), section labels, shortcut keycaps & MCP status (`10.5px`).
+- **Spacing Scale**: `4px` base grid (`4 / 8 / 12 / 16 / 20 / 24 / 36px`); shell outer inset `10px`, inter-pane gutter `8px`, editorial column measure `max-width: 788px`.
+- **Sidebar Geometry**:
+  - Row height `30px`, row gap `2px`, icon slot `16px`, `14px` icons.
+  - **Single-Row Quiet Utility Footer**: Collapsed by default (`footerExpanded = false`) into a single horizontal icon row (Attachments / Contacts / Filters / Accounts / Import / Settings + expand chevron) paired with a quiet clickable `MCP · RO` status trigger; expanding reveals the full labeled rows.
+  - **Auto-Quiet StatusBar**: Hidden when idle and healthy to eliminate bottom chrome clutter; automatically appears during live sync, import, update, offline/error states, unsynced outbox/IMAP ops, or MCP `RW`/`ERR`.
+- **Message List Density & Local Avatars** (unlocked in v4 for vertical breathing room):
+  - **Compact (`52px` row)**: High-density 2-line scan with `22px` local sender monogram avatar (`SenderAvatar.tsx`, 8 deterministic muted AA tones via DJB2 hash, zero network calls).
+  - **Comfortable (`84px` row)**: Airy 3-line scan with `30px` local avatar, inset `9px`-rounded selection pill (`left: 8px; width: calc(100% - 16px)`), zero horizontal row dividers, quiet `全部 / 未读` toggle + single View & Sort popover in the list header (condition chip subbar appears only during active search/filtering).
+- **Reading, Thread & Compose Editorial Measure**:
+  - Reading pane: borderless ghost toolbar, centered `max-width: 788px` three-band header (Subject -> Avatar + Sender + Human Date -> File-Type Attachment Cards with hover/focus-revealed actions), prose iframe, and lightweight single-line quick-reply bar that expands on focus/input. Byte size and normal `"已同步"` status tuck into expanded header details (incomplete sync badges remain visible).
+  - Conversation stream: flat Mimestream-style email flow on `--surface-2` with zero card-in-card borders; search-matched messages highlight via a subtle header tint + compact badge without tinting behind the opaque iframe.
+  - Compose & Settings panes: float inside the same `12px`-rounded `--surface-2` canvas with matching centered measure (`788px` compose / `720px` settings) and borderless tonal controls.
 
 ## 4. Multi-Tab Workspace & Titlebar Rules
 
-- **Frameless Titlebar (`38px`)**: Never place `data-tauri-drag-region` on an ancestor of interactive buttons, tabs, or inputs; place `data-tauri-drag-region` strictly on dedicated empty spacer elements. Do not use `decorum`'s injected overlay titlebar; invoke `plugin:decorum|show_snap_overlay` directly on Maximize hover for native Windows 11 Snap Layouts.
+- **Frameless Titlebar (`44px`)**: Never place `data-tauri-drag-region` on an ancestor of interactive buttons, tabs, or inputs; place `data-tauri-drag-region` strictly on dedicated empty spacer elements. Do not use `decorum`'s injected overlay titlebar; invoke `plugin:decorum|show_snap_overlay` directly on Maximize hover for native Windows 11 Snap Layouts.
 - **Thunderbird-Style Multi-Tab Workspace**:
   - Pinned unclosable `邮件` tab + dynamic closable tabs: single-message reader (`message`), composer/draft editor (`compose` with dirty-close confirmation), Labels & Filters manager (`filters_labels`), Accounts & Archive settings (`accounts_archive`), and MCP Control & Audit (`mcp`).
   - Supports middle-click close, right-click tab context menu (close current / others / right), overflow dropdown, and keyboard shortcuts (`Ctrl+W`, `Ctrl+Tab`, `Ctrl+Shift+Tab`, Ctrl+1–9).
@@ -70,10 +89,10 @@ Supports **Light**, **Dark**, and **System** (`prefers-color-scheme`) persisted 
   - `apps/rustyfox-desktop/src-tauri/icons/icon.ico` — multi-resolution Windows icon (16–256px), plus `apps/rustyfox-desktop/src-tauri/icons/32x32.png`, `apps/rustyfox-desktop/src-tauri/icons/128x128.png`, `apps/rustyfox-desktop/src-tauri/icons/128x128@2x.png`, and `apps/rustyfox-desktop/src-tauri/icons/icon.png`
   - `apps/rustyfox-desktop/src/components/BrandMark.tsx` & `apps/rustyfox-desktop/public/favicon.svg`
 - **Brand Tokens (`apps/rustyfox-desktop/src/styles/tokens.css`)**:
-  - `--brand-sheet-top` (`#161616` light / `#FFFFFF` dark)
-  - `--brand-sheet-base` (`#161616` light / `#D4D4D4` dark)
-  - `--brand-ear` (`#C2410C` light / `#EA580C` dark)
-- **Rules（用户确认）**: Strictly flat solid polygons with zero gradients or shadows; use `assets/brand/rustyfox-icon.svg` and `apps/rustyfox-desktop/src-tauri/icons/icon.ico` for OS taskbar/window/tray icons and the theme-adaptive `BrandMark` (`18px`) in the `38px` frameless titlebar.
+  - `--brand-sheet-top` (`#171719` light / `#ECECEE` dark)
+  - `--brand-sheet-base` (`#2C2C30` light / `#C8C8CF` dark)
+  - `--brand-ear` (`#B43A0A` light / `#F0723A` dark)
+- **Rules（用户确认，方向 B v2 扩展首启欢迎态）**: Strictly flat solid polygons with zero gradients or shadows; use `assets/brand/rustyfox-icon.svg` and `apps/rustyfox-desktop/src-tauri/icons/icon.ico` for OS taskbar/window/tray icons, the theme-adaptive `BrandMark` (`18px`) in the `38px` frameless titlebar, and unboxed (`44px` / `28px`) in the zero-account First-Run Welcome workspace and idle reading canvas. When no email accounts are configured, demote the titlebar Compose button to `.rf-btn-secondary` so `Add Email Account` in the Welcome workspace is the single primary CTA.
 
 ## 6. Tactile Feedback & Motion System
 

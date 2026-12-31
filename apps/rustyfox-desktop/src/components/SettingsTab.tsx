@@ -789,7 +789,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetAccent("blue")}
                         >
-                          <span className="rf-label-dot" style={{ background: "#0b68b2" }} />
+                          <span className="rf-label-dot" style={{ background: "#0b63a8" }} />
                           <span>{t("accent.blue")}</span>
                         </button>
                         <button
@@ -799,7 +799,7 @@ export function SettingsTab({
                           className="rf-segmented-btn"
                           onClick={() => onSetAccent("copper")}
                         >
-                          <span className="rf-label-dot" style={{ background: "#c2410c" }} />
+                          <span className="rf-label-dot" style={{ background: "#b43a0a" }} />
                           <span>{t("accent.copper")}</span>
                         </button>
                       </div>

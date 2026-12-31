@@ -322,7 +322,39 @@ use crate::{
         assert!(generated.contains("listOutboxMessages"));
         assert!(generated.contains("retryOutboxMessage"));
         assert!(generated.contains("discardOutboxMessage"));
+        assert!(generated.contains("parseSearchQuery"));
+        assert!(generated.contains("formatSearchQuery"));
+        assert!(generated.contains("getSearchLocalCoverage"));
+        assert!(generated.contains("listSavedSearches"));
+        assert!(generated.contains("saveSearchPreset"));
+        assert!(generated.contains("renameSavedSearch"));
+        assert!(generated.contains("deleteSavedSearch"));
         assert!(!generated.contains("mockCommands"));
+    }
+
+    #[test]
+    fn desktop_parse_and_format_search_query_round_trip_and_warnings() {
+        let parsed = crate::commands::messages::parse_search_query(
+            "from：Alan subject:\"5\\\" pipe\" filename:\"报价 单.pdf\" filetype:pdf larger:1M after:7d -draft".into(),
+        );
+        assert!(parsed.warnings.is_empty());
+        assert!(!parsed.has_blocking_error);
+        assert_eq!(parsed.draft.from, vec!["alan"]);
+        assert_eq!(parsed.draft.subject, vec!["5\" pipe"]);
+        assert_eq!(parsed.draft.filenames, vec!["报价 单.pdf"]);
+        assert_eq!(parsed.draft.filetypes, vec!["pdf"]);
+        assert_eq!(parsed.draft.larger.as_deref(), Some("1M"));
+        assert_eq!(parsed.draft.after.as_deref(), Some("7d"));
+        assert_eq!(parsed.draft.exclude_terms, vec!["draft"]);
+
+        let formatted = crate::commands::messages::format_search_query(parsed.draft.clone());
+        let reparsed = crate::commands::messages::parse_search_query(formatted);
+        assert!(reparsed.warnings.is_empty());
+        assert_eq!(reparsed.draft, parsed.draft);
+
+        let bad = crate::commands::messages::parse_search_query("after:2026-13-40 bcc:carol@example.com".into());
+        assert!(bad.has_blocking_error);
+        assert_eq!(bad.warnings.len(), 2);
     }
 
     #[test]
@@ -402,6 +434,7 @@ use crate::{
             approved_read_paths: Mutex::new(HashSet::new()),
             approved_write_paths: Mutex::new(HashSet::new()),
             sync_locks: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            sync_cancels: rustyfox_proto::sync::SyncCancelRegistry::new(),
             global_storage_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
             last_full_reconcile: Mutex::new(HashMap::new()),
             sync_dirty: Mutex::new(HashMap::new()),
@@ -970,5 +1003,265 @@ use crate::{
         assert_eq!(expanded.reply_to.as_deref(), Some("attacker@evil.com"));
         assert!(expanded.warnings.iter().any(|w| w.kind == rustyfox_core::sender_warnings::MessageWarningKind::ReplyToMismatch));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_maintenance_skips_deleted_account_without_writing_rows() {
+        let dir = std::env::temp_dir().join(format!("rf_maint_skip_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = rustyfox_storage::StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+
+        let acct = rustyfox_core::model::Account::new_local_archive("acc_gone", "Gone");
+        store.upsert_account(&acct).unwrap();
+        assert!(store.delete_account("acc_gone", true).unwrap());
+
+        let changed = crate::run_startup_maintenance_for_account(
+            &store,
+            "acc_gone",
+            None,
+            true,
+            true,
+        );
+        assert_eq!(changed, 0);
+        assert!(store.get_maintenance_task_status("rethread_v022", "acc_gone").unwrap().is_none());
+        assert!(store.get_maintenance_task_status("sender_auth_v022", "acc_gone").unwrap().is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_app_state(root: &Path) -> crate::state::AppState {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Mutex, atomic::AtomicBool};
+        crate::state::AppState {
+            data_dir: root.to_path_buf(),
+            policy_path: root.join("mcp_policy.toml"),
+            db_pool: rustyfox_storage::StoragePool::for_data_dir(root),
+            demo_mode: false,
+            mica_applied: false,
+            mica_status: String::new(),
+            decorum_status: String::new(),
+            mcp_bearer_token: "t".repeat(32),
+            mcp_token_warning: None,
+            mcp_endpoint: Mutex::new(String::new()),
+            mcp_running: Mutex::new(false),
+            mcp_event_bus: rustyfox_mcp_core::McpEventBus::default(),
+            mcp_approval_broker: rustyfox_mcp_core::McpApprovalBroker::new(),
+            idle_handles: Mutex::new(HashMap::new()),
+            desktop_notifications: AtomicBool::new(false),
+            locale_is_zh: AtomicBool::new(true),
+            last_notified_message: Mutex::new(None),
+            pending_mailto: Mutex::new(None),
+            pending_update: Mutex::new(None),
+            update_in_flight: AtomicBool::new(false),
+            approved_read_paths: Mutex::new(HashSet::new()),
+            approved_write_paths: Mutex::new(HashSet::new()),
+            sync_locks: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            sync_cancels: rustyfox_proto::sync::SyncCancelRegistry::new(),
+            global_storage_lock: std::sync::Arc::new(tokio::sync::RwLock::new(())),
+            last_full_reconcile: Mutex::new(HashMap::new()),
+            sync_dirty: Mutex::new(HashMap::new()),
+            bg_sync_active: Mutex::new(HashSet::new()),
+            account_statuses: Mutex::new(HashMap::new()),
+            recent_otps: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_account_flow_cancels_active_sync_emits_stages_and_prevents_resurrection() {
+        use rustyfox_core::model::{Account, AccountKind, TlsMode};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("rf_del_flow_ok_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = Arc::new(make_test_app_state(&dir));
+
+        let mk_imap = |id: &str, email: &str| Account {
+            id: id.into(),
+            kind: AccountKind::Imap,
+            email: email.into(),
+            display_name: id.into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: email.into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        let acct_a = mk_imap("acc_a", "a@example.com");
+        let acct_b = mk_imap("acc_b", "b@example.com");
+        {
+            let store = state.db_pool.get().unwrap();
+            store.upsert_account(&acct_a).unwrap();
+            store.upsert_account(&acct_b).unwrap();
+            store.upsert_maintenance_task("rethread_v022", "acc_a", "done", 10, 10).unwrap();
+            store.upsert_maintenance_task("sender_auth_v022", "acc_a", "done", 10, 10).unwrap();
+        }
+        let (idle_tx, idle_rx) = tokio::sync::watch::channel(false);
+        state.idle_handles.lock().unwrap().insert("acc_a".into(), idle_tx);
+        state.apply_idle_state("acc_a", "connected", None);
+        state.mark_sync_dirty("acc_a");
+
+        // Subscribe on B to prove deleting A never cancels B
+        let cancel_b = state.subscribe_sync_cancel("acc_b");
+
+        // Simulate an active sync holding `account_sync_lock("acc_a")` and waiting on IMAP I/O
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let state_sync = Arc::clone(&state);
+        let sync_task = tokio::spawn(async move {
+            let mut cancel_rx = state_sync.subscribe_sync_cancel("acc_a");
+            let _global = state_sync.global_storage_lock.read().await;
+            let _guard = state_sync.account_sync_lock("acc_a").lock_owned().await;
+            let _ = locked_tx.send(());
+            let _ = cancel_rx
+                .run(async {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok::<(), rustyfox_proto::imap::ImapError>(())
+                })
+                .await;
+        });
+
+        locked_rx.await.unwrap();
+
+        // Also queue a second task behind `account_sync_lock("acc_a")` to verify it sees the
+        // account gone and does not resurrect data or directories
+        let state_queued = Arc::clone(&state);
+        let queued_task = tokio::spawn(async move {
+            let cancel_rx = state_queued.subscribe_sync_cancel("acc_a");
+            let _guard = state_queued.account_sync_lock("acc_a").lock_owned().await;
+            assert!(cancel_rx.is_cancelled());
+            let store = state_queued.db_pool.get().unwrap();
+            assert!(store.get_account("acc_a").unwrap().is_none());
+            crate::run_startup_maintenance_for_account(&store, "acc_a", Some("127.0.0.1"), true, true)
+        });
+
+        let stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stages_cb = Arc::clone(&stages);
+        let pool_del = state.db_pool.clone();
+        let started = Instant::now();
+        let deleted = crate::commands::accounts_folders::execute_delete_account_flow(
+            &state,
+            "acc_a".into(),
+            move |stage, _| stages_cb.lock().unwrap().push(stage.to_string()),
+            move |aid| {
+                let store = pool_del.get().map_err(|e| e.to_string())?;
+                store.delete_account(&aid, true).map_err(|e| e.to_string())
+            },
+            |_| panic!("IDLE recovery must not run on successful delete"),
+        )
+        .await
+        .expect("delete should succeed promptly");
+
+        assert!(deleted);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            stages.lock().unwrap().as_slice(),
+            &["stopping_sync", "deleting_data", "done"]
+        );
+        assert!(*idle_rx.borrow(), "IDLE shutdown watch must be signaled");
+        assert!(!cancel_b.is_cancelled(), "other account B must stay unaffected");
+
+        sync_task.await.unwrap();
+        assert_eq!(queued_task.await.unwrap(), 0);
+
+        // Verify clean DB and no resurrected directory/status
+        let store = state.db_pool.get().unwrap();
+        assert!(store.get_account("acc_a").unwrap().is_none());
+        assert!(store.get_maintenance_task_status("rethread_v022", "acc_a").unwrap().is_none());
+        assert!(store.get_maintenance_task_status("sender_auth_v022", "acc_a").unwrap().is_none());
+        assert!(store.get_account("acc_b").unwrap().is_some());
+        assert!(!dir.join("Mail").join("acc_a").exists());
+        assert!(
+            !state
+                .list_account_status_snapshots()
+                .iter()
+                .any(|s| s.account_id == "acc_a")
+        );
+
+        drop(store);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_account_flow_recovers_idle_and_sync_on_failure_and_allows_retry() {
+        use rustyfox_core::model::{Account, AccountKind, TlsMode};
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("rf_del_flow_err_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = make_test_app_state(&dir);
+
+        let acct = Account {
+            id: "acc_fail".into(),
+            kind: AccountKind::Imap,
+            email: "fail@example.com".into(),
+            display_name: "Fail".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "fail@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        {
+            let store = state.db_pool.get().unwrap();
+            store.upsert_account(&acct).unwrap();
+        }
+        let (idle_tx, _idle_rx) = tokio::sync::watch::channel(false);
+        state.idle_handles.lock().unwrap().insert("acc_fail".into(), idle_tx);
+
+        let stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stages_cb = Arc::clone(&stages);
+        let recovered: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recovered_cb = Arc::clone(&recovered);
+
+        let err = crate::commands::accounts_folders::execute_delete_account_flow(
+            &state,
+            "acc_fail".into(),
+            move |stage, _| stages_cb.lock().unwrap().push(stage.to_string()),
+            |_aid| Err("simulated storage failure".into()),
+            move |a| recovered_cb.lock().unwrap().push(a.id),
+        )
+        .await
+        .expect_err("simulated delete failure must return Err");
+
+        assert!(err.contains("simulated storage failure"));
+        assert_eq!(
+            stages.lock().unwrap().as_slice(),
+            &["stopping_sync", "deleting_data", "error"]
+        );
+        assert_eq!(recovered.lock().unwrap().as_slice(), &["acc_fail"]);
+        assert!(!state.is_account_deleting("acc_fail"));
+
+        // Account must remain usable: fresh sync subscription is NOT cancelled
+        let fresh_cancel = state.subscribe_sync_cancel("acc_fail");
+        assert!(!fresh_cancel.is_cancelled());
+
+        // Retrying deletion now succeeds cleanly
+        let pool_retry = state.db_pool.clone();
+        let retried = crate::commands::accounts_folders::execute_delete_account_flow(
+            &state,
+            "acc_fail".into(),
+            |_, _| {},
+            move |aid| {
+                let store = pool_retry.get().map_err(|e| e.to_string())?;
+                store.delete_account(&aid, true).map_err(|e| e.to_string())
+            },
+            |_| panic!("IDLE recovery must not run on successful retry"),
+        )
+        .await
+        .expect("retry delete must succeed");
+        assert!(retried);
+
+        drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

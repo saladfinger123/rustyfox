@@ -37,11 +37,14 @@ import type {
   PaneLayout,
   RecentPaletteItem,
   RenderedMessage,
+  SearchMatchContext,
+  SearchWarning,
   SettingsSection,
   ShortcutScheme,
   ThemePreference,
 } from "../types";
 import { formatShortDate, formatSize, getSchemeLabel } from "../utils/mail";
+import { formatSearchWarningMessage, isHalfTypedSearchInput } from "../utils/searchUi";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 
 const RECENT_ITEMS_KEY = "rf.recentPaletteItems";
@@ -86,16 +89,17 @@ export function compilePaletteQuery(
   const cleanedText = rawText.replace(/(?:^|\s)\/[^\s]*$/, "").trim();
   const tokens: string[] = [];
   let accountId: string | null = null;
+  const hasInText = (re: RegExp) => re.test(cleanedText);
   for (const chip of chips) {
     switch (chip.kind) {
       case "unread":
-        tokens.push("is:unread");
+        if (!hasInText(/(?:^|\s)is[:：]unread(?=\s|$)/i)) tokens.push("is:unread");
         break;
       case "starred":
-        tokens.push("is:starred");
+        if (!hasInText(/(?:^|\s)is[:：](?:starred|flagged)(?=\s|$)/i)) tokens.push("is:starred");
         break;
       case "has_attachment":
-        tokens.push("has:attachment");
+        if (!hasInText(/(?:^|\s)has[:：]attachment(?=\s|$)/i)) tokens.push("has:attachment");
         break;
       case "account":
         accountId = chip.accountId;
@@ -104,9 +108,13 @@ export function compilePaletteQuery(
         tokens.push(chip.name.includes(" ") ? `label:"${chip.name}"` : `label:${chip.name}`);
         break;
       case "range":
-        tokens.push(
-          `after:${isoDateDaysAgo(chip.range === "today" ? 0 : chip.range === "7d" ? 7 : 30)}`,
-        );
+        if (chip.range === "today") {
+          tokens.push(`after:${isoDateDaysAgo(0)}`);
+        } else if (chip.range === "7d") {
+          tokens.push("after:7d");
+        } else {
+          tokens.push("after:30d");
+        }
         break;
     }
   }
@@ -276,6 +284,8 @@ export function CommandPalette({
 
   const [recentItems, setRecentItems] = useState<RecentPaletteItem[]>([]);
   const [mailResults, setMailResults] = useState<MessageHeader[]>([]);
+  const [mailMatchContexts, setMailMatchContexts] = useState<Record<string, SearchMatchContext>>({});
+  const [mailWarnings, setMailWarnings] = useState<SearchWarning[]>([]);
   const [contactResults, setContactResults] = useState<Contact[]>([]);
   const [attachmentResults, setAttachmentResults] = useState<AttachmentCenterItem[]>([]);
   const [searching, setSearching] = useState(false);
@@ -460,6 +470,8 @@ export function CommandPalette({
     if (!open) return;
     if (!hasSearchInput && tab === "all") {
       setMailResults([]);
+      setMailMatchContexts({});
+      setMailWarnings([]);
       setContactResults([]);
       setAttachmentResults([]);
       setSearching(false);
@@ -482,13 +494,23 @@ export function CommandPalette({
                 limit: mailLimit,
                 offset: 0,
               })
-              .then((page) =>
-                compiled.accountId
+              .then((page) => ({
+                items: compiled.accountId
                   ? page.items.filter((m) => m.account_id === compiled.accountId).slice(0, 12)
                   : page.items,
-              )
-              .catch(() => [] as MessageHeader[])
-          : Promise.resolve([] as MessageHeader[]),
+                matchContexts: page.match_contexts ?? {},
+                warnings: page.warnings ?? [],
+              }))
+              .catch(() => ({
+                items: [] as MessageHeader[],
+                matchContexts: {} as Record<string, SearchMatchContext>,
+                warnings: [] as SearchWarning[],
+              }))
+          : Promise.resolve({
+              items: [] as MessageHeader[],
+              matchContexts: {} as Record<string, SearchMatchContext>,
+              warnings: [] as SearchWarning[],
+            }),
         wantContacts
           ? api
               .listContacts(cleanTextQuery || undefined)
@@ -507,9 +529,11 @@ export function CommandPalette({
               .catch(() => [] as AttachmentCenterItem[])
           : Promise.resolve([] as AttachmentCenterItem[]),
       ])
-        .then(([mails, contacts, atts]) => {
+        .then(([mailData, contacts, atts]) => {
           if (searchSeqRef.current !== seq) return;
-          setMailResults(mails);
+          setMailResults(mailData.items);
+          setMailMatchContexts(mailData.matchContexts);
+          setMailWarnings(mailData.warnings);
           setContactResults(contacts);
           setAttachmentResults(atts);
         })
@@ -1239,6 +1263,7 @@ export function CommandPalette({
                 setChips((prev) => prev.slice(0, -1));
                 return;
               }
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.altKey) {
                 e.preventDefault();
                 if (onApplySearchToMainList && (compiled.query || compiled.accountId)) {
@@ -1295,6 +1320,11 @@ export function CommandPalette({
             </div>
 
             {/* 4-tab bar */}
+            {mailWarnings.length > 0 && !isHalfTypedSearchInput(inputValue) && (
+              <div className="rf-cmdk-warning-bar" role="status">
+                <span>{formatSearchWarningMessage(mailWarnings[0], t)}</span>
+              </div>
+            )}
             <div className="rf-cmdk-tabs" role="tablist" aria-label={t("cmdk.dialogAria")}>
               {TAB_ORDER.map((tabId) => {
                 const label =
@@ -1408,7 +1438,7 @@ export function CommandPalette({
                                   <span className="rf-cmdk-row-title">{row.item.filename}</span>
                                   <span className="rf-cmdk-row-sub">{row.item.subject}</span>
                                 </span>
-                                <span className="mono tabular" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
+                                <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-tertiary)" }}>
                                   {formatSize(row.item.sizeBytes)}
                                 </span>
                               </>
@@ -1425,10 +1455,12 @@ export function CommandPalette({
                                     {row.msg.subject || t("common.noSubject")}
                                   </span>
                                   <span className="rf-cmdk-row-sub">
-                                    {row.msg.from_name || row.msg.from_addr}
+                                    {mailMatchContexts[row.msg.id]?.excerpt ||
+                                      row.msg.from_name ||
+                                      row.msg.from_addr}
                                   </span>
                                 </span>
-                                <span className="mono tabular" style={{ fontSize: 10.5, color: "var(--ink-tertiary)", flexShrink: 0 }}>
+                                <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-tertiary)", flexShrink: 0 }}>
                                   {formatShortDate(row.msg.date_ts)}
                                 </span>
                               </>
@@ -1449,7 +1481,7 @@ export function CommandPalette({
                                   <span className="rf-cmdk-row-title">{row.att.filename}</span>
                                   <span className="rf-cmdk-row-sub">{row.att.subject}</span>
                                 </span>
-                                <span className="mono tabular" style={{ fontSize: 10.5, color: "var(--ink-tertiary)", flexShrink: 0 }}>
+                                <span className="tabular" style={{ fontSize: 10.5, color: "var(--ink-tertiary)", flexShrink: 0 }}>
                                   {formatSize(row.att.size_bytes)}
                                 </span>
                               </>
@@ -1595,7 +1627,7 @@ export function CommandPalette({
                       </div>
                       <div className="rf-cmdk-preview-meta">
                         <span>{previewDetail.header.from_name || previewDetail.header.from_addr}</span>
-                        <span className="mono tabular">{formatPreviewTime(previewDetail.header.date_ts)}</span>
+                        <span className="tabular">{formatPreviewTime(previewDetail.header.date_ts)}</span>
                       </div>
                       <div className="rf-cmdk-preview-body">
                         {previewDetail.text_body?.trim()
@@ -1616,7 +1648,7 @@ export function CommandPalette({
                               <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                                 {att.filename}
                               </span>
-                              <span className="mono tabular" style={{ color: "var(--ink-tertiary)", flexShrink: 0 }}>
+                              <span className="tabular" style={{ color: "var(--ink-tertiary)", flexShrink: 0 }}>
                                 {formatSize(att.size_bytes)}
                               </span>
                             </div>
@@ -1631,7 +1663,7 @@ export function CommandPalette({
                       </div>
                       <div className="rf-cmdk-preview-meta">
                         <span>{activeRow.msg.from_name || activeRow.msg.from_addr}</span>
-                        <span className="mono tabular">{formatPreviewTime(activeRow.msg.date_ts)}</span>
+                        <span className="tabular">{formatPreviewTime(activeRow.msg.date_ts)}</span>
                       </div>
                       <div className="rf-cmdk-preview-body">
                         {activeRow.msg.snippet || t("cmdk.previewNoBody")}

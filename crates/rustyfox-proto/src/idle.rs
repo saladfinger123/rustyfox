@@ -37,10 +37,27 @@ impl Default for IdleLoopConfig {
     }
 }
 
+async fn wait_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    if *shutdown_rx.borrow_and_update() {
+        return;
+    }
+    loop {
+        match shutdown_rx.changed().await {
+            Ok(()) => {
+                if *shutdown_rx.borrow_and_update() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
 async fn sleep_interruptible(dur: Duration, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
     tokio::select! {
+        biased;
+        _ = wait_shutdown(shutdown_rx) => true,
         _ = tokio::time::sleep(dur) => false,
-        res = shutdown_rx.changed() => res.is_err() || *shutdown_rx.borrow(),
     }
 }
 
@@ -190,12 +207,18 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
             break;
         }
 
-        let conn_res = async {
-            let client = connector().await?;
-            login_and_prepare_session(client, &account.username, &password, account.send_imap_id)
-                .await
-        }
-        .await;
+        let conn_res = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                on_status(account.id.clone(), IdleConnectionState::Offline);
+                break;
+            }
+            res = async {
+                let client = connector().await?;
+                login_and_prepare_session(client, &account.username, &password, account.send_imap_id)
+                    .await
+            } => res,
+        };
 
         let (mut session, caps) = match conn_res {
             Ok(pair) => pair,
@@ -219,7 +242,14 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
         let supports_idle = has_cap(&caps, "IDLE");
 
         if !supports_idle {
-            let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    on_status(account.id.clone(), IdleConnectionState::Offline);
+                    return;
+                }
+                _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()) => {}
+            }
             on_status(account.id.clone(), IdleConnectionState::Polling);
             // Trigger immediate startup catch-up before waiting for the first poll interval.
             on_change(account.id.clone());
@@ -233,19 +263,38 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
             }
         }
 
-        if let Err(err) = tokio::time::timeout(IMAP_IO_TIMEOUT, session.select("INBOX"))
-            .await
-            .map_err(|_| "SELECT INBOX timed out".to_string())
-            .and_then(|r| r.map_err(|e| e.to_string()))
-        {
+        let select_res = tokio::select! {
+            biased;
+            _ = wait_shutdown(&mut shutdown_rx) => {
+                on_status(account.id.clone(), IdleConnectionState::Offline);
+                return;
+            }
+            res = tokio::time::timeout(IMAP_IO_TIMEOUT, session.select("INBOX")) => {
+                res.map_err(|_| "SELECT INBOX timed out".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            }
+        };
+        if let Err(err) = select_res {
             on_status(account.id.clone(), IdleConnectionState::Error(err));
-            let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
+            tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    on_status(account.id.clone(), IdleConnectionState::Offline);
+                    return;
+                }
+                _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()) => {}
+            }
             if sleep_interruptible(backoff, &mut shutdown_rx).await {
                 on_status(account.id.clone(), IdleConnectionState::Offline);
                 break;
             }
             backoff = (backoff * 2).min(cfg.max_backoff);
             continue;
+        }
+
+        if *shutdown_rx.borrow() {
+            on_status(account.id.clone(), IdleConnectionState::Offline);
+            return;
         }
 
         on_status(account.id.clone(), IdleConnectionState::Connected);
@@ -256,17 +305,23 @@ async fn run_idle_loop_with_connector_and_status<S, C, Fut, F, St>(
 
         loop {
             if *shutdown_rx.borrow() {
-                let _ = tokio::time::timeout(IMAP_IO_TIMEOUT, session.logout()).await;
                 on_status(account.id.clone(), IdleConnectionState::Offline);
                 return;
             }
 
             let mut idle = session.idle();
-            if let Err(err) = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.init())
-                .await
-                .map_err(|_| "IDLE init timed out".to_string())
-                .and_then(|r| r.map_err(|e| e.to_string()))
-            {
+            let init_res = tokio::select! {
+                biased;
+                _ = wait_shutdown(&mut shutdown_rx) => {
+                    on_status(account.id.clone(), IdleConnectionState::Offline);
+                    return;
+                }
+                res = tokio::time::timeout(IMAP_IO_TIMEOUT, idle.init()) => {
+                    res.map_err(|_| "IDLE init timed out".to_string())
+                        .and_then(|r| r.map_err(|e| e.to_string()))
+                }
+            };
+            if let Err(err) = init_res {
                 on_status(account.id.clone(), IdleConnectionState::Error(err));
                 break;
             }
@@ -1155,5 +1210,45 @@ mod tests {
             .expect("shutdown timely")
             .expect("task clean");
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn idle_loop_shutdown_interrupts_stalled_connect_immediately() {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let entered_cb = Arc::clone(&entered_tx);
+        let (tx, rx) = watch::channel(false);
+
+        let handle = tokio::spawn(run_idle_loop_with_connector(
+            test_account(),
+            "pw".into(),
+            rx,
+            |_| {},
+            IdleLoopConfig {
+                initial_backoff: Duration::from_secs(60),
+                max_backoff: Duration::from_secs(300),
+                idle_renew_interval: Duration::from_secs(60),
+                poll_fallback_interval: Duration::from_secs(60),
+            },
+            move || {
+                let entered = Arc::clone(&entered_cb);
+                async move {
+                    if let Some(t) = entered.lock().unwrap().take() {
+                        let _ = t.send(());
+                    }
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Err::<Client<TcpStream>, ImapError>(ImapError::Protocol("stalled".into()))
+                }
+            },
+        ));
+
+        entered_rx.await.unwrap();
+        let started = std::time::Instant::now();
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("stalled connect must be interrupted promptly on shutdown")
+            .expect("task clean");
+        assert!(started.elapsed() < Duration::from_millis(400));
     }
 }

@@ -4,17 +4,55 @@ import type { ResolvedLanguage, ShortcutScheme } from "../types";
 
 export const PAGE_SIZE = 100;
 
+function normalizeFullwidthAscii(s: string): string {
+  let out = "";
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0;
+    if (
+      (cp >= 0xff10 && cp <= 0xff19) ||
+      (cp >= 0xff21 && cp <= 0xff3a) ||
+      (cp >= 0xff41 && cp <= 0xff5a)
+    ) {
+      out += String.fromCodePoint(cp - 0xfee0);
+    } else if (cp === 0xff0d) {
+      out += "-";
+    } else if (cp === 0xff3f) {
+      out += "_";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 export function extractHighlightTerms(rawQuery: string): string[] {
-  const cleaned = rawQuery
-    .replace(/\b(?:from|to|cc|subject|folder|label|after|before|has|is):(?:"[^"]*"|\S+)/gi, " ")
-    .replace(/(?:^|\s)-\S+/g, " ")
-    .replace(/["']/g, " ")
+  const normalized = normalizeFullwidthAscii(rawQuery);
+  const terms: string[] = [];
+
+  // Also highlight quoted or plain subject:/filename: values when present
+  const valueOpRe =
+    /(?:^|\s)(?:subject|filename)[:：](?:"((?:\\.|[^"\\])*)"|([^\s]+))/gi;
+  let vm: RegExpExecArray | null;
+  while ((vm = valueOpRe.exec(normalized)) !== null) {
+    const rawVal = (vm[1] ?? vm[2] ?? "").replace(/\\(["\\])/g, "$1").trim();
+    if (rawVal) terms.push(rawVal);
+  }
+
+  const cleaned = normalized
+    .replace(
+      /(?:^|\s)-?(?:from|to|cc|subject|folder|label|after|before|has|is|filename|filetype|larger|smaller)[:：](?:"(?:\\.|[^"\\])*"|\S*)/gi,
+      " ",
+    )
+    .replace(/(?:^|\s)-(?:"(?:\\.|[^"\\])*"|\S+)/g, " ")
     .trim();
-  if (!cleaned) return [];
-  const terms = cleaned
-    .split(/\s+/)
-    .map((t) => t.trim())
-    .filter((t) => t.length >= 1);
+
+  // Extract quoted phrases and remaining free terms
+  const tokRe = /"((?:\\.|[^"\\])*)"|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = tokRe.exec(cleaned)) !== null) {
+    const val = (m[1] ?? m[2] ?? "").replace(/\\(["\\])/g, "$1").trim();
+    if (val.length >= 1) terms.push(val);
+  }
   return Array.from(new Set(terms)).slice(0, 8);
 }
 
@@ -23,19 +61,41 @@ export interface HighlightSegment {
   match: boolean;
 }
 
+export function buildHighlightPattern(term: string): string {
+  const codeMatch = /^([A-Za-z]{1,12})[-_\s]?(\d{1,8})$/.exec(term);
+  if (codeMatch) {
+    const letters = codeMatch[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const digits = codeMatch[2];
+    // Match QX042 / QX-042 / QX 042 / QX_042 with strict alphanumeric boundaries so PKG3 won't highlight PKG-30
+    return `(?<![A-Za-z0-9])${letters}[-_\\s\uFF0D\uFF3F\u3000]?${digits}(?![A-Za-z0-9])`;
+  }
+  return term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function splitHighlightSegments(text: string, terms: string[]): HighlightSegment[] {
   if (!text || terms.length === 0) return [{ text, match: false }];
   const sorted = [...terms]
     .filter((t) => t.length > 0)
     .sort((a, b) => b.length - a.length);
   if (sorted.length === 0) return [{ text, match: false }];
-  const escaped = sorted.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-  const regex = new RegExp(`(${escaped.join("|")})`, "gi");
-  const parts = text.split(regex);
+  const patterns = sorted.map(buildHighlightPattern);
+  const regex = new RegExp(`(${patterns.join("|")})`, "gi");
   const out: HighlightSegment[] = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    if (!parts[i]) continue;
-    out.push({ text: parts[i], match: i % 2 === 1 });
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    if (match[0].length === 0) {
+      regex.lastIndex += 1;
+      continue;
+    }
+    if (match.index > lastIndex) {
+      out.push({ text: text.slice(lastIndex, match.index), match: false });
+    }
+    out.push({ text: match[0], match: true });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < text.length) {
+    out.push({ text: text.slice(lastIndex), match: false });
   }
   return out.length > 0 ? out : [{ text, match: false }];
 }
@@ -52,17 +112,54 @@ export function getSchemeLabel(scheme: ShortcutScheme, lang: ResolvedLanguage = 
   return translate(lang, "scheme.gmail");
 }
 
-export function formatShortDate(ts: number): string {
+const ZH_WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"] as const;
+const EN_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
+export function formatShortDate(ts: number, lang: ResolvedLanguage = "zh-CN"): string {
   const d = new Date(ts * 1000);
   const now = new Date();
   const p = (n: number) => String(n).padStart(2, "0");
-  if (d.toDateString() === now.toDateString()) {
-    return `${p(d.getHours())}:${p(d.getMinutes())}`;
+  const startOfDay = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86_400_000);
+
+  if (diffDays === 0) {
+    const hm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    return lang === "en-US" ? `Today ${hm}` : `今天 ${hm}`;
+  }
+  if (diffDays === 1) {
+    return lang === "en-US" ? "Yesterday" : "昨天";
+  }
+  if (diffDays > 1 && diffDays < 7) {
+    return lang === "en-US" ? EN_WEEKDAYS[d.getDay()] : ZH_WEEKDAYS[d.getDay()];
   }
   if (d.getFullYear() === now.getFullYear()) {
-    return `${d.getMonth() + 1}/${d.getDate()}`;
+    return lang === "en-US"
+      ? `${EN_MONTHS[d.getMonth()]} ${d.getDate()}`
+      : `${d.getMonth() + 1}月${d.getDate()}日`;
   }
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  return lang === "en-US"
+    ? `${EN_MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`
+    : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+export function formatFullDateTime(ts: number, lang: ResolvedLanguage = "zh-CN"): string {
+  try {
+    return new Date(ts * 1000).toLocaleString(lang, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    const d = new Date(ts * 1000);
+    const p = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
 }
 
 export function formatPlaintextQuote(headerLine: string, body: string): string {

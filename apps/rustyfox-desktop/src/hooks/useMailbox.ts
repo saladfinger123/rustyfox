@@ -18,7 +18,12 @@ import type {
   MessageHeader,
   RenderedMessage,
   ResolvedLanguage,
+  SavedSearch,
+  SearchFilterDraft,
+  SearchLocalCoverage,
+  SearchMatchContext,
   SearchScope,
+  SearchWarning,
   ShellStatus,
   Signature,
   SyncProgressEvent,
@@ -31,6 +36,7 @@ import type { ListExitKind, ListMotionIntent } from "../motion/useListMotion";
 import type { ListItemEntry, ListSelectionState } from "./listSelection";
 import { UNDO_TOAST_DURATION_MS, UndoStack, type UndoEntry } from "./undoStack";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
+import { EMPTY_SEARCH_FILTER_DRAFT } from "../utils/searchUi";
 
 export function mergeHeadMessages(prev: MessageHeader[], incoming: MessageHeader[]): MessageHeader[] {
   if (prev.length === 0) return incoming;
@@ -83,9 +89,18 @@ export function useMailbox({
   const [activeFolderId, setActiveFolderId] = useState<string | null>(null);
   const [specialView, setSpecialView] = useState<string | null>(() => getPreviewQueryParam("view"));
 
-  const [searchInput, setSearchInputState] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchInput, setSearchInputState] = useState(() => getPreviewQueryParam("q") ?? "");
+  const [debouncedQuery, setDebouncedQuery] = useState(() => getPreviewQueryParam("q") ?? "");
   const [searchScopePref, setSearchScopePref] = useState<SearchScope | null>(null);
+  const [searchComposing, setSearchComposing] = useState(false);
+  const [searchCommitted, setSearchCommitted] = useState(() => Boolean(getPreviewQueryParam("q")));
+  const [searchWarnings, setSearchWarnings] = useState<SearchWarning[]>([]);
+  const [matchContexts, setMatchContexts] = useState<Record<string, SearchMatchContext>>({});
+  const [threadMatchContexts, setThreadMatchContexts] = useState<Record<string, SearchMatchContext>>({});
+  const [localCoverage, setLocalCoverage] = useState<SearchLocalCoverage | null>(null);
+  const [parsedSearchDraft, setParsedSearchDraft] = useState<SearchFilterDraft>(EMPTY_SEARCH_FILTER_DRAFT);
+  const [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]);
+  const parseDraftSeqRef = useRef(0);
 
   const [messages, setMessages] = useState<MessageHeader[]>([]);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
@@ -102,7 +117,7 @@ export function useMailbox({
   const [signaturesByAccount, setSignaturesByAccount] = useState<Record<string, string>>({});
   const [signatures, setSignatures] = useState<Signature[]>([]);
 
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(() => getPreviewQueryParam("select"));
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
   const [checkedIds, setCheckedIdsState] = useState<Set<string>>(new Set());
@@ -182,37 +197,203 @@ export function useMailbox({
   const threadsRef = useRef<ThreadSummary[]>([]);
   threadsRef.current = threads;
 
-  // 200ms debounced search query; clearing input triggers immediate reset
+  // 200ms debounced search query; clearing input triggers immediate reset.
+  // Hold debounce while Chinese IME composition is active so halfway pinyin never flashes results/warnings.
   useEffect(() => {
+    if (searchComposing) return;
     if (searchInput === "") {
       setDebouncedQuery("");
       setSearchScopePref(null);
+      setSearchCommitted(false);
+      setSearchWarnings([]);
+      setMatchContexts({});
+      setThreadMatchContexts({});
+      setLocalCoverage(null);
+      setParsedSearchDraft(EMPTY_SEARCH_FILTER_DRAFT);
       return;
     }
     const timer = window.setTimeout(() => {
       setDebouncedQuery(searchInput);
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [searchInput, searchComposing]);
+
+  // Keep backend-parsed SearchFilterDraft synchronized with debouncedQuery as single source of truth.
+  useEffect(() => {
+    if (!debouncedQuery.trim()) {
+      setParsedSearchDraft(EMPTY_SEARCH_FILTER_DRAFT);
+      return;
+    }
+    const seq = ++parseDraftSeqRef.current;
+    void api
+      .parseSearchQuery(debouncedQuery)
+      .then((res) => {
+        if (parseDraftSeqRef.current !== seq) return;
+        setParsedSearchDraft(res.draft);
+      })
+      .catch(() => {
+        // ignore transient parse errors
+      });
+  }, [debouncedQuery]);
 
   const setSearchInput = useCallback((value: string) => {
     searchInputRefVal.current = value;
+    setSearchCommitted(false);
     setSearchInputState(value);
   }, []);
 
-  const toggleOperatorChip = useCallback((chip: string) => {
-    const prev = searchInputRefVal.current;
-    const chipRe = new RegExp(`(?:^|\\s)${escapeRegExp(chip)}(?=\\s|$)`, "g");
-    const hasChip = chipRe.test(prev);
-    const next = hasChip
-      ? prev.replace(chipRe, " ").replace(/\s+/g, " ").trim()
-      : prev.trim()
-        ? `${prev.trim()} ${chip}`
-        : chip;
-    searchInputRefVal.current = next;
-    setSearchInputState(next);
-    setDebouncedQuery(next);
+  const commitSearchNow = useCallback((overrideValue?: string) => {
+    const val = overrideValue ?? searchInputRefVal.current;
+    searchInputRefVal.current = val;
+    setSearchInputState(val);
+    setDebouncedQuery(val);
+    setSearchCommitted(Boolean(val.trim()));
   }, []);
+
+  const applyFilterDraft = useCallback(async (nextDraft: SearchFilterDraft) => {
+    try {
+      const formatted = await api.formatSearchQuery(nextDraft);
+      searchInputRefVal.current = formatted;
+      setParsedSearchDraft(nextDraft);
+      setSearchInputState(formatted);
+      setDebouncedQuery(formatted);
+      setSearchCommitted(Boolean(formatted.trim()));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const toggleOperatorChip = useCallback(
+    (chip: string) => {
+      const prev = searchInputRefVal.current;
+      void api
+        .parseSearchQuery(prev)
+        .then(async (res) => {
+          const d: SearchFilterDraft = { ...res.draft };
+          if (chip === "is:unread") {
+            d.is_unread = d.is_unread === true ? null : true;
+          } else if (chip === "has:attachment") {
+            d.has_attachment = d.has_attachment === true ? null : true;
+          } else if (chip === "is:starred") {
+            d.is_starred = d.is_starred === true ? null : true;
+          } else {
+            const chipRe = new RegExp(`(?:^|\\s)${escapeRegExp(chip)}(?=\\s|$)`, "g");
+            const hasChip = chipRe.test(prev);
+            const next = hasChip
+              ? prev.replace(chipRe, " ").replace(/\s+/g, " ").trim()
+              : prev.trim()
+                ? `${prev.trim()} ${chip}`
+                : chip;
+            searchInputRefVal.current = next;
+            setSearchInputState(next);
+            setDebouncedQuery(next);
+            return;
+          }
+          const next = await api.formatSearchQuery(d);
+          searchInputRefVal.current = next;
+          setParsedSearchDraft(d);
+          setSearchInputState(next);
+          setDebouncedQuery(next);
+          setSearchCommitted(Boolean(next.trim()));
+        })
+        .catch(() => {
+          const chipRe = new RegExp(`(?:^|\\s)${escapeRegExp(chip)}(?=\\s|$)`, "g");
+          const hasChip = chipRe.test(prev);
+          const next = hasChip
+            ? prev.replace(chipRe, " ").replace(/\s+/g, " ").trim()
+            : prev.trim()
+              ? `${prev.trim()} ${chip}`
+              : chip;
+          searchInputRefVal.current = next;
+          setSearchInputState(next);
+          setDebouncedQuery(next);
+        });
+    },
+    [],
+  );
+
+  const refreshSavedSearches = useCallback(async () => {
+    try {
+      const list = await api.listSavedSearches();
+      setSavedSearches(list);
+    } catch {
+      // ignore transient errors
+    }
+  }, []);
+
+  const handleSaveSearchPreset = useCallback(
+    async (params: {
+      id?: string | null;
+      name: string;
+      query: string;
+      accountId: string | null;
+      folderId: string | null;
+    }): Promise<SavedSearch | null> => {
+      try {
+        const saved = await api.saveSearchPreset(params);
+        await refreshSavedSearches();
+        toast.success(t("search.savedToast", { name: saved.name }));
+        return saved;
+      } catch (err) {
+        toast.error(String(err));
+        return null;
+      }
+    },
+    [refreshSavedSearches, t],
+  );
+
+  const handleRenameSearchPreset = useCallback(
+    async (id: string, name: string) => {
+      try {
+        const renamed = await api.renameSavedSearch(id, name);
+        await refreshSavedSearches();
+        if (renamed) {
+          toast.success(t("search.renamedToast", { name: renamed.name }));
+        }
+      } catch (err) {
+        toast.error(String(err));
+      }
+    },
+    [refreshSavedSearches, t],
+  );
+
+  const handleDeleteSearchPreset = useCallback(
+    async (id: string) => {
+      const target = savedSearches.find((s) => s.id === id);
+      try {
+        const ok = await api.deleteSavedSearch(id);
+        await refreshSavedSearches();
+        if (ok && target) {
+          toast.success(t("search.deletedToast", { name: target.name }));
+        }
+      } catch (err) {
+        toast.error(String(err));
+      }
+    },
+    [savedSearches, refreshSavedSearches, t],
+  );
+
+  const applySearchFromPanel = useCallback(
+    (payload: { query: string; scope: SearchScope; accountId: string | null; folderId: string | null }) => {
+      if (payload.scope === "folder" && payload.accountId && payload.folderId) {
+        setSpecialView(null);
+        setActiveAccountId(payload.accountId);
+        setActiveFolderId(payload.folderId);
+        setSearchScopePref("folder");
+      } else if (payload.scope === "account" && payload.accountId) {
+        setSpecialView(null);
+        setActiveAccountId(payload.accountId);
+        setSearchScopePref("account");
+      } else {
+        setSearchScopePref("all");
+      }
+      searchInputRefVal.current = payload.query;
+      setSearchInputState(payload.query);
+      setDebouncedQuery(payload.query);
+      setSearchCommitted(Boolean(payload.query.trim()));
+    },
+    [],
+  );
 
   const activeAccountIdRef = useRef(activeAccountId);
   activeAccountIdRef.current = activeAccountId;
@@ -224,7 +405,7 @@ export function useMailbox({
   const refreshShellAndAccounts = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
-      const [st, accts, lbls, trusted, sigs, namedSigs, allDrafts, statuses] = await Promise.all([
+      const [st, accts, lbls, trusted, sigs, namedSigs, allDrafts, statuses, savedList] = await Promise.all([
         api.getShellStatus(),
         api.listAccounts(),
         api.listLabels(),
@@ -233,6 +414,7 @@ export function useMailbox({
         api.listSignatures(),
         api.listDrafts(null).catch(() => null),
         api.listAccountStatuses().catch(() => null),
+        api.listSavedSearches().catch(() => null),
       ]);
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
@@ -267,6 +449,9 @@ export function useMailbox({
       setSignatures(namedSigs);
       setFoldersByAccount(map);
       setSyncPolicies(policyMap);
+      if (savedList !== null) {
+        setSavedSearches(savedList);
+      }
       if (allDrafts !== null) {
         const draftCounts: Record<string, number> = {};
         for (const d of allDrafts) {
@@ -294,11 +479,15 @@ export function useMailbox({
       if (accts.length === 0) {
         if (curAcctId !== null) setActiveAccountId(null);
         if (curFolderId !== null) setActiveFolderId(null);
+        if (!specialViewRef.current) setSpecialView("unified_inbox");
       } else if ((!curAcctId && !specialViewRef.current) || (curAcctId && !acctExists)) {
         const firstAcct = accts[0];
         setActiveAccountId(firstAcct.id);
         const inbox = map[firstAcct.id]?.find((f) => f.role === "inbox") ?? map[firstAcct.id]?.[0] ?? null;
         setActiveFolderId(inbox?.id ?? null);
+      } else if (!curAcctId && accts.length > 0) {
+        const firstAcct = accts[0];
+        setActiveAccountId(firstAcct.id);
       } else if (curAcctId && curFolderId) {
         const acctFolders = map[curAcctId] ?? [];
         if (!acctFolders.some((f) => f.id === curFolderId)) {
@@ -425,13 +614,20 @@ export function useMailbox({
       return messages.map((m) => ({ key: m.id, ids: [m.id] }));
     }
     if (conversationMode) {
-      return threads.map((thr) => ({
-        key: thr.latest_message.id,
-        ids: thr.message_ids.length > 0 ? thr.message_ids : [thr.latest_message.id],
-      }));
+      return threads.map((thr) => {
+        const matchedId = threadMatchContexts[thr.thread_id]?.matched_message_id;
+        const key =
+          matchedId && thr.message_ids.includes(matchedId)
+            ? matchedId
+            : thr.latest_message.id;
+        return {
+          key,
+          ids: thr.message_ids.length > 0 ? thr.message_ids : [thr.latest_message.id],
+        };
+      });
     }
     return messages.map((m) => ({ key: m.id, ids: [m.id] }));
-  }, [isDraftsView, conversationMode, threads, messages]);
+  }, [isDraftsView, conversationMode, threads, messages, threadMatchContexts]);
 
   const selectionState: ListSelectionState = useMemo(
     () => ({
@@ -550,6 +746,10 @@ export function useMailbox({
         });
         if (messagesReqSeqRef.current !== fgSeq) return;
         if (background && bgRefreshSeqRef.current !== bgSeq) return;
+        setSearchWarnings(page.warnings ?? []);
+        setMatchContexts(page.match_contexts ?? {});
+        setThreadMatchContexts(page.thread_match_contexts ?? {});
+        setLocalCoverage(page.local_coverage ?? null);
         const keepPinnedUnread =
           specialView === "unread" &&
           !options?.explicit &&
@@ -644,13 +844,18 @@ export function useMailbox({
           } else if (background) {
             setSelectedId((prev) => prev ?? (rows[0]?.id ?? null));
           } else {
+            const firstKey =
+              conversationMode && incomingThreads.length > 0
+                ? (page.thread_match_contexts?.[incomingThreads[0].thread_id]?.matched_message_id ??
+                  incomingThreads[0].latest_message.id)
+                : (rows[0]?.id ?? null);
             setSelectedId((prev) => {
-              if (!prev) return rows[0]?.id ?? null;
+              if (!prev) return firstKey;
               if (rows.some((r) => r.id === prev)) return prev;
               if (conversationMode && incomingThreads.some((th) => th.message_ids.includes(prev))) {
                 return prev;
               }
-              return rows[0]?.id ?? null;
+              return firstKey;
             });
           }
         }
@@ -726,6 +931,12 @@ export function useMailbox({
             const extra = page.threads.filter((t) => !seen.has(t.thread_id));
             return [...prev, ...extra];
           });
+        }
+        if (page.match_contexts && Object.keys(page.match_contexts).length > 0) {
+          setMatchContexts((prev) => ({ ...prev, ...page.match_contexts }));
+        }
+        if (page.thread_match_contexts && Object.keys(page.thread_match_contexts).length > 0) {
+          setThreadMatchContexts((prev) => ({ ...prev, ...page.thread_match_contexts }));
         }
         const lmap = await api.getLabelsForMessages(page.items.map((r) => r.id));
         if (messagesReqSeqRef.current !== baseSeq) return;
@@ -905,7 +1116,7 @@ export function useMailbox({
             syncDoneTimerRef.current = null;
             setLastSyncDone(null);
           }, 6000);
-        } else if (p.stage === "error") {
+        } else if (p.stage === "error" || p.stage === "cancelled") {
           setSyncProgressByAccount((prev) => {
             if (!(p.account_id in prev)) return prev;
             const next = { ...prev };
@@ -2008,6 +2219,22 @@ export function useMailbox({
     searchInput,
     debouncedQuery,
     isSearching,
+    searchComposing,
+    setSearchComposing,
+    searchCommitted,
+    searchWarnings,
+    matchContexts,
+    threadMatchContexts,
+    localCoverage,
+    parsedSearchDraft,
+    savedSearches,
+    refreshSavedSearches,
+    handleSaveSearchPreset,
+    handleRenameSearchPreset,
+    handleDeleteSearchPreset,
+    applyFilterDraft,
+    applySearchFromPanel,
+    commitSearchNow,
     searchScope,
     setSearchScope: setSearchScopePref,
     setSearchInput,

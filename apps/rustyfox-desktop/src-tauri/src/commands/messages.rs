@@ -12,11 +12,16 @@ use rustyfox_core::{
         MessageHeader, MessageSortBy, MessageSyncState,
     },
     otp::detect_auth_info,
+    search::{
+        ParsedSearchQueryResult, SavedSearch, SearchFilterDraft, SearchLocalCoverage,
+        format_search_query as core_format_search_query,
+        parse_search_query as core_parse_search_query,
+    },
 };
 use rustyfox_proto::{
     imap::{imap_delete_permanently, imap_move_messages_and_resolve_uids, imap_set_flags},
     remote_img::fetch_remote_images_data_uris,
-    sync::hydrate_message_from_imap,
+    sync::hydrate_message_from_imap_cancellable,
     unsubscribe::{extract_https_domain, send_one_click_unsubscribe},
 };
 use rustyfox_storage::{EmlStore, WindowsCredentialStore};
@@ -134,6 +139,119 @@ pub(crate) fn resolve_search_scope(
 }
 
 #[tauri::command]
+pub(crate) fn parse_search_query(query: String) -> ParsedSearchQueryResult {
+    let parsed = core_parse_search_query(&query);
+    ParsedSearchQueryResult {
+        draft: parsed.to_filter_draft(),
+        warnings: parsed.warnings,
+        has_blocking_error: parsed.has_blocking_error,
+    }
+}
+
+#[tauri::command]
+pub(crate) fn format_search_query(draft: SearchFilterDraft) -> String {
+    core_format_search_query(&draft)
+}
+
+#[tauri::command]
+pub(crate) async fn get_search_local_coverage(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    special_view: Option<String>,
+) -> Result<SearchLocalCoverage, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let scope = resolve_search_scope(
+            "",
+            account_id.as_deref(),
+            folder_id.as_deref(),
+            special_view.as_deref(),
+        );
+        store
+            .get_search_local_coverage(
+                scope.effective_account.as_deref(),
+                scope.effective_folder.as_deref(),
+                scope.effective_folder_role.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn list_saved_searches(
+    state: State<'_, AppState>,
+) -> Result<Vec<SavedSearch>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.list_saved_searches().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn save_search_preset(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    query: String,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+) -> Result<SavedSearch, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .upsert_saved_search(
+                id.as_deref(),
+                &name,
+                &query,
+                account_id.as_deref(),
+                folder_id.as_deref(),
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn rename_saved_search(
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+) -> Result<Option<SavedSearch>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .rename_saved_search(&id, &name)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn delete_saved_search(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.delete_saved_search(&id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_messages(
     state: State<'_, AppState>,
@@ -159,6 +277,25 @@ pub(crate) async fn search_messages(
             folder_id.as_deref(),
             special_view.as_deref(),
         );
+        let has_user_query = !query.trim().is_empty();
+        let warnings = if has_user_query {
+            core_parse_search_query(&query).warnings
+        } else {
+            Vec::new()
+        };
+        let local_coverage = if has_user_query {
+            Some(
+                store
+                    .get_search_local_coverage(
+                        scope.effective_account.as_deref(),
+                        scope.effective_folder.as_deref(),
+                        scope.effective_folder_role.as_deref(),
+                    )
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
 
         if grouped {
             let (threads, total) = store
@@ -174,6 +311,21 @@ pub(crate) async fn search_messages(
                     page_offset,
                 )
                 .map_err(|e| e.to_string())?;
+            let thread_match_contexts = if has_user_query {
+                store
+                    .compute_match_contexts_for_threads(
+                        &query,
+                        scope.effective_account.as_deref(),
+                        scope.effective_folder.as_deref(),
+                        scope.effective_folder_role.as_deref(),
+                        scope.min_date_ts,
+                        scope.max_date_ts,
+                        &threads,
+                    )
+                    .map_err(|e| e.to_string())?
+            } else {
+                HashMap::new()
+            };
             let items: Vec<MessageHeader> = threads.iter().map(|t| t.latest_message.clone()).collect();
             let has_more = page_offset.saturating_add(threads.len()) < total;
             return Ok(MessageListPage {
@@ -182,6 +334,10 @@ pub(crate) async fn search_messages(
                 total,
                 offset: page_offset,
                 has_more,
+                warnings,
+                match_contexts: HashMap::new(),
+                thread_match_contexts,
+                local_coverage,
             });
         }
 
@@ -198,6 +354,13 @@ pub(crate) async fn search_messages(
                 page_offset,
             )
             .map_err(|e| e.to_string())?;
+        let match_contexts = if has_user_query {
+            store
+                .compute_match_contexts_for_messages(&query, &items)
+                .map_err(|e| e.to_string())?
+        } else {
+            HashMap::new()
+        };
 
         let has_more = page_offset.saturating_add(items.len()) < total;
         Ok(MessageListPage {
@@ -206,6 +369,10 @@ pub(crate) async fn search_messages(
             total,
             offset: page_offset,
             has_more,
+            warnings,
+            match_contexts,
+            thread_match_contexts: HashMap::new(),
+            local_coverage,
         })
     })
     .await
@@ -745,8 +912,15 @@ pub(crate) async fn ensure_full_eml_for_message(
             .to_string());
     }
 
+    let cancel_rx = state.subscribe_sync_cancel(&acct.id);
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("操作已取消", "Operation cancelled").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("操作已取消", "Operation cancelled").to_string());
+    }
     let password = WindowsCredentialStore
         .get(&format!("account:{}", acct.id))
         .map_err(|e| {
@@ -762,8 +936,8 @@ pub(crate) async fn ensure_full_eml_for_message(
         let rt = tokio::runtime::Handle::current();
         let store = pool2.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir2).map_err(|e| e.to_string())?;
-        rt.block_on(hydrate_message_from_imap(
-            &store, &eml_store, &acct, &password, &mid2, true,
+        rt.block_on(hydrate_message_from_imap_cancellable(
+            &store, &eml_store, &acct, &password, &mid2, true, cancel_rx,
         ))
         .map_err(|e| e.to_string())
     })
@@ -923,8 +1097,15 @@ pub(crate) async fn hydrate_message_content(
     }
 
     let acct = acct_opt.ok_or_else(|| state.tr("找不到邮件所属账户", "Account not found").to_string())?;
+    let cancel_rx = state.subscribe_sync_cancel(&acct.id);
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("操作已取消", "Operation cancelled").to_string());
+    }
     let _global_guard = state.global_storage_lock.read().await;
     let _sync_guard = state.account_sync_lock(&acct.id).lock_owned().await;
+    if cancel_rx.is_cancelled() {
+        return Err(state.tr("操作已取消", "Operation cancelled").to_string());
+    }
     let password = WindowsCredentialStore
         .get(&format!("account:{}", acct.id))
         .map_err(|e| {
@@ -940,8 +1121,8 @@ pub(crate) async fn hydrate_message_content(
         let rt = tokio::runtime::Handle::current();
         let store = pool2.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        rt.block_on(hydrate_message_from_imap(
-            &store, &eml_store, &acct, &password, &mid2, download_full,
+        rt.block_on(hydrate_message_from_imap_cancellable(
+            &store, &eml_store, &acct, &password, &mid2, download_full, cancel_rx,
         ))
         .map_err(|e| e.to_string())?;
         build_rendered_message_sync(&store, Some(&eml_store), &mid2)?
@@ -1162,9 +1343,13 @@ async fn set_message_flags_inner(
     // Phase B: serialize against concurrent account sync via account_sync_lock and finalize op rows.
     if !demo_mode {
         for (acct, folder_imap, _uids, op_ids) in groups {
+            let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
+            if cancel_rx.is_cancelled() {
+                continue;
+            }
             let (active_op_ids, active_uids) = filter_still_pending_ops(state, &op_ids).await;
             if active_op_ids.is_empty() || active_uids.is_empty() {
                 continue;
@@ -1173,13 +1358,20 @@ async fn set_message_flags_inner(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP writeback".to_string()))
+                Some(Err((true, "Missing account credential for IMAP writeback".to_string())))
             } else {
-                imap_set_flags(&acct, &pw, &folder_imap, &active_uids, is_read, is_starred)
+                match cancel_rx
+                    .run(imap_set_flags(&acct, &pw, &folder_imap, &active_uids, is_read, is_starred))
                     .await
-                    .map_err(|e| (e.is_transient_network(), e.to_string()))
+                {
+                    Ok(()) => Some(Ok(())),
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                }
             };
-            finalize_imap_writeback(state, &active_op_ids, outcome).await;
+            if let Some(outcome) = outcome {
+                finalize_imap_writeback(state, &active_op_ids, outcome).await;
+            }
         }
     }
 
@@ -1329,9 +1521,13 @@ async fn move_messages_to_role_inner(
 
     if !demo_mode {
         for (acct, src_imap, dst_imap, target_fid, _uids, op_ids, msg_rfc_ids) in groups {
+            let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
+            if cancel_rx.is_cancelled() {
+                continue;
+            }
             let (active_op_ids, active_uids) = filter_still_pending_ops(state, &op_ids).await;
             if active_op_ids.is_empty() || active_uids.is_empty() {
                 continue;
@@ -1340,26 +1536,30 @@ async fn move_messages_to_role_inner(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP move".to_string()))
+                Some(Err((true, "Missing account credential for IMAP move".to_string())))
             } else {
-                match imap_move_messages_and_resolve_uids(
-                    &acct,
-                    &pw,
-                    &src_imap,
-                    &dst_imap,
-                    &active_uids,
-                    &msg_rfc_ids,
-                )
-                .await
+                match cancel_rx
+                    .run(imap_move_messages_and_resolve_uids(
+                        &acct,
+                        &pw,
+                        &src_imap,
+                        &dst_imap,
+                        &active_uids,
+                        &msg_rfc_ids,
+                    ))
+                    .await
                 {
                     Ok(resolved) => {
                         backfill_moved_uids(state, &target_fid, resolved).await;
-                        Ok(())
+                        Some(Ok(()))
                     }
-                    Err(e) => Err((e.is_transient_network(), e.to_string())),
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
                 }
             };
-            finalize_imap_writeback(state, &active_op_ids, outcome).await;
+            if let Some(outcome) = outcome {
+                finalize_imap_writeback(state, &active_op_ids, outcome).await;
+            }
         }
     }
 
@@ -1488,9 +1688,13 @@ pub(crate) async fn restore_messages_to_folders(
 
     if !demo_mode {
         for (acct, src_imap, dst_imap, target_fid, _uids, op_ids, msg_rfc_ids) in groups {
+            let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
+            if cancel_rx.is_cancelled() {
+                continue;
+            }
             let (active_op_ids, active_uids) = filter_still_pending_ops(&state, &op_ids).await;
             if active_op_ids.is_empty() || active_uids.is_empty() {
                 continue;
@@ -1499,26 +1703,30 @@ pub(crate) async fn restore_messages_to_folders(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP restore".to_string()))
+                Some(Err((true, "Missing account credential for IMAP restore".to_string())))
             } else {
-                match imap_move_messages_and_resolve_uids(
-                    &acct,
-                    &pw,
-                    &src_imap,
-                    &dst_imap,
-                    &active_uids,
-                    &msg_rfc_ids,
-                )
-                .await
+                match cancel_rx
+                    .run(imap_move_messages_and_resolve_uids(
+                        &acct,
+                        &pw,
+                        &src_imap,
+                        &dst_imap,
+                        &active_uids,
+                        &msg_rfc_ids,
+                    ))
+                    .await
                 {
                     Ok(resolved) => {
                         backfill_moved_uids(&state, &target_fid, resolved).await;
-                        Ok(())
+                        Some(Ok(()))
                     }
-                    Err(e) => Err((e.is_transient_network(), e.to_string())),
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
                 }
             };
-            finalize_imap_writeback(&state, &active_op_ids, outcome).await;
+            if let Some(outcome) = outcome {
+                finalize_imap_writeback(&state, &active_op_ids, outcome).await;
+            }
         }
     }
 
@@ -1626,9 +1834,13 @@ async fn delete_messages_permanently_inner(
 
     if !demo_mode {
         for (acct, folder_imap, _uids, op_ids) in groups {
+            let mut cancel_rx = state.subscribe_sync_cancel(&acct.id);
             let _global_guard = state.global_storage_lock.read().await;
             let sync_lock = state.account_sync_lock(&acct.id);
             let _sync_guard = sync_lock.lock().await;
+            if cancel_rx.is_cancelled() {
+                continue;
+            }
             let (active_op_ids, active_uids) = filter_still_pending_ops(state, &op_ids).await;
             if active_op_ids.is_empty() || active_uids.is_empty() {
                 continue;
@@ -1637,13 +1849,20 @@ async fn delete_messages_permanently_inner(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Err((true, "Missing account credential for IMAP delete".to_string()))
+                Some(Err((true, "Missing account credential for IMAP delete".to_string())))
             } else {
-                imap_delete_permanently(&acct, &pw, &folder_imap, &active_uids)
+                match cancel_rx
+                    .run(imap_delete_permanently(&acct, &pw, &folder_imap, &active_uids))
                     .await
-                    .map_err(|e| (e.is_transient_network(), e.to_string()))
+                {
+                    Ok(()) => Some(Ok(())),
+                    Err(e) if e.is_cancelled() => None,
+                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                }
             };
-            finalize_imap_writeback(state, &active_op_ids, outcome).await;
+            if let Some(outcome) = outcome {
+                finalize_imap_writeback(state, &active_op_ids, outcome).await;
+            }
         }
     }
 

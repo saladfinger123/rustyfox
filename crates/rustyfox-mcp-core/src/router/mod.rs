@@ -20,6 +20,7 @@ use rmcp::{
     },
     service::{Peer, RequestContext},
 };
+use rustyfox_proto::sync::SyncCancelRegistry;
 use rustyfox_storage::{
     EmlStore, McpAuditRecord, PooledStorage, StoragePool, StorageStore,
     WindowsCredentialStore, eml_store::hex_sha256,
@@ -57,6 +58,7 @@ pub struct McpContext {
     pub db_pool: StoragePool,
     pub event_bus: McpEventBus,
     pub sync_locks: SyncLockMap,
+    pub sync_cancels: SyncCancelRegistry,
     pub global_storage_lock: Arc<tokio::sync::RwLock<()>>,
     /// Present only when hosted inside the running desktop application (never in standalone stdio).
     pub approval_broker: Option<McpApprovalBroker>,
@@ -77,6 +79,7 @@ impl McpContext {
             db_pool,
             event_bus: McpEventBus::default(),
             sync_locks: Arc::new(Mutex::new(HashMap::new())),
+            sync_cancels: SyncCancelRegistry::new(),
             global_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
             approval_broker: None,
         }
@@ -99,6 +102,11 @@ impl McpContext {
 
     pub fn with_sync_locks(mut self, sync_locks: SyncLockMap) -> Self {
         self.sync_locks = sync_locks;
+        self
+    }
+
+    pub fn with_sync_cancels(mut self, sync_cancels: SyncCancelRegistry) -> Self {
+        self.sync_cancels = sync_cancels;
         self
     }
 

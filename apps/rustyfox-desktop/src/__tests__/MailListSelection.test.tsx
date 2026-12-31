@@ -302,12 +302,11 @@ describe("B1 + B2 MailList Selection Model & In-Place Bulk Bar", () => {
       />,
     );
 
-    // Initially filter chips are mounted inside .rf-list-subbar and no bulk bar exists.
-    expect(container.querySelectorAll(".rf-list-subbar")).toHaveLength(1);
-    expect(container.querySelector(".rf-filter-chips")).not.toBeNull();
+    // Initially idle list hides redundant filter chip subbar; no bulk bar exists.
+    expect(container.querySelector(".rf-filter-chips")).toBeNull();
     expect(container.querySelector(".rf-bulk-bar")).toBeNull();
 
-    // Check row 1 checkbox -> bulk bar replaces filter bar in-place (still exactly 1 .rf-list-subbar!)
+    // Check row 1 checkbox -> bulk bar appears cleanly in .rf-list-subbar!
     const cb1 = screen.getByLabelText("选择 Subject 1");
     fireEvent.click(cb1);
     expect(container.querySelectorAll(".rf-list-subbar")).toHaveLength(1);
@@ -317,9 +316,8 @@ describe("B1 + B2 MailList Selection Model & In-Place Bulk Bar", () => {
     // Reading pane switches to multi-select summary instead of displaying an unrelated email.
     expect(screen.getByText("已选 1 封邮件")).toBeTruthy();
 
-    // Esc clears selection and restores filter chips in-place.
+    // Esc clears selection and hides bulk bar cleanly.
     fireEvent.keyDown(window, { key: "Escape" });
-    expect(container.querySelector(".rf-filter-chips")).not.toBeNull();
     expect(container.querySelector(".rf-bulk-bar")).toBeNull();
   });
 

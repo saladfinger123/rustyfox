@@ -13,7 +13,7 @@ use rustyfox_proto::{
         submit_prepared_outbox_smtp,
     },
     smtp::{OutgoingEmail, build_mime_message},
-    sync::sync_account_imap,
+    sync::{SyncMode, sync_account_imap_with_cancel},
 };
 use rustyfox_storage::{McpAuditRecord, SendSlotReservation, eml_store::hex_sha256};
 use serde_json::{Value, json};
@@ -189,19 +189,36 @@ pub(super) async fn handle_sync_now(
         Err(err_val) => return Ok(err_val),
     };
 
+    let cancel_rx = ctx.sync_cancels.subscribe(&acct.id);
+    if cancel_rx.is_cancelled() {
+        return Ok(super::tool_err("IMAP sync cancelled because account is being deleted"));
+    }
+
     let _global_guard = ctx.global_storage_lock.read().await;
     let _sync_guard = ctx.account_sync_lock(&acct.id).lock_owned().await;
+    if cancel_rx.is_cancelled() {
+        return Ok(super::tool_err("IMAP sync cancelled because account is being deleted"));
+    }
     let ctx_sync = ctx.clone();
     let acct_clone = acct.clone();
     let res = tokio::task::spawn_blocking(move || {
         let rt = tokio::runtime::Handle::current();
         let (store, eml_store) = ctx_sync.open_stores()?;
-        rt.block_on(sync_account_imap(
+        if store
+            .get_account(&acct_clone.id)
+            .map_err(|e| e.to_string())?
+            .is_none()
+        {
+            return Err(format!("Account not found: {}", acct_clone.id));
+        }
+        rt.block_on(sync_account_imap_with_cancel(
             &store,
             &eml_store,
             &acct_clone,
             &secret,
             max_per_folder,
+            SyncMode::Full,
+            cancel_rx,
         ))
         .map_err(|e| e.to_string())
     })

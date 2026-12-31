@@ -49,7 +49,7 @@ import {
   moveFolderIdByOffset,
   sortByManualOrder,
 } from "./components/Sidebar";
-import { StatusBar } from "./components/StatusBar";
+import { StatusBar, deriveRoutineSyncState } from "./components/StatusBar";
 import { TitleBar } from "./components/TitleBar";
 import {
   WorkspaceContextMenus,
@@ -105,6 +105,7 @@ import {
   getPreviewQueryParam,
   parseEmailList,
 } from "./utils/mail";
+import { countStructuredFilters } from "./utils/searchUi";
 import {
   SIG_SEPARATOR_HTML,
   applySignatureToHtml,
@@ -140,6 +141,7 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
         textBody: translate(lang, "tab.previewComposeText"),
         references: [],
         attachments: [],
+        composeKind: getPreviewQueryParam("dropdown") === "1" ? "new" : "reply",
         dirty: true,
       },
     });
@@ -488,6 +490,10 @@ export function App() {
     count: number;
   } | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState(() => getPreviewQueryParam("cmdk") === "1");
+  const [filterPopoverOpen, setFilterPopoverOpen] = useState(
+    () => getPreviewQueryParam("filterPanel") === "1" || getPreviewQueryParam("filterMore") === "1",
+  );
+  const filterMoreInitiallyExpanded = getPreviewQueryParam("filterMore") === "1";
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [updateCheckTrigger, setUpdateCheckTrigger] = useState(0);
 
@@ -684,8 +690,15 @@ export function App() {
   }, []);
 
   const activeFolderLabel = useMemo(() => {
-    if (mailbox.debouncedQuery.trim()) {
-      return translate(lang, "app.searchPrefix", { query: mailbox.debouncedQuery.trim() });
+    const trimmedQuery = mailbox.debouncedQuery.trim();
+    if (trimmedQuery) {
+      if (
+        countStructuredFilters(mailbox.parsedSearchDraft) > 0 ||
+        mailbox.searchWarnings.length > 0
+      ) {
+        return translate(lang, "search.resultsTitle");
+      }
+      return translate(lang, "app.searchPrefix", { query: trimmedQuery });
     }
     if (mailbox.specialView?.startsWith("label:")) {
       return translate(lang, "app.labelPrefix", { name: mailbox.specialView.slice(6) });
@@ -700,7 +713,14 @@ export function App() {
       return localizeFolderName(mailbox.activeFolder.role, mailbox.activeFolder.display_name, lang);
     }
     return translate(lang, "tab.mail");
-  }, [lang, mailbox.debouncedQuery, mailbox.specialView, mailbox.activeFolder]);
+  }, [
+    lang,
+    mailbox.debouncedQuery,
+    mailbox.parsedSearchDraft,
+    mailbox.searchWarnings,
+    mailbox.specialView,
+    mailbox.activeFolder,
+  ]);
 
   // Tab openers & close handlers
   const openSingletonTab = useCallback(
@@ -1830,6 +1850,58 @@ export function App() {
     ? localizeFolderName(mailbox.activeFolder.role, mailbox.activeFolder.display_name, lang)
     : undefined;
 
+  const routineSync = useMemo(
+    () =>
+      deriveRoutineSyncState({
+        accounts: mailbox.accounts,
+        activeAccountId: mailbox.activeAccountId,
+        accountStatuses: mailbox.accountStatuses,
+        syncingAccounts: mailbox.syncingAccounts,
+        syncProgressByAccount: mailbox.syncProgressByAccount,
+        lastSyncDone: mailbox.lastSyncDone,
+        importProgress: mailbox.importProgress,
+        updateProgress: mailbox.updateProgress,
+        loadingMessages: mailbox.loadingMessages,
+        loadingOlder,
+        pendingImapOpsCount: pendingImapOps.length,
+        failedOutboxCount: failedOutbox.length,
+        mcpStatus: mailbox.status,
+        lang,
+      }),
+    [
+      mailbox.accounts,
+      mailbox.activeAccountId,
+      mailbox.accountStatuses,
+      mailbox.syncingAccounts,
+      mailbox.syncProgressByAccount,
+      mailbox.lastSyncDone,
+      mailbox.importProgress,
+      mailbox.updateProgress,
+      mailbox.loadingMessages,
+      loadingOlder,
+      pendingImapOps.length,
+      failedOutbox.length,
+      mailbox.status,
+      lang,
+    ],
+  );
+  const showSidebarSyncInline = activeTab.kind === "mail" && !railCollapsed;
+  const titlebarShowsSync = !showSidebarSyncInline && Boolean(routineSync);
+  const hasSyncError = useMemo(
+    () =>
+      mailbox.accounts.some((a) => {
+        if (a.kind !== "imap") return false;
+        const st = mailbox.accountStatuses[a.id];
+        return Boolean(st && (st.state === "auth_error" || st.state === "error"));
+      }),
+    [mailbox.accounts, mailbox.accountStatuses],
+  );
+  const titlebarSyncTooltip = hasSyncError
+    ? translate(lang, "statusBar.accountStatusTooltip")
+    : titlebarShowsSync
+      ? routineSync?.detail
+      : undefined;
+
   return (
     <I18nProvider locale={lang}>
       <div className="rf-app">
@@ -1847,8 +1919,24 @@ export function App() {
         searchInput={mailbox.searchInput}
         searchInputRef={searchInputRef}
         searchFocusTrigger={searchFocusTrigger}
+        activeFilterCount={countStructuredFilters(mailbox.parsedSearchDraft)}
+        filterPopoverOpen={filterPopoverOpen}
+        filterMoreInitiallyExpanded={filterMoreInitiallyExpanded}
+        searchScope={mailbox.searchScope}
+        activeAccountId={mailbox.activeAccountId}
+        activeFolderId={mailbox.activeFolderId}
+        accounts={mailbox.accounts}
+        foldersByAccount={mailbox.foldersByAccount}
+        labels={mailbox.labels}
+        savedSearches={mailbox.savedSearches}
         status={mailbox.status}
-        syncing={mailbox.syncing}
+        hasAccounts={mailbox.accounts.length > 0}
+        demoteComposePrimary={activeTab.kind !== "mail"}
+        syncing={titlebarShowsSync ? routineSync?.kind === "syncing" : !showSidebarSyncInline && mailbox.syncing}
+        syncBusy={routineSync?.kind === "syncing" || mailbox.syncing}
+        hasSyncError={hasSyncError}
+        syncStatusTooltip={titlebarSyncTooltip}
+        syncStatusAria={titlebarShowsSync ? routineSync?.detail : undefined}
         density={settings.density}
         layout={settings.layout}
         accent={settings.accent}
@@ -1874,9 +1962,28 @@ export function App() {
         }}
         onCloseOverflowMenu={() => setOverflowMenuOpen(false)}
         onSearchInputChange={mailbox.setSearchInput}
+        onSearchCommit={mailbox.commitSearchNow}
+        onSearchComposingChange={mailbox.setSearchComposing}
+        onToggleFilterPopover={() => {
+          setTabContextMenu(null);
+          setMailContextMenu(null);
+          setFolderContextMenu(null);
+          setOverflowMenuOpen(false);
+          setBulkLabelMenuOpen(false);
+          setFilterPopoverOpen((v) => !v);
+        }}
+        onCloseFilterPopover={() => setFilterPopoverOpen(false)}
+        onApplySearchFilters={(payload) => {
+          mailbox.applySearchFromPanel(payload);
+          setActiveTabId("mail");
+        }}
+        onSaveSearchPreset={mailbox.handleSaveSearchPreset}
+        onRenameSearchPreset={mailbox.handleRenameSearchPreset}
+        onDeleteSearchPreset={mailbox.handleDeleteSearchPreset}
         onOpenCmdk={() => setCmdkOpen(true)}
         onOpenMcpTab={() => openSingletonTab("mcp")}
         onSyncActive={() => void mailbox.handleSyncActive()}
+        onOpenSyncStatus={() => openSingletonTab("accounts_archive", "accounts")}
         onToggleDensity={settings.toggleDensity}
         onToggleLayout={settings.toggleLayout}
         onToggleAccent={settings.toggleAccent}
@@ -1889,7 +1996,7 @@ export function App() {
       />
 
       {/* Main Body — Keep each Compose tab mounted with its own key to preserve isolated editor & undo stack */}
-      <div ref={bodyRef} className="rf-body">
+      <div ref={bodyRef} className={`rf-body${activeTab.kind !== "mail" ? " is-page-view" : ""}`}>
         <Suspense fallback={<div className="rf-empty-state" role="status" aria-live="polite" />}>
         {tabs
           .filter((t): t is Extract<WorkspaceTab, { kind: "compose" }> => t.kind === "compose")
@@ -2161,6 +2268,11 @@ export function App() {
               shortcutScheme={settings.shortcutScheme}
               strokeW={settings.strokeW}
               draggingPayload={draggingPayload}
+              mcpStatus={mailbox.status}
+              mcpActive={activeTab.kind === "mcp"}
+              onOpenMcpTab={() => openSingletonTab("mcp")}
+              routineSync={showSidebarSyncInline ? routineSync : null}
+              onOpenSyncStatus={() => openSingletonTab("accounts_archive", "accounts")}
               onToggleCollapse={() => setRailCollapsed((v) => !v)}
               onChangeRailWidth={settings.setRailWidth}
               onToggleViewsCollapsed={() => settings.setViewsCollapsed((v) => !v)}
@@ -2230,7 +2342,7 @@ export function App() {
             />
 
             <Group
-              key={settings.layout}
+              key={`${settings.layout}-${mailbox.accounts.length === 0 && !mailbox.isSearching ? "welcome" : "split"}`}
               orientation={settings.layout === "right" ? "horizontal" : "vertical"}
               className="rf-split-root"
               onLayoutChanged={(layoutMap) => {
@@ -2244,6 +2356,8 @@ export function App() {
                 }
               }}
             >
+              {(mailbox.accounts.length > 0 || mailbox.isSearching) && (
+              <>
               <Panel
                 id="mail-list"
                 defaultSize={`${settings.layout === "right" ? settings.splitRatioRight : settings.splitRatioBottom}%`}
@@ -2259,6 +2373,7 @@ export function App() {
                     mailbox.debouncedQuery.trim() ||
                       (mailbox.specialView && mailbox.specialView !== "unified_inbox"),
                   )}
+                  hasAccounts={mailbox.accounts.length > 0}
                   onClearFilters={() => {
                     mailbox.setSearchInput("");
                     mailbox.setSpecialView(null);
@@ -2275,11 +2390,19 @@ export function App() {
                   searchInput={mailbox.searchInput}
                   searchQuery={mailbox.debouncedQuery}
                   searchScope={mailbox.searchScope}
+                  searchComposing={mailbox.searchComposing}
+                  searchCommitted={mailbox.searchCommitted}
+                  searchWarnings={mailbox.searchWarnings}
+                  parsedSearchDraft={mailbox.parsedSearchDraft}
+                  matchContexts={mailbox.matchContexts}
+                  threadMatchContexts={mailbox.threadMatchContexts}
+                  localCoverage={mailbox.localCoverage}
                   canScopeFolder={Boolean(mailbox.activeFolderId)}
                   canScopeAccount={Boolean(mailbox.activeAccountId)}
                   scopeFolderLabel={scopeFolderLabel}
                   scopeAccountLabel={activeAccountObj?.display_name}
                   onChangeSearchScope={mailbox.setSearchScope}
+                  onApplyFilterDraft={mailbox.applyFilterDraft}
                   onOpenMoveTo={() => openMoveToForSelection()}
                   messages={mailbox.messages}
                   threads={mailbox.threads}
@@ -2368,6 +2491,8 @@ export function App() {
               </Panel>
 
               <Separator className={settings.layout === "right" ? "rf-resize-handle-v" : "rf-resize-handle-h"} />
+              </>
+              )}
 
               <Panel minSize="30%">
                 <ReadingPane
@@ -2467,6 +2592,8 @@ export function App() {
                       void mailbox.handleToggleLabel(Array.from(mailbox.checkedIds), labelName, true);
                     }
                   }}
+                  onOpenAddAccount={() => openSingletonTab("accounts_archive", "accounts")}
+                  onOpenImportArchive={() => openSingletonTab("accounts_archive", "archive")}
                 />
               </Panel>
             </Group>
@@ -2497,6 +2624,7 @@ export function App() {
         failedOutbox={failedOutbox}
         mcpStatus={mailbox.status}
         mcpActive={activeTab.kind === "mcp"}
+        autoHideWhenIdle
         onOpenMcpTab={() => openSingletonTab("mcp")}
         onRefreshUnsynced={refreshUnsyncedOps}
         onRetryPendingOps={handleRetryPendingOps}
@@ -2724,12 +2852,12 @@ export function App() {
           setActiveTabId("mail");
         }}
         onApplySearchToMainList={(query, accountId) => {
-          mailbox.setSpecialView(accountId ? null : "all");
-          if (accountId) {
-            mailbox.setActiveAccountId(accountId);
-            mailbox.setActiveFolderId(null);
-          }
-          mailbox.setSearchInput(query);
+          mailbox.applySearchFromPanel({
+            query,
+            scope: accountId ? "account" : "all",
+            accountId: accountId ?? null,
+            folderId: null,
+          });
           setActiveTabId("mail");
         }}
         onReplyMessageById={(msgId, mode) => {

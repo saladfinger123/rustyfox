@@ -26,9 +26,9 @@ use crate::{
     },
     imap::{
         IMAP_BODY_IDLE_TIMEOUT, IMAP_STREAM_IDLE_TIMEOUT, IMAP_STREAM_MAX_TOTAL, ImapError,
-        collect_stream_with_idle_timeout, connect_imap_tls, flush_pending_imap_ops_on_session,
-        format_uid_set, login_and_prepare_session, logout_with_timeout, map_imap_err,
-        name_attributes_to_rfc_strings, with_imap_timeout,
+        collect_stream_with_idle_timeout_cancellable, connect_imap_tls,
+        flush_pending_imap_ops_on_session_cancellable, format_uid_set, login_and_prepare_session,
+        logout_with_timeout, map_imap_err, name_attributes_to_rfc_strings, with_imap_timeout,
     },
 };
 
@@ -180,10 +180,14 @@ async fn resolve_remote_max_uid<T>(
     session: &mut Session<T>,
     uid_next: Option<u32>,
     exists: u32,
+    cancel: &mut SyncCancelReceiver,
 ) -> Result<u32, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     if let Some(next) = uid_next
         && next > 1
     {
@@ -193,18 +197,20 @@ where
         return Ok(0);
     }
     let items: Vec<_> = {
-        let stream = with_imap_timeout("IMAP UID MAX", async {
-            session
-                .uid_fetch("1:*", "(UID)")
-                .await
-                .map_err(|e| map_imap_err("UID MAX fetch failed", e))
-        })
-        .await?;
-        collect_stream_with_idle_timeout(
+        let stream = cancel
+            .run(with_imap_timeout("IMAP UID MAX", async {
+                session
+                    .uid_fetch("1:*", "(UID)")
+                    .await
+                    .map_err(|e| map_imap_err("UID MAX fetch failed", e))
+            }))
+            .await?;
+        collect_stream_with_idle_timeout_cancellable(
             "IMAP UID MAX",
             stream,
             IMAP_STREAM_IDLE_TIMEOUT,
             IMAP_STREAM_MAX_TOTAL,
+            cancel,
         )
         .await?
     };
@@ -216,25 +222,31 @@ async fn search_window_uids<T>(
     imap_name: &str,
     cutoff_ts: i64,
     mailbox_exists: u32,
+    cancel: &mut SyncCancelReceiver,
 ) -> Result<HashSet<u32>, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     if mailbox_exists == 0 {
         return Ok(HashSet::new());
     }
     // Subtract 1 day timezone slack because IMAP SINCE compares calendar dates ignoring time-of-day.
     let since_str = format_imap_date_utc(cutoff_ts.saturating_sub(86_400));
     let query = format!("SINCE {since_str}");
-    match with_imap_timeout("IMAP UID SEARCH SINCE", async {
-        session
-            .uid_search(&query)
-            .await
-            .map_err(|e| map_imap_err(&format!("UID SEARCH {query} failed for '{imap_name}'"), e))
-    })
-    .await
+    match cancel
+        .run(with_imap_timeout("IMAP UID SEARCH SINCE", async {
+            session
+                .uid_search(&query)
+                .await
+                .map_err(|e| map_imap_err(&format!("UID SEARCH {query} failed for '{imap_name}'"), e))
+        }))
+        .await
     {
         Ok(uids) => return Ok(uids),
+        Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
         // Never reuse a timed-out or broken TCP stream: the IMAP protocol framing is desynchronized.
         Err(e) if e.is_transient_network() => return Err(e),
         Err(_) => {}
@@ -242,18 +254,20 @@ where
 
     // Fallback for IMAP servers without working SEARCH SINCE: inspect INTERNALDATE locally.
     let items: Vec<_> = {
-        let stream = with_imap_timeout("IMAP UID INTERNALDATE", async {
-            session
-                .uid_fetch("1:*", "(UID INTERNALDATE)")
-                .await
-                .map_err(|e| map_imap_err("UID INTERNALDATE fetch failed", e))
-        })
-        .await?;
-        collect_stream_with_idle_timeout(
+        let stream = cancel
+            .run(with_imap_timeout("IMAP UID INTERNALDATE", async {
+                session
+                    .uid_fetch("1:*", "(UID INTERNALDATE)")
+                    .await
+                    .map_err(|e| map_imap_err("UID INTERNALDATE fetch failed", e))
+            }))
+            .await?;
+        collect_stream_with_idle_timeout_cancellable(
             "IMAP UID INTERNALDATE",
             stream,
             IMAP_STREAM_IDLE_TIMEOUT,
             IMAP_STREAM_MAX_TOTAL,
+            cancel,
         )
         .await?
     };
@@ -402,6 +416,7 @@ pub async fn sync_account_imap_with_policy(
     mode: SyncMode,
     policy: &AccountSyncPolicy,
 ) -> Result<SyncSummary, ImapError> {
+    let mut never = SyncCancelReceiver::never();
     sync_account_imap_with_policy_and_progress(
         store,
         eml_store,
@@ -411,6 +426,36 @@ pub async fn sync_account_imap_with_policy(
         mode,
         policy,
         None,
+        &mut never,
+    )
+    .await
+}
+
+pub async fn sync_account_imap_with_cancel(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    mode: SyncMode,
+    mut cancel: SyncCancelReceiver,
+) -> Result<SyncSummary, ImapError> {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
+    let policy = store
+        .get_account_sync_policy(&account.id)
+        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+    sync_account_imap_with_policy_and_progress(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        mode,
+        &policy,
+        None,
+        &mut cancel,
     )
     .await
 }
@@ -425,6 +470,33 @@ pub async fn sync_account_imap_with_progress(
     mode: SyncMode,
     on_progress: Option<SyncProgressCallback<'_>>,
 ) -> Result<SyncSummary, ImapError> {
+    sync_account_imap_with_progress_and_cancel(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        mode,
+        on_progress,
+        SyncCancelReceiver::never(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_account_imap_with_progress_and_cancel(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    mode: SyncMode,
+    on_progress: Option<SyncProgressCallback<'_>>,
+    mut cancel: SyncCancelReceiver,
+) -> Result<SyncSummary, ImapError> {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     let policy = store
         .get_account_sync_policy(&account.id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -437,6 +509,7 @@ pub async fn sync_account_imap_with_progress(
         mode,
         &policy,
         on_progress,
+        &mut cancel,
     )
     .await
 }
@@ -451,7 +524,11 @@ async fn sync_account_imap_with_policy_and_progress(
     mode: SyncMode,
     policy: &AccountSyncPolicy,
     on_progress: Option<SyncProgressCallback<'_>>,
+    cancel: &mut SyncCancelReceiver,
 ) -> Result<SyncSummary, ImapError> {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     if account.kind != AccountKind::Imap {
         return Ok(SyncSummary {
             account_id: account.id.clone(),
@@ -471,11 +548,17 @@ async fn sync_account_imap_with_policy_and_progress(
             ..SyncProgressEvent::default()
         },
     );
-    let client = connect_imap_tls(account).await?;
-    let (mut session, mut caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let client = cancel.run(connect_imap_tls(account)).await?;
+    let (mut session, mut caps) = cancel
+        .run(login_and_prepare_session(
+            client,
+            &account.username,
+            password,
+            account.send_imap_id,
+        ))
+        .await?;
     let mut reconnector = TlsAccountReconnector { account, password };
-    let summary = sync_session_imap_with_target(
+    let res = sync_session_imap_with_target(
         store,
         eml_store,
         account,
@@ -487,10 +570,13 @@ async fn sync_account_imap_with_policy_and_progress(
         None,
         Some(&mut reconnector),
         on_progress,
+        cancel,
     )
-    .await?;
-    logout_with_timeout(&mut session).await;
-    Ok(summary)
+    .await;
+    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+        logout_with_timeout(&mut session).await;
+    }
+    res
 }
 
 /// Sync one or more explicitly selected folders belonging to `account`, bypassing exclusion lists.
@@ -502,7 +588,7 @@ pub async fn sync_folders_imap(
     max_per_folder: usize,
     folder_ids: &[String],
 ) -> Result<SyncSummary, ImapError> {
-    sync_folders_imap_with_progress(
+    sync_folders_imap_with_progress_and_cancel(
         store,
         eml_store,
         account,
@@ -510,6 +596,7 @@ pub async fn sync_folders_imap(
         max_per_folder,
         folder_ids,
         None,
+        SyncCancelReceiver::never(),
     )
     .await
 }
@@ -524,6 +611,33 @@ pub async fn sync_folders_imap_with_progress(
     folder_ids: &[String],
     on_progress: Option<SyncProgressCallback<'_>>,
 ) -> Result<SyncSummary, ImapError> {
+    sync_folders_imap_with_progress_and_cancel(
+        store,
+        eml_store,
+        account,
+        password,
+        max_per_folder,
+        folder_ids,
+        on_progress,
+        SyncCancelReceiver::never(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_folders_imap_with_progress_and_cancel(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    password: &str,
+    max_per_folder: usize,
+    folder_ids: &[String],
+    on_progress: Option<SyncProgressCallback<'_>>,
+    mut cancel: SyncCancelReceiver,
+) -> Result<SyncSummary, ImapError> {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     if account.kind != AccountKind::Imap || folder_ids.is_empty() {
         return Ok(SyncSummary {
             account_id: account.id.clone(),
@@ -571,11 +685,17 @@ pub async fn sync_folders_imap_with_progress(
             ..SyncProgressEvent::default()
         },
     );
-    let client = connect_imap_tls(account).await?;
-    let (mut session, mut caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+    let client = cancel.run(connect_imap_tls(account)).await?;
+    let (mut session, mut caps) = cancel
+        .run(login_and_prepare_session(
+            client,
+            &account.username,
+            password,
+            account.send_imap_id,
+        ))
+        .await?;
     let mut reconnector = TlsAccountReconnector { account, password };
-    let summary = sync_session_imap_with_target(
+    let res = sync_session_imap_with_target(
         store,
         eml_store,
         account,
@@ -587,10 +707,13 @@ pub async fn sync_folders_imap_with_progress(
         Some(&valid_ids),
         Some(&mut reconnector),
         on_progress,
+        &mut cancel,
     )
-    .await?;
-    logout_with_timeout(&mut session).await;
-    Ok(summary)
+    .await;
+    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+        logout_with_timeout(&mut session).await;
+    }
+    res
 }
 
 pub async fn sync_session_imap<T>(
@@ -658,6 +781,35 @@ pub async fn sync_session_imap_with_policy<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    sync_session_imap_with_cancel(
+        store,
+        eml_store,
+        account,
+        session,
+        caps,
+        max_per_folder,
+        mode,
+        policy,
+        SyncCancelReceiver::never(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_session_imap_with_cancel<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    session: &mut Session<T>,
+    caps: &[String],
+    max_per_folder: usize,
+    mode: SyncMode,
+    policy: &AccountSyncPolicy,
+    mut cancel: SyncCancelReceiver,
+) -> Result<SyncSummary, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
     let mut caps_owned = caps.to_vec();
     sync_session_imap_with_target::<T, NoReconnect>(
         store,
@@ -671,6 +823,7 @@ where
         None,
         None,
         None,
+        &mut cancel,
     )
     .await
 }
@@ -688,14 +841,21 @@ async fn sync_session_imap_with_target<T, R>(
     target_folder_ids: Option<&[String]>,
     mut reconnector: Option<&mut R>,
     on_progress: Option<SyncProgressCallback<'_>>,
+    cancel: &mut SyncCancelReceiver,
 ) -> Result<SyncSummary, ImapError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
     R: ImapReconnector<T>,
 {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     // Flush any offline local writebacks before fetching remote state so local edits win cleanly.
-    if let Err(err) = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await {
-        if err.is_transient_network() {
+    if let Err(err) =
+        flush_pending_imap_ops_on_session_cancellable(store, session, caps, &account.id, cancel)
+            .await
+    {
+        if err.is_cancelled() || err.is_transient_network() {
             return Err(err);
         }
         eprintln!(
@@ -703,21 +863,25 @@ where
             account.id, err
         );
     }
-    if let Err(err) = crate::outbox::flush_pending_outbox_sent_copies_on_session(
+    if let Err(err) = crate::outbox::flush_pending_outbox_sent_copies_on_session_cancellable(
         store,
         eml_store,
         session,
         account,
+        cancel,
     )
     .await
     {
-        if err.is_transient_network() {
+        if err.is_cancelled() || err.is_transient_network() {
             return Err(err);
         }
         eprintln!(
             "[outbox] flush_pending_outbox_sent_copies warning for account {}: {}",
             account.id, err
         );
+    }
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
     }
 
     let pending_uids_by_folder: HashMap<String, HashSet<u32>> = store
@@ -771,21 +935,26 @@ where
                     },
                 );
                 let raw_folders: Vec<_> = {
-                    let stream = with_imap_timeout("IMAP LIST", async {
-                        session
-                            .list(Some(""), Some("*"))
-                            .await
-                            .map_err(|e| map_imap_err("LIST failed", e))
-                    })
-                    .await?;
-                    collect_stream_with_idle_timeout(
+                    let stream = cancel
+                        .run(with_imap_timeout("IMAP LIST", async {
+                            session
+                                .list(Some(""), Some("*"))
+                                .await
+                                .map_err(|e| map_imap_err("LIST failed", e))
+                        }))
+                        .await?;
+                    collect_stream_with_idle_timeout_cancellable(
                         "IMAP LIST",
                         stream,
                         IMAP_STREAM_IDLE_TIMEOUT,
                         IMAP_STREAM_MAX_TOTAL,
+                        cancel,
                     )
                     .await?
                 };
+                if cancel.is_cancelled() {
+                    return Err(ImapError::Cancelled);
+                }
 
                 let mut resolved = Vec::with_capacity(raw_folders.len());
                 let mut detected_delimiter: Option<String> = None;
@@ -856,16 +1025,20 @@ where
         };
         let mut status_disabled = false;
         for folder in &active_folders {
+            if cancel.is_cancelled() {
+                return Err(ImapError::Cancelled);
+            }
             if status_disabled || folder.role == FolderRole::Inbox {
                 continue;
             }
-            let status_res = with_imap_timeout("IMAP STATUS", async {
-                session
-                    .status(&folder.imap_name, status_items)
-                    .await
-                    .map_err(|e| map_imap_err(&format!("STATUS '{}' failed", folder.imap_name), e))
-            })
-            .await;
+            let status_res = cancel
+                .run(with_imap_timeout("IMAP STATUS", async {
+                    session
+                        .status(&folder.imap_name, status_items)
+                        .await
+                        .map_err(|e| map_imap_err(&format!("STATUS '{}' failed", folder.imap_name), e))
+                }))
+                .await;
             match status_res {
                 Ok(mbox) => {
                     let has_required = mbox.uid_next.is_some()
@@ -901,10 +1074,11 @@ where
                         }
                     }
                 }
+                Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                 Err(err) if err.is_transient_network() => {
                     if reconnect_budget > 0 && let Some(recon) = reconnector.as_mut() {
                         reconnect_budget -= 1;
-                        match recon.reconnect().await {
+                        match cancel.run(recon.reconnect()).await {
                             Ok((new_sess, new_caps)) => {
                                 *session = new_sess;
                                 *caps = new_caps;
@@ -927,6 +1101,9 @@ where
     }
 
     for (folder_pos, folder) in active_folders.into_iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
         if skip_folder_ids.contains(&folder.id) {
             synced_folder_ids.push(folder.id.clone());
             summary.folders_synced += 1;
@@ -949,6 +1126,9 @@ where
         let mut disable_bs = false;
         let mut retried_bs = false;
         loop {
+            if cancel.is_cancelled() {
+                return Err(ImapError::Cancelled);
+            }
             match sync_one_folder_with_policy(
                 store,
                 eml_store,
@@ -969,6 +1149,7 @@ where
                 folder_total,
                 on_progress,
                 &mut summary,
+                cancel,
             )
             .await
             {
@@ -978,6 +1159,9 @@ where
                     break;
                 }
                 Ok(false) => break,
+                Err(FolderStepError::Other(ImapError::Cancelled)) => {
+                    return Err(ImapError::Cancelled);
+                }
                 Err(FolderStepError::BodystructureParse(err))
                     if !retried_bs && reconnector.is_some() =>
                 {
@@ -986,7 +1170,7 @@ where
                         imap_name, account.id
                     );
                     let recon = reconnector.as_mut().expect("checked is_some");
-                    match recon.reconnect().await {
+                    match cancel.run(recon.reconnect()).await {
                         Ok((new_sess, new_caps)) => {
                             *session = new_sess;
                             *caps = new_caps;
@@ -994,6 +1178,7 @@ where
                             disable_bs = true;
                             continue;
                         }
+                        Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                         Err(re_err) => {
                             eprintln!(
                                 "[imap] reconnect after BODYSTRUCTURE failure failed for account {}: {re_err}",
@@ -1019,12 +1204,13 @@ where
                     if is_transport_err {
                         if reconnect_budget > 0 && let Some(recon) = reconnector.as_mut() {
                             reconnect_budget -= 1;
-                            match recon.reconnect().await {
+                            match cancel.run(recon.reconnect()).await {
                                 Ok((new_sess, new_caps)) => {
                                     *session = new_sess;
                                     *caps = new_caps;
                                     break;
                                 }
+                                Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                                 Err(re_err) => {
                                     eprintln!(
                                         "[imap] reconnect failed for account {}: {re_err}",
@@ -1046,6 +1232,10 @@ where
         if reconnect_budget == 0 && first_err.as_ref().is_some_and(|e| matches!(e, ImapError::Io(_) | ImapError::Tls(_))) {
             break;
         }
+    }
+
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
     }
 
     if !explicit_targets
@@ -1102,31 +1292,37 @@ async fn sync_one_folder_with_policy<T>(
     folder_total: usize,
     on_progress: Option<SyncProgressCallback<'_>>,
     summary: &mut SyncSummary,
+    cancel: &mut SyncCancelReceiver,
 ) -> Result<bool, FolderStepError>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled.into());
+    }
     let mut folder = initial_folder.clone();
     let imap_name = folder.imap_name.clone();
     let display_name = folder.display_name.clone();
     let condstore_supported = server_supports_condstore(caps);
 
-    let mailbox = match with_imap_timeout("IMAP SELECT", async {
-        if condstore_supported {
-            session
-                .select_condstore(&imap_name)
-                .await
-                .map_err(|e| map_imap_err(&format!("SELECT CONDSTORE '{imap_name}' failed"), e))
-        } else {
-            session
-                .select(&imap_name)
-                .await
-                .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
-        }
-    })
-    .await
+    let mailbox = match cancel
+        .run(with_imap_timeout("IMAP SELECT", async {
+            if condstore_supported {
+                session
+                    .select_condstore(&imap_name)
+                    .await
+                    .map_err(|e| map_imap_err(&format!("SELECT CONDSTORE '{imap_name}' failed"), e))
+            } else {
+                session
+                    .select(&imap_name)
+                    .await
+                    .map_err(|e| map_imap_err(&format!("SELECT '{imap_name}' failed"), e))
+            }
+        }))
+        .await
     {
         Ok(m) => m,
+        Err(ImapError::Cancelled) => return Err(ImapError::Cancelled.into()),
         Err(mapped) => {
             if matches!(mapped, ImapError::Io(_) | ImapError::Tls(_)) {
                 return Err(FolderStepError::Other(mapped));
@@ -1138,6 +1334,9 @@ where
             return Ok(false);
         }
     };
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled.into());
+    }
 
     let sync_initialized = store
         .is_folder_sync_initialized(&folder.id)
@@ -1166,7 +1365,11 @@ where
     if policy.time_window == SyncTimeWindow::NewOnly
         && (!sync_initialized || pre_reset_ids.is_some())
     {
-        let watermark = resolve_remote_max_uid(session, mailbox.uid_next, mailbox.exists).await?;
+        let watermark =
+            resolve_remote_max_uid(session, mailbox.uid_next, mailbox.exists, cancel).await?;
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled.into());
+        }
         folder.last_uid = watermark;
         store
             .upsert_folder(&folder)
@@ -1216,23 +1419,25 @@ where
         if mailbox.exists > 0 {
             let uid_range = format!("{}:*", folder.last_uid.saturating_add(1));
             let meta_fetches: Vec<_> = {
-                let stream = with_imap_timeout("IMAP UID FLAGS INCREMENTAL", async {
-                    session
-                        .uid_fetch(&uid_range, "(UID FLAGS)")
-                        .await
-                        .map_err(|e| {
-                            map_imap_err(
-                                &format!("UID FLAGS incremental fetch failed for '{imap_name}'"),
-                                e,
-                            )
-                        })
-                })
-                .await?;
-                collect_stream_with_idle_timeout(
+                let stream = cancel
+                    .run(with_imap_timeout("IMAP UID FLAGS INCREMENTAL", async {
+                        session
+                            .uid_fetch(&uid_range, "(UID FLAGS)")
+                            .await
+                            .map_err(|e| {
+                                map_imap_err(
+                                    &format!("UID FLAGS incremental fetch failed for '{imap_name}'"),
+                                    e,
+                                )
+                            })
+                    }))
+                    .await?;
+                collect_stream_with_idle_timeout_cancellable(
                     "IMAP UID FLAGS INCREMENTAL",
                     stream,
                     IMAP_STREAM_IDLE_TIMEOUT,
                     IMAP_STREAM_MAX_TOTAL,
+                    cancel,
                 )
                 .await?
             };
@@ -1264,23 +1469,25 @@ where
         if rem_modseq > stored_modseq {
             let query = format!("(UID FLAGS) (CHANGEDSINCE {stored_modseq})");
             let changed_fetches: Vec<_> = {
-                let stream = with_imap_timeout("IMAP UID FLAGS CHANGEDSINCE", async {
-                    session
-                        .uid_fetch("1:*", &query)
-                        .await
-                        .map_err(|e| {
-                            map_imap_err(
-                                &format!("UID FLAGS CHANGEDSINCE failed for '{imap_name}'"),
-                                e,
-                            )
-                        })
-                })
-                .await?;
-                collect_stream_with_idle_timeout(
+                let stream = cancel
+                    .run(with_imap_timeout("IMAP UID FLAGS CHANGEDSINCE", async {
+                        session
+                            .uid_fetch("1:*", &query)
+                            .await
+                            .map_err(|e| {
+                                map_imap_err(
+                                    &format!("UID FLAGS CHANGEDSINCE failed for '{imap_name}'"),
+                                    e,
+                                )
+                            })
+                    }))
+                    .await?;
+                collect_stream_with_idle_timeout_cancellable(
                     "IMAP UID FLAGS CHANGEDSINCE",
                     stream,
                     IMAP_STREAM_IDLE_TIMEOUT,
                     IMAP_STREAM_MAX_TOTAL,
+                    cancel,
                 )
                 .await?
             };
@@ -1305,23 +1512,25 @@ where
         // B2 Step 2: Fetch any newly arrived UIDs (`<last_uid+1>:*`).
         let new_range = format!("{}:*", folder.last_uid.saturating_add(1));
         let new_fetches: Vec<_> = {
-            let stream = with_imap_timeout("IMAP UID NEW CONDSTORE", async {
-                session
-                    .uid_fetch(&new_range, "(UID FLAGS)")
-                    .await
-                    .map_err(|e| {
-                        map_imap_err(
-                            &format!("UID FLAGS new-range fetch failed for '{imap_name}'"),
-                            e,
-                        )
-                    })
-            })
-            .await?;
-            collect_stream_with_idle_timeout(
+            let stream = cancel
+                .run(with_imap_timeout("IMAP UID NEW CONDSTORE", async {
+                    session
+                        .uid_fetch(&new_range, "(UID FLAGS)")
+                        .await
+                        .map_err(|e| {
+                            map_imap_err(
+                                &format!("UID FLAGS new-range fetch failed for '{imap_name}'"),
+                                e,
+                            )
+                        })
+                }))
+                .await?;
+            collect_stream_with_idle_timeout_cancellable(
                 "IMAP UID NEW CONDSTORE",
                 stream,
                 IMAP_STREAM_IDLE_TIMEOUT,
                 IMAP_STREAM_MAX_TOTAL,
+                cancel,
             )
             .await?
         };
@@ -1343,15 +1552,16 @@ where
         let expunged_ids: Vec<String> = if local_by_uid.is_empty() {
             Vec::new()
         } else {
-            let live_uids = with_imap_timeout("IMAP UID SEARCH ALL", async {
-                session
-                    .uid_search("ALL")
-                    .await
-                    .map_err(|e| {
-                        map_imap_err(&format!("UID SEARCH ALL failed for '{imap_name}'"), e)
-                    })
-            })
-            .await?;
+            let live_uids = cancel
+                .run(with_imap_timeout("IMAP UID SEARCH ALL", async {
+                    session
+                        .uid_search("ALL")
+                        .await
+                        .map_err(|e| {
+                            map_imap_err(&format!("UID SEARCH ALL failed for '{imap_name}'"), e)
+                        })
+                }))
+                .await?;
             if live_uids.is_empty() {
                 return Err(FolderStepError::Other(ImapError::Protocol(format!(
                     "UID SEARCH ALL returned empty set for non-empty folder '{imap_name}' (exists={})",
@@ -1364,6 +1574,10 @@ where
                 .map(|(_, (id, _, _))| id.clone())
                 .collect()
         };
+
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled.into());
+        }
 
         if !flag_updates.is_empty() || !expunged_ids.is_empty() {
             let mut emls_to_unlink: Vec<String> = Vec::new();
@@ -1406,7 +1620,7 @@ where
         let window_uids: Option<HashSet<u32>> = match cutoff_ts {
             Some(cutoff) => {
                 window_applied = true;
-                Some(search_window_uids(session, &imap_name, cutoff, mailbox.exists).await?)
+                Some(search_window_uids(session, &imap_name, cutoff, mailbox.exists, cancel).await?)
             }
             None => None,
         };
@@ -1427,21 +1641,28 @@ where
 
         if let Some(uid_query) = fetch_spec {
             let meta_fetches: Vec<_> = {
-                let stream = with_imap_timeout("IMAP UID FLAGS", async {
-                    session
-                        .uid_fetch(&uid_query, "(UID FLAGS)")
-                        .await
-                        .map_err(|e| map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e))
-                })
-                .await?;
-                collect_stream_with_idle_timeout(
+                let stream = cancel
+                    .run(with_imap_timeout("IMAP UID FLAGS", async {
+                        session
+                            .uid_fetch(&uid_query, "(UID FLAGS)")
+                            .await
+                            .map_err(|e| {
+                                map_imap_err(&format!("UID FLAGS fetch failed for '{imap_name}'"), e)
+                            })
+                    }))
+                    .await?;
+                collect_stream_with_idle_timeout_cancellable(
                     "IMAP UID FLAGS",
                     stream,
                     IMAP_STREAM_IDLE_TIMEOUT,
                     IMAP_STREAM_MAX_TOTAL,
+                    cancel,
                 )
                 .await?
             };
+            if cancel.is_cancelled() {
+                return Err(ImapError::Cancelled.into());
+            }
 
             let pending_uids = pending_uids_by_folder.get(&imap_name);
             let mut remote_uids = HashSet::with_capacity(meta_fetches.len());
@@ -1579,8 +1800,13 @@ where
         folder_total,
         on_progress,
         summary,
+        cancel,
     )
     .await?;
+
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled.into());
+    }
 
     // Fail-closed: only prune un-rebound pre-reset rows after a complete, untruncated, full-scope sync.
     let can_prune_pre_reset = !truncated_incremental
@@ -1670,23 +1896,33 @@ where
     }
 
     if filter_writebacks_enqueued {
-        let _ = flush_pending_imap_ops_on_session(store, session, caps, &account.id).await;
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled.into());
+        }
+        if let Err(ImapError::Cancelled) =
+            flush_pending_imap_ops_on_session_cancellable(store, session, caps, &account.id, cancel)
+                .await
+        {
+            return Err(ImapError::Cancelled.into());
+        }
     }
     Ok(true)
 }
 
 
 mod attachment;
+mod cancel;
 mod hydrate;
 mod store;
 #[cfg(test)]
 mod tests;
 
-pub use attachment::fetch_imap_attachment_section;
+pub use attachment::{fetch_imap_attachment_section, fetch_imap_attachment_section_cancellable};
 #[allow(unused_imports)]
 pub(crate) use attachment::fetch_imap_attachment_section_on_session;
-pub use hydrate::hydrate_message_from_imap;
+pub use cancel::{AccountDeleteGuard, SyncCancelHandle, SyncCancelReceiver, SyncCancelRegistry};
+pub use hydrate::{hydrate_message_from_imap, hydrate_message_from_imap_cancellable};
 #[allow(unused_imports)]
 pub(crate) use hydrate::hydrate_message_on_session;
-pub use store::sync_folder_older_messages;
+pub use store::{sync_folder_older_messages, sync_folder_older_messages_cancellable};
 use store::fetch_and_store_uids_with_policy_inner;

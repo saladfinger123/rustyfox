@@ -380,7 +380,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     const doc = new DOMParser().parseFromString(html, "text/html");
     adaptHtmlForDarkPaper(doc);
 
-    expect(doc.getElementById("card")!.style.backgroundColor).toBe("rgb(25, 25, 25)");
+    expect(doc.getElementById("card")!.style.backgroundColor).toBe("rgb(29, 29, 32)");
     expect(doc.getElementById("body")!.style.color).toBe("rgb(234, 234, 234)");
     expect(doc.getElementById("muted")!.style.color).toBe("rgb(184, 184, 184)");
     expect(doc.getElementById("cta")!.style.backgroundColor).toBe("rgb(26, 115, 232)");
@@ -392,7 +392,7 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       "text/html",
     );
     adaptHtmlForDarkPaper(slateDoc);
-    expect(slateDoc.querySelector("div")!.style.backgroundColor).toBe("rgb(25, 25, 25)");
+    expect(slateDoc.querySelector("div")!.style.backgroundColor).toBe("rgb(29, 29, 32)");
     expect(slateDoc.querySelector("h2")!.style.color).not.toBe("rgb(15, 23, 42)");
   });
 

@@ -3036,3 +3036,1202 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn delete_account_cleans_maintenance_tasks_and_keeps_other_accounts_and_audit_log() {
+        let dir = std::env::temp_dir().join(format!("rf_del_maint_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+
+        let a_del = Account::new_local_archive("acc_del", "To Delete");
+        let a_keep = Account::new_local_archive("acc_keep", "To Keep");
+        store.upsert_account(&a_del).unwrap();
+        store.upsert_account(&a_keep).unwrap();
+
+        store.upsert_maintenance_task("rethread_v022", "acc_del", "done", 10, 10).unwrap();
+        store.upsert_maintenance_task("sender_auth_v022", "acc_del", "done", 10, 10).unwrap();
+        store.upsert_maintenance_task("rethread_v022", "acc_keep", "done", 5, 5).unwrap();
+        store.upsert_maintenance_task("sender_auth_v022", "acc_keep", "done", 5, 5).unwrap();
+
+        // Global filter + per-account filters
+        let mk_filter = |id: &str, acct: Option<&str>| FilterRule {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            priority: 0,
+            match_mode: FilterMatchMode::All,
+            account_id: acct.map(Into::into),
+            conditions: vec![],
+            actions: vec![],
+            stop_processing: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        store.upsert_filter(&mk_filter("f_del", Some("acc_del"))).unwrap();
+        store.upsert_filter(&mk_filter("f_keep", Some("acc_keep"))).unwrap();
+        store.upsert_filter(&mk_filter("f_global", None)).unwrap();
+
+        // Audit log entry for acc_del must be preserved for security/rate-limiting integrity
+        store
+            .record_mcp_audit(&crate::McpAuditRecord {
+                ts: 100,
+                transport: "http",
+                tool_name: "send_email",
+                account_id: Some("acc_del"),
+                args_digest: "deadbeef",
+                allowed: true,
+                outcome: "ok",
+                detail: "",
+            })
+            .unwrap();
+
+        assert!(store.delete_account("acc_del", true).unwrap());
+
+        assert!(
+            store.get_maintenance_task_status("rethread_v022", "acc_del").unwrap().is_none(),
+            "rethread_v022 row for deleted account must be removed"
+        );
+        assert!(
+            store.get_maintenance_task_status("sender_auth_v022", "acc_del").unwrap().is_none(),
+            "sender_auth_v022 row for deleted account must be removed"
+        );
+        assert_eq!(
+            store.get_maintenance_task_status("rethread_v022", "acc_keep").unwrap().as_deref(),
+            Some("done")
+        );
+        assert_eq!(
+            store.get_maintenance_task_status("sender_auth_v022", "acc_keep").unwrap().as_deref(),
+            Some("done")
+        );
+
+        let filter_ids: Vec<String> = store.list_filters().unwrap().into_iter().map(|f| f.id).collect();
+        assert!(!filter_ids.contains(&"f_del".to_string()));
+        assert!(filter_ids.contains(&"f_keep".to_string()));
+        assert!(filter_ids.contains(&"f_global".to_string()));
+
+        // mcp_audit_log intentionally retains entries for deleted accounts
+        let audits = store.list_mcp_audit_log(20).unwrap();
+        assert!(audits.iter().any(|a| a.account_id.as_deref() == Some("acc_del")));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_0015_cleans_existing_orphan_rows_and_enforces_maintenance_fk() {
+        let dir = std::env::temp_dir().join(format!("rf_mig15_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+
+        // Build a v0.3.1 (user_version=14) database with existing orphan records
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for sql in [
+                super::MIGRATION_0001,
+                super::MIGRATION_0002,
+                super::MIGRATION_0003,
+                super::MIGRATION_0004,
+                super::MIGRATION_0005,
+                super::MIGRATION_0006,
+                super::MIGRATION_0007,
+                super::MIGRATION_0008,
+                super::MIGRATION_0009,
+                super::MIGRATION_0010,
+                super::MIGRATION_0011,
+                super::MIGRATION_0012,
+                super::MIGRATION_0013,
+                super::MIGRATION_0014,
+            ] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 14;").unwrap();
+
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, created_at) VALUES ('acc_live', 'local_archive', 'live@local', 'Live', 1)",
+                [],
+            )
+            .unwrap();
+            // Existing orphans left by v0.3.1 bug
+            conn.execute(
+                "INSERT INTO maintenance_tasks (task_name, account_id, status, progress, total, updated_at) VALUES ('rethread_v022', 'acc_ghost', 'done', 800, 800, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO maintenance_tasks (task_name, account_id, status, progress, total, updated_at) VALUES ('sender_auth_v022', 'acc_ghost', 'done', 800, 800, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO maintenance_tasks (task_name, account_id, status, progress, total, updated_at) VALUES ('rethread_v022', 'acc_live', 'done', 5, 5, 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO outbox_messages (id, account_id, rfc_message_id, eml_rel_path, content_sha256, status, not_before, created_at, updated_at) VALUES ('ob_ghost', 'acc_ghost', '<g@x>', 'Outbox/g.eml', 'sha', 'failed', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO outbox_messages (id, account_id, rfc_message_id, eml_rel_path, content_sha256, status, not_before, created_at, updated_at) VALUES ('ob_live', 'acc_live', '<l@x>', 'Outbox/l.eml', 'sha', 'failed', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO filters (id, name, account_id, created_at, updated_at) VALUES ('flt_ghost', 'Ghost', 'acc_ghost', 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO filters (id, name, account_id, created_at, updated_at) VALUES ('flt_global', 'Global', NULL, 1, 1)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO mcp_audit_log (ts, transport, tool_name, account_id, args_digest, allowed, outcome) VALUES (100, 'http', 'send_email', 'acc_ghost', 'abc', 1, 'ok')",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Opening via StorageStore upgrades schema to v15 and cleans orphans
+        let store = StorageStore::open_file(&db_path).unwrap();
+        assert!(store.get_maintenance_task_status("rethread_v022", "acc_ghost").unwrap().is_none());
+        assert!(store.get_maintenance_task_status("sender_auth_v022", "acc_ghost").unwrap().is_none());
+        assert_eq!(
+            store.get_maintenance_task_status("rethread_v022", "acc_live").unwrap().as_deref(),
+            Some("done")
+        );
+        assert!(store.list_outbox_messages(Some("acc_ghost"), None).unwrap().is_empty());
+        assert_eq!(store.list_outbox_messages(Some("acc_live"), None).unwrap().len(), 1);
+        let filter_ids: Vec<String> = store.list_filters().unwrap().into_iter().map(|f| f.id).collect();
+        assert!(!filter_ids.contains(&"flt_ghost".to_string()));
+        assert!(filter_ids.contains(&"flt_global".to_string()));
+        assert!(store.list_mcp_audit_log(10).unwrap().iter().any(|a| a.account_id.as_deref() == Some("acc_ghost")));
+
+        // FK constraint must reject writing maintenance_tasks for a deleted/non-existent account
+        assert!(
+            store.upsert_maintenance_task("rethread_v022", "acc_ghost", "running", 0, 0).is_err(),
+            "maintenance_tasks must enforce FK to accounts(id)"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage1_search_repro_cc_compat_codes_and_filters() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account::new_local_archive("acc_repro", "Repro Account");
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_repro".into(),
+                account_id: "acc_repro".into(),
+                imap_name: "INBOX".into(),
+                display_name: "收件箱".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let now = Utc::now().timestamp();
+        let ts_dec07 = iso_date_start_ts("2026-12-07").unwrap() + 3600;
+        let ts_dec10 = iso_date_start_ts("2026-12-10").unwrap() + 3600;
+
+        let make_msg = |id: &str,
+                        subject: &str,
+                        from_name: &str,
+                        from_addr: &str,
+                        cc_addrs: &str,
+                        date_ts: i64,
+                        size_bytes: u64,
+                        text_body: &str,
+                        attachments: Vec<AttachmentMeta>| {
+            MessageDetail {
+                header: MessageHeader {
+                    id: id.into(),
+                    account_id: "acc_repro".into(),
+                    folder_id: "fld_repro".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some(format!("<{id}@repro.test>")),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: format!("thr_{id}"),
+                    subject: subject.into(),
+                    from_name: Some(from_name.into()),
+                    from_addr: from_addr.into(),
+                    to_addrs: "bob@repro.test".into(),
+                    cc_addrs: cc_addrs.into(),
+                    date_ts,
+                    snippet: text_body.chars().take(60).collect(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: attachments.iter().any(|a| !a.is_inline),
+                    size_bytes,
+                    eml_rel_path: String::new(),
+                    content_sha256: format!("sha_{id}"),
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: text_body.into(),
+                html_body: None,
+                attachments,
+            }
+        };
+
+        // Mail 1: Carol in CC only, PKG-3 in subject/body, dated 2026-12-07, size 2 MiB, PDF attachment
+        store
+            .insert_message(&make_msg(
+                "m1",
+                "PKG-3 Review Kickoff",
+                "Alan",
+                "alan@repro.test",
+                "Carol Wang <carol@repro.test>",
+                ts_dec07,
+                2 * 1024 * 1024,
+                "Please review PKG-3 scope and confirm deliverables.",
+                vec![AttachmentMeta {
+                    id: "att1".into(),
+                    message_id: "m1".into(),
+                    filename: "Datasheet_PKG-3.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size_bytes: 512 * 1024,
+                    content_id: None,
+                    part_index: 0,
+                    imap_section: None,
+                    is_cached: true,
+                    is_inline: false,
+                }],
+            ))
+            .unwrap();
+
+        // Mail 2: QX-042 in body, dated 2026-12-10, size 200 KiB, Excel attachment
+        store
+            .insert_message(&make_msg(
+                "m2",
+                "Valve Spec Update",
+                "David",
+                "david@repro.test",
+                "",
+                ts_dec10,
+                200 * 1024,
+                "Updated inspection checklist for QX-042 assembly unit.",
+                vec![AttachmentMeta {
+                    id: "att2".into(),
+                    message_id: "m2".into(),
+                    filename: "QX-042_List.xlsx".into(),
+                    content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+                    size_bytes: 64 * 1024,
+                    content_id: None,
+                    part_index: 0,
+                    imap_section: None,
+                    is_cached: true,
+                    is_inline: false,
+                }],
+            ))
+            .unwrap();
+
+        // Mail 3: Recent message (2 days ago) with PKG-30 (boundary negative test!)
+        store
+            .insert_message(&make_msg(
+                "m3",
+                "PKG-30 Recent Dispatch",
+                "Eve",
+                "eve@repro.test",
+                "",
+                now - 2 * 86_400,
+                50 * 1024,
+                "Package PKG-30 shipped recently.",
+                vec![],
+            ))
+            .unwrap();
+
+        // Mail 4: Old message (20 days ago) with QX 042 (space separated)
+        store
+            .insert_message(&make_msg(
+                "m4",
+                "Archive QX 042 Notes",
+                "Frank",
+                "frank@repro.test",
+                "",
+                now - 20 * 86_400,
+                3 * 1024 * 1024,
+                "Historical record for QX 042 assembly.",
+                vec![],
+            ))
+            .unwrap();
+
+        // A: Carol in CC only must hit directly without cc:
+        assert_eq!(store.search_messages("Carol", 10).unwrap().len(), 1, "A: Carol in CC");
+        assert!(
+            store.search_messages("ca", 10).unwrap().iter().any(|m| m.id == "m1"),
+            "A: 2-char CC still hits m1"
+        );
+        assert_eq!(store.search_messages("cc:carol", 10).unwrap().len(), 1, "A: cc:carol still works");
+        // B: Chinese colon, full-width, flexible dates, relative date
+        assert_eq!(store.search_messages("from：Alan", 10).unwrap().len(), 1, "B: from：Alan");
+        let fw_ids: Vec<String> = store.search_messages("ＰＫＧ-3", 10).unwrap().into_iter().map(|m| m.id).collect();
+        let hw_ids: Vec<String> = store.search_messages("PKG-3", 10).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(fw_ids, hw_ids, "B: full-width ＰＫＧ-3 equals half-width PKG-3");
+        assert!(fw_ids.contains(&"m1".to_string()), "B: ＰＫＧ-3 hits m1");
+        assert_eq!(store.search_messages("before:2026/12/08", 10).unwrap().len(), 1, "B: before:2026/12/08");
+        assert_eq!(store.search_messages("after:2026-12-9", 10).unwrap().len(), 3, "B: after:2026-12-9");
+        assert_eq!(store.search_messages("after:7d", 10).unwrap().len(), 1, "B: after:7d");
+        assert_eq!(store.search_messages("before:7d", 10).unwrap().len(), 3, "B: before:7d");
+        assert_eq!(store.search_messages("after:2026-13-40", 10).unwrap().len(), 0, "B/C: invalid date fails closed");
+        // D: Code variants & boundary
+        let pkg3_hits: Vec<String> = store.search_messages("PKG3", 10).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(pkg3_hits, vec!["m1".to_string()], "D: PKG3 hits PKG-3 and NOT PKG-30");
+        let qx042_hits: Vec<String> = store.search_messages("QX042", 10).unwrap().into_iter().map(|m| m.id).collect();
+        assert_eq!(qx042_hits.len(), 2, "D: QX042 hits QX-042 and QX 042");
+        // G: filename:, filetype:, larger:, smaller:
+        assert_eq!(store.search_messages("filename:Datasheet", 10).unwrap().len(), 1, "G: filename:Datasheet");
+        assert_eq!(store.search_messages("filetype:excel", 10).unwrap().len(), 1, "G: filetype:excel");
+        assert_eq!(store.search_messages("larger:1M", 10).unwrap().len(), 2, "G: larger:1M");
+        assert_eq!(store.search_messages("smaller:100K", 10).unwrap().len(), 1, "G: smaller:100K");
+    }
+
+    #[test]
+    fn stage1_migration_v15_to_v16_cc_codes_fullwidth_and_rollback() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mig_v16_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+
+        // Build a genuine v15 database on disk with legacy 7-column messages_fts (no cc_addrs, no code_tokens)
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(super::MIGRATION_0001).unwrap();
+            raw.execute_batch(super::MIGRATION_0002).unwrap();
+            raw.execute_batch(super::MIGRATION_0003).unwrap();
+            raw.execute_batch(super::MIGRATION_0004).unwrap();
+            raw.execute_batch(super::MIGRATION_0005).unwrap();
+            raw.execute_batch(super::MIGRATION_0006).unwrap();
+            raw.execute_batch(super::MIGRATION_0007).unwrap();
+            raw.execute_batch(super::MIGRATION_0008).unwrap();
+            raw.execute_batch(super::MIGRATION_0009).unwrap();
+            raw.execute_batch(super::MIGRATION_0010).unwrap();
+            raw.execute_batch(super::MIGRATION_0011).unwrap();
+            raw.execute_batch(super::MIGRATION_0012).unwrap();
+            raw.execute_batch(super::MIGRATION_0013).unwrap();
+            raw.execute_batch(super::MIGRATION_0014).unwrap();
+            raw.execute_batch(super::MIGRATION_0015).unwrap();
+            raw.execute_batch("PRAGMA user_version = 15;").unwrap();
+
+            raw.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, created_at)
+                 VALUES ('acc_v15', 'imap', 'user@v15.test', 'User', 100)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                 VALUES ('fld_v15', 'acc_v15', 'INBOX', '收件箱', 'inbox')",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO messages (
+                    id, account_id, folder_id, thread_id, subject, from_name, from_addr,
+                    to_addrs, cc_addrs, date_ts, snippet, has_attachment, size_bytes, search_norm
+                 ) VALUES (
+                    'legacy_v15_1', 'acc_v15', 'fld_v15', 'thr_1',
+                    '关于 ＰＫＧ-3 与 QX 042 的评审', 'Alan', 'alan@v15.test',
+                    'bob@v15.test', 'Carol Lin <carol@v15.test>', 1700000000, '评审摘要', 1, 2048,
+                    '关于 ｐｋｇ-3 与 qx 042 的评审 alan alan@v15.test bob@v15.test carol lin <carol@v15.test> 请看正文'
+                 )",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO message_bodies (message_id, text_body, html_body)
+                 VALUES ('legacy_v15_1', '请看正文，含 QX 042 参数与 ＰＫＧ-3 附件。', NULL)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, part_index, is_inline)
+                 VALUES ('att_v15_1', 'legacy_v15_1', 'Spec_QX-042.pdf', 'application/pdf', 1024, 0, 0)",
+                [],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO attachments (id, message_id, filename, content_type, size_bytes, part_index, is_inline)
+                 VALUES ('att_v15_inline', 'legacy_v15_1', 'inline_logo.png', 'image/png', 256, 1, 1)",
+                [],
+            )
+            .unwrap();
+            let rowid: i64 = raw
+                .query_row("SELECT rowid FROM messages WHERE id = 'legacy_v15_1'", [], |r| r.get(0))
+                .unwrap();
+            raw.execute(
+                "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, text_body, attachment_names)
+                 VALUES (?1, 'legacy_v15_1', '关于 ＰＫＧ-3 与 QX 042 的评审', 'Alan alan@v15.test', 'bob@v15.test', '请看正文', 'Spec_QX-042.pdf')",
+                params![rowid],
+            )
+            .unwrap();
+        }
+
+        // Open via StorageStore -> atomically upgrades v15 -> v16 without re-sync
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
+
+        let msg_cnt: i64 = store.conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+        let fts_cnt: i64 = store.conn.query_row("SELECT COUNT(*) FROM messages_fts", [], |r| r.get(0)).unwrap();
+        assert_eq!(msg_cnt, 1);
+        assert_eq!(fts_cnt, 1);
+
+        // Immediately searchable without re-sync: CC, code variants, full-width!
+        assert_eq!(store.search_messages("Carol", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("carol@v15.test", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("PKG3", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("PKG-3", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("QX042", 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages("QX-042", 10).unwrap().len(), 1);
+        // Inline logo must not be indexed in attachment_names
+        assert!(store.search_messages("inline_logo", 10).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify rollback safety: if migration 0016 fails mid-transaction, user_version stays 15 and data stays intact.
+        let dir_rb = std::env::temp_dir().join(format!("rustyfox_mig_rb_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir_rb).unwrap();
+        let rb_path = dir_rb.join("rustyfox.db");
+        {
+            let raw = Connection::open(&rb_path).unwrap();
+            raw.execute_batch(super::MIGRATION_0001).unwrap();
+            raw.execute_batch(super::MIGRATION_0002).unwrap();
+            raw.execute_batch(super::MIGRATION_0003).unwrap();
+            raw.execute_batch(super::MIGRATION_0004).unwrap();
+            raw.execute_batch(super::MIGRATION_0005).unwrap();
+            raw.execute_batch(super::MIGRATION_0006).unwrap();
+            raw.execute_batch(super::MIGRATION_0007).unwrap();
+            raw.execute_batch(super::MIGRATION_0008).unwrap();
+            raw.execute_batch(super::MIGRATION_0009).unwrap();
+            raw.execute_batch(super::MIGRATION_0010).unwrap();
+            raw.execute_batch(super::MIGRATION_0011).unwrap();
+            raw.execute_batch(super::MIGRATION_0012).unwrap();
+            raw.execute_batch(super::MIGRATION_0013).unwrap();
+            raw.execute_batch(super::MIGRATION_0014).unwrap();
+            raw.execute_batch(super::MIGRATION_0015).unwrap();
+            raw.execute_batch("PRAGMA user_version = 15;").unwrap();
+            raw.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, created_at) VALUES ('a1', 'imap', 'a@b.c', 'A', 1)",
+                [],
+            )
+            .unwrap();
+            // Sabotage by dropping `attachments` table so v16 SELECT fails inside the migration transaction.
+            raw.execute_batch("DROP TABLE attachments;").unwrap();
+        }
+        assert!(StorageStore::open_file(&rb_path).is_err(), "sabotaged migration must fail");
+        {
+            let verify = Connection::open(&rb_path).unwrap();
+            let ver: i64 = verify.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap();
+            assert_eq!(ver, 15, "failed v16 migration must roll back user_version to 15");
+            let acct_cnt: i64 = verify.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0)).unwrap();
+            assert_eq!(acct_cnt, 1, "existing data must remain intact after rollback");
+        }
+        let _ = std::fs::remove_dir_all(&dir_rb);
+    }
+
+    #[test]
+    fn stage1_code_variants_matrix_and_boundaries() {
+        let store = StorageStore::open_in_memory().unwrap();
+        store.upsert_account(&Account::new_local_archive("acc_code", "Code")).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_code".into(),
+                account_id: "acc_code".into(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let add = |id: &str, subject: &str, body: &str, att_name: Option<&str>| {
+            let atts = att_name
+                .map(|fnm| {
+                    vec![AttachmentMeta {
+                        id: format!("att_{id}"),
+                        message_id: id.into(),
+                        filename: fnm.into(),
+                        content_type: "application/pdf".into(),
+                        size_bytes: 100,
+                        content_id: None,
+                        part_index: 0,
+                        imap_section: None,
+                        is_cached: true,
+                        is_inline: false,
+                    }]
+                })
+                .unwrap_or_default();
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: id.into(),
+                        account_id: "acc_code".into(),
+                        folder_id: "fld_code".into(),
+                        imap_uid: None,
+                        rfc_message_id: Some(format!("<{id}@code.test>")),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("thr_{id}"),
+                        subject: subject.into(),
+                        from_name: Some("Eng".into()),
+                        from_addr: "eng@code.test".into(),
+                        to_addrs: "me@code.test".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1700000000,
+                        snippet: body.into(),
+                        is_read: false,
+                        is_starred: false,
+                        has_attachment: !atts.is_empty(),
+                        size_bytes: 512,
+                        eml_rel_path: String::new(),
+                        content_sha256: format!("sha_{id}"),
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: body.into(),
+                    html_body: None,
+                    attachments: atts,
+                })
+                .unwrap();
+        };
+
+        add("qx_compact", "Check QX042", "Body QX042 ready", None);
+        add("qx_dash", "Check QX-042", "Body QX-042 ready", None);
+        add("qx_space", "Check QX 042", "Body QX 042 ready", None);
+        add("qx_0420", "Check QX-0420", "Body QX-0420 other", None);
+
+        add("pkg_compact", "Item PKG3", "Body PKG3", Some("PKG3_spec.pdf"));
+        add("pkg_dash", "Item PKG-3", "Body PKG-3", Some("PKG-3_spec.pdf"));
+        add("pkg_space", "Item PKG 3", "Body PKG 3", None);
+        add("pkg_30_dash", "Item PKG-30", "Body PKG-30", Some("PKG-30_spec.pdf"));
+        add("pkg_30_compact", "Item PKG30", "Body PKG30", None);
+        add("pkg_3a", "Item PKG-3A", "Body PKG-3A", None);
+        add("short_p3", "Pump P-3", "Check P-3 seal", None);
+        add("short_p30", "Pump P-30", "Check P-30 seal", None);
+
+        let ids_for = |q: &str| -> Vec<String> {
+            let mut v: Vec<String> = store.search_messages(q, 50).unwrap().into_iter().map(|m| m.id).collect();
+            v.sort();
+            v
+        };
+
+        // QX042 / QX-042 / "QX 042" / QX 042 all hit the 3 QX042 variants; QX042 & "QX 042" exclude QX-0420
+        let qx_expected = vec!["qx_compact".to_string(), "qx_dash".into(), "qx_space".into()];
+        assert_eq!(ids_for("QX042"), qx_expected);
+        assert_eq!(ids_for("\"QX 042\""), qx_expected);
+        // QX-042 keeps existing literal substring matching on QX-0420 while adding QX042 & QX 042
+        let qx_dash_hits = ids_for("QX-042");
+        for id in &qx_expected {
+            assert!(qx_dash_hits.contains(id), "QX-042 must hit {id}");
+        }
+        assert!(ids_for("QX 042").iter().filter(|id| qx_expected.contains(id)).count() == 3);
+
+        // PKG3 hits PKG3, PKG-3, PKG 3, AND keeps existing substring hit on PKG30,
+        // while STRICTLY NOT hitting PKG-30 or PKG-3A!
+        let pkg3_hits = ids_for("PKG3");
+        assert!(pkg3_hits.contains(&"pkg_compact".to_string()));
+        assert!(pkg3_hits.contains(&"pkg_dash".to_string()));
+        assert!(pkg3_hits.contains(&"pkg_space".to_string()));
+        assert!(pkg3_hits.contains(&"pkg_30_compact".to_string()), "existing substring PKG3->PKG30 preserved");
+        assert!(!pkg3_hits.contains(&"pkg_30_dash".to_string()), "PKG3 must NOT hit PKG-30");
+        assert!(!pkg3_hits.contains(&"pkg_3a".to_string()), "PKG3 must NOT hit PKG-3A");
+
+        // "PKG 3" matches all 3 PKG3 forms and neither PKG-30 nor PKG30
+        assert_eq!(
+            ids_for("\"PKG 3\""),
+            vec!["pkg_compact".to_string(), "pkg_dash".into(), "pkg_space".into()]
+        );
+
+        // 2-char code P3 matches P-3 and NOT P-30
+        assert_eq!(ids_for("P3"), vec!["short_p3".to_string()]);
+
+        // subject:PKG3 & filename:PKG3 match PKG-3 without matching PKG-30
+        let subj_hits = ids_for("subject:PKG3");
+        assert!(subj_hits.contains(&"pkg_dash".to_string()));
+        assert!(subj_hits.contains(&"pkg_space".to_string()));
+        assert!(!subj_hits.contains(&"pkg_30_dash".to_string()));
+
+        let fn_hits = ids_for("filename:PKG3");
+        assert_eq!(fn_hits, vec!["pkg_compact".to_string(), "pkg_dash".into()]);
+
+        // Exclusion -PKG3 excludes PKG-3 too, without excluding PKG-30
+        let ex_hits = ids_for("Item -PKG3");
+        assert!(!ex_hits.contains(&"pkg_dash".to_string()));
+        assert!(ex_hits.contains(&"pkg_30_dash".to_string()));
+    }
+
+    #[test]
+    fn stage1_attachment_filters_and_size_boundaries() {
+        let store = StorageStore::open_in_memory().unwrap();
+        store.upsert_account(&Account::new_local_archive("acc_g", "G")).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_g".into(),
+                account_id: "acc_g".into(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let att = |mid: &str, idx: usize, name: &str, ct: &str, is_inline: bool, cid: Option<&str>| {
+            AttachmentMeta {
+                id: format!("{mid}_a{idx}"),
+                message_id: mid.into(),
+                filename: name.into(),
+                content_type: ct.into(),
+                size_bytes: 1024,
+                content_id: cid.map(str::to_string),
+                part_index: idx,
+                imap_section: None,
+                is_cached: true,
+                is_inline,
+            }
+        };
+
+        let insert = |id: &str, size_bytes: u64, sync_state: MessageSyncState, atts: Vec<AttachmentMeta>| {
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: id.into(),
+                        account_id: "acc_g".into(),
+                        folder_id: "fld_g".into(),
+                        imap_uid: None,
+                        rfc_message_id: Some(format!("<{id}@g.test>")),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("thr_{id}"),
+                        subject: format!("Msg {id}"),
+                        from_name: None,
+                        from_addr: "a@g.test".into(),
+                        to_addrs: "b@g.test".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1700000000,
+                        snippet: "body".into(),
+                        is_read: false,
+                        is_starred: false,
+                        has_attachment: atts.iter().any(|a| !a.is_inline),
+                        size_bytes,
+                        eml_rel_path: String::new(),
+                        content_sha256: format!("sha_{id}"),
+                        sync_state,
+                        sender_auth: SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: "body".into(),
+                    html_body: None,
+                    attachments: atts,
+                })
+                .unwrap();
+        };
+
+        // m_same: has 报价单.pdf AND 计划.xlsx (exact 1 MiB)
+        insert(
+            "m_same",
+            1024 * 1024,
+            MessageSyncState::Full,
+            vec![
+                att("m_same", 0, "项目 报价单.pdf", "application/pdf", false, None),
+                att("m_same", 1, "计划.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", false, None),
+            ],
+        );
+        // m_split: has 报价单.xlsx AND other.pdf (different attachments! size = 1 MiB + 1)
+        insert(
+            "m_split",
+            1024 * 1024 + 1,
+            MessageSyncState::Full,
+            vec![
+                att("m_split", 0, "报价单.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", false, None),
+                att("m_split", 1, "other.pdf", "application/pdf", false, None),
+            ],
+        );
+        // m_inline_only: ONLY inline signature PNG + Word doc + CAD dwg + PPT + ZIP (size = 1 MiB - 1, headers_only)
+        insert(
+            "m_misc",
+            1024 * 1024 - 1,
+            MessageSyncState::HeadersOnly,
+            vec![
+                att("m_misc", 0, "sig_banner.png", "image/png", true, Some("<sig@cid>")),
+                att("m_misc", 1, "cid_logo.png", "image/png", false, Some("<logo@cid>")),
+                att("m_misc", 2, "spec.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", false, None),
+                att("m_misc", 3, "deck.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation", false, None),
+                att("m_misc", 4, "bundle.zip", "application/zip", false, None),
+                att("m_misc", 5, "piping.dwg", "application/octet-stream", false, None),
+            ],
+        );
+        // m_real_img: real non-inline image attachment (size = 500 KiB)
+        insert(
+            "m_real_img",
+            500 * 1024,
+            MessageSyncState::Full,
+            vec![att("m_real_img", 0, "site_photo.jpg", "image/jpeg", false, None)],
+        );
+
+        let ids_for = |q: &str| -> Vec<String> {
+            let mut v: Vec<String> = store.search_messages(q, 50).unwrap().into_iter().map(|m| m.id).collect();
+            v.sort();
+            v
+        };
+
+        // Chinese & quoted filename:
+        assert_eq!(ids_for("filename:\"项目 报价单\""), vec!["m_same".to_string()]);
+        assert_eq!(ids_for("filename:报价单"), vec!["m_same".to_string(), "m_split".into()]);
+
+        // Same-attachment rule for filename: + single filetype:
+        assert_eq!(
+            ids_for("filename:报价单 filetype:pdf"),
+            vec!["m_same".to_string()],
+            "filename: + single filetype: must match the SAME non-inline attachment"
+        );
+        // Multiple distinct filetype: filters match emails carrying BOTH types
+        assert_eq!(
+            ids_for("filetype:pdf filetype:excel"),
+            vec!["m_same".to_string(), "m_split".into()]
+        );
+
+        // Inline images excluded from both filename: and filetype:image
+        assert!(ids_for("filename:sig_banner").is_empty());
+        assert!(ids_for("filename:cid_logo").is_empty());
+        assert_eq!(ids_for("filetype:image"), vec!["m_real_img".to_string()]);
+        assert_eq!(ids_for("filetype:图片"), vec!["m_real_img".to_string()]);
+
+        // All categories & specific extensions
+        assert_eq!(ids_for("filetype:word"), vec!["m_misc".to_string()]);
+        assert_eq!(ids_for("filetype:ppt"), vec!["m_misc".to_string()]);
+        assert_eq!(ids_for("filetype:archive"), vec!["m_misc".to_string()]);
+        assert_eq!(ids_for("filetype:dwg"), vec!["m_misc".to_string()]);
+        assert_eq!(ids_for("filetype:.pptx"), vec!["m_misc".to_string()]);
+
+        // Size boundaries: strict > for larger:, strict < for smaller:, works on headers_only too
+        assert_eq!(ids_for("larger:1M"), vec!["m_split".to_string()]);
+        assert_eq!(ids_for("smaller:1M"), vec!["m_misc".to_string(), "m_real_img".into()]);
+        assert_eq!(ids_for("larger:600K smaller:1M"), vec!["m_misc".to_string()]);
+    }
+
+    #[test]
+    fn stage1_match_contexts_single_and_thread_modes() {
+        let store = StorageStore::open_in_memory().unwrap();
+        store.upsert_account(&Account::new_local_archive("acc_e", "E")).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_e".into(),
+                account_id: "acc_e".into(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        // Thread with 2 messages: older m_old matches QX-042 in HTML-only body; newer m_new just says "Approved!"
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_old".into(),
+                    account_id: "acc_e".into(),
+                    folder_id: "fld_e".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<old@e.test>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_e1".into(),
+                    subject: "Equipment Sign-off".into(),
+                    from_name: Some("Alice".into()),
+                    from_addr: "alice@e.test".into(),
+                    to_addrs: "bob@e.test".into(),
+                    cc_addrs: "Carol <carol@e.test>".into(),
+                    date_ts: 1700000100,
+                    snippet: "Equipment signoff summary".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 1000,
+                    eml_rel_path: String::new(),
+                    content_sha256: "sha_old".into(),
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: String::new(),
+                html_body: Some(
+                    "<html><body><script>evil()</script><p>Leading context text before the critical valve <b>QX-042</b> inspection sign-off note.</p></body></html>".into(),
+                ),
+                attachments: vec![],
+            })
+            .unwrap();
+
+        // Manually inject QX-042 into FTS/text_body? Note: in real ingest, parse_eml extracts text_body from HTML;
+        // let's test HTML-in-text_body + HTML-only via update so both match!
+        store
+            .upgrade_message_to_body_only(
+                "m_old",
+                "<div><script>evil()</script>Leading context text before the critical valve <b>QX-042</b> inspection sign-off note.</div>",
+                Some("<p>QX-042</p>"),
+                "Equipment signoff summary",
+                None,
+            )
+            .unwrap();
+
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_new".into(),
+                    account_id: "acc_e".into(),
+                    folder_id: "fld_e".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<new@e.test>".into()),
+                    in_reply_to: Some("<old@e.test>".into()),
+                    references: vec!["<old@e.test>".into()],
+                    thread_id: "thr_e1".into(),
+                    subject: "Re: Equipment Sign-off".into(),
+                    from_name: Some("Bob".into()),
+                    from_addr: "bob@e.test".into(),
+                    to_addrs: "alice@e.test".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1700000200,
+                    snippet: "Approved, thanks!".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 500,
+                    eml_rel_path: String::new(),
+                    content_sha256: "sha_new".into(),
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: "Approved, thanks!".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+
+        // Single-message mode: body hit excerpt is plain text (no HTML tags)
+        let (rows, total) = store.search_messages_page("QX042", None, None, 20, 0).unwrap();
+        assert_eq!(total, 1);
+        let ctxs = store.compute_match_contexts_for_messages("QX042", &rows).unwrap();
+        let c = ctxs.get("m_old").expect("m_old match context");
+        assert_eq!(c.matched_field, rustyfox_core::search::SearchMatchField::Body);
+        assert!(c.excerpt.contains("QX-042"));
+        assert!(!c.excerpt.contains('<'));
+        assert!(!c.excerpt.contains("evil()"));
+
+        // Thread mode: latest_message is m_new ("Approved"), but match context locates m_old!
+        let (threads, t_total) = store
+            .search_threads_page("QX042", None, None, MessageSortBy::DateDesc, 20, 0)
+            .unwrap();
+        assert_eq!(t_total, 1);
+        assert_eq!(threads[0].latest_message.id, "m_new");
+        let t_ctxs = store
+            .compute_match_contexts_for_threads("QX042", None, None, None, None, None, &threads)
+            .unwrap();
+        let tc = t_ctxs.get(&threads[0].thread_id).expect("thread match context");
+        assert_eq!(tc.matched_message_id, "m_old");
+        assert_eq!(tc.matched_field, rustyfox_core::search::SearchMatchField::Body);
+        assert!(tc.excerpt.contains("QX-042"));
+
+        // CC-only hit reports Cc and falls back to snippet
+        let (cc_rows, _) = store.search_messages_page("Carol", None, None, 20, 0).unwrap();
+        let cc_ctxs = store.compute_match_contexts_for_messages("Carol", &cc_rows).unwrap();
+        let cc = cc_ctxs.get("m_old").expect("cc context");
+        assert_eq!(cc.matched_field, rustyfox_core::search::SearchMatchField::Cc);
+        assert_eq!(cc.excerpt, "Equipment signoff summary");
+
+        // Empty query produces empty match_contexts
+        assert!(store.compute_match_contexts_for_messages("", &rows).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stage1_local_coverage_signals() {
+        use rustyfox_core::model::{AccountKind, AccountSyncPolicy, SyncDownloadScope, SyncTimeWindow, TlsMode};
+        use rustyfox_core::search::LocalCoverageReason;
+
+        let store = StorageStore::open_in_memory().unwrap();
+
+        // 1. LocalArchive only -> always complete
+        store.upsert_account(&Account::new_local_archive("acc_loc", "Local")).unwrap();
+        let cov_loc = store.get_search_local_coverage(Some("acc_loc"), None, None).unwrap();
+        assert!(!cov_loc.may_be_incomplete);
+        assert!(!cov_loc.has_imap_accounts);
+
+        // 2. Online IMAP account with zero folders -> NeverSynced
+        store
+            .upsert_account(&Account {
+                id: "acc_imap".into(),
+                kind: AccountKind::Imap,
+                email: "me@imap.test".into(),
+                display_name: "Me".into(),
+                imap_host: "imap.test".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.test".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "me@imap.test".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .unwrap();
+        let cov_new = store.get_search_local_coverage(Some("acc_imap"), None, None).unwrap();
+        assert!(cov_new.may_be_incomplete);
+        assert!(cov_new.has_imap_accounts);
+        assert!(cov_new.reasons.contains(&LocalCoverageReason::NeverSynced));
+
+        // 3. Add fully synced Inbox -> complete!
+        store
+            .upsert_folder(&Folder {
+                id: "fld_imap_in".into(),
+                account_id: "acc_imap".into(),
+                imap_name: "INBOX".into(),
+                display_name: "收件箱".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 10,
+                unread_count: 0,
+            })
+            .unwrap();
+        store.mark_folder_sync_initialized("fld_imap_in").unwrap();
+        store
+            .save_folder_sync_snapshot(
+                "fld_imap_in",
+                &FolderSyncSnapshot {
+                    status_messages: Some(10),
+                    status_uidnext: Some(11),
+                    status_unseen: Some(0),
+                    highest_modseq: Some(1),
+                    sync_complete: true,
+                    last_full_reconcile_at: 1700000000,
+                    sync_policy_fingerprint: "fp".into(),
+                },
+            )
+            .unwrap();
+        let cov_full = store.get_search_local_coverage(Some("acc_imap"), None, None).unwrap();
+        assert!(!cov_full.may_be_incomplete, "full synced IMAP should be complete: {:?}", cov_full);
+
+        // 4. Policy time_window = Days30 + sync_junk_and_trash = false + retention = PruneToHeaders
+        let mut pol = AccountSyncPolicy::default_for_account("acc_imap");
+        pol.time_window = SyncTimeWindow::Days30;
+        pol.sync_junk_and_trash = false;
+        pol.retention_policy = RetentionPolicy::PruneToHeaders;
+        store.upsert_account_sync_policy(&pol).unwrap();
+
+        let cov_pol = store.get_search_local_coverage(Some("acc_imap"), None, None).unwrap();
+        assert!(cov_pol.may_be_incomplete);
+        assert_eq!(cov_pol.limited_time_window, Some(SyncTimeWindow::Days30));
+        assert!(cov_pol.reasons.contains(&LocalCoverageReason::TimeWindowLimited));
+        assert!(cov_pol.reasons.contains(&LocalCoverageReason::ExcludedFolders));
+        assert!(cov_pol.reasons.contains(&LocalCoverageReason::RetentionPruning));
+
+        // Scoped to Inbox folder directly: ExcludedFolders should NOT trigger for Inbox itself
+        let cov_inbox = store
+            .get_search_local_coverage(Some("acc_imap"), Some("fld_imap_in"), None)
+            .unwrap();
+        assert!(!cov_inbox.reasons.contains(&LocalCoverageReason::ExcludedFolders));
+
+        // 5. Add a headers_only message -> HeadersOnlyMessages + headers_only_count = 1
+        pol.download_scope = SyncDownloadScope::Full;
+        pol.time_window = SyncTimeWindow::All;
+        pol.sync_junk_and_trash = true;
+        pol.retention_policy = RetentionPolicy::KeepLocal;
+        store.upsert_account_sync_policy(&pol).unwrap();
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_hdr".into(),
+                    account_id: "acc_imap".into(),
+                    folder_id: "fld_imap_in".into(),
+                    imap_uid: Some(1),
+                    rfc_message_id: None,
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_hdr".into(),
+                    subject: "Header only".into(),
+                    from_name: None,
+                    from_addr: "x@y.z".into(),
+                    to_addrs: "me@imap.test".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1700000000,
+                    snippet: String::new(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 50000,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                    sync_state: MessageSyncState::HeadersOnly,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: String::new(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+        let cov_hdr = store.get_search_local_coverage(Some("acc_imap"), None, None).unwrap();
+        assert!(cov_hdr.may_be_incomplete);
+        assert_eq!(cov_hdr.headers_only_count, 1);
+        assert!(cov_hdr.reasons.contains(&LocalCoverageReason::HeadersOnlyMessages));
+    }
+
+    #[test]
+    fn stage1_allowed_accounts_strictly_enforced_with_new_search_features() {
+        let store = StorageStore::open_in_memory().unwrap();
+        for (aid, fid, cc, subj, fname) in [
+            ("acc_a", "fld_a", "Carol <carol@a.test>", "PKG-3 Alpha", "Datasheet_A.pdf"),
+            ("acc_b", "fld_b", "Carol <carol@b.test>", "PKG-3 Beta", "Datasheet_B.pdf"),
+        ] {
+            store.upsert_account(&Account::new_local_archive(aid, aid)).unwrap();
+            store
+                .upsert_folder(&Folder {
+                    id: fid.into(),
+                    account_id: aid.into(),
+                    imap_name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    role: FolderRole::Inbox,
+                    uid_validity: Some(1),
+                    last_uid: 0,
+                    unread_count: 0,
+                })
+                .unwrap();
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: format!("m_{aid}"),
+                        account_id: aid.into(),
+                        folder_id: fid.into(),
+                        imap_uid: None,
+                        rfc_message_id: Some(format!("<{aid}@x.test>")),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("thr_{aid}"),
+                        subject: subj.into(),
+                        from_name: Some("Alan".into()),
+                        from_addr: "alan@x.test".into(),
+                        to_addrs: "bob@x.test".into(),
+                        cc_addrs: cc.into(),
+                        date_ts: Utc::now().timestamp() - 3600,
+                        snippet: "s".into(),
+                        is_read: false,
+                        is_starred: false,
+                        has_attachment: true,
+                        size_bytes: 2 * 1024 * 1024,
+                        eml_rel_path: String::new(),
+                        content_sha256: format!("sha_{aid}"),
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: "body".into(),
+                    html_body: None,
+                    attachments: vec![AttachmentMeta {
+                        id: format!("att_{aid}"),
+                        message_id: format!("m_{aid}"),
+                        filename: fname.into(),
+                        content_type: "application/pdf".into(),
+                        size_bytes: 1024,
+                        content_id: None,
+                        part_index: 0,
+                        imap_section: None,
+                        is_cached: true,
+                        is_inline: false,
+                    }],
+                })
+                .unwrap();
+        }
+
+        let only_a = vec!["acc_a".to_string()];
+        for q in ["Carol", "PKG3", "filename:Datasheet", "filetype:pdf", "larger:1M", "after:7d"] {
+            let hits = store.search_messages_for_accounts(q, &only_a, 10).unwrap();
+            assert_eq!(hits.len(), 1, "query `{q}` must return only allowed account");
+            assert_eq!(hits[0].account_id, "acc_a");
+        }
+    }
+
+    #[test]
+    fn stage2_saved_searches_crud_and_deleted_scope_detection() {
+        use rustyfox_core::search::SavedSearchScopeStatus;
+
+        let store = StorageStore::open_in_memory().unwrap();
+        store.upsert_account(&Account::new_local_archive("acc_s1", "工作邮箱")).unwrap();
+        store.upsert_account(&Account::new_local_archive("acc_s2", "个人邮箱")).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_s1_in".into(),
+                account_id: "acc_s1".into(),
+                imap_name: "INBOX".into(),
+                display_name: "收件箱".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_s1_proj".into(),
+                account_id: "acc_s1".into(),
+                imap_name: "Projects".into(),
+                display_name: "项目".into(),
+                role: FolderRole::Custom,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        // 1. Save folder-scoped, account-scoped, and global presets
+        let p_fld = store
+            .upsert_saved_search(None, "项目PDF", "filetype:pdf after:7d", Some("acc_s1"), Some("fld_s1_proj"))
+            .unwrap();
+        assert_eq!(p_fld.scope_status, SavedSearchScopeStatus::Valid);
+        assert_eq!(p_fld.account_label, "工作邮箱");
+        assert_eq!(p_fld.folder_label, "项目");
+
+        let p_acct = store
+            .upsert_saved_search(None, "个人未读", "is:unread", Some("acc_s2"), None)
+            .unwrap();
+        assert_eq!(p_acct.scope_status, SavedSearchScopeStatus::Valid);
+
+        let p_all = store
+            .upsert_saved_search(None, "大附件", "larger:5M", None, None)
+            .unwrap();
+        assert_eq!(p_all.scope_status, SavedSearchScopeStatus::Valid);
+        assert!(p_all.account_id.is_none());
+        assert!(p_all.folder_id.is_none());
+
+        // 2. Rename preset
+        let renamed = store.rename_saved_search(&p_fld.id, "项目PDF-7天").unwrap().unwrap();
+        assert_eq!(renamed.name, "项目PDF-7天");
+
+        // 3. Delete folder -> saved search MUST NOT silently become global (folder_id preserved, scope_status = MissingFolder)
+        store.delete_folder("fld_s1_proj").unwrap();
+        let after_fld_del = store.list_saved_searches().unwrap();
+        let found_fld = after_fld_del.iter().find(|s| s.id == p_fld.id).unwrap();
+        assert_eq!(found_fld.scope_status, SavedSearchScopeStatus::MissingFolder);
+        assert_eq!(found_fld.folder_id.as_deref(), Some("fld_s1_proj"));
+        assert_eq!(found_fld.folder_label, "项目");
+
+        // 4. Delete account -> saved search MUST NOT silently become global (account_id preserved, scope_status = MissingAccount)
+        store.delete_account("acc_s2", false).unwrap();
+        let after_acct_del = store.list_saved_searches().unwrap();
+        let found_acct = after_acct_del.iter().find(|s| s.id == p_acct.id).unwrap();
+        assert_eq!(found_acct.scope_status, SavedSearchScopeStatus::MissingAccount);
+        assert_eq!(found_acct.account_id.as_deref(), Some("acc_s2"));
+        assert_eq!(found_acct.account_label, "个人邮箱");
+
+        // 5. Delete preset
+        assert!(store.delete_saved_search(&p_all.id).unwrap());
+        assert_eq!(store.list_saved_searches().unwrap().len(), 2);
+    }

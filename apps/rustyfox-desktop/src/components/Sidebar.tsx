@@ -42,10 +42,12 @@ import type {
   PinnedSidebarItem,
   ResolvedLanguage,
   SettingsSection,
+  ShellStatus,
   ShortcutScheme,
   WorkspaceTab,
 } from "../types";
 import { getSchemeLabel } from "../utils/mail";
+import type { RoutineSyncState } from "./StatusBar";
 import { useClampedMenuPosition } from "./WorkspaceContextMenus";
 
 const FOLDER_DRAG_MIME = "application/x-rustyfox-folder";
@@ -114,6 +116,11 @@ interface SidebarProps {
   shortcutScheme: ShortcutScheme;
   strokeW: number;
   draggingPayload: DragMessagesPayload | null;
+  mcpStatus?: ShellStatus | null;
+  mcpActive?: boolean;
+  onOpenMcpTab?: () => void;
+  routineSync?: RoutineSyncState | null;
+  onOpenSyncStatus?: () => void;
   onToggleCollapse: () => void;
   onChangeRailWidth?: (width: number) => void;
   onToggleViewsCollapsed?: () => void;
@@ -155,36 +162,88 @@ export interface FolderRowNode {
 function roleIcon(role: Folder["role"], strokeW: number) {
   switch (role) {
     case "inbox":
-      return <Inbox size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon tone-inbox">
+          <Inbox size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "sent":
-      return <Send size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <Send size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "drafts":
-      return <FileText size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <FileText size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "junk":
-      return <ShieldAlert size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <ShieldAlert size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "archive":
-      return <Archive size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <Archive size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "trash":
-      return <Trash2 size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <Trash2 size={14} strokeWidth={strokeW} />
+        </span>
+      );
     default:
-      return <FolderIcon size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <FolderIcon size={14} strokeWidth={strokeW} />
+        </span>
+      );
   }
 }
 
 function viewIcon(view: QuickViewId, strokeW: number) {
   switch (view) {
     case "unified_inbox":
-      return <Inbox size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon tone-inbox">
+          <Inbox size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "all":
-      return <Mail size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <Mail size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "unread":
-      return <MailOpen size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <MailOpen size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "starred":
-      return <Star size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon tone-star">
+          <Star size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "has_attachment":
-      return <Paperclip size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <Paperclip size={14} strokeWidth={strokeW} />
+        </span>
+      );
     case "today":
-      return <Calendar size={15} strokeWidth={strokeW} />;
+      return (
+        <span className="rf-nav-icon">
+          <Calendar size={14} strokeWidth={strokeW} />
+        </span>
+      );
   }
 }
 
@@ -418,6 +477,11 @@ export function Sidebar({
   shortcutScheme,
   strokeW,
   draggingPayload,
+  mcpStatus = null,
+  mcpActive = false,
+  onOpenMcpTab,
+  routineSync = null,
+  onOpenSyncStatus,
   onToggleCollapse,
   onChangeRailWidth,
   onToggleViewsCollapsed,
@@ -689,6 +753,7 @@ export function Sidebar({
 
   const quickViews: QuickViewId[] = ["unified_inbox", "all", "unread", "starred", "has_attachment", "today"];
   const railRef = useRef<HTMLElement | null>(null);
+  const railScrollRef = useRef<HTMLDivElement | null>(null);
   const railGlideRef = useRef<HTMLDivElement | null>(null);
   const activeNavKey = suppressFolderHighlight
     ? null
@@ -697,7 +762,7 @@ export function Sidebar({
       : activeFolderId
         ? `folder:${activeFolderId}`
         : activeTabKind ?? null;
-  useVerticalRowGlide(railRef, railGlideRef, ".rf-nav-item.active", activeNavKey, !railCollapsed);
+  useVerticalRowGlide(railScrollRef, railGlideRef, ".rf-nav-item.active", activeNavKey, !railCollapsed);
 
   return (
     <>
@@ -707,8 +772,8 @@ export function Sidebar({
         style={!railCollapsed ? { width: railWidth } : undefined}
         aria-label={t("sidebar.navAria")}
       >
-        <div ref={railGlideRef} className="rf-rail-glide" aria-hidden="true" />
-        <div>
+        <div ref={railScrollRef} className="rf-rail-scroll">
+          <div ref={railGlideRef} className="rf-rail-glide" aria-hidden="true" />
           {/* Views heading */}
           <div className="rf-rail-section-title" style={{ paddingTop: 2 }}>
             {!railCollapsed && (
@@ -1359,89 +1424,82 @@ export function Sidebar({
           </div>
         </div>
 
-        {/* Footer — compact icon bar + labeled Settings by default when expanded, toggleable to full list */}
-        <div className="rf-rail-footer">
+        {/* Footer — pinned at bottom; single-row quiet icon bar by default, expandable to full labeled list */}
+        <div className={`rf-rail-footer${footerExpanded && !railCollapsed ? " expanded" : ""}`}>
           {!railCollapsed && !footerExpanded ? (
-            <>
-              <div className="rf-rail-footer-bar">
-                <button
-                  type="button"
-                  className={`rf-icon-btn${activeTabKind === "attachments" ? " active" : ""}`}
-                  onClick={() => onOpenSingletonTab("attachments")}
-                  aria-label={t("sidebar.attachments")}
-                  title={t("sidebar.attachmentsTip")}
-                >
-                  <Paperclip size={14} strokeWidth={strokeW} />
-                </button>
-                <button
-                  type="button"
-                  className={`rf-icon-btn${activeTabKind === "contacts" ? " active" : ""}`}
-                  onClick={() => onOpenSingletonTab("contacts")}
-                  aria-label={t("sidebar.contacts")}
-                  title={t("sidebar.contactsTip")}
-                >
-                  <Users size={14} strokeWidth={strokeW} />
-                </button>
-                <button
-                  type="button"
-                  className={`rf-icon-btn${activeTabKind === "filters_labels" ? " active" : ""}`}
-                  onClick={() => onOpenSingletonTab("filters_labels")}
-                  aria-label={t("sidebar.filtersLabels")}
-                  title={t("sidebar.filtersLabelsTip")}
-                >
-                  <Filter size={14} strokeWidth={strokeW} />
-                </button>
-                <button
-                  type="button"
-                  className={`rf-icon-btn${activeTabKind === "accounts_archive" && activeAccountsSection === "accounts" ? " active" : ""}`}
-                  onClick={() => onOpenSingletonTab("accounts_archive", "accounts")}
-                  aria-label={t("sidebar.accounts")}
-                  title={t("sidebar.accountsTip")}
-                >
-                  <Server size={14} strokeWidth={strokeW} />
-                </button>
-                <button
-                  type="button"
-                  className={`rf-icon-btn${activeTabKind === "accounts_archive" && activeAccountsSection === "archive" ? " active" : ""}`}
-                  onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
-                  aria-label={t("sidebar.importArchive")}
-                  title={t("sidebar.importArchiveTip")}
-                >
-                  <FolderInput size={14} strokeWidth={strokeW} />
-                </button>
-              </div>
-              <div className="rf-rail-footer-settings-row">
-                <button
-                  type="button"
-                  className={`rf-nav-item${settingsActive ? " active" : ""}`}
-                  style={{ marginBottom: 0, flex: 1 }}
-                  onClick={() => onOpenSettings()}
-                  title={t("sidebar.settingsTip")}
-                >
-                  <span className="rf-nav-left">
-                    <Settings size={15} strokeWidth={strokeW} />
-                    <span className="rf-nav-label">{t("sidebar.settings")}</span>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className="rf-icon-btn"
-                  style={{ width: 24, height: 26, flexShrink: 0 }}
-                  onClick={toggleFooter}
-                  aria-expanded={false}
-                  aria-label={t("sidebar.footerExpandAria")}
-                  title={t("sidebar.footerExpandTitle")}
-                >
-                  <ChevronUp size={13} />
-                </button>
-              </div>
-            </>
+            <div className="rf-rail-footer-bar">
+              <button
+                type="button"
+                className={`rf-rail-icon-tool${activeTabKind === "attachments" ? " active" : ""}`}
+                onClick={() => onOpenSingletonTab("attachments")}
+                aria-label={t("sidebar.attachments")}
+                title={t("sidebar.attachmentsTip")}
+              >
+                <Paperclip size={14} strokeWidth={strokeW} />
+              </button>
+              <button
+                type="button"
+                className={`rf-rail-icon-tool${activeTabKind === "contacts" ? " active" : ""}`}
+                onClick={() => onOpenSingletonTab("contacts")}
+                aria-label={t("sidebar.contacts")}
+                title={t("sidebar.contactsTip")}
+              >
+                <Users size={14} strokeWidth={strokeW} />
+              </button>
+              <button
+                type="button"
+                className={`rf-rail-icon-tool${activeTabKind === "filters_labels" ? " active" : ""}`}
+                onClick={() => onOpenSingletonTab("filters_labels")}
+                aria-label={t("sidebar.filtersLabels")}
+                title={t("sidebar.filtersLabelsTip")}
+              >
+                <Filter size={14} strokeWidth={strokeW} />
+              </button>
+              <button
+                type="button"
+                className={`rf-rail-icon-tool${activeTabKind === "accounts_archive" && activeAccountsSection === "accounts" ? " active" : ""}`}
+                onClick={() => onOpenSingletonTab("accounts_archive", "accounts")}
+                aria-label={t("sidebar.accounts")}
+                title={t("sidebar.accountsTip")}
+              >
+                <Server size={14} strokeWidth={strokeW} />
+              </button>
+              <button
+                type="button"
+                className={`rf-rail-icon-tool${activeTabKind === "accounts_archive" && activeAccountsSection === "archive" ? " active" : ""}`}
+                onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
+                aria-label={t("sidebar.importArchive")}
+                title={t("sidebar.importArchiveTip")}
+              >
+                <FolderInput size={14} strokeWidth={strokeW} />
+              </button>
+              <button
+                type="button"
+                className={`rf-rail-icon-tool${settingsActive ? " active" : ""}`}
+                onClick={() => onOpenSettings()}
+                aria-label={t("sidebar.settings")}
+                title={t("sidebar.settingsTip")}
+              >
+                <Settings size={14} strokeWidth={strokeW} />
+              </button>
+              <button
+                type="button"
+                className="rf-rail-icon-tool rf-rail-icon-expand"
+                onClick={toggleFooter}
+                aria-expanded={false}
+                aria-label={t("sidebar.footerExpandAria")}
+                title={t("sidebar.footerExpandTitle")}
+              >
+                <ChevronUp size={13} strokeWidth={strokeW} />
+              </button>
+            </div>
           ) : (
             <>
               <button
                 type="button"
                 className={`rf-nav-item${activeTabKind === "attachments" ? " active" : ""}`}
                 onClick={() => onOpenSingletonTab("attachments")}
+                aria-label={t("sidebar.attachments")}
                 title={t("sidebar.attachmentsTip")}
               >
                 <span className="rf-nav-left">
@@ -1453,6 +1511,7 @@ export function Sidebar({
                 type="button"
                 className={`rf-nav-item${activeTabKind === "contacts" ? " active" : ""}`}
                 onClick={() => onOpenSingletonTab("contacts")}
+                aria-label={t("sidebar.contacts")}
                 title={t("sidebar.contactsTip")}
               >
                 <span className="rf-nav-left">
@@ -1464,6 +1523,7 @@ export function Sidebar({
                 type="button"
                 className={`rf-nav-item${activeTabKind === "filters_labels" ? " active" : ""}`}
                 onClick={() => onOpenSingletonTab("filters_labels")}
+                aria-label={t("sidebar.filtersLabels")}
                 title={t("sidebar.filtersLabelsTip")}
               >
                 <span className="rf-nav-left">
@@ -1475,6 +1535,7 @@ export function Sidebar({
                 type="button"
                 className={`rf-nav-item${activeTabKind === "accounts_archive" && activeAccountsSection === "accounts" ? " active" : ""}`}
                 onClick={() => onOpenSingletonTab("accounts_archive", "accounts")}
+                aria-label={t("sidebar.accounts")}
                 title={t("sidebar.accountsTip")}
               >
                 <span className="rf-nav-left">
@@ -1486,6 +1547,7 @@ export function Sidebar({
                 type="button"
                 className={`rf-nav-item${activeTabKind === "accounts_archive" && activeAccountsSection === "archive" ? " active" : ""}`}
                 onClick={() => onOpenSingletonTab("accounts_archive", "archive")}
+                aria-label={t("sidebar.importArchive")}
                 title={t("sidebar.importArchiveTip")}
               >
                 <span className="rf-nav-left">
@@ -1499,6 +1561,7 @@ export function Sidebar({
                   className={`rf-nav-item${settingsActive ? " active" : ""}`}
                   style={{ flex: 1, marginBottom: 0 }}
                   onClick={() => onOpenSettings()}
+                  aria-label={t("sidebar.settings")}
                   title={t("sidebar.settingsTip")}
                 >
                   <span className="rf-nav-left">
@@ -1527,6 +1590,55 @@ export function Sidebar({
                 </div>
               )}
             </>
+          )}
+          {(onOpenMcpTab || (!railCollapsed && routineSync)) && (
+            <div className="rf-rail-status-row">
+              {onOpenMcpTab ? (() => {
+                const mcpMode = mcpStatus?.mcp_mode ?? "RO";
+                const mcpRunning = mcpStatus ? mcpStatus.mcp_running : true;
+                const isRw = mcpMode === "RW";
+                const isAbnormal = !mcpRunning && mcpMode !== "OFF";
+                const isOff = mcpMode === "OFF";
+                const endpoint = mcpStatus?.mcp_endpoint ?? "127.0.0.1:47291";
+                const label = isAbnormal ? "MCP · ERR" : `MCP · ${mcpMode}`;
+                const toneClass = isAbnormal ? " err" : isRw ? " warn" : isOff ? " off" : "";
+                return (
+                  <button
+                    type="button"
+                    className={`rf-rail-mcp-btn${toneClass}${mcpActive ? " active" : ""}`}
+                    onClick={onOpenMcpTab}
+                    title={`${t("titlebar.mcpTooltip")} (${endpoint})`}
+                    aria-label={`${label} (${endpoint})`}
+                  >
+                    <span
+                      className={`rf-mcp-dot${isAbnormal ? " err" : isRw ? " rw" : isOff ? " off" : " ro"}`}
+                      aria-hidden="true"
+                    />
+                    {!railCollapsed && <span className="mono">{label}</span>}
+                  </button>
+                );
+              })() : (
+                <span />
+              )}
+              {!railCollapsed && routineSync && (
+                <button
+                  type="button"
+                  className={`rf-rail-sync-inline ${routineSync.kind}`}
+                  role="status"
+                  aria-live="polite"
+                  title={routineSync.tooltip}
+                  aria-label={routineSync.detail}
+                  onClick={() => (onOpenSyncStatus ?? (() => onOpenSingletonTab("accounts_archive", "accounts")))()}
+                >
+                  {routineSync.kind === "syncing" ? (
+                    <RefreshCw size={11} strokeWidth={strokeW} className="spin" aria-hidden="true" />
+                  ) : (
+                    <Check size={11} strokeWidth={strokeW} aria-hidden="true" />
+                  )}
+                  <span>{routineSync.shortLabel}</span>
+                </button>
+              )}
+            </div>
           )}
         </div>
 

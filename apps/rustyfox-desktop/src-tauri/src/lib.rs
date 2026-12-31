@@ -69,6 +69,13 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::accounts_folders::get_folder_stats,
             commands::accounts_folders::open_folder_dir,
             commands::messages::search_messages,
+            commands::messages::parse_search_query,
+            commands::messages::format_search_query,
+            commands::messages::get_search_local_coverage,
+            commands::messages::list_saved_searches,
+            commands::messages::save_search_preset,
+            commands::messages::rename_saved_search,
+            commands::messages::delete_saved_search,
             commands::messages::list_thread_headers,
             commands::messages::list_attachments_center,
             commands::messages::get_message_detail,
@@ -165,6 +172,52 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         )
         .dangerously_cast_bigints_to_number()
         .error_handling(tauri_specta::ErrorHandlingMode::Throw)
+}
+
+pub(crate) fn run_startup_maintenance_for_account(
+    store: &rustyfox_storage::StorageStore,
+    acct_id: &str,
+    imap_host: Option<&str>,
+    need_rethread: bool,
+    need_auth: bool,
+) -> usize {
+    // Re-verify the account still exists after acquiring `account_sync_lock` so a concurrent
+    // delete never gets resurrected with orphaned `maintenance_tasks` rows.
+    if !matches!(store.get_account(acct_id), Ok(Some(_))) {
+        return 0;
+    }
+    let mut total_changed = 0usize;
+    if need_rethread {
+        let _ = store.upsert_maintenance_task("rethread_v022", acct_id, "running", 0, 0);
+        if let Ok(n) = store.rethread_account(acct_id) {
+            total_changed += n;
+            if matches!(store.get_account(acct_id), Ok(Some(_))) {
+                let _ = store.upsert_maintenance_task(
+                    "rethread_v022",
+                    acct_id,
+                    "done",
+                    n as i64,
+                    n as i64,
+                );
+            }
+        }
+    }
+    if need_auth && matches!(store.get_account(acct_id), Ok(Some(_))) {
+        let _ = store.upsert_maintenance_task("sender_auth_v022", acct_id, "running", 0, 0);
+        if let Ok(n) = store.backfill_sender_auth_account(acct_id, imap_host) {
+            total_changed += n;
+            if matches!(store.get_account(acct_id), Ok(Some(_))) {
+                let _ = store.upsert_maintenance_task(
+                    "sender_auth_v022",
+                    acct_id,
+                    "done",
+                    n as i64,
+                    n as i64,
+                );
+            }
+        }
+    }
+    total_changed
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -265,6 +318,7 @@ pub fn run() {
             let mcp_event_bus = McpEventBus::default();
             let mcp_approval_broker = rustyfox_mcp_core::McpApprovalBroker::new();
             let sync_locks = std::sync::Arc::new(Mutex::new(HashMap::new()));
+            let sync_cancels = rustyfox_proto::sync::SyncCancelRegistry::new();
             let global_storage_lock = std::sync::Arc::new(tokio::sync::RwLock::new(()));
             let initial_statuses = if demo_mode {
                 let mut m = HashMap::new();
@@ -300,6 +354,7 @@ pub fn run() {
                 approved_read_paths: Mutex::new(HashSet::new()),
                 approved_write_paths: Mutex::new(HashSet::new()),
                 sync_locks: std::sync::Arc::clone(&sync_locks),
+                sync_cancels: sync_cancels.clone(),
                 global_storage_lock: std::sync::Arc::clone(&global_storage_lock),
                 last_full_reconcile: Mutex::new(HashMap::new()),
                 sync_dirty: Mutex::new(HashMap::new()),
@@ -457,8 +512,14 @@ pub fn run() {
                             continue;
                         }
 
+                        if st.is_account_deleting(&acct.id) {
+                            continue;
+                        }
                         let sync_lock = st.account_sync_lock(&acct.id);
                         let _sync_guard = sync_lock.lock_owned().await;
+                        if st.is_account_deleting(&acct.id) {
+                            continue;
+                        }
 
                         let pool_run = pool.clone();
                         let acct_id = acct.id.clone();
@@ -468,34 +529,13 @@ pub fn run() {
                             let Ok(store) = pool_run.get() else {
                                 return 0;
                             };
-                            let mut total_changed = 0usize;
-                            if needs.0 {
-                                let _ = store.upsert_maintenance_task("rethread_v022", &acct_id, "running", 0, 0);
-                                if let Ok(n) = store.rethread_account(&acct_id) {
-                                    total_changed += n;
-                                    let _ = store.upsert_maintenance_task(
-                                        "rethread_v022",
-                                        &acct_id,
-                                        "done",
-                                        n as i64,
-                                        n as i64,
-                                    );
-                                }
-                            }
-                            if needs.1 {
-                                let _ = store.upsert_maintenance_task("sender_auth_v022", &acct_id, "running", 0, 0);
-                                if let Ok(n) = store.backfill_sender_auth_account(&acct_id, imap_host.as_deref()) {
-                                    total_changed += n;
-                                    let _ = store.upsert_maintenance_task(
-                                        "sender_auth_v022",
-                                        &acct_id,
-                                        "done",
-                                        n as i64,
-                                        n as i64,
-                                    );
-                                }
-                            }
-                            total_changed
+                            run_startup_maintenance_for_account(
+                                &store,
+                                &acct_id,
+                                imap_host.as_deref(),
+                                needs.0,
+                                needs.1,
+                            )
                         })
                         .await
                         .unwrap_or(0);
@@ -591,6 +631,7 @@ pub fn run() {
                 .with_pool(db_pool)
                 .with_event_bus(mcp_event_bus)
                 .with_sync_locks(sync_locks)
+                .with_sync_cancels(sync_cancels)
                 .with_global_storage_lock(global_storage_lock)
                 .with_approval_broker(mcp_approval_broker);
             tauri::async_runtime::spawn(async move {

@@ -361,7 +361,7 @@ describe("Batch 4 — C3 Micro-Interactions & C4 Spatial Transitions", () => {
 
     const { rerender, container } = render(
       <I18nProvider locale="zh-CN">
-        <MailList {...baseProps} checkedIds={new Set()} />
+        <MailList {...baseProps} searchInput="发票" searchQuery="发票" checkedIds={new Set()} />
       </I18nProvider>,
     );
 
@@ -370,7 +370,7 @@ describe("Batch 4 — C3 Micro-Interactions & C4 Spatial Transitions", () => {
 
     rerender(
       <I18nProvider locale="zh-CN">
-        <MailList {...baseProps} checkedIds={new Set(["m-1"])} />
+        <MailList {...baseProps} searchInput="发票" searchQuery="发票" checkedIds={new Set(["m-1"])} />
       </I18nProvider>,
     );
 

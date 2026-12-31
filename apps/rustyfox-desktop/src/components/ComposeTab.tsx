@@ -1208,10 +1208,10 @@ export function ComposeTab({
         // Fallback to raw sanitized quote if DOMParser fails
       }
     }
-    const bg = isDark ? "#191919" : "#ffffff";
-    const fg = isDark ? "#e0e0e0" : "#1f1f1f";
-    const border = isDark ? "#464646" : "#e5e5e5";
-    const thBg = isDark ? "#242424" : "#f5f5f5";
+    const bg = isDark ? "#1d1d20" : "#ffffff";
+    const fg = isDark ? "#e6e6ea" : "#171719";
+    const border = isDark ? "#3e3e44" : "#e4e4e1";
+    const thBg = isDark ? "#26262a" : "#f3f3f2";
     const colorScheme = isDark ? "dark" : "light";
     return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" /><style>:root{color-scheme:${colorScheme};}body{margin:0;padding:12px 14px;background:${bg};color:${fg};font-family:"Segoe UI Variable Text","Microsoft YaHei UI",system-ui,sans-serif;font-size:12.5px;line-height:1.55;}img{max-width:100%;height:auto;}table{max-width:100%;border-collapse:collapse;}th{background:${thBg};color:${fg};}blockquote{margin:8px 0 0 0;padding-left:10px;border-left:2px solid ${border};}</style></head><body>${clean}</body></html>`;
   }, [quoteExpanded, data.quotedHtml, quoteThemeDark]);
@@ -1343,10 +1343,10 @@ export function ComposeTab({
           <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
             <PenLine size={12} style={{ color: "var(--ink-tertiary)" }} />
             <select
-              className="rf-input"
+              className="rf-input rf-compose-sig-select"
               aria-label={t("compose.selectSigAria")}
               disabled={isLocked}
-              style={{ height: 28, fontSize: 12, padding: "0 8px", minWidth: 120 }}
+              style={{ height: 28, fontSize: 12, padding: "0 8px", minWidth: 112, border: 0, background: "color-mix(in oklch, var(--content-0) 6%, transparent)" }}
               value={data.signatureId ?? ""}
               onChange={(e) => handleApplySignature(e.target.value || null)}
             >
@@ -1358,21 +1358,20 @@ export function ComposeTab({
               ))}
             </select>
           </div>
+        </div>
+        <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
           {data.dirty ? (
-            <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+            <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
               {t("titlebar.dirtyLabel")}
             </span>
           ) : (
             lastAutoSavedAt && (
-              <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+              <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                 {t("compose.autoSavedAt", { time: lastAutoSavedAt })}
               </span>
             )
           )}
         </div>
-        <span className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-          {t("compose.pasteDropHint")}
-        </span>
       </div>
 
       {(undoCountdown !== null || (sendError && sendErrorUnknown)) && (
@@ -1398,7 +1397,9 @@ export function ComposeTab({
         </div>
       )}
 
-      <div className="rf-compose-fields">
+      <div className="rf-compose-scroll">
+        <div className="rf-compose-measure">
+          <div className="rf-compose-fields">
         <div className="rf-compose-row">
           <label className="rf-compose-label" htmlFor={`compose-from-${tabId}`}>
             {t("compose.fromAccount")}
@@ -1466,7 +1467,7 @@ export function ComposeTab({
             onChange={(next) => emitDirtyChange((prev) => ({ ...prev, bcc: next, dirty: true }))}
           />
         </div>
-        <div className="rf-compose-row">
+        <div className="rf-compose-row is-subject">
           <label className="rf-compose-label" htmlFor={`compose-subj-${tabId}`}>
             {t("compose.subjectLabel")}
           </label>
@@ -1574,7 +1575,7 @@ export function ComposeTab({
       )}
 
       {(regularAttachments.length > 0 || inlineAttachments.length > 0) && (
-        <div className="rf-attachments rf-attachments-compose" style={{ padding: "8px 16px", marginTop: 0, borderBottom: "1px solid var(--border-hairline)" }}>
+        <div className="rf-attachments rf-attachments-compose">
           {regularAttachments.map((att) => (
             <span key={att.id} className="rf-attach-chip" style={{ cursor: "default" }}>
               <Paperclip size={12} strokeWidth={1.7} />
@@ -1950,6 +1951,8 @@ export function ComposeTab({
           )}
         </div>
       )}
+        </div>
+      </div>
 
       <ConfirmDialog
         open={confirmSendOpen}

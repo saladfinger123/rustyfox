@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use chrono::{Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Local, Months, NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, params};
 use rustyfox_core::model::{
     Account, AccountKind, FolderRole, MessageHeader, MessageSyncState, SenderAuthStatus, TlsMode,
@@ -41,7 +41,10 @@ const MIGRATION_0011: &str = include_str!("../../migrations/0011_outbox.sql");
 const MIGRATION_0012: &str = include_str!("../../migrations/0012_account_delimiter.sql");
 const MIGRATION_0013: &str = include_str!("../../migrations/0013_thread_rules_and_sender_auth.sql");
 const MIGRATION_0014: &str = include_str!("../../migrations/0014_folder_sync_snapshot.sql");
-const LATEST_SCHEMA_VERSION: i64 = 14;
+const MIGRATION_0015: &str = include_str!("../../migrations/0015_maintenance_tasks_fk_and_orphan_cleanup.sql");
+const MIGRATION_0016: &str = include_str!("../../migrations/0016_search_cc_codes_and_coverage.sql");
+const MIGRATION_0017: &str = include_str!("../../migrations/0017_saved_searches.sql");
+const LATEST_SCHEMA_VERSION: i64 = 17;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -103,6 +106,50 @@ impl StorageStore {
                 }
             },
         )?;
+        let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+        conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+            match ctx.get_raw(0) {
+                rusqlite::types::ValueRef::Null => Ok(rusqlite::types::Value::Null),
+                rusqlite::types::ValueRef::Integer(i) => Ok(rusqlite::types::Value::Integer(i)),
+                rusqlite::types::ValueRef::Real(f) => Ok(rusqlite::types::Value::Real(f)),
+                rusqlite::types::ValueRef::Blob(b) => Ok(rusqlite::types::Value::Blob(b.to_vec())),
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    let s = std::str::from_utf8(bytes)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    Ok(rusqlite::types::Value::Text(
+                        rustyfox_core::search::normalize_fullwidth_alnum(s),
+                    ))
+                }
+            }
+        })?;
+        conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+            match ctx.get_raw(0) {
+                rusqlite::types::ValueRef::Text(bytes) => {
+                    let s = std::str::from_utf8(bytes)
+                        .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?;
+                    Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(s)))
+                }
+                _ => Ok(0i32),
+            }
+        })?;
+        conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+            let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+            let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+            Ok(rustyfox_core::search::format_code_tokens_column(&[
+                s0.as_str(),
+                s1.as_str(),
+                s2.as_str(),
+            ]))
+        })?;
+        conn.create_scalar_function("rf_has_code", 2, det_utf8, |ctx| {
+            let text = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+            let canon = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+            Ok(i32::from(rustyfox_core::search::text_contains_canonical_code(
+                &text, &canon,
+            )))
+        })?;
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
@@ -247,6 +294,18 @@ impl StorageStore {
                 if cur < 14 {
                     conn.execute_batch(MIGRATION_0014)?;
                     conn.execute_batch("PRAGMA user_version = 14;")?;
+                }
+                if cur < 15 {
+                    conn.execute_batch(MIGRATION_0015)?;
+                    conn.execute_batch("PRAGMA user_version = 15;")?;
+                }
+                if cur < 16 {
+                    conn.execute_batch(MIGRATION_0016)?;
+                    conn.execute_batch("PRAGMA user_version = 16;")?;
+                }
+                if cur < 17 {
+                    conn.execute_batch(MIGRATION_0017)?;
+                    conn.execute_batch("PRAGMA user_version = 17;")?;
                 }
                 Ok(())
             })();
@@ -418,12 +477,58 @@ pub(super) fn str_to_sync_state(s: &str) -> MessageSyncState {
 }
 
 pub(super) fn like_contains(term: &str) -> String {
-    let escaped = term
+    let escaped = rustyfox_core::search::normalize_fullwidth_alnum(term)
         .to_lowercase()
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
     format!("%{escaped}%")
+}
+
+pub(super) fn like_suffix(ext: &str) -> String {
+    let escaped = ext
+        .to_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%.{escaped}")
+}
+
+fn relative_cutoff_ts(spec: &str, now: DateTime<Local>) -> Option<i64> {
+    let (n, unit) = rustyfox_core::search::parse_relative_date_spec(spec)?;
+    match unit {
+        'd' => Some(now.timestamp().saturating_sub(i64::from(n) * 86_400)),
+        'w' => Some(now.timestamp().saturating_sub(i64::from(n) * 7 * 86_400)),
+        'm' => now
+            .checked_sub_months(Months::new(n))
+            .map(|dt| dt.timestamp())
+            .or_else(|| Some(now.timestamp().saturating_sub(i64::from(n) * 30 * 86_400))),
+        'y' => now
+            .checked_sub_months(Months::new(n.saturating_mul(12)))
+            .map(|dt| dt.timestamp())
+            .or_else(|| Some(now.timestamp().saturating_sub(i64::from(n) * 365 * 86_400))),
+        _ => None,
+    }
+}
+
+/// Resolve an `after:` date condition (either `YYYY-MM-DD` or relative `<n><d|w|m|y>`) to
+/// `(timestamp, is_inclusive)` (`>=`).
+pub(super) fn resolve_after_date_ts(val: &str, now: DateTime<Local>) -> Option<i64> {
+    if let Some(ts) = relative_cutoff_ts(val, now) {
+        return Some(ts);
+    }
+    iso_date_start_ts(val)
+}
+
+/// Resolve a `before:` date condition (either `YYYY-MM-DD` or relative `<n><d|w|m|y>`) to
+/// `(timestamp, inclusive)`:
+/// - ISO date `YYYY-MM-DD`: `<=` end of that local day (`23:59:59`).
+/// - Relative date (e.g. `7d`): strictly `<` cutoff (`now - 7d`), complementing `after:7d` (`>=`).
+pub(super) fn resolve_before_date_ts(val: &str, now: DateTime<Local>) -> Option<(i64, bool)> {
+    if let Some(ts) = relative_cutoff_ts(val, now) {
+        return Some((ts, false));
+    }
+    iso_date_end_ts(val).map(|ts| (ts, true))
 }
 
 pub(super) fn iso_date_start_ts_in_tz<Tz: TimeZone>(iso: &str, tz: &Tz) -> Option<i64> {

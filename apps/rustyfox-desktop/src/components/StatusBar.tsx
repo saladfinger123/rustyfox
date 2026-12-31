@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, CloudOff, Loader2, RotateCw, Trash2, Wifi, WifiOff, X } from "lucide-react";
-import { localizeFolderName, useI18n } from "../i18n";
+import { localizeFolderName, translate, useI18n } from "../i18n";
 import type {
   Account,
   AccountConnectionStatus,
@@ -8,17 +8,212 @@ import type {
   ImportProgress,
   OutboxMessage,
   PendingImapOp,
+  ResolvedLanguage,
   ShellStatus,
   SyncProgressEvent,
   UpdateProgressEvent,
 } from "../types";
-import { formatSize } from "../utils/mail";
+import { formatSize, getPreviewQueryParam } from "../utils/mail";
 
 export interface LastSyncDoneState {
   accountId: string;
   folders: number;
   fetched: number;
   ts: number;
+}
+
+export interface RoutineSyncState {
+  kind: "syncing" | "done";
+  shortLabel: string;
+  detail: string;
+  tooltip: string;
+}
+
+export function deriveRoutineSyncState(params: {
+  accounts: Account[];
+  activeAccountId: string | null;
+  accountStatuses: Record<string, AccountConnectionStatus>;
+  syncingAccounts: Record<string, boolean>;
+  syncProgressByAccount: Record<string, SyncProgressEvent>;
+  lastSyncDone: LastSyncDoneState | null;
+  importProgress: ImportProgress | null;
+  updateProgress: UpdateProgressEvent | null;
+  loadingMessages: boolean;
+  loadingOlder: boolean;
+  pendingImapOpsCount?: number;
+  failedOutboxCount?: number;
+  mcpStatus?: ShellStatus | null;
+  lang: ResolvedLanguage;
+}): RoutineSyncState | null {
+  const {
+    accounts,
+    activeAccountId,
+    accountStatuses,
+    syncingAccounts,
+    syncProgressByAccount,
+    lastSyncDone,
+    importProgress,
+    updateProgress,
+    loadingMessages,
+    loadingOlder,
+    pendingImapOpsCount = 0,
+    failedOutboxCount = 0,
+    mcpStatus = null,
+    lang,
+  } = params;
+
+  const imapAccounts = accounts.filter((a) => a.kind === "imap");
+  const accountById = new Map(accounts.map((a) => [a.id, a]));
+  const labelOf = (acct: Account | undefined, fallbackId: string) =>
+    acct?.email || acct?.display_name || fallbackId;
+
+  const activeSt = activeAccountId ? accountStatuses[activeAccountId] : undefined;
+  const hasErrorStatus =
+    Boolean(
+      activeSt &&
+        (activeSt.state === "auth_error" || activeSt.state === "error") &&
+        accountById.has(activeSt.account_id),
+    ) ||
+    imapAccounts.some((a) => {
+      const st = accountStatuses[a.id];
+      return Boolean(st && (st.state === "auth_error" || st.state === "error"));
+    });
+
+  const mcpModeNow = mcpStatus?.mcp_mode ?? "RO";
+  const mcpRunningNow = mcpStatus ? mcpStatus.mcp_running : true;
+  const mcpNeedsAttention = mcpModeNow === "RW" || (!mcpRunningNow && mcpModeNow !== "OFF");
+  const hasDockedAlert =
+    hasErrorStatus ||
+    pendingImapOpsCount + failedOutboxCount > 0 ||
+    Boolean(importProgress && !importProgress.done) ||
+    Boolean(importProgress?.done) ||
+    Boolean(updateProgress) ||
+    mcpNeedsAttention;
+
+  if (hasDockedAlert) {
+    return null;
+  }
+
+  const liveSyncEvent = Object.values(syncProgressByAccount).find(
+    (ev) => ev.stage !== "done" && ev.stage !== "error" && accountById.has(ev.account_id),
+  );
+  const activeSyncAccountId = Object.keys(syncingAccounts).find(
+    (aid) => syncingAccounts[aid] && accountById.has(aid),
+  );
+  const previewSync = getPreviewQueryParam("previewSync");
+  const hint = translate(lang, "statusBar.accountStatusTooltip");
+
+  if (liveSyncEvent) {
+    const acctName = labelOf(accountById.get(liveSyncEvent.account_id), liveSyncEvent.account_id);
+    let detail: string;
+    if (liveSyncEvent.stage === "connecting") {
+      const host = liveSyncEvent.host || accountById.get(liveSyncEvent.account_id)?.imap_host || "IMAP";
+      detail = translate(lang, "statusBar.connecting", { account: acctName, host });
+    } else if (liveSyncEvent.stage === "listing") {
+      detail = translate(lang, "statusBar.listing", { account: acctName });
+    } else if (liveSyncEvent.stage === "fetching") {
+      const folder = liveSyncEvent.folder_name || "INBOX";
+      detail = translate(lang, "statusBar.fetching", {
+        account: acctName,
+        folder,
+        fetched: liveSyncEvent.fetched,
+        total: liveSyncEvent.total,
+      });
+    } else {
+      const folder = liveSyncEvent.folder_name || "INBOX";
+      detail = translate(lang, "statusBar.syncingFolder", {
+        account: acctName,
+        folder,
+        index: Math.max(1, liveSyncEvent.folder_index),
+        total: Math.max(1, liveSyncEvent.folder_total),
+      });
+    }
+    return {
+      kind: "syncing",
+      shortLabel: translate(lang, "statusBar.syncShortSyncing"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  if (activeSyncAccountId) {
+    const acctName = labelOf(accountById.get(activeSyncAccountId), activeSyncAccountId);
+    const detail = translate(lang, "statusBar.syncingAccount", { account: acctName });
+    return {
+      kind: "syncing",
+      shortLabel: translate(lang, "statusBar.syncShortSyncing"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  if (loadingOlder) {
+    const detail = translate(lang, "statusBar.loadingOlder");
+    return {
+      kind: "syncing",
+      shortLabel: translate(lang, "statusBar.syncShortSyncing"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  if (loadingMessages) {
+    const detail = translate(lang, "statusBar.loadingMessages");
+    return {
+      kind: "syncing",
+      shortLabel: translate(lang, "statusBar.syncShortSyncing"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  if (previewSync === "1") {
+    const acctName = imapAccounts[0]?.email ?? "demo@rustyfox.local";
+    const detail = translate(lang, "statusBar.syncingFolder", {
+      account: acctName,
+      folder: "INBOX",
+      index: 1,
+      total: 4,
+    });
+    return {
+      kind: "syncing",
+      shortLabel: translate(lang, "statusBar.syncShortSyncing"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  if (lastSyncDone && accountById.has(lastSyncDone.accountId)) {
+    const acctName = labelOf(accountById.get(lastSyncDone.accountId), lastSyncDone.accountId);
+    const detail = translate(lang, "statusBar.syncDone", {
+      account: acctName,
+      folders: lastSyncDone.folders,
+      fetched: lastSyncDone.fetched,
+    });
+    return {
+      kind: "done",
+      shortLabel: translate(lang, "statusBar.syncShortDone"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  if (previewSync === "done") {
+    const acctName = imapAccounts[0]?.email ?? "demo@rustyfox.local";
+    const detail = translate(lang, "statusBar.syncDone", {
+      account: acctName,
+      folders: 4,
+      fetched: 2,
+    });
+    return {
+      kind: "done",
+      shortLabel: translate(lang, "statusBar.syncShortDone"),
+      detail,
+      tooltip: `${detail}\n${hint}`,
+    };
+  }
+
+  return null;
 }
 
 export interface StatusBarProps {
@@ -44,6 +239,7 @@ export interface StatusBarProps {
   failedOutbox?: OutboxMessage[];
   mcpStatus?: ShellStatus | null;
   mcpActive?: boolean;
+  autoHideWhenIdle?: boolean;
   onOpenMcpTab?: () => void;
   onRefreshUnsynced?: () => Promise<void>;
   onRetryPendingOps?: (opIds?: number[]) => Promise<void>;
@@ -87,6 +283,7 @@ export function StatusBar({
   failedOutbox = [],
   mcpStatus = null,
   mcpActive = false,
+  autoHideWhenIdle = false,
   onOpenMcpTab,
   onRefreshUnsynced,
   onRetryPendingOps,
@@ -321,6 +518,23 @@ export function StatusBar({
   const folderDisplayName = activeFolder
     ? localizeFolderName(activeFolder.role, activeFolder.display_name, lang)
     : null;
+
+  const mcpModeNow = mcpStatus?.mcp_mode ?? "RO";
+  const mcpRunningNow = mcpStatus ? mcpStatus.mcp_running : true;
+  const mcpNeedsAttention = mcpModeNow === "RW" || (!mcpRunningNow && mcpModeNow !== "OFF");
+  // Docked status bar occupies layout height ONLY for urgent/persistent states (zero vertical jump on routine sync).
+  // Routine sync is displayed inline inside existing chrome (Sidebar bottom row when expanded; TitleBar refresh icon otherwise).
+  const hasDockedAlert =
+    Boolean(errorStatus) ||
+    unsyncedTotal > 0 ||
+    isImporting ||
+    Boolean(importProgress?.done) ||
+    isUpdating ||
+    mcpNeedsAttention;
+
+  if (autoHideWhenIdle && !hasDockedAlert) {
+    return null;
+  }
 
   return (
     <footer className="rf-statusbar" role="contentinfo" aria-label={t("statusBar.aria")}>

@@ -238,7 +238,7 @@ export function AttachmentPreviewModal({
               {payload?.filename || displayFilename}
             </strong>
             {payload && (
-              <span className="mono tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", flexShrink: 0 }}>
+              <span className="tabular" style={{ fontSize: 11, color: "var(--ink-tertiary)", flexShrink: 0 }}>
                 {formatSize(payload.size_bytes)} · {payload.content_type}
               </span>
             )}
@@ -261,7 +261,7 @@ export function AttachmentPreviewModal({
                   title="100% (0)"
                   onClick={() => setZoom(100)}
                 >
-                  <span className="mono tabular">{zoom}%</span>
+                  <span className="tabular">{zoom}%</span>
                 </button>
                 <button
                   type="button"

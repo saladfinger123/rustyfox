@@ -70,10 +70,31 @@ pub(crate) async fn collect_stream_with_idle_timeout<S, T>(
 where
     S: futures_util::Stream<Item = Result<T, async_imap::error::Error>>,
 {
+    let mut never = crate::sync::SyncCancelReceiver::never();
+    collect_stream_with_idle_timeout_cancellable(ctx, stream, per_item_timeout, max_total, &mut never)
+        .await
+}
+
+pub(crate) async fn collect_stream_with_idle_timeout_cancellable<S, T>(
+    ctx: &str,
+    stream: S,
+    per_item_timeout: Duration,
+    max_total: Duration,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<Vec<T>, ImapError>
+where
+    S: futures_util::Stream<Item = Result<T, async_imap::error::Error>>,
+{
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     let mut stream = std::pin::pin!(stream);
     let started = tokio::time::Instant::now();
     let mut items = Vec::new();
     loop {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
         let remaining = max_total.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(ImapError::Io(std::io::Error::new(
@@ -82,7 +103,12 @@ where
             )));
         }
         let step_timeout = per_item_timeout.min(remaining);
-        match timeout(step_timeout, futures_util::StreamExt::next(&mut stream)).await {
+        let step = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ImapError::Cancelled),
+            res = timeout(step_timeout, futures_util::StreamExt::next(&mut stream)) => res,
+        };
+        match step {
             Err(_) => {
                 return Err(ImapError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -150,6 +176,8 @@ pub enum ImapError {
     InvalidServerName(String),
     #[error("imap protocol error: {0}")]
     Protocol(String),
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 impl ImapError {
@@ -157,6 +185,10 @@ impl ImapError {
     /// that should back off without burning permanent retry attempts.
     pub fn is_transient_network(&self) -> bool {
         matches!(self, ImapError::Io(_) | ImapError::Tls(_))
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, ImapError::Cancelled)
     }
 }
 
@@ -963,6 +995,24 @@ pub async fn flush_pending_imap_ops_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let mut never = crate::sync::SyncCancelReceiver::never();
+    flush_pending_imap_ops_on_session_cancellable(store, session, caps, account_id, &mut never)
+        .await
+}
+
+pub async fn flush_pending_imap_ops_on_session_cancellable<T>(
+    store: &StorageStore,
+    session: &mut Session<T>,
+    caps: &[String],
+    account_id: &str,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<usize, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     let mut ops = store
         .list_pending_imap_ops(account_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -992,6 +1042,9 @@ where
         std::collections::HashSet::new();
     let mut flushed = 0usize;
     for op in ops {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
         if op.attempts >= MAX_PENDING_IMAP_OP_ATTEMPTS {
             // Keep dead-lettered ops in `imap_pending_ops` so `pending_uids_by_folder`
             // continues protecting local deletes/moves from sync resurrection.
@@ -1011,11 +1064,15 @@ where
                 .unwrap_or(&op.src_folder_imap);
             match store.read_eml_bytes(rel_path) {
                 Ok(Some(raw_eml)) => {
-                    match imap_append_message_on_session(session, target, &raw_eml, true).await {
+                    match cancel
+                        .run(imap_append_message_on_session(session, target, &raw_eml, true))
+                        .await
+                    {
                         Ok(()) => {
                             let _ = store.delete_pending_imap_op(op.id);
                             flushed += 1;
                         }
+                        Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                         Err(e) => {
                             let err_msg = e.to_string();
                             if e.is_transient_network() {
@@ -1049,13 +1106,14 @@ where
         let valid_folder = match folder_uidvalidity_ok.get(&op.src_folder_imap).copied() {
             Some(v) => v,
             None => {
-                let mailbox = with_imap_timeout("IMAP SELECT pending op folder", async {
-                    session
-                        .select(&op.src_folder_imap)
-                        .await
-                        .map_err(|e| map_imap_err(&format!("SELECT '{}' failed", op.src_folder_imap), e))
-                })
-                .await;
+                let mailbox = cancel
+                    .run(with_imap_timeout("IMAP SELECT pending op folder", async {
+                        session
+                            .select(&op.src_folder_imap)
+                            .await
+                            .map_err(|e| map_imap_err(&format!("SELECT '{}' failed", op.src_folder_imap), e))
+                    }))
+                    .await;
                 let ok = match mailbox {
                     Ok(mb) => {
                         let local_uv = stored_uid_validities.get(&op.src_folder_imap).copied().flatten();
@@ -1070,6 +1128,7 @@ where
                         }
                         !changed
                     }
+                    Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
                     Err(e) => {
                         let err_msg = e.to_string();
                         if e.is_transient_network() {
@@ -1096,28 +1155,36 @@ where
                     serde_json::from_str(&op.payload_json).unwrap_or_default();
                 let is_read = payload.get("is_read").and_then(serde_json::Value::as_bool);
                 let is_starred = payload.get("is_starred").and_then(serde_json::Value::as_bool);
-                imap_set_flags_on_session(
-                    session,
-                    &op.src_folder_imap,
-                    &[op.uid],
-                    is_read,
-                    is_starred,
-                )
-                .await
+                cancel
+                    .run(imap_set_flags_on_session(
+                        session,
+                        &op.src_folder_imap,
+                        &[op.uid],
+                        is_read,
+                        is_starred,
+                    ))
+                    .await
             }
             "move" => {
                 let target = op.target_folder_imap.as_deref().unwrap_or("Archive");
-                imap_move_messages_on_session(
-                    session,
-                    caps,
-                    &op.src_folder_imap,
-                    target,
-                    &[op.uid],
-                )
-                .await
+                cancel
+                    .run(imap_move_messages_on_session(
+                        session,
+                        caps,
+                        &op.src_folder_imap,
+                        target,
+                        &[op.uid],
+                    ))
+                    .await
             }
             "delete_permanent" => {
-                imap_delete_permanently_on_session(session, caps, &op.src_folder_imap, &[op.uid])
+                cancel
+                    .run(imap_delete_permanently_on_session(
+                        session,
+                        caps,
+                        &op.src_folder_imap,
+                        &[op.uid],
+                    ))
                     .await
             }
             _ => Ok(()),
@@ -1127,6 +1194,7 @@ where
                 let _ = store.delete_pending_imap_op(op.id);
                 flushed += 1;
             }
+            Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
             Err(e) => {
                 let err_msg = e.to_string();
                 if op.op_kind == "set_flags" {
@@ -1156,11 +1224,34 @@ pub async fn flush_pending_imap_ops(
     account: &Account,
     password: &str,
 ) -> Result<usize, ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = flush_pending_imap_ops_on_session(store, &mut session, &caps, &account.id).await;
-    logout_with_timeout(&mut session).await;
+    let mut never = crate::sync::SyncCancelReceiver::never();
+    flush_pending_imap_ops_cancellable(store, account, password, &mut never).await
+}
+
+pub async fn flush_pending_imap_ops_cancellable(
+    store: &StorageStore,
+    account: &Account,
+    password: &str,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<usize, ImapError> {
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
+    let client = cancel.run(connect_imap_tls(account)).await?;
+    let (mut session, caps) = cancel
+        .run(login_and_prepare_session(
+            client,
+            &account.username,
+            password,
+            account.send_imap_id,
+        ))
+        .await?;
+    let res =
+        flush_pending_imap_ops_on_session_cancellable(store, &mut session, &caps, &account.id, cancel)
+            .await;
+    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+        logout_with_timeout(&mut session).await;
+    }
     res
 }
 

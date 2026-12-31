@@ -150,7 +150,7 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
       </div>
 
       <div className="rf-page-scroll">
-        <p className="rf-page-subtitle mono tabular">{t("attach.subtitle", { total })}</p>
+        <p className="rf-page-subtitle tabular">{t("attach.subtitle", { total })}</p>
 
         {/* Category tabs + Search + Account + Sort */}
         <div
@@ -318,11 +318,11 @@ export function AttachmentsTab({ accounts, onLocateMessage }: AttachmentsTabProp
                     </div>
                   </div>
 
-                  <span role="cell" className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)", textAlign: "right" }}>
+                  <span role="cell" className="tabular" style={{ fontSize: 11.5, color: "var(--ink-secondary)", textAlign: "right" }}>
                     {formatSize(item.size_bytes)}
                   </span>
 
-                  <span role="cell" className="mono tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                  <span role="cell" className="tabular" style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
                     {formatShortDate(item.date_ts)}
                   </span>
 

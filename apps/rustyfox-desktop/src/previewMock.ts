@@ -31,9 +31,18 @@ import type {
   MessageListPage,
   OutboxMessage,
   OutboxSendEvent,
+  ParsedSearchQueryResult,
   ProviderPreset,
   RenderedMessage,
+  SavedSearch,
+  SavedSearchScopeStatus,
   ScheduledSendOutput,
+  SearchFilterDraft,
+  SearchFilterDraftInput,
+  SearchLocalCoverage,
+  SearchMatchContext,
+  SearchMatchField,
+  SearchWarning,
   ShellStatus,
   Signature,
   SyncSummary,
@@ -41,6 +50,11 @@ import type {
   ThreadSummary,
   UpdateCheckResult,
 } from "./types";
+import { getPreviewQueryParam } from "./utils/mail";
+
+function isPreviewEmptyMode(): boolean {
+  return getPreviewQueryParam("empty") === "1";
+}
 
 // Browser-preview demo store used strictly when previewing Vite outside Tauri (for headless Edge QA).
 // Inside rustyfox.exe, every call routes directly to Tauri IPC.
@@ -134,7 +148,7 @@ let previewAccounts: Account[] = [
     id: "demo_acc_1",
     kind: "imap",
     email: "demo@rustyfox.local",
-    display_name: "Yulin",
+    display_name: "Sam",
     imap_host: "imap.qq.com",
     imap_port: 993,
     imap_tls: "implicit_tls",
@@ -173,14 +187,15 @@ let previewFolders: Folder[] = [
 
 let previewLabels: Label[] = [
   { id: "lbl_finance", name: "财务发票", color: "#d97706" },
-  { id: "lbl_arch", name: "架构评审", color: "#2563eb" },
-  { id: "lbl_contract", name: "合同归档", color: "#16a34a" },
+  { id: "lbl_arch", name: "项目评审", color: "#2563eb" },
+  { id: "lbl_contract", name: "法务合同", color: "#16a34a" },
 ];
 
 const previewMessageLabels: Record<string, string[]> = {
   demo_m1: ["lbl_finance"],
   demo_m2: ["lbl_arch"],
   demo_m3: ["lbl_arch"],
+  demo_m3b: ["lbl_arch"],
   demo_m5: ["lbl_contract"],
 };
 
@@ -215,6 +230,364 @@ let previewFilters: FilterRule[] = [
     updated_at: 1797700100,
   },
 ];
+
+let previewSavedSearches: SavedSearch[] = [
+  {
+    id: "saved_demo_pdf",
+    name: "近7天PDF发票",
+    query: "filetype:pdf after:7d 发票",
+    account_id: "demo_acc_1",
+    folder_id: "demo_inbox",
+    account_label: "Sam",
+    folder_label: "收件箱",
+    scope_status: "valid",
+    sort_order: 0,
+    created_at: 1797750000,
+    updated_at: 1797750000,
+  },
+  {
+    id: "saved_demo_cc",
+    name: "抄送Carol未读",
+    query: "cc:carol is:unread",
+    account_id: null,
+    folder_id: null,
+    account_label: "",
+    folder_label: "",
+    scope_status: "valid",
+    sort_order: 1,
+    created_at: 1797740000,
+    updated_at: 1797740000,
+  },
+  {
+    id: "saved_demo_broken",
+    name: "2024旧项目图纸",
+    query: "QX-042 filetype:pdf",
+    account_id: "demo_acc_1",
+    folder_id: "deleted_folder_2024",
+    account_label: "Sam",
+    folder_label: "2024 项目归档",
+    scope_status: "missing_folder",
+    sort_order: 2,
+    created_at: 1797700000,
+    updated_at: 1797700000,
+  },
+];
+
+function computePreviewScopeStatus(s: SavedSearch): SavedSearch {
+  if (!s.account_id && !s.folder_id) {
+    return { ...s, scope_status: "valid" };
+  }
+  const acct = s.account_id ? previewAccounts.find((a) => a.id === s.account_id) : null;
+  if (s.account_id && !acct) {
+    return { ...s, scope_status: "missing_account" };
+  }
+  if (s.folder_id) {
+    const fld = previewFolders.find((f) => f.id === s.folder_id) ?? null;
+    if (!fld) {
+      return {
+        ...s,
+        account_label: acct?.display_name ?? s.account_label,
+        scope_status: "missing_folder",
+      };
+    }
+    return {
+      ...s,
+      account_label: acct?.display_name ?? s.account_label,
+      folder_label: fld.display_name,
+      scope_status: "valid",
+    };
+  }
+  return {
+    ...s,
+    account_label: acct?.display_name ?? s.account_label,
+    scope_status: "valid",
+  };
+}
+
+function normalizePreviewSearchText(raw: string): string {
+  return Array.from(raw)
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      if (code === 0x3000) return " ";
+      if (code >= 0xff01 && code <= 0xff5e) {
+        const mapped = String.fromCharCode(code - 0xfee0);
+        return mapped === ":" ? ":" : mapped;
+      }
+      return ch;
+    })
+    .join("");
+}
+
+const PREVIEW_KNOWN_OPS = new Set([
+  "from",
+  "to",
+  "cc",
+  "subject",
+  "after",
+  "before",
+  "folder",
+  "label",
+  "is",
+  "has",
+  "filename",
+  "filetype",
+  "larger",
+  "smaller",
+]);
+
+function previewParseDateValid(val: string): boolean {
+  const mRel = val.match(/^(\d+)([dwmy])$/i);
+  if (mRel) {
+    const n = Number(mRel[1]);
+    return Number.isFinite(n) && n > 0;
+  }
+  const mAbs = val.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (!mAbs) return false;
+  const y = Number(mAbs[1]);
+  const mo = Number(mAbs[2]);
+  const d = Number(mAbs[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+function previewParseSizeBytes(val: string): number | null {
+  const m = val.match(/^(\d+(?:\.\d+)?)([kmg]?b?)?$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  const u = (m[2] ?? "").toLowerCase();
+  if (!u || u === "b") return Math.round(n);
+  if (u === "k" || u === "kb") return Math.round(n * 1024);
+  if (u === "m" || u === "mb") return Math.round(n * 1024 * 1024);
+  if (u === "g" || u === "gb") return Math.round(n * 1024 * 1024 * 1024);
+  return null;
+}
+
+function previewParseQueryImpl(query: string): ParsedSearchQueryResult {
+  const draft: SearchFilterDraft = {
+    from: [],
+    exclude_from: [],
+    to: [],
+    cc: [],
+    subject: [],
+    keywords: [],
+    exclude_terms: [],
+    after: null,
+    before: null,
+    folder: null,
+    label: null,
+    is_unread: null,
+    is_starred: null,
+    has_attachment: null,
+    filenames: [],
+    filetypes: [],
+    larger: null,
+    smaller: null,
+  };
+  const warnings: SearchWarning[] = [];
+  let hasBlocking = false;
+  const normalized = normalizePreviewSearchText(query).trim();
+  if (!normalized) {
+    return { draft, warnings, has_blocking_error: false };
+  }
+
+  const tokens: string[] = [];
+  let cur = "";
+  let inQuote = false;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === '"') {
+      inQuote = !inQuote;
+      cur += ch;
+    } else if (/\s/.test(ch) && !inQuote) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+
+  const stripQuotes = (s: string) =>
+    s.length >= 2 && s.startsWith('"') && s.endsWith('"') ? s.slice(1, -1) : s;
+
+  for (const rawTok of tokens) {
+    const neg = rawTok.startsWith("-") && rawTok.length > 1;
+    const body = neg ? rawTok.slice(1) : rawTok;
+    const colonIdx = body.indexOf(":");
+    if (colonIdx > 0) {
+      const key = body.slice(0, colonIdx).toLowerCase();
+      const valRaw = body.slice(colonIdx + 1);
+      const val = stripQuotes(valRaw);
+      const looksLikeUrlOrTime =
+        key === "http" || key === "https" || key === "mailto" || key === "re" || key === "fw" || key === "fwd" || /^\d+$/.test(key);
+      if (PREVIEW_KNOWN_OPS.has(key)) {
+        if (!val) {
+          warnings.push({ kind: "invalid_value", raw: rawTok, operator: key, value: null });
+          hasBlocking = true;
+          continue;
+        }
+        switch (key) {
+          case "from":
+            if (neg) draft.exclude_from.push(val);
+            else draft.from.push(val);
+            break;
+          case "to":
+            draft.to.push(val);
+            break;
+          case "cc":
+            draft.cc.push(val);
+            break;
+          case "subject":
+            draft.subject.push(val);
+            break;
+          case "after":
+            if (neg) {
+              warnings.push({ kind: "unsupported_negation", raw: rawTok, operator: "after", value: val });
+              hasBlocking = true;
+            } else if (previewParseDateValid(val)) {
+              draft.after = val;
+            } else {
+              warnings.push({ kind: "invalid_value", raw: rawTok, operator: "after", value: val });
+              hasBlocking = true;
+            }
+            break;
+          case "before":
+            if (neg) {
+              warnings.push({ kind: "unsupported_negation", raw: rawTok, operator: "before", value: val });
+              hasBlocking = true;
+            } else if (previewParseDateValid(val)) {
+              draft.before = val;
+            } else {
+              warnings.push({ kind: "invalid_value", raw: rawTok, operator: "before", value: val });
+              hasBlocking = true;
+            }
+            break;
+          case "folder":
+            draft.folder = val;
+            break;
+          case "label":
+            draft.label = val;
+            break;
+          case "is":
+            if (val.toLowerCase() === "unread") draft.is_unread = !neg;
+            else if (val.toLowerCase() === "read") draft.is_unread = neg;
+            else if (val.toLowerCase() === "starred") draft.is_starred = !neg;
+            else {
+              warnings.push({ kind: "invalid_value", raw: rawTok, operator: "is", value: val });
+              hasBlocking = true;
+            }
+            break;
+          case "has":
+            if (val.toLowerCase() === "attachment") draft.has_attachment = !neg;
+            else {
+              warnings.push({ kind: "invalid_value", raw: rawTok, operator: "has", value: val });
+              hasBlocking = true;
+            }
+            break;
+          case "filename":
+            draft.filenames.push(val);
+            break;
+          case "filetype":
+            draft.filetypes.push(val.toLowerCase());
+            break;
+          case "larger":
+            if (previewParseSizeBytes(val) !== null) draft.larger = val.toUpperCase();
+            else {
+              warnings.push({ kind: "invalid_value", raw: rawTok, operator: "larger", value: val });
+              hasBlocking = true;
+            }
+            break;
+          case "smaller":
+            if (previewParseSizeBytes(val) !== null) draft.smaller = val.toUpperCase();
+            else {
+              warnings.push({ kind: "invalid_value", raw: rawTok, operator: "smaller", value: val });
+              hasBlocking = true;
+            }
+            break;
+        }
+        continue;
+      } else if (!looksLikeUrlOrTime && /^[a-z][a-z0-9_-]{1,19}$/i.test(key) && valRaw.length > 0) {
+        warnings.push({ kind: "unsupported_operator", raw: rawTok, operator: key, value: val || null });
+        continue;
+      }
+    }
+    const clean = stripQuotes(body);
+    if (clean) {
+      if (neg) draft.exclude_terms.push(clean);
+      else draft.keywords.push(clean);
+    }
+  }
+  return { draft, warnings, has_blocking_error: hasBlocking };
+}
+
+function previewQuoteVal(v: string): string {
+  const t = v.trim();
+  if (/[\s":]/.test(t)) return `"${t.replace(/"/g, '\\"')}"`;
+  return t;
+}
+
+function previewFormatQueryImpl(draft: SearchFilterDraftInput): string {
+  const parts: string[] = [];
+  for (const v of draft.from ?? []) parts.push(`from:${previewQuoteVal(v)}`);
+  for (const v of draft.exclude_from ?? []) parts.push(`-from:${previewQuoteVal(v)}`);
+  for (const v of draft.to ?? []) parts.push(`to:${previewQuoteVal(v)}`);
+  for (const v of draft.cc ?? []) parts.push(`cc:${previewQuoteVal(v)}`);
+  for (const v of draft.subject ?? []) parts.push(`subject:${previewQuoteVal(v)}`);
+  if (draft.after) parts.push(`after:${previewQuoteVal(draft.after)}`);
+  if (draft.before) parts.push(`before:${previewQuoteVal(draft.before)}`);
+  if (draft.folder) parts.push(`folder:${previewQuoteVal(draft.folder)}`);
+  if (draft.label) parts.push(`label:${previewQuoteVal(draft.label)}`);
+  if (draft.is_unread === true) parts.push("is:unread");
+  else if (draft.is_unread === false) parts.push("is:read");
+  if (draft.is_starred === true) parts.push("is:starred");
+  if (draft.has_attachment === true) parts.push("has:attachment");
+  for (const v of draft.filenames ?? []) parts.push(`filename:${previewQuoteVal(v)}`);
+  for (const v of draft.filetypes ?? []) parts.push(`filetype:${previewQuoteVal(v)}`);
+  if (draft.larger) parts.push(`larger:${previewQuoteVal(draft.larger)}`);
+  if (draft.smaller) parts.push(`smaller:${previewQuoteVal(draft.smaller)}`);
+  for (const v of draft.keywords ?? []) parts.push(previewQuoteVal(v));
+  for (const v of draft.exclude_terms ?? []) parts.push(`-${previewQuoteVal(v)}`);
+  return parts.join(" ");
+}
+
+function previewCodeVariants(term: string): string[] {
+  const m = term.match(/^([A-Za-z]{1,6})[-\s]?(\d{1,6})$/);
+  if (!m) return [term.toLowerCase()];
+  const prefix = m[1].toLowerCase();
+  const num = m[2];
+  return [`${prefix}${num}`, `${prefix}-${num}`, `${prefix} ${num}`];
+}
+
+function previewTextContainsTerm(haystack: string, term: string): boolean {
+  const lower = haystack.toLowerCase();
+  const m = term.match(/^([A-Za-z]{1,6})[-\s]?(\d{1,6})$/);
+  if (m) {
+    const prefix = m[1].toLowerCase();
+    const num = m[2];
+    const re = new RegExp(`(?<![a-z0-9])${prefix}[-\\s]?${num}(?![a-z0-9])`, "i");
+    return re.test(lower);
+  }
+  return lower.includes(term.toLowerCase());
+}
+
+function buildPreviewExcerpt(text: string, term: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  const variants = previewCodeVariants(term);
+  const lower = clean.toLowerCase();
+  let idx = -1;
+  for (const v of variants) {
+    const i = lower.indexOf(v);
+    if (i >= 0 && (idx === -1 || i < idx)) idx = i;
+  }
+  if (idx < 0) return clean.slice(0, 110);
+  const start = Math.max(0, idx - 8);
+  const end = Math.min(clean.length, idx + 84);
+  return `${start > 0 ? "…" : ""}${clean.slice(start, end)}${end < clean.length ? "…" : ""}`;
+}
 
 let previewDrafts: Draft[] = [
   {
@@ -282,8 +655,8 @@ let previewNamedSignatures: Signature[] = [
     id: "sig_demo_formal",
     name: "正式商务",
     account_id: "demo_acc_1",
-    html_body: "<p><strong>Yulin</strong> · RustyFox</p><p>demo@rustyfox.local</p>",
-    text_body: "Yulin · RustyFox\ndemo@rustyfox.local",
+    html_body: "<p><strong>Sam</strong> · RustyFox</p><p>demo@rustyfox.local</p>",
+    text_body: "Sam · RustyFox\ndemo@rustyfox.local",
     is_default_new: true,
     is_default_reply: false,
     updated_at: 1797759000,
@@ -292,8 +665,8 @@ let previewNamedSignatures: Signature[] = [
     id: "sig_demo_short",
     name: "回复简洁",
     account_id: null,
-    html_body: "<p>祝好，<br/>Yulin</p>",
-    text_body: "祝好，\nYulin",
+    html_body: "<p>祝好，<br/>Sam</p>",
+    text_body: "祝好，\nSam",
     is_default_new: false,
     is_default_reply: true,
     updated_at: 1797759000,
@@ -323,6 +696,23 @@ let previewContacts: Contact[] = [
   },
 ];
 
+function previewDayTs(daysAgo: number, hour: number, minute: number): number {
+  const now = new Date();
+  const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo, hour, minute, 0);
+  return Math.floor(d.getTime() / 1000);
+}
+
+const TS_TODAY_1420 = previewDayTs(0, 14, 20);
+const TS_TODAY_1105 = previewDayTs(0, 11, 5);
+const TS_YEST_1840 = previewDayTs(1, 18, 40);
+const TS_YEST_1510 = previewDayTs(1, 15, 10);
+const TS_YEST_0930 = previewDayTs(1, 9, 30);
+const TS_3D_1615 = previewDayTs(3, 16, 15);
+const TS_5D_1030 = previewDayTs(5, 10, 30);
+const TS_11D_1400 = previewDayTs(11, 14, 0);
+const TS_16D_0945 = previewDayTs(16, 9, 45);
+const TS_LAST_YEAR = Math.floor(new Date(new Date().getFullYear() - 1, 5, 15, 10, 20, 0).getTime() / 1000);
+
 const previewDetails: Record<
   string,
   Omit<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings"> &
@@ -334,17 +724,17 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 101,
-      rfc_message_id: "<demo1@partner.cn>",
+      rfc_message_id: "<inv2026q3@huadong-partner.cn>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_1",
-      subject: "2026年Q3增值税专用发票确认与预算清单",
+      subject: "2026年Q3增值税专用发票确认与付款排期",
       from_name: "周明 · 财务部",
       from_addr: "finance@partner.cn",
       to_addrs: "demo@rustyfox.local",
-      cc_addrs: "ops@partner.cn",
-      date_ts: 1797758000,
-      snippet: "请核对附件中的 2026年Q3增值税专用发票 与 2026预算清单.csv，周五前确认。",
+      cc_addrs: "ops@partner.cn, carol.wang@partner.cn",
+      date_ts: TS_TODAY_1420,
+      snippet: "请核对附件中的 Q3 费用明细表与专票开票信息，如无误本周五安排入账。",
       is_read: false,
       is_starred: true,
       has_attachment: true,
@@ -352,19 +742,20 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797758000_demo_m1.eml",
       content_sha256: "sha_demo_1",
       sync_state: "full",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
-    text_body: "你好，请核对 2026 年 Q3 增值税专用发票及预算表，确认无误后请在周五前回复。",
+    text_body: "你好，请核对 2026 年 Q3 增值税专用发票与预算明细表（含 PKG-3 标段核对），确认无误后请在本周五 17:00 前回复。",
     sanitized_html:
-      `<div><p>你好，</p><p>请核对附件中的 <strong>2026年Q3增值税专用发票</strong> 与 <strong>2026预算清单.csv</strong>，如有税号或金额出入请直接回复此邮件，或联系 <a href="mailto:finance@partner.cn">finance@partner.cn</a>。</p>` +
-      `<table cellpadding="7" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#d4d1c9;font-size:13px;margin:12px 0;width:100%;max-width:540px;">` +
+      `<div><p>你好，</p><p>请核对附件中的 <strong>2026年Q3增值税专用发票</strong> 与 <strong>Q3费用明细表.csv</strong>（对应 <strong>PKG-3</strong> 标段结算）。如有税号或分项金额需要调整，请直接回复此邮件，或联系 <a href="mailto:finance@partner.cn">finance@partner.cn</a>。</p>` +
+      `<table cellpadding="8" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#d4d1c9;font-size:13px;margin:14px 0;width:100%;max-width:560px;">` +
       `<tr bgcolor="#f3f2ef"><th align="left">费用明细</th><th align="right">不含税金额</th><th align="right">税额 (6%)</th></tr>` +
-      `<tr><td>华东区技术服务费</td><td align="right">¥128,000.00</td><td align="right">¥7,680.00</td></tr>` +
-      `<tr><td>ARM64 适配与验收支持</td><td align="right">¥42,000.00</td><td align="right">¥2,520.00</td></tr></table>` +
-      `<p>参考对账入口：<a href="https://example.com/invoice-check">打开对账页面</a>（外链由系统默认浏览器打开，远程追踪像素已被严格 CSP 拦截）。</p></div>`,
+      `<tr><td>华东区工程设计咨询费（第三期）</td><td align="right">¥128,000.00</td><td align="right">¥7,680.00</td></tr>` +
+      `<tr><td>现场联调与验收驻场支持</td><td align="right">¥42,000.00</td><td align="right">¥2,520.00</td></tr></table>` +
+      `<p>对账单与电子签收入口：<a href="https://example.com/invoice-check">查看本期对账单</a>。如周四前确认完毕，财务将于下周一统一安排付款。</p>` +
+      `<p>祝好，<br/>周明 · 华东财务结算中心</p></div>`,
     attachments: [
-      { id: "att_1", message_id: "demo_m1", filename: "2026预算清单.csv", content_type: "text/csv", size_bytes: 94, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
-      { id: "att_2", message_id: "demo_m1", filename: "增值税发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 45, content_id: null, part_index: 1, imap_section: null, is_cached: true, is_inline: false },
+      { id: "att_1", message_id: "demo_m1", filename: "Q3费用明细表.csv", content_type: "text/csv", size_bytes: 18420, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
+      { id: "att_2", message_id: "demo_m1", filename: "增值税专用发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 165900, content_id: null, part_index: 1, imap_section: null, is_cached: true, is_inline: false },
     ],
     labels: [],
     thread: [],
@@ -376,33 +767,70 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 102,
-      rfc_message_id: "<demo2@163.com>",
+      rfc_message_id: "<rev2026-1@eastlab.cn>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_2",
-      subject: "RustyFox Windows ARM64 架构评审纪要",
-      from_name: "陈工",
-      from_addr: "chen@163.com",
-      to_addrs: "demo@rustyfox.local",
-      cc_addrs: "linhua@qq.com",
-      date_ts: 1797742000,
-      snippet: "本次架构评审确认 IMAP+SMTP 单轨、开放 .eml 存储、中文双路径检索与 MCP 审计日志。",
+      subject: "华东研发中心二期方案评审纪要与里程碑确认",
+      from_name: "陈默",
+      from_addr: "chenmo@eastlab.cn",
+      to_addrs: "demo@rustyfox.local, linhua@qq.com",
+      cc_addrs: "sarah.lin@eastlab.cn",
+      date_ts: TS_YEST_0930,
+      snippet: "附上昨天二期方案评审纪要与 QX-042 变电室压降复核记录，请各专业在周四前反馈意见。",
       is_read: true,
       is_starred: false,
-      has_attachment: false,
-      size_bytes: 6400,
+      has_attachment: true,
+      size_bytes: 412800,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797742000_demo_m2.eml",
       content_sha256: "sha_demo_2",
       sync_state: "full",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
-    text_body: "团队好，本次架构评审确认 IMAP+SMTP 单轨、标准 .eml 目录树存储与 MCP 审计日志。",
+    text_body: "各位好，附上昨天华东研发中心二期方案评审纪要及 QX-042 压降复核记录，请电气与暖通团队确认主通道净高与配电间荷载。",
     sanitized_html:
-      `<div><p>团队好，</p><p>本次架构评审确认三项基线：</p><ol>` +
-      `<li>协议聚焦 <strong>IMAP + SMTP</strong>，彻底移除 POP3 与腾讯企业邮箱分支；</li>` +
-      `<li>主存储采用标准 RFC 5322 <code>.eml</code> 目录树，SQLite FTS5 随时可 <code>rebuild-index</code>；</li>` +
-      `<li>MCP 写操作默认关闭，全部写入 SQLite 审计日志。</li></ol>` +
-      `<blockquote>原始会议纪要：建议优先覆盖 63.7 GB Thunderbird 离线归档的流式 import-mbox 场景。</blockquote></div>`,
+      `<div><p>各位好，</p><p>昨天下午的华东研发中心二期方案评审已达成三项结论（同步更新 <strong>QX-042</strong> 变电室压降复核记录）：</p><ol>` +
+      `<li>主楼三层实验区净高维持 <strong>3.8 m</strong>，风管与桥架改走北侧管廊；</li>` +
+      `<li>地下配电间新增一组冗余冷备回路，设备进场窗口锁定下月 15 日；</li>` +
+      `<li>外立面幕墙样板段将于下周二下午在现场封样确认。</li></ol>` +
+      `<p>完整图纸与问题跟踪表已附在邮件中，请各专业在周四中午前补充修订意见。</p></div>`,
+    attachments: [
+      { id: "att_m2_1", message_id: "demo_m2", filename: "二期配电与管廊平面图_RevB.pdf", content_type: "application/pdf", size_bytes: 386400, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
+    ],
+    labels: [],
+    thread: [],
+    reply_to: null,
+  },
+  demo_m3b: {
+    header: {
+      id: "demo_m3b",
+      account_id: "demo_acc_1",
+      folder_id: "demo_inbox",
+      imap_uid: 109,
+      rfc_message_id: "<rev2026-2@eastlab.cn>",
+      in_reply_to: "<rev2026-1@eastlab.cn>",
+      references: ["<rev2026-1@eastlab.cn>"],
+      thread_id: "thr_demo_2",
+      subject: "回复：华东研发中心二期方案评审纪要与里程碑确认",
+      from_name: "Sarah Lin",
+      from_addr: "sarah.lin@eastlab.cn",
+      to_addrs: "chenmo@eastlab.cn, demo@rustyfox.local",
+      cc_addrs: "linhua@qq.com",
+      date_ts: TS_YEST_1510,
+      snippet: "Confirmed on the structural load checks — curtain wall mock-up samples arrive Tuesday morning.",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 3200,
+      eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797748000_demo_m3b.eml",
+      content_sha256: "sha_demo_3b",
+      sync_state: "full",
+      sender_auth: "pass",
+    },
+    text_body: "Thanks Mo. Structural load checks for the basement switchgear room are signed off. Curtain wall mock-up samples will be on site Tuesday at 09:30.",
+    sanitized_html:
+      `<div><p>Thanks Mo — structural load checks for the basement switchgear room are signed off, and the facade vendor confirmed mock-up panels will arrive <strong>Tuesday at 09:30</strong>.</p>` +
+      `<p>Let's walk the site together right after the 10:00 safety briefing.</p></div>`,
     attachments: [],
     labels: [],
     thread: [],
@@ -414,17 +842,17 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 103,
-      rfc_message_id: "<demo3@qq.com>",
-      in_reply_to: "<demo2@163.com>",
-      references: ["<demo2@163.com>"],
+      rfc_message_id: "<rev2026-3@qq.com>",
+      in_reply_to: "<rev2026-2@eastlab.cn>",
+      references: ["<rev2026-1@eastlab.cn>", "<rev2026-2@eastlab.cn>"],
       thread_id: "thr_demo_2",
-      subject: "回复：RustyFox Windows ARM64 架构评审纪要",
+      subject: "回复：华东研发中心二期方案评审纪要与里程碑确认",
       from_name: "林华",
       from_addr: "linhua@qq.com",
-      to_addrs: "demo@rustyfox.local",
-      cc_addrs: "chen@163.com",
-      date_ts: 1797752000,
-      snippet: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。",
+      to_addrs: "demo@rustyfox.local, chenmo@eastlab.cn",
+      cc_addrs: "sarah.lin@eastlab.cn",
+      date_ts: TS_TODAY_1105,
+      snippet: "收到，电气组已完成北侧管廊桥架复核，周四 14:00 同步修订后的总包进度表。",
       is_read: false,
       is_starred: false,
       has_attachment: false,
@@ -432,12 +860,12 @@ const previewDetails: Record<
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797752000_demo_m3.eml",
       content_sha256: "sha_demo_3",
       sync_state: "full",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
-    text_body: "已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。",
+    text_body: "收到，电气组已完成北侧管廊桥架复核，周四 14:00 同步修订后的总包进度表与设备清单。",
     sanitized_html:
-      `<div><p>已确认，周五 14:00 同步 Windows 11 ARM64 NSIS 安装包与实测报告。</p>` +
-      `<blockquote>在 2026-12-20 09:30，陈工 &lt;chen@163.com&gt; 写道：<br/>本次架构评审确认三项基线：IMAP+SMTP 单轨、开放 .eml 存储、MCP 默认只读。</blockquote></div>`,
+      `<div><p>收到，电气组已完成北侧管廊桥架净高复核，没有碰撞风险。周四 14:00 前我会把修订后的总包进度表与设备清单发给大家。</p>` +
+      `<blockquote>在昨天 15:10，Sarah Lin &lt;sarah.lin@eastlab.cn&gt; 写道：<br/>Structural load checks for the basement switchgear room are signed off.</blockquote></div>`,
     attachments: [],
     labels: [],
     thread: [],
@@ -449,27 +877,28 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 104,
-      rfc_message_id: "<demo4@github.com>",
+      rfc_message_id: "<q4design@northstar.studio>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_4",
-      subject: "[rustyfox] Release v0.2.0-arm64 build checklist",
-      from_name: "GitHub Actions",
-      from_addr: "noreply@github.com",
+      subject: "Q4 Design System Review — Updated Typography & Spacing Notes",
+      from_name: "Alex Rivera",
+      from_addr: "alex@northstar.studio",
       to_addrs: "demo@rustyfox.local",
       cc_addrs: "",
-      date_ts: 1797660000,
-      snippet: "PE Machine 0xAA64 verified for rustyfox.exe, rustyfox-mcp.exe, rustyfox-cli.exe.",
+      date_ts: TS_YEST_1840,
+      snippet: "Shared the revised type ramp and calm navigation guidelines ahead of Friday's critique.",
       is_read: true,
       is_starred: false,
       has_attachment: false,
-      size_bytes: 1900,
+      size_bytes: 2450,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797660000_demo_m4.eml",
       content_sha256: "sha_demo_4",
       sync_state: "full",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
-    text_body: "All three Windows ARM64 binaries passed PE 0xAA64 header verification and clippy -D warnings.",
+    text_body:
+      "Hi Sam,\n\nI uploaded the revised type scale and quiet navigation guidelines for Q4 before Friday's critique.\n\nMain changes:\n- Stronger contrast between view titles and metadata\n- Fewer chrome borders, more breathing room around primary content\n- Consistent tabular figures for timestamps and invoices\n\nLet me know if you want to walk through it Thursday afternoon.\n\nBest,\nAlex",
     sanitized_html: null,
     attachments: [],
     labels: [],
@@ -482,17 +911,17 @@ const previewDetails: Record<
       account_id: "demo_archive_tb",
       folder_id: "arch_2025",
       imap_uid: null,
-      rfc_message_id: "<arch2025@vendor.cn>",
+      rfc_message_id: "<arch2025@legal-archive.cn>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_arch_1",
-      subject: "【历史归档】2025年度设备采购合同扫描件（GB18030）",
-      from_name: "采购部档案",
-      from_addr: "procurement@vendor.cn",
+      subject: "2025年度华东项目主服务协议签署版归档",
+      from_name: "法务档案室",
+      from_addr: "legal@partner.cn",
       to_addrs: "demo@rustyfox.local",
       cc_addrs: "",
-      date_ts: 1750000000,
-      snippet: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，无 IMAP UID 依赖，可直接全文检索。",
+      date_ts: TS_LAST_YEAR,
+      snippet: "双方盖章扫描件及补充协议已归档至年度项目目录，供后续结算与审计查验。",
       is_read: true,
       is_starred: true,
       has_attachment: false,
@@ -502,7 +931,7 @@ const previewDetails: Record<
       sync_state: "full",
       sender_auth: "unverifiable",
     },
-    text_body: "此邮件由 Thunderbird mbox 流式导入至本地归档账户，保留原始 RFC 5322 .eml 文件，可随时导出为标准 mbox 或重建索引。",
+    text_body: "双方盖章扫描件及两份补充协议已归档至年度项目目录，合同编号 HT-2025-0418，供后续结算与审计查验。",
     sanitized_html: null,
     attachments: [],
     labels: [],
@@ -515,37 +944,37 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 105,
-      rfc_message_id: "<newsletter@design.example>",
+      rfc_message_id: "<issue48@nordiccraft.press>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_6",
-      subject: "Week 51 Engineering Digest · Dark-Safe Rich HTML & CTA",
-      from_name: "Design Ops",
-      from_addr: "digest@design.example",
+      subject: "Nordic Craft Weekly #48 · Designing Calm Desktop Workspaces",
+      from_name: "Nordic Craft Weekly",
+      from_addr: "editors@nordiccraft.press",
       to_addrs: "demo@rustyfox.local",
       cc_addrs: "",
-      date_ts: 1797650000,
-      snippet: "Highlights: High-contrast dark paper adaptation, button preservation, and collapsible HTML quotes.",
+      date_ts: TS_3D_1615,
+      snippet: "Why the best productivity tools remove grid lines, widen type hierarchy, and let content carry the frame.",
       is_read: true,
       is_starred: false,
       has_attachment: true,
-      size_bytes: 9800,
+      size_bytes: 28400,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797650000_demo_m6.eml",
       content_sha256: "sha_demo_6",
       sync_state: "full",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
-    text_body: "Week 51 Engineering Digest: Review Q4 release readiness and open portal https://example.com/portal.",
+    text_body: "Nordic Craft Weekly #48: Why the best desktop workspaces remove dividing chrome and rely on typography and calm tonal surfaces.",
     sanitized_html:
-      `<div style="background-color:#f8fafc;color:#1e293b;padding:18px;border:1px solid #cbd5e1;border-radius:8px;max-width:600px;">` +
-      `<h2 style="margin:0 0 8px 0;color:#0f172a;font-size:18px;">Week 51 Engineering Digest</h2>` +
-      `<p style="margin:0 0 12px 0;color:#334155;">Light-surface newsletters adapt smoothly in Dark Safe Paper while preserving colored CTA surfaces:</p>` +
-      `<p style="margin:14px 0;"><a href="https://example.com/release-checklist" style="display:inline-block;padding:9px 16px;background-color:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">Open Release Checklist</a></p>` +
-      `<div class="rf-quote-wrap"><div class="rf-quote-divider">------------------ Original ------------------</div>` +
-      `<blockquote class="rf-quote" style="border-left:2px solid #94a3b8;padding-left:10px;color:#475569;">Previous weekly summary archived cleanly.</blockquote></div>` +
+      `<div style="background-color:#f8fafc;color:#1e293b;padding:20px;border:1px solid #e2e8f0;border-radius:10px;max-width:600px;">` +
+      `<h2 style="margin:0 0 8px 0;color:#0f172a;font-size:18px;">Designing Calm Desktop Workspaces</h2>` +
+      `<p style="margin:0 0 12px 0;color:#334155;">Great desktop apps feel effortless after six hours of daily use: fewer borders, decisive titles, and secondary actions tucked neatly out of the way.</p>` +
+      `<p style="margin:14px 0;"><a href="https://example.com/issue-48" style="display:inline-block;padding:9px 16px;background-color:#2563eb;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:600;">Read Issue #48</a></p>` +
+      `<div class="rf-quote-wrap"><div class="rf-quote-divider">------------------ Previous Issue ------------------</div>` +
+      `<blockquote class="rf-quote" style="border-left:2px solid #94a3b8;padding-left:10px;color:#475569;">Issue #47: Spatial rhythm and typographic hierarchy in native apps.</blockquote></div>` +
       `</div>`,
     attachments: [
-      { id: "att_6", message_id: "demo_m6", filename: "architecture-diagram.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
+      { id: "att_6", message_id: "demo_m6", filename: "workspace-grid-notes.png", content_type: "image/png", size_bytes: 24576, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
     ],
     labels: [],
     thread: [],
@@ -557,30 +986,30 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 106,
-      rfc_message_id: "<plain7@ops.example>",
+      rfc_message_id: "<ship2026@supplychain.cn>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_7",
-      subject: "纯文本链接与多级引用展示测试（Plaintext Quotes & CJK URL）",
-      from_name: "运维通知",
-      from_addr: "ops@ops.example",
+      subject: "华南仓冷链温控设备发货单与现场验收安排",
+      from_name: "陈思远 · 供应链",
+      from_addr: "siyuan.chen@supplychain.cn",
       to_addrs: "demo@rustyfox.local",
       cc_addrs: "",
-      date_ts: 1797640000,
-      snippet: "纯文本正文测试：发布文档见 https://example.com/docs/arm64，详情请查看引用。",
+      date_ts: TS_5D_1030,
+      snippet: "第二批 12 套温控机组已于今早装车发运，预计周四上午抵达华南仓 B 区月台。",
       is_read: true,
       is_starred: false,
       has_attachment: false,
-      size_bytes: 1450,
+      size_bytes: 1680,
       eml_rel_path: "Mail/demo_acc_1/INBOX/2026-12/1797640000_demo_m7.eml",
       content_sha256: "sha_demo_7",
       sync_state: "full",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
     text_body:
-      "运维状态正常。\n\n详见发布文档：https://example.com/docs/arm64。\n" +
-      "状态看板：https://example.com/status（已验证 PE 0xAA64）。\n\n" +
-      "> 上一封说明：\n> > 请确认 ARM64 构建签名与发布说明已就绪。",
+      "各位好，\n\n第二批 12 套冷链温控机组已装车发运，运单跟踪见：https://example.com/logistics/SC-8824。\n" +
+      "现场吊装与开箱验收清单见：https://example.com/docs/receiving-checklist。\n\n" +
+      "> 仓储部上一封回复：\n> > 请提前半天通知 B 区月台值班主管预留卸货位。",
     sanitized_html: null,
     attachments: [],
     labels: [],
@@ -593,17 +1022,17 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 107,
-      rfc_message_id: "<demo8@partner.cn>",
+      rfc_message_id: "<cloud2026@procurement.cn>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_8",
-      subject: "Q4 云资源扩容报价单（仅缓存正文）",
-      from_name: "云架构组",
-      from_addr: "cloud-ops@partner.cn",
+      subject: "年度云主机续费与弹性扩容报价对比",
+      from_name: "赵敏 · 采购部",
+      from_addr: "min.zhao@procurement.cn",
       to_addrs: "demo@rustyfox.local",
       cc_addrs: "",
-      date_ts: 1797635000,
-      snippet: "正文已按「仅正文」策略缓存至本地；点击或双击附件时将按需拉取。",
+      date_ts: TS_11D_1400,
+      snippet: "三家服务商最终报价已汇总完毕，详见附件 PDF 对比表，下周一前确认选型。",
       is_read: true,
       is_starred: false,
       has_attachment: true,
@@ -611,13 +1040,13 @@ const previewDetails: Record<
       eml_rel_path: "",
       content_sha256: "",
       sync_state: "body_only",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
-    text_body: "已整理 Q4 云资源扩容报价汇总。当前仅正文在本地，附件将在点击或双击打开时从服务器按需拉取。",
+    text_body: "已整理三家服务商的年度云主机续费与弹性扩容报价对比。完整 PDF 附件较大，点击时按需从服务器下载。",
     sanitized_html:
-      "<div><p>已整理 <strong>Q4 云资源扩容报价汇总</strong>。当前处于 <code>body_only</code> 状态，点击下方按钮可补全完整 <code>.eml</code>。</p></div>",
+      "<div><p>你好，</p><p>三家服务商的 <strong>年度云主机续费与弹性扩容报价</strong> 已完成终轮议价，综合折扣区间在 68%–74%。完整对比表见下方附件。</p></div>",
     attachments: [
-      { id: "att_8", message_id: "demo_m8", filename: "Q4扩容预算明细_2.5MB.pdf", content_type: "application/pdf", size_bytes: 2580000, content_id: null, part_index: 0, imap_section: "2", is_cached: false, is_inline: false },
+      { id: "att_8", message_id: "demo_m8", filename: "2026云资源年度报价对比.pdf", content_type: "application/pdf", size_bytes: 2580000, content_id: null, part_index: 0, imap_section: "2", is_cached: false, is_inline: false },
     ],
     labels: [],
     thread: [],
@@ -629,17 +1058,17 @@ const previewDetails: Record<
       account_id: "demo_acc_1",
       folder_id: "demo_inbox",
       imap_uid: 108,
-      rfc_message_id: "<demo9@partner.cn>",
+      rfc_message_id: "<sec-dec@corp-sec.cn>",
       in_reply_to: null,
       references: [],
       thread_id: "thr_demo_9",
-      subject: "月度安全合规巡检汇总（仅标题）",
-      from_name: "安全中心",
-      from_addr: "security@partner.cn",
+      subject: "十二月账号登录与终端合规巡检月报",
+      from_name: "企业信息安全中心",
+      from_addr: "security@corp-sec.cn",
       to_addrs: "demo@rustyfox.local",
       cc_addrs: "",
-      date_ts: 1797630000,
-      snippet: "仅同步信头与摘要，打开或点击按钮即可从云端下载正文。",
+      date_ts: TS_16D_0945,
+      snippet: "本月共完成 142 台办公终端合规核验，无高危异常登录事件。",
       is_read: true,
       is_starred: false,
       has_attachment: false,
@@ -647,7 +1076,7 @@ const previewDetails: Record<
       eml_rel_path: "",
       content_sha256: "",
       sync_state: "headers_only",
-      sender_auth: "unverifiable",
+      sender_auth: "pass",
     },
     text_body: "",
     sanitized_html: null,
@@ -657,6 +1086,70 @@ const previewDetails: Record<
     reply_to: null,
   },
 };
+
+let longListInitialized = false;
+function ensurePreviewLongList() {
+  if (longListInitialized || getPreviewQueryParam("longlist") !== "1") return;
+  longListInitialized = true;
+  const senders = [
+    ["周明 · 财务部", "finance@partner.cn"],
+    ["陈默", "chenmo@eastlab.cn"],
+    ["Sarah Lin", "sarah.lin@eastlab.cn"],
+    ["林华", "linhua@qq.com"],
+    ["Alex Rivera", "alex@northstar.studio"],
+    ["陈思远 · 供应链", "siyuan.chen@supplychain.cn"],
+    ["赵敏 · 采购部", "min.zhao@procurement.cn"],
+    ["王蕾 · 人力资源", "lei.wang@eastlab.cn"],
+  ] as const;
+  const subjects = [
+    "华东园区年度维保计划与预算复核",
+    "Weekly Sprint Sync — Milestones & Follow-ups",
+    "关于二期配电室竣工资料移交清单的通知",
+    "Vendor Onboarding Checklist & NDA Confirmation",
+    "Q4 差旅报销截止时间提醒",
+    "Design Review Notes: Navigation & Reading Flow",
+  ];
+  for (let i = 1; i <= 1000; i += 1) {
+    const id = `demo_long_${i}`;
+    if (previewDetails[id]) continue;
+    const [fromName, fromAddr] = senders[i % senders.length];
+    const subj = `${subjects[i % subjects.length]} #${i}`;
+    const ts = TS_16D_0945 - i * 3600;
+    previewDetails[id] = {
+      header: {
+        id,
+        account_id: "demo_acc_1",
+        folder_id: "demo_inbox",
+        imap_uid: 200 + i,
+        rfc_message_id: `<long${i}@eastlab.cn>`,
+        in_reply_to: null,
+        references: [],
+        thread_id: `thr_long_${i}`,
+        subject: subj,
+        from_name: fromName,
+        from_addr: fromAddr,
+        to_addrs: "demo@rustyfox.local",
+        cc_addrs: "",
+        date_ts: ts,
+        snippet: `第 ${i} 封归档工作邮件摘要，用于验证长列表虚拟滚动与定位稳定性。`,
+        is_read: i % 5 !== 0,
+        is_starred: i % 23 === 0,
+        has_attachment: i % 7 === 0,
+        size_bytes: 4096 + (i % 9) * 1024,
+        eml_rel_path: `Mail/demo_acc_1/INBOX/2026/${id}.eml`,
+        content_sha256: `sha_long_${i}`,
+        sync_state: "full",
+        sender_auth: "pass",
+      },
+      text_body: `这是第 ${i} 封示例邮件的正文内容。`,
+      sanitized_html: null,
+      attachments: [],
+      labels: [],
+      thread: [],
+      reply_to: null,
+    };
+  }
+}
 
 let previewTrustedSenders: string[] = [];
 const previewSignatures: Record<string, string> = {};
@@ -718,7 +1211,7 @@ export const previewApi = {
       app_name: "RustyFox",
       app_version: "0.1.0",
       arch: "aarch64",
-      demo_mode: true,
+      demo_mode: !isPreviewEmptyMode(),
       data_dir: "%LOCALAPPDATA%\\RustyFox",
       mica_applied: false,
       mica_status: "Macro neutral solid surfaces",
@@ -786,6 +1279,7 @@ export const previewApi = {
   },
 
   async listAccounts(): Promise<Account[]> {
+    if (isPreviewEmptyMode()) return [];
     return [...previewAccounts];
   },
 
@@ -951,7 +1445,35 @@ export const previewApi = {
   },
 
   async listFolders(accountId: string): Promise<Folder[]> {
-    return previewFolders.filter((f) => f.account_id === accountId);
+    const base = previewFolders.filter((f) => f.account_id === accountId);
+    if (getPreviewQueryParam("manyFolders") === "1" && accountId === "demo_acc_1") {
+      const extraNames = [
+        "项目/华东一期",
+        "项目/华东二期",
+        "项目/华南仓配",
+        "项目/北区变更",
+        "项目/厂家资料",
+        "财务/2026 发票",
+        "财务/合同审批",
+        "研发/架构评审",
+        "研发/发布清单",
+        "运维/告警通知",
+      ];
+      return [
+        ...base,
+        ...extraNames.map((name, idx) => ({
+          id: `demo_extra_fld_${idx}`,
+          account_id: accountId,
+          imap_name: name,
+          display_name: name,
+          role: "custom" as const,
+          uid_validity: 100,
+          last_uid: idx + 1,
+          unread_count: idx % 3 === 0 ? idx + 1 : 0,
+        })),
+      ];
+    }
+    return base;
   },
 
   async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {
@@ -1031,10 +1553,24 @@ export const previewApi = {
     limit?: number;
     offset?: number;
   }): Promise<MessageListPage> {
+    if (isPreviewEmptyMode()) {
+      return {
+        items: [],
+        threads: [],
+        total: 0,
+        offset: params.offset ?? 0,
+        has_more: false,
+        warnings: [],
+        match_contexts: {},
+        thread_match_contexts: {},
+        local_coverage: null,
+      };
+    }
     const limit = params.limit ?? 100;
     const offset = params.offset ?? 0;
     const sortBy = params.sortBy ?? "date_desc";
     const groupByThread = Boolean(params.groupByThread);
+    ensurePreviewLongList();
     let rows = Object.values(previewDetails).map((d) => d.header);
     if (params.specialView === "unified_inbox") {
       const inboxFolderIds = new Set(
@@ -1059,25 +1595,141 @@ export const previewApi = {
       rows = rows.filter((m) => m.account_id === params.accountId);
     }
 
-    const q = params.query.trim().toLowerCase();
-    if (q) {
-      rows = rows.filter((m) => {
-        if (q.includes("has:attachment") && !m.has_attachment) return false;
-        if (q.includes("is:unread") && m.is_read) return false;
-        if (q.includes("is:starred") && !m.is_starred) return false;
-        const lblMatch = q.match(/label:("([^"]+)"|(\S+))/);
-        if (lblMatch) {
-          const want = (lblMatch[2] || lblMatch[3] || "").toLowerCase();
-          if (!previewLabelsFor(m.id).some((l) => l.name.toLowerCase() === want)) return false;
-        }
-        const textTerms = q
-          .replace(/\b(?:has:attachment|is:unread|is:starred)\b/g, "")
-          .replace(/label:(?:"[^"]+"|\S+)/g, "")
-          .trim();
-        if (!textTerms) return true;
-        return `${m.subject} ${m.from_name ?? ""} ${m.from_addr} ${m.snippet}`.toLowerCase().includes(textTerms);
-      });
+    const parsed = previewParseQueryImpl(params.query);
+    const { draft, warnings, has_blocking_error } = parsed;
+    const matchContexts: Record<string, SearchMatchContext> = {};
+
+    const matchAttachmentKind = (filename: string, contentType: string, want: string): boolean => {
+      const f = filename.toLowerCase();
+      const ct = contentType.toLowerCase();
+      switch (want) {
+        case "pdf":
+          return f.endsWith(".pdf") || ct.includes("pdf");
+        case "word":
+        case "doc":
+          return /\.(docx?|rtf)$/.test(f) || ct.includes("word");
+        case "excel":
+        case "sheet":
+          return /\.(xlsx?|csv|ods)$/.test(f) || ct.includes("spreadsheet") || ct.includes("csv");
+        case "ppt":
+          return /\.(pptx?|key)$/.test(f) || ct.includes("presentation");
+        case "image":
+          return /\.(png|jpe?g|gif|webp|bmp)$/.test(f) || ct.startsWith("image/");
+        case "archive":
+          return /\.(zip|rar|7z|tar|gz|tgz)$/.test(f) || ct.includes("zip");
+        default:
+          return f.endsWith(`.${want.replace(/^\./, "")}`);
+      }
+    };
+
+    if (params.query.trim()) {
+      if (has_blocking_error) {
+        rows = [];
+      } else {
+        rows = rows.filter((m) => {
+          const det = previewDetails[m.id];
+          const bodyText = det?.text_body ?? m.snippet;
+          const atts = (det?.attachments ?? []).filter((a) => !a.is_inline);
+          const attNames = atts.map((a) => a.filename).join(" ");
+          if (draft.has_attachment === true && !m.has_attachment) return false;
+          if (draft.is_unread === true && m.is_read) return false;
+          if (draft.is_unread === false && !m.is_read) return false;
+          if (draft.is_starred === true && !m.is_starred) return false;
+          if (draft.label) {
+            const want = draft.label.toLowerCase();
+            if (!previewLabelsFor(m.id).some((l) => l.name.toLowerCase() === want)) return false;
+          }
+          for (const f of draft.from) {
+            if (!`${m.from_name ?? ""} ${m.from_addr}`.toLowerCase().includes(f.toLowerCase())) return false;
+          }
+          for (const f of draft.exclude_from) {
+            if (`${m.from_name ?? ""} ${m.from_addr}`.toLowerCase().includes(f.toLowerCase())) return false;
+          }
+          for (const v of draft.to) {
+            if (!m.to_addrs.toLowerCase().includes(v.toLowerCase())) return false;
+          }
+          for (const v of draft.cc) {
+            if (!m.cc_addrs.toLowerCase().includes(v.toLowerCase())) return false;
+          }
+          for (const v of draft.subject) {
+            if (!previewTextContainsTerm(m.subject, v)) return false;
+          }
+          for (const fn of draft.filenames) {
+            if (!atts.some((a) => a.filename.toLowerCase().includes(fn.toLowerCase()))) return false;
+          }
+          for (const ft of draft.filetypes) {
+            if (!atts.some((a) => matchAttachmentKind(a.filename, a.content_type, ft))) return false;
+          }
+          if (draft.larger) {
+            const minB = previewParseSizeBytes(draft.larger);
+            if (minB !== null && m.size_bytes < minB) return false;
+          }
+          if (draft.smaller) {
+            const maxB = previewParseSizeBytes(draft.smaller);
+            if (maxB !== null && m.size_bytes > maxB) return false;
+          }
+          for (const ex of draft.exclude_terms) {
+            const full = `${m.subject} ${m.from_name ?? ""} ${m.from_addr} ${m.to_addrs} ${m.cc_addrs} ${bodyText} ${attNames}`;
+            if (previewTextContainsTerm(full, ex)) return false;
+          }
+          for (const kw of draft.keywords) {
+            const full = `${m.subject} ${m.from_name ?? ""} ${m.from_addr} ${m.to_addrs} ${m.cc_addrs} ${bodyText} ${attNames}`;
+            if (!previewTextContainsTerm(full, kw)) return false;
+          }
+
+          // Compute realistic match_context
+          const primaryTerm = draft.keywords[0] ?? draft.subject[0] ?? draft.cc[0] ?? draft.filenames[0] ?? draft.from[0] ?? "";
+          let matchedField: SearchMatchField = "body";
+          let excerpt = m.snippet;
+          const matchedFields: SearchMatchField[] = [];
+          if (draft.filenames.length > 0 || (primaryTerm && previewTextContainsTerm(attNames, primaryTerm))) {
+            matchedField = "attachment";
+            excerpt = `附件：${atts.map((a) => a.filename).join("、")}`;
+            matchedFields.push("attachment");
+          } else if (primaryTerm && previewTextContainsTerm(bodyText, primaryTerm)) {
+            matchedField = "body";
+            excerpt = buildPreviewExcerpt(bodyText, primaryTerm);
+            matchedFields.push("body");
+          } else if (draft.cc.length > 0 || (primaryTerm && previewTextContainsTerm(m.cc_addrs, primaryTerm))) {
+            matchedField = "cc";
+            excerpt = m.cc_addrs;
+            matchedFields.push("cc");
+          } else if (draft.subject.length > 0 || (primaryTerm && previewTextContainsTerm(m.subject, primaryTerm))) {
+            matchedField = "subject";
+            excerpt = m.snippet;
+            matchedFields.push("subject");
+          } else if (draft.from.length > 0 || (primaryTerm && previewTextContainsTerm(`${m.from_name ?? ""} ${m.from_addr}`, primaryTerm))) {
+            matchedField = "from";
+            excerpt = `${m.from_name ? `${m.from_name} ` : ""}<${m.from_addr}>`;
+            matchedFields.push("from");
+          } else if (draft.to.length > 0 || (primaryTerm && previewTextContainsTerm(m.to_addrs, primaryTerm))) {
+            matchedField = "to";
+            excerpt = m.to_addrs;
+            matchedFields.push("to");
+          } else {
+            matchedField = "subject";
+            matchedFields.push("subject");
+          }
+          matchContexts[m.id] = {
+            matched_message_id: m.id,
+            matched_field: matchedField,
+            matched_fields: matchedFields,
+            excerpt,
+          };
+          return true;
+        });
+      }
     }
+
+    const localCoverage: SearchLocalCoverage = {
+      may_be_incomplete: true,
+      has_imap_accounts: true,
+      reasons: ["headers_only_messages", "time_window_limited", "incomplete_folder_sync"],
+      headers_only_count: 2,
+      incomplete_folder_count: 1,
+      limited_time_window: "days30",
+    };
+
     const compareMsg = (a: MessageHeader, b: MessageHeader): number => {
       switch (sortBy) {
         case "date_asc":
@@ -1094,15 +1746,28 @@ export const previewApi = {
     };
 
     if (groupByThread) {
-      const map = new Map<string, MessageHeader[]>();
-      for (const m of rows) {
-        const list = map.get(m.thread_id) ?? [];
-        list.push(m);
-        map.set(m.thread_id, list);
+      const matchedIdSet = new Set(rows.map((r) => r.id));
+      const matchedThreadIds = new Set(rows.map((r) => r.thread_id));
+      const allByThread = new Map<string, MessageHeader[]>();
+      for (const d of Object.values(previewDetails)) {
+        if (!matchedThreadIds.has(d.header.thread_id)) continue;
+        const list = allByThread.get(d.header.thread_id) ?? [];
+        list.push(d.header);
+        allByThread.set(d.header.thread_id, list);
       }
-      const allThreads: ThreadSummary[] = Array.from(map.entries()).map(([tid, list]) => {
+      const threadMatchContexts: Record<string, SearchMatchContext> = {};
+      const allThreads: ThreadSummary[] = Array.from(allByThread.entries()).map(([tid, list]) => {
         const asc = [...list].sort((a, b) => a.date_ts - b.date_ts);
         const latest = asc[asc.length - 1];
+        const matchedInThread = asc.filter((x) => matchedIdSet.has(x.id));
+        const bestMatched = matchedInThread[matchedInThread.length - 1] ?? latest;
+        const ctx = matchContexts[bestMatched.id];
+        if (ctx) {
+          threadMatchContexts[tid] = {
+            ...ctx,
+            matched_message_id: bestMatched.id,
+          };
+        }
         const parts = Array.from(new Set(asc.map((x) => x.from_name || x.from_addr)));
         return {
           thread_id: tid,
@@ -1123,6 +1788,10 @@ export const previewApi = {
         total: allThreads.length,
         offset,
         has_more: offset + pagedThreads.length < allThreads.length,
+        warnings,
+        match_contexts: matchContexts,
+        thread_match_contexts: threadMatchContexts,
+        local_coverage: params.query.trim() ? localCoverage : null,
       };
     }
 
@@ -1134,7 +1803,88 @@ export const previewApi = {
       total: sorted.length,
       offset,
       has_more: offset + items.length < sorted.length,
+      warnings,
+      match_contexts: matchContexts,
+      thread_match_contexts: {},
+      local_coverage: params.query.trim() ? localCoverage : null,
     };
+  },
+
+  async parseSearchQuery(query: string): Promise<ParsedSearchQueryResult> {
+    return previewParseQueryImpl(query);
+  },
+
+  async formatSearchQuery(draft: SearchFilterDraftInput): Promise<string> {
+    return previewFormatQueryImpl(draft);
+  },
+
+  async getSearchLocalCoverage(_params?: {
+    accountId?: string | null;
+    folderId?: string | null;
+    specialView?: string | null;
+  }): Promise<SearchLocalCoverage> {
+    return {
+      may_be_incomplete: true,
+      has_imap_accounts: true,
+      reasons: ["headers_only_messages", "time_window_limited", "incomplete_folder_sync"],
+      headers_only_count: 2,
+      incomplete_folder_count: 1,
+      limited_time_window: "days30",
+    };
+  },
+
+  async listSavedSearches(): Promise<SavedSearch[]> {
+    return previewSavedSearches.map(computePreviewScopeStatus);
+  },
+
+  async saveSearchPreset(params: {
+    id?: string | null;
+    name: string;
+    query: string;
+    accountId?: string | null;
+    folderId?: string | null;
+  }): Promise<SavedSearch> {
+    const now = Math.floor(Date.now() / 1000);
+    const id = params.id || `saved_${Date.now()}`;
+    const existingIdx = previewSavedSearches.findIndex((s) => s.id === id);
+    const acct = params.accountId ? previewAccounts.find((a) => a.id === params.accountId) : null;
+    const fld = params.folderId ? previewFolders.find((f) => f.id === params.folderId) : null;
+    const row: SavedSearch = computePreviewScopeStatus({
+      id,
+      name: params.name.trim(),
+      query: params.query.trim(),
+      account_id: params.accountId ?? null,
+      folder_id: params.folderId ?? null,
+      account_label: acct?.display_name ?? "",
+      folder_label: fld?.display_name ?? "",
+      scope_status: "valid" as SavedSearchScopeStatus,
+      sort_order: existingIdx >= 0 ? previewSavedSearches[existingIdx].sort_order : previewSavedSearches.length,
+      created_at: existingIdx >= 0 ? previewSavedSearches[existingIdx].created_at : now,
+      updated_at: now,
+    });
+    if (existingIdx >= 0) previewSavedSearches[existingIdx] = row;
+    else previewSavedSearches = [row, ...previewSavedSearches];
+    return row;
+  },
+
+  async renameSavedSearch(id: string, name: string): Promise<SavedSearch | null> {
+    let updated: SavedSearch | null = null;
+    previewSavedSearches = previewSavedSearches.map((s) => {
+      if (s.id !== id) return s;
+      updated = computePreviewScopeStatus({
+        ...s,
+        name: name.trim(),
+        updated_at: Math.floor(Date.now() / 1000),
+      });
+      return updated;
+    });
+    return updated;
+  },
+
+  async deleteSavedSearch(id: string): Promise<boolean> {
+    const before = previewSavedSearches.length;
+    previewSavedSearches = previewSavedSearches.filter((s) => s.id !== id);
+    return previewSavedSearches.length < before;
   },
 
   async listThreadHeaders(threadId: string, accountId?: string | null): Promise<MessageHeader[]> {
@@ -1410,6 +2160,7 @@ export const previewApi = {
   },
 
   async listLabels(): Promise<LabelWithCounts[]> {
+    if (isPreviewEmptyMode()) return [];
     return previewLabels.map((l) => {
       const matched = Object.values(previewDetails).filter((d) =>
         (previewMessageLabels[d.header.id] ?? []).includes(l.id),
@@ -1582,6 +2333,7 @@ export const previewApi = {
   },
 
   async listDrafts(accountId?: string | null): Promise<Draft[]> {
+    if (isPreviewEmptyMode()) return [];
     return accountId ? previewDrafts.filter((d) => d.account_id === accountId) : [...previewDrafts];
   },
 
@@ -1842,6 +2594,7 @@ export const previewApi = {
   },
 
   async listAccountStatuses(): Promise<AccountConnectionStatus[]> {
+    if (isPreviewEmptyMode()) return [];
     return [
       {
         account_id: "demo_acc_1",

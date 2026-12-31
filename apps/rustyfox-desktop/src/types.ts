@@ -33,6 +33,7 @@ import type {
   ImportStats,
   Label,
   LabelWithCounts,
+  LocalCoverageReason,
   MailtoPayload,
   McpPolicy_Serialize,
   McpSettingsSnapshot_Serialize,
@@ -45,11 +46,21 @@ import type {
   OutboxStatus,
   OutgoingWarning,
   OutgoingWarningKind,
+  ParsedSearchQueryResult_Serialize,
   PendingImapOp_Serialize,
   ProviderPreset,
   RenderedMessage_Serialize,
   RetentionPolicy,
+  SavedSearchScopeStatus,
+  SavedSearch_Serialize,
   ScheduledSendOutput,
+  SearchFilterDraft_Deserialize,
+  SearchFilterDraft_Serialize,
+  SearchLocalCoverage_Serialize,
+  SearchMatchContext,
+  SearchMatchField,
+  SearchWarningKind,
+  SearchWarning_Serialize,
   SenderAuthStatus,
   ShellStatus,
   Signature_Serialize,
@@ -85,6 +96,7 @@ export type {
   ImportStats,
   Label,
   LabelWithCounts,
+  LocalCoverageReason,
   MailtoPayload,
   MessageSyncState,
   MessageWarning,
@@ -94,7 +106,11 @@ export type {
   OutgoingWarningKind,
   ProviderPreset,
   RetentionPolicy,
+  SavedSearchScopeStatus,
   ScheduledSendOutput,
+  SearchMatchContext,
+  SearchMatchField,
+  SearchWarningKind,
   SenderAuthStatus,
   ShellStatus,
   SyncDownloadScope,
@@ -128,6 +144,12 @@ export type McpPolicy = McpPolicy_Serialize;
 export type McpSettingsSnapshot = McpSettingsSnapshot_Serialize;
 export type MessageHeader = MessageHeader_Serialize;
 export type MessageListPage = MessageListPage_Serialize;
+export type ParsedSearchQueryResult = ParsedSearchQueryResult_Serialize;
+export type SavedSearch = SavedSearch_Serialize;
+export type SearchFilterDraft = SearchFilterDraft_Serialize;
+export type SearchFilterDraftInput = SearchFilterDraft_Deserialize;
+export type SearchLocalCoverage = SearchLocalCoverage_Serialize;
+export type SearchWarning = SearchWarning_Serialize;
 export type OutboxMessage = OutboxMessage_Serialize;
 export type PendingImapOp = PendingImapOp_Serialize;
 export type RenderedMessage = RenderedMessage_Serialize;
@@ -251,7 +273,7 @@ export interface UpdateProgressEvent {
 
 export interface SyncProgressEvent {
   account_id: string;
-  stage: "connecting" | "listing" | "syncing_folder" | "fetching" | "done" | "error";
+  stage: "connecting" | "listing" | "syncing_folder" | "fetching" | "done" | "error" | "cancelled";
   folder_name: string | null;
   folder_index: number;
   folder_total: number;

@@ -56,7 +56,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
             id: "demo_acc_1".into(),
             kind: AccountKind::Imap,
             email: "demo@rustyfox.local".into(),
-            display_name: "Yulin".into(),
+            display_name: "Sam".into(),
             imap_host: "imap.qq.com".into(),
             imap_port: 993,
             imap_tls: TlsMode::ImplicitTls,

@@ -396,6 +396,27 @@ pub fn finalize_outbox_smtp_outcome(
         });
     }
 
+    // If the account was deleted while SMTP submission was in flight, never recreate its
+    // local folder tree or enqueue background IMAP APPEND; simply clean up the staged file.
+    if !matches!(store.get_account(&account.id), Ok(Some(_))) {
+        let _ = eml_store.delete_outbox_eml(&prepared.outbox.eml_rel_path);
+        return Ok(OutboxDeliveryReport {
+            outbox_id: prepared.outbox.id.clone(),
+            rfc_message_id: prepared.outbox.rfc_message_id.clone(),
+            status: OutboxStatus::Sent,
+            sent_message_id: None,
+            sent_eml_rel_path: None,
+            sent_folder_imap: prepared
+                .outbox
+                .sent_folder_imap
+                .clone()
+                .unwrap_or_else(|| "Sent".to_string()),
+            mode,
+            needs_background_append: false,
+            warning: None,
+        });
+    }
+
     let (sent_msg_id, sent_eml_rel, sent_folder_imap) = match persist_sent_copy_local(
         store,
         eml_store,
@@ -492,6 +513,10 @@ pub fn prepare_outbox_append(
     else {
         return Ok(None);
     };
+    if !matches!(store.get_account(&account.id), Ok(Some(_))) {
+        let _ = eml_store.delete_outbox_eml(&outbox.eml_rel_path);
+        return Ok(None);
+    }
     if outbox.status != OutboxStatus::Sent {
         return Ok(None);
     }
@@ -668,6 +693,26 @@ pub async fn flush_pending_outbox_sent_copies_on_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
+    let mut never = crate::sync::SyncCancelReceiver::never();
+    flush_pending_outbox_sent_copies_on_session_cancellable(
+        store, eml_store, session, account, &mut never,
+    )
+    .await
+}
+
+pub async fn flush_pending_outbox_sent_copies_on_session_cancellable<T>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    session: &mut async_imap::Session<T>,
+    account: &Account,
+    cancel: &mut crate::sync::SyncCancelReceiver,
+) -> Result<usize, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    if cancel.is_cancelled() {
+        return Err(ImapError::Cancelled);
+    }
     let pending = store
         .list_outbox_messages(Some(&account.id), Some(&[OutboxStatus::Sent]))
         .map_err(|e| ImapError::Protocol(e.to_string()))?;
@@ -677,6 +722,9 @@ where
 
     let mut completed = 0usize;
     for outbox in pending {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
         let worker_id = format!("sync_{}", Uuid::new_v4().simple());
         let now_ts = Utc::now().timestamp();
         let claimed = store
@@ -705,6 +753,11 @@ where
             }
         };
 
+        if cancel.is_cancelled() {
+            let _ = store.release_outbox_append_claim(&outbox.id, &worker_id, "cancelled");
+            return Err(ImapError::Cancelled);
+        }
+
         let local_mid = match persist_sent_copy_local(store, eml_store, account, &outbox, &raw_eml, false) {
             Ok((mid, _, _)) => Some(mid),
             Err(_) => outbox.sent_message_id.clone(),
@@ -730,19 +783,24 @@ where
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("Sent");
-        match imap_append_message_dedup_on_session(
-            session,
-            target_folder,
-            &outbox.rfc_message_id,
-            &raw_eml,
-            true,
-        )
-        .await
+        match cancel
+            .run(imap_append_message_dedup_on_session(
+                session,
+                target_folder,
+                &outbox.rfc_message_id,
+                &raw_eml,
+                true,
+            ))
+            .await
         {
             Ok(AppendOutcome::Appended | AppendOutcome::AlreadyPresent) => {
                 let _ = store.mark_outbox_sent_copy_saved(&outbox.id, local_mid.as_deref());
                 let _ = eml_store.delete_outbox_eml(&outbox.eml_rel_path);
                 completed += 1;
+            }
+            Err(ImapError::Cancelled) => {
+                let _ = store.release_outbox_append_claim(&outbox.id, &worker_id, "cancelled");
+                return Err(ImapError::Cancelled);
             }
             Err(e) => {
                 let _ = store.release_outbox_append_claim(&outbox.id, &worker_id, &e.to_string());
@@ -1364,6 +1422,59 @@ mod tests {
         .expect_err("LocalArchive non-demo send must fail");
         assert!(matches!(err, OutboxError::Failed(_)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_finalize_does_not_resurrect_deleted_account_dir_after_smtp_accept() {
+        let dir = std::env::temp_dir().join(format!("rf_outbox_del_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct = test_account(true);
+        store.upsert_account(&acct).unwrap();
+
+        let row = enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "Alice <alice@example.com>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "Mid-delete send".into(),
+                text_body: "Body".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            false,
+        )
+        .unwrap();
+        let prep = prepare_outbox_send(&store, &eml_store, &row.id).unwrap();
+
+        // Account gets deleted while SMTP was in flight
+        assert!(store.delete_account(&acct.id, true).unwrap());
+        assert!(!dir.join("Mail").join(&acct.id).exists());
+
+        let report = finalize_outbox_smtp_outcome(
+            &store,
+            &eml_store,
+            &acct,
+            &prep,
+            "smtp-live",
+            SmtpDeliveryOutcome::Accepted,
+            true,
+            false,
+            false,
+        )
+        .expect("SMTP accepted must still return Ok");
+        assert!(!report.needs_background_append);
+        assert!(report.sent_message_id.is_none());
+        assert!(!dir.join("Mail").join(&acct.id).exists(), "deleted account Mail dir must not be recreated");
+        assert!(store.list_folders(&acct.id).unwrap().is_empty());
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
