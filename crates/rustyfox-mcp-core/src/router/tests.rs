@@ -2380,3 +2380,35 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn mcp_async_future_sizes_stay_bounded() {
+        use std::future::Future;
+
+        fn val<T>() -> T {
+            unreachable!()
+        }
+
+        fn fut_size<F: Future>(_: impl FnOnce() -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        const MAX_MCP_FUTURE_BYTES: usize = 16 * 1024;
+        let rows: Vec<(&str, usize)> = vec![
+            ("handle_jsonrpc_line", fut_size(|| handle_jsonrpc_line(val(), val()))),
+            ("handle_jsonrpc_value", fut_size(|| handle_jsonrpc_value(val(), val()))),
+            ("handle_jsonrpc_value_compat", fut_size(|| handle_jsonrpc_value_compat(val(), val(), val()))),
+            ("dispatch_tool_call_inner", fut_size(|| dispatch_tool_call_inner(val(), val(), val(), val(), val()))),
+            ("tools_async::handle_sync_now", fut_size(|| tools_async::handle_sync_now(val(), val(), val()))),
+            ("tools_async::handle_send_family", fut_size(|| tools_async::handle_send_family(val(), val(), val(), val(), val()))),
+            ("tools_async::handle_delete_message", fut_size(|| tools_async::handle_delete_message(val(), val(), val(), val()))),
+            ("tools_async::handle_move_message", fut_size(|| tools_async::handle_move_message(val(), val(), val(), val()))),
+        ];
+        for (name, sz) in &rows {
+            println!("{name:38} {:>7} B ({:5.1} KB)", sz, *sz as f64 / 1024.0);
+            assert!(
+                *sz < MAX_MCP_FUTURE_BYTES,
+                "MCP async future `{name}` is {sz} B (limit {MAX_MCP_FUTURE_BYTES} B)"
+            );
+        }
+    }
+

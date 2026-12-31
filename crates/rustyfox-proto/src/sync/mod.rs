@@ -526,57 +526,60 @@ async fn sync_account_imap_with_policy_and_progress(
     on_progress: Option<SyncProgressCallback<'_>>,
     cancel: &mut SyncCancelReceiver,
 ) -> Result<SyncSummary, ImapError> {
-    if cancel.is_cancelled() {
-        return Err(ImapError::Cancelled);
-    }
-    if account.kind != AccountKind::Imap {
-        return Ok(SyncSummary {
-            account_id: account.id.clone(),
-            folders_synced: 0,
-            messages_fetched: 0,
-            filters_matched: 0,
-            newly_fetched_inbox_ids: Vec::new(),
-        });
-    }
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
+        if account.kind != AccountKind::Imap {
+            return Ok(SyncSummary {
+                account_id: account.id.clone(),
+                folders_synced: 0,
+                messages_fetched: 0,
+                filters_matched: 0,
+                newly_fetched_inbox_ids: Vec::new(),
+            });
+        }
 
-    emit_progress(
-        on_progress,
-        SyncProgressEvent {
-            account_id: account.id.clone(),
-            stage: "connecting".to_string(),
-            host: Some(account.imap_host.clone()),
-            ..SyncProgressEvent::default()
-        },
-    );
-    let client = cancel.run(connect_imap_tls(account)).await?;
-    let (mut session, mut caps) = cancel
-        .run(login_and_prepare_session(
-            client,
-            &account.username,
-            password,
-            account.send_imap_id,
-        ))
-        .await?;
-    let mut reconnector = TlsAccountReconnector { account, password };
-    let res = sync_session_imap_with_target(
-        store,
-        eml_store,
-        account,
-        &mut session,
-        &mut caps,
-        max_per_folder,
-        mode,
-        policy,
-        None,
-        Some(&mut reconnector),
-        on_progress,
-        cancel,
-    )
-    .await;
-    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
-        logout_with_timeout(&mut session).await;
-    }
-    res
+        emit_progress(
+            on_progress,
+            SyncProgressEvent {
+                account_id: account.id.clone(),
+                stage: "connecting".to_string(),
+                host: Some(account.imap_host.clone()),
+                ..SyncProgressEvent::default()
+            },
+        );
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, mut caps) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let mut reconnector = TlsAccountReconnector { account, password };
+        let res = sync_session_imap_with_target(
+            store,
+            eml_store,
+            account,
+            &mut session,
+            &mut caps,
+            max_per_folder,
+            mode,
+            policy,
+            None,
+            Some(&mut reconnector),
+            on_progress,
+            cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+            logout_with_timeout(&mut session).await;
+        }
+        res
+    })
+    .await
 }
 
 /// Sync one or more explicitly selected folders belonging to `account`, bypassing exclusion lists.
@@ -635,85 +638,88 @@ pub async fn sync_folders_imap_with_progress_and_cancel(
     on_progress: Option<SyncProgressCallback<'_>>,
     mut cancel: SyncCancelReceiver,
 ) -> Result<SyncSummary, ImapError> {
-    if cancel.is_cancelled() {
-        return Err(ImapError::Cancelled);
-    }
-    if account.kind != AccountKind::Imap || folder_ids.is_empty() {
-        return Ok(SyncSummary {
-            account_id: account.id.clone(),
-            folders_synced: 0,
-            messages_fetched: 0,
-            filters_matched: 0,
-            newly_fetched_inbox_ids: Vec::new(),
-        });
-    }
-    let valid_ids: Vec<String> = {
-        let mut out = Vec::with_capacity(folder_ids.len());
-        let mut seen = HashSet::new();
-        for fid in folder_ids {
-            if !seen.insert(fid.as_str()) {
-                continue;
-            }
-            if let Some(folder) = store
-                .get_folder(fid)
-                .map_err(|e| ImapError::Protocol(e.to_string()))?
-                && folder.account_id == account.id
-            {
-                out.push(folder.id);
-            }
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
         }
-        out
-    };
-    if valid_ids.is_empty() {
-        return Ok(SyncSummary {
-            account_id: account.id.clone(),
-            folders_synced: 0,
-            messages_fetched: 0,
-            filters_matched: 0,
-            newly_fetched_inbox_ids: Vec::new(),
-        });
-    }
-    let policy = store
-        .get_account_sync_policy(&account.id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-    emit_progress(
-        on_progress,
-        SyncProgressEvent {
-            account_id: account.id.clone(),
-            stage: "connecting".to_string(),
-            host: Some(account.imap_host.clone()),
-            ..SyncProgressEvent::default()
-        },
-    );
-    let client = cancel.run(connect_imap_tls(account)).await?;
-    let (mut session, mut caps) = cancel
-        .run(login_and_prepare_session(
-            client,
-            &account.username,
-            password,
-            account.send_imap_id,
-        ))
-        .await?;
-    let mut reconnector = TlsAccountReconnector { account, password };
-    let res = sync_session_imap_with_target(
-        store,
-        eml_store,
-        account,
-        &mut session,
-        &mut caps,
-        max_per_folder,
-        SyncMode::Full,
-        &policy,
-        Some(&valid_ids),
-        Some(&mut reconnector),
-        on_progress,
-        &mut cancel,
-    )
-    .await;
-    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
-        logout_with_timeout(&mut session).await;
-    }
-    res
+        if account.kind != AccountKind::Imap || folder_ids.is_empty() {
+            return Ok(SyncSummary {
+                account_id: account.id.clone(),
+                folders_synced: 0,
+                messages_fetched: 0,
+                filters_matched: 0,
+                newly_fetched_inbox_ids: Vec::new(),
+            });
+        }
+        let valid_ids: Vec<String> = {
+            let mut out = Vec::with_capacity(folder_ids.len());
+            let mut seen = HashSet::new();
+            for fid in folder_ids {
+                if !seen.insert(fid.as_str()) {
+                    continue;
+                }
+                if let Some(folder) = store
+                    .get_folder(fid)
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?
+                    && folder.account_id == account.id
+                {
+                    out.push(folder.id);
+                }
+            }
+            out
+        };
+        if valid_ids.is_empty() {
+            return Ok(SyncSummary {
+                account_id: account.id.clone(),
+                folders_synced: 0,
+                messages_fetched: 0,
+                filters_matched: 0,
+                newly_fetched_inbox_ids: Vec::new(),
+            });
+        }
+        let policy = store
+            .get_account_sync_policy(&account.id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        emit_progress(
+            on_progress,
+            SyncProgressEvent {
+                account_id: account.id.clone(),
+                stage: "connecting".to_string(),
+                host: Some(account.imap_host.clone()),
+                ..SyncProgressEvent::default()
+            },
+        );
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, mut caps) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let mut reconnector = TlsAccountReconnector { account, password };
+        let res = sync_session_imap_with_target(
+            store,
+            eml_store,
+            account,
+            &mut session,
+            &mut caps,
+            max_per_folder,
+            SyncMode::Full,
+            &policy,
+            Some(&valid_ids),
+            Some(&mut reconnector),
+            on_progress,
+            &mut cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+            logout_with_timeout(&mut session).await;
+        }
+        res
+    })
+    .await
 }
 
 pub async fn sync_session_imap<T>(

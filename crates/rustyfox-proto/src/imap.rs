@@ -20,7 +20,7 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 use crate::tls::{TlsError, build_client_config};
 
-pub type TlsImapStream = TlsStream<TcpStream>;
+pub type TlsImapStream = Box<TlsStream<TcpStream>>;
 
 pub const MAX_PENDING_IMAP_OP_ATTEMPTS: u32 = 5;
 pub const IMAP_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -299,41 +299,44 @@ where
 /// Connect to an IMAP server supporting both `TlsMode::ImplicitTls` and `TlsMode::StartTls`,
 /// consuming the initial greeting so the returned `Client` is ready for `.login(...)`.
 pub async fn connect_imap_tls(account: &Account) -> Result<Client<TlsImapStream>, ImapError> {
-    let tls_cfg = build_client_config()?;
-    let tcp = with_imap_timeout("IMAP TCP connect", async {
-        Ok(TcpStream::connect((account.imap_host.as_str(), account.imap_port)).await?)
-    })
-    .await?;
-    let server_name = ServerName::try_from(account.imap_host.clone())
-        .map_err(|_| ImapError::InvalidServerName(account.imap_host.clone()))?;
+    Box::pin(async move {
+        let tls_cfg = build_client_config()?;
+        let tcp = with_imap_timeout("IMAP TCP connect", async {
+            Ok(TcpStream::connect((account.imap_host.as_str(), account.imap_port)).await?)
+        })
+        .await?;
+        let server_name = ServerName::try_from(account.imap_host.clone())
+            .map_err(|_| ImapError::InvalidServerName(account.imap_host.clone()))?;
 
-    match account.imap_tls {
-        TlsMode::StartTls => {
-            let upgraded_tcp = perform_starttls_on_stream(tcp).await?;
-            let tls_stream = with_imap_timeout("IMAP STARTTLS handshake", async {
-                Ok(TlsConnector::from(tls_cfg)
-                    .connect(server_name, upgraded_tcp)
-                    .await?)
-            })
-            .await?;
-            Ok(Client::new(tls_stream))
+        match account.imap_tls {
+            TlsMode::StartTls => {
+                let upgraded_tcp = perform_starttls_on_stream(tcp).await?;
+                let tls_stream = with_imap_timeout("IMAP STARTTLS handshake", async {
+                    Ok(TlsConnector::from(tls_cfg)
+                        .connect(server_name, upgraded_tcp)
+                        .await?)
+                })
+                .await?;
+                Ok(Client::new(Box::new(tls_stream)))
+            }
+            TlsMode::ImplicitTls => {
+                let tls_stream = with_imap_timeout("IMAP TLS handshake", async {
+                    Ok(TlsConnector::from(tls_cfg).connect(server_name, tcp).await?)
+                })
+                .await?;
+                let mut client = Client::new(Box::new(tls_stream));
+                let _greeting = with_imap_timeout("IMAP greeting", async {
+                    client
+                        .read_response()
+                        .await
+                        .map_err(ImapError::Io)
+                })
+                .await?;
+                Ok(client)
+            }
         }
-        TlsMode::ImplicitTls => {
-            let tls_stream = with_imap_timeout("IMAP TLS handshake", async {
-                Ok(TlsConnector::from(tls_cfg).connect(server_name, tcp).await?)
-            })
-            .await?;
-            let mut client = Client::new(tls_stream);
-            let _greeting = with_imap_timeout("IMAP greeting", async {
-                client
-                    .read_response()
-                    .await
-                    .map_err(ImapError::Io)
-            })
-            .await?;
-            Ok(client)
-        }
-    }
+    })
+    .await
 }
 
 pub async fn login_and_prepare_session<T>(
@@ -345,47 +348,50 @@ pub async fn login_and_prepare_session<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
 {
-    let mut session = with_imap_timeout("IMAP LOGIN", async {
-        client
-            .login(username, password)
-            .await
-            .map_err(|(e, _)| map_imap_err("login failed", e))
-    })
-    .await?;
-
-    let caps = with_imap_timeout("IMAP CAPABILITY", async {
-        session
-            .capabilities()
-            .await
-            .map_err(|e| map_imap_err("capability failed", e))
-    })
-    .await?;
-    let capabilities: Vec<String> = caps.iter().map(format_capability).collect();
-
-    if send_imap_id || has_cap(&capabilities, "ID") {
-        let id_res = with_imap_timeout("IMAP ID", async {
-            session
-                .id([
-                    ("name", Some("RustyFox")),
-                    ("version", Some(env!("CARGO_PKG_VERSION"))),
-                    ("vendor", Some("RustyFox")),
-                ])
+    Box::pin(async move {
+        let mut session = with_imap_timeout("IMAP LOGIN", async {
+            client
+                .login(username, password)
                 .await
-                .map_err(|e| map_imap_err("RFC 2971 ID failed", e))
+                .map_err(|(e, _)| map_imap_err("login failed", e))
         })
-        .await;
-        match id_res {
-            Ok(_) => {}
-            Err(err) if send_imap_id || matches!(err, ImapError::Io(_) | ImapError::Tls(_)) => {
-                return Err(err);
-            }
-            Err(err) => {
-                eprintln!("[imap] optional RFC 2971 ID rejected, continuing login: {err}");
+        .await?;
+
+        let caps = with_imap_timeout("IMAP CAPABILITY", async {
+            session
+                .capabilities()
+                .await
+                .map_err(|e| map_imap_err("capability failed", e))
+        })
+        .await?;
+        let capabilities: Vec<String> = caps.iter().map(format_capability).collect();
+
+        if send_imap_id || has_cap(&capabilities, "ID") {
+            let id_res = with_imap_timeout("IMAP ID", async {
+                session
+                    .id([
+                        ("name", Some("RustyFox")),
+                        ("version", Some(env!("CARGO_PKG_VERSION"))),
+                        ("vendor", Some("RustyFox")),
+                    ])
+                    .await
+                    .map_err(|e| map_imap_err("RFC 2971 ID failed", e))
+            })
+            .await;
+            match id_res {
+                Ok(_) => {}
+                Err(err) if send_imap_id || matches!(err, ImapError::Io(_) | ImapError::Tls(_)) => {
+                    return Err(err);
+                }
+                Err(err) => {
+                    eprintln!("[imap] optional RFC 2971 ID rejected, continuing login: {err}");
+                }
             }
         }
-    }
 
-    Ok((session, capabilities))
+        Ok((session, capabilities))
+    })
+    .await
 }
 
 pub(crate) fn has_cap(caps: &[String], needle: &str) -> bool {
@@ -427,8 +433,11 @@ pub fn format_uid_set(uids: &[u32]) -> String {
 /// Probe a live IMAP server (Implicit TLS or STARTTLS) verifying pure-Rust TLS,
 /// RFC 2971 ID handshake, Modified UTF-7 folder listing, and IDLE capability.
 pub async fn probe_imap_tls(account: &Account, password: &str) -> Result<ImapProbeReport, ImapError> {
-    let client = connect_imap_tls(account).await?;
-    run_probe_on_prepared_client(client, &account.username, password, account.send_imap_id).await
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        run_probe_on_prepared_client(client, &account.username, password, account.send_imap_id).await
+    })
+    .await
 }
 
 /// Probe over any async stream (greeting NOT yet consumed; used by loopback integration tests).
@@ -767,19 +776,22 @@ pub async fn imap_append_message_dedup(
     raw_eml: &[u8],
     seen: bool,
 ) -> Result<AppendOutcome, ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_append_message_dedup_on_session(
-        &mut session,
-        folder_imap_name,
-        rfc_message_id,
-        raw_eml,
-        seen,
-    )
-    .await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, _) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_append_message_dedup_on_session(
+            &mut session,
+            folder_imap_name,
+            rfc_message_id,
+            raw_eml,
+            seen,
+        )
+        .await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn imap_set_flags(
@@ -790,12 +802,15 @@ pub async fn imap_set_flags(
     is_read: Option<bool>,
     is_starred: Option<bool>,
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_set_flags_on_session(&mut session, folder_imap_name, uids, is_read, is_starred).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, _) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_set_flags_on_session(&mut session, folder_imap_name, uids, is_read, is_starred).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn imap_move_messages(
@@ -805,12 +820,15 @@ pub async fn imap_move_messages(
     target_folder: &str,
     uids: &[u32],
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, caps) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 /// Move `uids` from `src_folder` to `target_folder` and best-effort resolve the newly assigned
@@ -824,48 +842,51 @@ pub async fn imap_move_messages_and_resolve_uids(
     uids: &[u32],
     msg_rfc_ids: &[(String, String)],
 ) -> Result<std::collections::HashMap<String, u32>, ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let move_res =
-        imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
-    let mut resolved = std::collections::HashMap::new();
-    if move_res.is_ok() && !msg_rfc_ids.is_empty() && src_folder != target_folder {
-        let examined = with_imap_timeout("IMAP EXAMINE after MOVE", async {
-            session
-                .examine(target_folder)
-                .await
-                .map_err(|e| map_imap_err(&format!("EXAMINE '{target_folder}' failed"), e))
-        })
-        .await;
-        if examined.is_ok() {
-            for (msg_id, rfc_id) in msg_rfc_ids {
-                let clean = sanitize_imap_search_atom(rfc_id);
-                if clean.is_empty() {
-                    continue;
-                }
-                let query = format!("HEADER Message-ID \"{clean}\"");
-                match with_imap_timeout("IMAP UID SEARCH moved Message-ID", async {
-                    session
-                        .uid_search(&query)
-                        .await
-                        .map_err(|e| map_imap_err("UID SEARCH moved Message-ID failed", e))
-                })
-                .await
-                {
-                    Ok(found) => {
-                        if let Some(&new_uid) = found.iter().max() {
-                            resolved.insert(msg_id.clone(), new_uid);
-                        }
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, caps) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let move_res =
+            imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
+        let mut resolved = std::collections::HashMap::new();
+        if move_res.is_ok() && !msg_rfc_ids.is_empty() && src_folder != target_folder {
+            let examined = with_imap_timeout("IMAP EXAMINE after MOVE", async {
+                session
+                    .examine(target_folder)
+                    .await
+                    .map_err(|e| map_imap_err(&format!("EXAMINE '{target_folder}' failed"), e))
+            })
+            .await;
+            if examined.is_ok() {
+                for (msg_id, rfc_id) in msg_rfc_ids {
+                    let clean = sanitize_imap_search_atom(rfc_id);
+                    if clean.is_empty() {
+                        continue;
                     }
-                    Err(e) if e.is_transient_network() => break,
-                    Err(_) => {}
+                    let query = format!("HEADER Message-ID \"{clean}\"");
+                    match with_imap_timeout("IMAP UID SEARCH moved Message-ID", async {
+                        session
+                            .uid_search(&query)
+                            .await
+                            .map_err(|e| map_imap_err("UID SEARCH moved Message-ID failed", e))
+                    })
+                    .await
+                    {
+                        Ok(found) => {
+                            if let Some(&new_uid) = found.iter().max() {
+                                resolved.insert(msg_id.clone(), new_uid);
+                            }
+                        }
+                        Err(e) if e.is_transient_network() => break,
+                        Err(_) => {}
+                    }
                 }
             }
         }
-    }
-    logout_with_timeout(&mut session).await;
-    move_res.map(|()| resolved)
+        logout_with_timeout(&mut session).await;
+        move_res.map(|()| resolved)
+    })
+    .await
 }
 
 pub async fn imap_delete_permanently(
@@ -874,12 +895,15 @@ pub async fn imap_delete_permanently(
     folder_imap_name: &str,
     uids: &[u32],
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, caps) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_delete_permanently_on_session(&mut session, &caps, folder_imap_name, uids).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, caps) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_delete_permanently_on_session(&mut session, &caps, folder_imap_name, uids).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn imap_append_message(
@@ -889,12 +913,15 @@ pub async fn imap_append_message(
     raw_eml: &[u8],
     seen: bool,
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_append_message_on_session(&mut session, folder_imap_name, raw_eml, seen).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, _) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_append_message_on_session(&mut session, folder_imap_name, raw_eml, seen).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn imap_create_folder_on_session<T>(
@@ -951,12 +978,15 @@ pub async fn imap_create_folder(
     password: &str,
     imap_name: &str,
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_create_folder_on_session(&mut session, imap_name).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, _) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_create_folder_on_session(&mut session, imap_name).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn imap_rename_folder(
@@ -965,12 +995,15 @@ pub async fn imap_rename_folder(
     old_imap_name: &str,
     new_imap_name: &str,
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_rename_folder_on_session(&mut session, old_imap_name, new_imap_name).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, _) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_rename_folder_on_session(&mut session, old_imap_name, new_imap_name).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn imap_delete_folder(
@@ -978,12 +1011,15 @@ pub async fn imap_delete_folder(
     password: &str,
     imap_name: &str,
 ) -> Result<(), ImapError> {
-    let client = connect_imap_tls(account).await?;
-    let (mut session, _) =
-        login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
-    let res = imap_delete_folder_on_session(&mut session, imap_name).await;
-    logout_with_timeout(&mut session).await;
-    res
+    Box::pin(async move {
+        let client = connect_imap_tls(account).await?;
+        let (mut session, _) =
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+        let res = imap_delete_folder_on_session(&mut session, imap_name).await;
+        logout_with_timeout(&mut session).await;
+        res
+    })
+    .await
 }
 
 pub async fn flush_pending_imap_ops_on_session<T>(
@@ -1234,25 +1270,33 @@ pub async fn flush_pending_imap_ops_cancellable(
     password: &str,
     cancel: &mut crate::sync::SyncCancelReceiver,
 ) -> Result<usize, ImapError> {
-    if cancel.is_cancelled() {
-        return Err(ImapError::Cancelled);
-    }
-    let client = cancel.run(connect_imap_tls(account)).await?;
-    let (mut session, caps) = cancel
-        .run(login_and_prepare_session(
-            client,
-            &account.username,
-            password,
-            account.send_imap_id,
-        ))
-        .await?;
-    let res =
-        flush_pending_imap_ops_on_session_cancellable(store, &mut session, &caps, &account.id, cancel)
-            .await;
-    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
-        logout_with_timeout(&mut session).await;
-    }
-    res
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, caps) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let res = flush_pending_imap_ops_on_session_cancellable(
+            store,
+            &mut session,
+            &caps,
+            &account.id,
+            cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+            logout_with_timeout(&mut session).await;
+        }
+        res
+    })
+    .await
 }
 
 /// Verify IMAP IDLE round-trip (enter IDLE, wait for server push or timeout, send DONE, recover session).

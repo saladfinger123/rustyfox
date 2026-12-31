@@ -31,63 +31,66 @@ pub async fn hydrate_message_from_imap_cancellable(
     download_full: bool,
     mut cancel: SyncCancelReceiver,
 ) -> Result<MessageDetail, ImapError> {
-    if cancel.is_cancelled() {
-        return Err(ImapError::Cancelled);
-    }
-    let mut existing = store
-        .get_message_detail(message_id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?
-        .ok_or_else(|| ImapError::Protocol(format!("message not found: {message_id}")))?;
-    if existing.header.sync_state == MessageSyncState::Full && !existing.header.eml_rel_path.is_empty() {
-        return Ok(existing);
-    }
-    let mut folder = store
-        .get_folder(&existing.header.folder_id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?
-        .ok_or_else(|| ImapError::Protocol("folder not found for message".into()))?;
-    if existing.header.imap_uid.is_none() {
-        let Some((_, origin_imap, origin_uid)) = store
-            .get_pending_move_origin(&existing.header.id)
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
+        let mut existing = store
+            .get_message_detail(message_id)
             .map_err(|e| ImapError::Protocol(e.to_string()))?
-        else {
-            return Err(ImapError::Protocol(
-                "cannot hydrate offline message without IMAP UID".into(),
-            ));
-        };
-        existing.header.imap_uid = Some(origin_uid);
-        folder.imap_name = origin_imap;
-    }
-    let policy = store
-        .get_account_sync_policy(&account.id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            .ok_or_else(|| ImapError::Protocol(format!("message not found: {message_id}")))?;
+        if existing.header.sync_state == MessageSyncState::Full && !existing.header.eml_rel_path.is_empty() {
+            return Ok(existing);
+        }
+        let mut folder = store
+            .get_folder(&existing.header.folder_id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?
+            .ok_or_else(|| ImapError::Protocol("folder not found for message".into()))?;
+        if existing.header.imap_uid.is_none() {
+            let Some((_, origin_imap, origin_uid)) = store
+                .get_pending_move_origin(&existing.header.id)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+            else {
+                return Err(ImapError::Protocol(
+                    "cannot hydrate offline message without IMAP UID".into(),
+                ));
+            };
+            existing.header.imap_uid = Some(origin_uid);
+            folder.imap_name = origin_imap;
+        }
+        let policy = store
+            .get_account_sync_policy(&account.id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
 
-    let client = cancel.run(connect_imap_tls(account)).await?;
-    let (mut session, _caps) = cancel
-        .run(login_and_prepare_session(
-            client,
-            &account.username,
-            password,
-            account.send_imap_id,
-        ))
-        .await?;
-    let mut reconnector = TlsAccountReconnector { account, password };
-    let res = hydrate_message_with_reconnect_cancellable(
-        store,
-        eml_store,
-        account,
-        &mut session,
-        &existing,
-        &folder,
-        &policy,
-        download_full,
-        Some(&mut reconnector),
-        &mut cancel,
-    )
-    .await;
-    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
-        logout_with_timeout(&mut session).await;
-    }
-    res
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, _caps) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let mut reconnector = TlsAccountReconnector { account, password };
+        let res = hydrate_message_with_reconnect_cancellable(
+            store,
+            eml_store,
+            account,
+            &mut session,
+            &existing,
+            &folder,
+            &policy,
+            download_full,
+            Some(&mut reconnector),
+            &mut cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+            logout_with_timeout(&mut session).await;
+        }
+        res
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]

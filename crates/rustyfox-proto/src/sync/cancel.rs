@@ -97,6 +97,7 @@ impl SyncCancelReceiver {
         if self.is_cancelled() {
             return Err(ImapError::Cancelled);
         }
+        let fut = std::pin::pin!(fut);
         if self.rx.is_none() {
             return fut.await;
         }

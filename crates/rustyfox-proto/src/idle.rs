@@ -142,19 +142,22 @@ pub async fn run_account_idle_loop_with_status<F, St>(
     F: Fn(String) + Send + Sync + 'static,
     St: Fn(String, IdleConnectionState) + Send + Sync + 'static,
 {
-    let acct_for_conn = account.clone();
-    run_idle_loop_with_connector_and_status(
-        account,
-        password,
-        shutdown_rx,
-        on_change,
-        on_status,
-        IdleLoopConfig::default(),
-        move || {
-            let acct = acct_for_conn.clone();
-            async move { connect_imap_tls(&acct).await }
-        },
-    )
+    Box::pin(async move {
+        let acct_for_conn = account.clone();
+        run_idle_loop_with_connector_and_status(
+            account,
+            password,
+            shutdown_rx,
+            on_change,
+            on_status,
+            IdleLoopConfig::default(),
+            move || {
+                let acct = acct_for_conn.clone();
+                async move { connect_imap_tls(&acct).await }
+            },
+        )
+        .await;
+    })
     .await;
 }
 

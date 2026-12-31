@@ -517,3 +517,27 @@ async fn main() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+
+    fn val<T>() -> T {
+        unreachable!()
+    }
+
+    fn fut_size<F: Future>(_: impl FnOnce() -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    #[test]
+    fn cli_run_command_future_size_stays_bounded() {
+        let sz = fut_size(|| run_command(val()));
+        println!("rustyfox-cli::run_command              {sz:>7} B ({:5.1} KB)", sz as f64 / 1024.0);
+        assert!(
+            sz < 16 * 1024,
+            "CLI run_command future is {sz} B (limit 16384 B)"
+        );
+    }
+}

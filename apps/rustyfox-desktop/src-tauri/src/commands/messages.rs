@@ -1253,7 +1253,7 @@ async fn finalize_imap_writeback(
     .await;
 }
 
-async fn set_message_flags_inner(
+pub(crate) async fn set_message_flags_inner(
     state: &AppState,
     message_ids: Vec<String>,
     is_read: Option<bool>,
@@ -1388,7 +1388,7 @@ pub(crate) async fn set_message_flags(
     set_message_flags_inner(&state, message_ids, is_read, is_starred).await
 }
 
-async fn move_messages_to_role_inner(
+pub(crate) async fn move_messages_to_role_inner(
     state: &AppState,
     message_ids: Vec<String>,
     target_role: String,

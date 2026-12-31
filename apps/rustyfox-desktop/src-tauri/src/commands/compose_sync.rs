@@ -35,8 +35,7 @@ use crate::state::{
     SendEmailInput, SendEmailOutput,
 };
 
-#[tauri::command]
-pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
+pub(crate) async fn save_draft_inner(state: &AppState, input: DraftInput) -> Result<Draft, String> {
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
     let is_zh = state.is_zh();
@@ -51,7 +50,7 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
                 let key = (src_mid.to_string(), part_idx);
                 if let std::collections::hash_map::Entry::Vacant(e) = prefetched_src_atts.entry(key) {
                     let (_, _, bytes) =
-                        crate::commands::attachments::resolve_attachment_bytes(&state, src_mid, part_idx)
+                        crate::commands::attachments::resolve_attachment_bytes(state, src_mid, part_idx)
                             .await?;
                     e.insert(bytes);
                 }
@@ -172,6 +171,11 @@ pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) ->
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn save_draft(state: State<'_, AppState>, input: DraftInput) -> Result<Draft, String> {
+    save_draft_inner(&state, input).await
 }
 
 #[tauri::command]

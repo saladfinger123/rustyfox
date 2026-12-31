@@ -32,33 +32,36 @@ pub async fn fetch_imap_attachment_section_cancellable(
     imap_section: &str,
     mut cancel: SyncCancelReceiver,
 ) -> Result<Vec<u8>, ImapError> {
-    if cancel.is_cancelled() {
-        return Err(ImapError::Cancelled);
-    }
-    let client = cancel.run(connect_imap_tls(account)).await?;
-    let (mut session, _caps) = cancel
-        .run(login_and_prepare_session(
-            client,
-            &account.username,
-            password,
-            account.send_imap_id,
-        ))
-        .await?;
-    let mut reconnector = TlsAccountReconnector { account, password };
-    let res = fetch_imap_attachment_section_with_reconnect_cancellable(
-        &mut session,
-        folder_imap_name,
-        expected_uid_validity,
-        uid,
-        imap_section,
-        Some(&mut reconnector),
-        &mut cancel,
-    )
-    .await;
-    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
-        logout_with_timeout(&mut session).await;
-    }
-    res
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, _caps) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let mut reconnector = TlsAccountReconnector { account, password };
+        let res = fetch_imap_attachment_section_with_reconnect_cancellable(
+            &mut session,
+            folder_imap_name,
+            expected_uid_validity,
+            uid,
+            imap_section,
+            Some(&mut reconnector),
+            &mut cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+            logout_with_timeout(&mut session).await;
+        }
+        res
+    })
+    .await
 }
 
 #[allow(dead_code)]

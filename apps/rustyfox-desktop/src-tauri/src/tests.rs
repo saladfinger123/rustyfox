@@ -1277,3 +1277,216 @@ use crate::{
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ipc_command_future_sizes_stay_bounded() {
+        use std::future::Future;
+
+        fn val<T>() -> T {
+            unreachable!()
+        }
+
+        fn fut_size<F: Future>(_: impl FnOnce() -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+
+        let mut rows: Vec<(&str, usize)> = vec![
+            ("accounts_folders::discover_mail_config", fut_size(|| crate::commands::accounts_folders::discover_mail_config(val(), val()))),
+            ("accounts_folders::list_accounts", fut_size(|| crate::commands::accounts_folders::list_accounts(val()))),
+            ("accounts_folders::test_imap_connection", fut_size(|| crate::commands::accounts_folders::test_imap_connection(val(), val()))),
+            ("accounts_folders::add_imap_account", fut_size(|| crate::commands::accounts_folders::add_imap_account(val(), val(), val()))),
+            ("accounts_folders::update_imap_account", fut_size(|| crate::commands::accounts_folders::update_imap_account(val(), val(), val()))),
+            ("accounts_folders::get_account_sync_policy", fut_size(|| crate::commands::accounts_folders::get_account_sync_policy(val(), val()))),
+            ("accounts_folders::save_account_sync_policy", fut_size(|| crate::commands::accounts_folders::save_account_sync_policy(val(), val(), val()))),
+            ("accounts_folders::delete_account", fut_size(|| crate::commands::accounts_folders::delete_account(val(), val(), val(), val()))),
+            ("accounts_folders::list_folders", fut_size(|| crate::commands::accounts_folders::list_folders(val(), val()))),
+            ("accounts_folders::create_folder", fut_size(|| crate::commands::accounts_folders::create_folder(val(), val(), val(), val()))),
+            ("accounts_folders::rename_folder", fut_size(|| crate::commands::accounts_folders::rename_folder(val(), val(), val()))),
+            ("accounts_folders::delete_folder", fut_size(|| crate::commands::accounts_folders::delete_folder(val(), val()))),
+            ("accounts_folders::mark_folder_all_read", fut_size(|| crate::commands::accounts_folders::mark_folder_all_read(val(), val()))),
+            ("accounts_folders::empty_trash_folder", fut_size(|| crate::commands::accounts_folders::empty_trash_folder(val(), val()))),
+            ("accounts_folders::move_messages_to_folder", fut_size(|| crate::commands::accounts_folders::move_messages_to_folder(val(), val(), val()))),
+            ("accounts_folders::get_folder_stats", fut_size(|| crate::commands::accounts_folders::get_folder_stats(val(), val()))),
+            ("accounts_folders::open_folder_dir", fut_size(|| crate::commands::accounts_folders::open_folder_dir(val(), val(), val()))),
+            ("attachments::pick_dialog_path", fut_size(|| crate::commands::attachments::pick_dialog_path(val(), val(), val(), val(), val()))),
+            ("attachments::extract_attachment_to_downloads", fut_size(|| crate::commands::attachments::extract_attachment_to_downloads(val(), val(), val(), val()))),
+            ("attachments::extract_attachment_to_path", fut_size(|| crate::commands::attachments::extract_attachment_to_path(val(), val(), val(), val()))),
+            ("attachments::extract_all_attachments_to_dir", fut_size(|| crate::commands::attachments::extract_all_attachments_to_dir(val(), val(), val()))),
+            ("attachments::open_attachment_with_system_app", fut_size(|| crate::commands::attachments::open_attachment_with_system_app(val(), val(), val(), val(), val()))),
+            ("attachments::read_attachment_preview", fut_size(|| crate::commands::attachments::read_attachment_preview(val(), val(), val(), val()))),
+            ("attachments::read_attachment_binary", fut_size(|| crate::commands::attachments::read_attachment_binary(val(), val(), val()))),
+            ("attachments::list_tnef_attachments", fut_size(|| crate::commands::attachments::list_tnef_attachments(val(), val(), val()))),
+            ("attachments::extract_tnef_attachment_to_downloads", fut_size(|| crate::commands::attachments::extract_tnef_attachment_to_downloads(val(), val(), val(), val()))),
+            ("attachments::extract_tnef_attachment_to_path", fut_size(|| crate::commands::attachments::extract_tnef_attachment_to_path(val(), val(), val(), val(), val()))),
+            ("attachments::open_tnef_attachment_with_system_app", fut_size(|| crate::commands::attachments::open_tnef_attachment_with_system_app(val(), val(), val(), val(), val()))),
+            ("attachments::read_tnef_attachment_preview", fut_size(|| crate::commands::attachments::read_tnef_attachment_preview(val(), val(), val(), val(), val()))),
+            ("attachments::read_tnef_attachment_binary", fut_size(|| crate::commands::attachments::read_tnef_attachment_binary(val(), val(), val(), val()))),
+            ("compose_sync::save_draft", fut_size(|| crate::commands::compose_sync::save_draft(val(), val()))),
+            ("compose_sync::list_draft_attachments", fut_size(|| crate::commands::compose_sync::list_draft_attachments(val(), val()))),
+            ("compose_sync::list_drafts", fut_size(|| crate::commands::compose_sync::list_drafts(val(), val()))),
+            ("compose_sync::get_draft", fut_size(|| crate::commands::compose_sync::get_draft(val(), val()))),
+            ("compose_sync::delete_draft", fut_size(|| crate::commands::compose_sync::delete_draft(val(), val()))),
+            ("compose_sync::send_email_ui", fut_size(|| crate::commands::compose_sync::send_email_ui(val(), val(), val()))),
+            ("compose_sync::schedule_send_email_ui", fut_size(|| crate::commands::compose_sync::schedule_send_email_ui(val(), val(), val(), val()))),
+            ("compose_sync::cancel_scheduled_send_ui", fut_size(|| crate::commands::compose_sync::cancel_scheduled_send_ui(val(), val()))),
+            ("compose_sync::cancel_all_scheduled_outbox_ui", fut_size(|| crate::commands::compose_sync::cancel_all_scheduled_outbox_ui(val()))),
+            ("compose_sync::flush_scheduled_outbox_ui", fut_size(|| crate::commands::compose_sync::flush_scheduled_outbox_ui(val(), val(), val()))),
+            ("compose_sync::check_outgoing_recipients", fut_size(|| crate::commands::compose_sync::check_outgoing_recipients(val(), val(), val(), val(), val(), val()))),
+            ("compose_sync::list_outbox_messages", fut_size(|| crate::commands::compose_sync::list_outbox_messages(val(), val()))),
+            ("compose_sync::retry_outbox_message", fut_size(|| crate::commands::compose_sync::retry_outbox_message(val(), val(), val()))),
+            ("compose_sync::discard_outbox_message", fut_size(|| crate::commands::compose_sync::discard_outbox_message(val(), val()))),
+            ("compose_sync::sync_account_ui", fut_size(|| crate::commands::compose_sync::sync_account_ui(val(), val(), val()))),
+            ("compose_sync::sync_folder_ui", fut_size(|| crate::commands::compose_sync::sync_folder_ui(val(), val(), val(), val(), val()))),
+            ("compose_sync::sync_folder_older_ui", fut_size(|| crate::commands::compose_sync::sync_folder_older_ui(val(), val(), val(), val(), val()))),
+            ("compose_sync::import_mbox_ui", fut_size(|| crate::commands::compose_sync::import_mbox_ui(val(), val(), val(), val(), val()))),
+            ("compose_sync::import_eml_ui", fut_size(|| crate::commands::compose_sync::import_eml_ui(val(), val(), val(), val(), val()))),
+            ("compose_sync::export_mbox_ui", fut_size(|| crate::commands::compose_sync::export_mbox_ui(val(), val(), val()))),
+            ("compose_sync::rebuild_index_ui", fut_size(|| crate::commands::compose_sync::rebuild_index_ui(val()))),
+            ("compose_sync::list_pending_imap_ops", fut_size(|| crate::commands::compose_sync::list_pending_imap_ops(val(), val()))),
+            ("compose_sync::retry_pending_imap_ops", fut_size(|| crate::commands::compose_sync::retry_pending_imap_ops(val(), val(), val(), val()))),
+            ("compose_sync::discard_pending_imap_ops", fut_size(|| crate::commands::compose_sync::discard_pending_imap_ops(val(), val()))),
+            ("messages::get_search_local_coverage", fut_size(|| crate::commands::messages::get_search_local_coverage(val(), val(), val(), val()))),
+            ("messages::list_saved_searches", fut_size(|| crate::commands::messages::list_saved_searches(val()))),
+            ("messages::save_search_preset", fut_size(|| crate::commands::messages::save_search_preset(val(), val(), val(), val(), val(), val()))),
+            ("messages::rename_saved_search", fut_size(|| crate::commands::messages::rename_saved_search(val(), val(), val()))),
+            ("messages::delete_saved_search", fut_size(|| crate::commands::messages::delete_saved_search(val(), val()))),
+            ("messages::search_messages", fut_size(|| crate::commands::messages::search_messages(val(), val(), val(), val(), val(), val(), val(), val(), val()))),
+            ("messages::list_thread_headers", fut_size(|| crate::commands::messages::list_thread_headers(val(), val(), val()))),
+            ("messages::list_attachments_center", fut_size(|| crate::commands::messages::list_attachments_center(val(), val(), val(), val(), val(), val(), val()))),
+            ("messages::get_message_unsubscribe_info", fut_size(|| crate::commands::messages::get_message_unsubscribe_info(val(), val()))),
+            ("messages::unsubscribe_one_click", fut_size(|| crate::commands::messages::unsubscribe_one_click(val(), val()))),
+            ("messages::get_message_detail", fut_size(|| crate::commands::messages::get_message_detail(val(), val()))),
+            ("messages::hydrate_message_content", fut_size(|| crate::commands::messages::hydrate_message_content(val(), val(), val()))),
+            ("messages::get_thread_item_body", fut_size(|| crate::commands::messages::get_thread_item_body(val(), val()))),
+            ("messages::get_message_raw_source", fut_size(|| crate::commands::messages::get_message_raw_source(val(), val()))),
+            ("messages::set_message_flags", fut_size(|| crate::commands::messages::set_message_flags(val(), val(), val(), val()))),
+            ("messages::move_messages_to_role", fut_size(|| crate::commands::messages::move_messages_to_role(val(), val(), val()))),
+            ("messages::restore_messages_to_folders", fut_size(|| crate::commands::messages::restore_messages_to_folders(val(), val()))),
+            ("messages::delete_messages_permanently", fut_size(|| crate::commands::messages::delete_messages_permanently(val(), val()))),
+            ("messages::bulk_action_by_query", fut_size(|| crate::commands::messages::bulk_action_by_query(val(), val(), val(), val(), val(), val(), val(), val()))),
+            ("messages::fetch_remote_images", fut_size(|| crate::commands::messages::fetch_remote_images(val()))),
+            ("messages::list_trusted_remote_senders", fut_size(|| crate::commands::messages::list_trusted_remote_senders(val()))),
+            ("messages::trust_remote_sender", fut_size(|| crate::commands::messages::trust_remote_sender(val(), val()))),
+            ("messages::untrust_remote_sender", fut_size(|| crate::commands::messages::untrust_remote_sender(val(), val()))),
+            ("messages::export_message_eml", fut_size(|| crate::commands::messages::export_message_eml(val(), val(), val()))),
+            ("messages::build_reply_quote_ui", fut_size(|| crate::commands::messages::build_reply_quote_ui(val(), val(), val(), val(), val(), val(), val()))),
+            ("org_mcp::list_labels", fut_size(|| crate::commands::org_mcp::list_labels(val()))),
+            ("org_mcp::upsert_label", fut_size(|| crate::commands::org_mcp::upsert_label(val(), val(), val(), val()))),
+            ("org_mcp::delete_label", fut_size(|| crate::commands::org_mcp::delete_label(val(), val()))),
+            ("org_mcp::get_labels_for_messages", fut_size(|| crate::commands::org_mcp::get_labels_for_messages(val(), val()))),
+            ("org_mcp::set_messages_label", fut_size(|| crate::commands::org_mcp::set_messages_label(val(), val(), val(), val()))),
+            ("org_mcp::list_filters", fut_size(|| crate::commands::org_mcp::list_filters(val()))),
+            ("org_mcp::upsert_filter", fut_size(|| crate::commands::org_mcp::upsert_filter(val(), val()))),
+            ("org_mcp::delete_filter", fut_size(|| crate::commands::org_mcp::delete_filter(val(), val()))),
+            ("org_mcp::reorder_filters", fut_size(|| crate::commands::org_mcp::reorder_filters(val(), val()))),
+            ("org_mcp::run_filters_on_folder", fut_size(|| crate::commands::org_mcp::run_filters_on_folder(val(), val(), val(), val()))),
+            ("org_mcp::list_account_signatures", fut_size(|| crate::commands::org_mcp::list_account_signatures(val()))),
+            ("org_mcp::set_account_signature", fut_size(|| crate::commands::org_mcp::set_account_signature(val(), val(), val()))),
+            ("org_mcp::list_signatures", fut_size(|| crate::commands::org_mcp::list_signatures(val()))),
+            ("org_mcp::upsert_signature", fut_size(|| crate::commands::org_mcp::upsert_signature(val(), val()))),
+            ("org_mcp::delete_signature", fut_size(|| crate::commands::org_mcp::delete_signature(val(), val()))),
+            ("org_mcp::set_default_signature", fut_size(|| crate::commands::org_mcp::set_default_signature(val(), val(), val(), val()))),
+            ("org_mcp::list_contacts", fut_size(|| crate::commands::org_mcp::list_contacts(val(), val(), val()))),
+            ("org_mcp::upsert_contact", fut_size(|| crate::commands::org_mcp::upsert_contact(val(), val()))),
+            ("org_mcp::delete_contact", fut_size(|| crate::commands::org_mcp::delete_contact(val(), val()))),
+            ("org_mcp::suggest_contacts", fut_size(|| crate::commands::org_mcp::suggest_contacts(val(), val(), val()))),
+            ("org_mcp::import_contacts_vcf", fut_size(|| crate::commands::org_mcp::import_contacts_vcf(val(), val()))),
+            ("org_mcp::export_contacts_vcf", fut_size(|| crate::commands::org_mcp::export_contacts_vcf(val(), val()))),
+            ("org_mcp::get_mcp_settings", fut_size(|| crate::commands::org_mcp::get_mcp_settings(val()))),
+            ("org_mcp::list_skill_targets", fut_size(|| crate::commands::org_mcp::list_skill_targets(val()))),
+            ("org_mcp::install_skill_targets", fut_size(|| crate::commands::org_mcp::install_skill_targets(val(), val(), val()))),
+            ("org_mcp::uninstall_skill_target", fut_size(|| crate::commands::org_mcp::uninstall_skill_target(val(), val()))),
+            ("org_mcp::export_skill_to_dir", fut_size(|| crate::commands::org_mcp::export_skill_to_dir(val(), val()))),
+            ("org_mcp::save_mcp_policy_ui", fut_size(|| crate::commands::org_mcp::save_mcp_policy_ui(val(), val()))),
+            ("org_mcp::list_mcp_approvals", fut_size(|| crate::commands::org_mcp::list_mcp_approvals(val()))),
+            ("org_mcp::resolve_mcp_approval", fut_size(|| crate::commands::org_mcp::resolve_mcp_approval(val(), val(), val(), val()))),
+            ("org_mcp::list_mcp_audit_log", fut_size(|| crate::commands::org_mcp::list_mcp_audit_log(val(), val()))),
+            ("updater::check_for_update", fut_size(|| crate::commands::updater::check_for_update(val(), val()))),
+            ("updater::install_pending_update", fut_size(|| crate::commands::updater::install_pending_update(val(), val()))),
+        ];
+        const MAX_IPC_FUTURE_BYTES: usize = 16 * 1024;
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1));
+        for (name, sz) in &rows {
+            assert!(
+                *sz < MAX_IPC_FUTURE_BYTES,
+                "IPC command future `{name}` is {sz} B (limit {MAX_IPC_FUTURE_BYTES} B)"
+            );
+        }
+    }
+
+    #[test]
+    fn demo_commands_execute_on_1mb_thread_without_stack_overflow() {
+        let handle = std::thread::Builder::new()
+            .name("rf-1mb-stack-check".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build runtime");
+                rt.block_on(async {
+                    let dir = std::env::temp_dir()
+                        .join(format!("rf_stack_demo_{}", Uuid::new_v4().simple()));
+                    prepare_demo_dir(&dir).unwrap();
+                    crate::demo::seed_demo_data(&dir).unwrap();
+                    let mut state = make_test_app_state(&dir);
+                    state.demo_mode = true;
+
+                    // 1. set_message_flags
+                    let updated = crate::commands::messages::set_message_flags_inner(
+                        &state,
+                        vec!["demo_m1".into()],
+                        Some(true),
+                        Some(true),
+                    )
+                    .await
+                    .expect("set_message_flags_inner");
+                    assert!(updated >= 1);
+
+                    // 2. move_messages_to_role (archive then restore to inbox)
+                    let moved = crate::commands::messages::move_messages_to_role_inner(
+                        &state,
+                        vec!["demo_m4".into()],
+                        "archive".into(),
+                    )
+                    .await
+                    .expect("move_messages_to_role_inner");
+                    assert_eq!(moved.len(), 1);
+
+                    // 3. save_draft
+                    let draft = crate::commands::compose_sync::save_draft_inner(
+                        &state,
+                        crate::state::DraftInput {
+                            id: None,
+                            account_id: "demo_acc_1".into(),
+                            to_addrs: "peer@example.com".into(),
+                            cc_addrs: None,
+                            bcc_addrs: None,
+                            subject: "Stack safety draft".into(),
+                            html_body: Some("<p>ok</p>".into()),
+                            text_body: "ok".into(),
+                            in_reply_to: None,
+                            attachments: None,
+                        },
+                    )
+                    .await
+                    .expect("save_draft_inner");
+                    assert!(!draft.id.is_empty());
+
+                    // 4. attachment resolution & preview
+                    let (fname, ct, bytes) =
+                        crate::commands::attachments::resolve_attachment_bytes(&state, "demo_m1", 0)
+                            .await
+                            .expect("resolve_attachment_bytes");
+                    let preview = crate::commands::attachments::build_attachment_preview_with_locale(
+                        fname, ct, &bytes, false, true,
+                    );
+                    assert!(!preview.filename.is_empty());
+
+                    drop(state);
+                    let _ = std::fs::remove_dir_all(&dir);
+                });
+            })
+            .expect("spawn 1MB test thread");
+        handle.join().expect("1MB stack thread must complete without overflow");
+    }

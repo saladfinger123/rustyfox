@@ -655,64 +655,67 @@ pub async fn sync_folder_older_messages_cancellable(
     limit: usize,
     mut cancel: SyncCancelReceiver,
 ) -> Result<SyncSummary, ImapError> {
-    if cancel.is_cancelled() {
-        return Err(ImapError::Cancelled);
-    }
-    if account.kind != AccountKind::Imap {
-        return Ok(SyncSummary::default());
-    }
-    let folder = store
-        .get_folder(folder_id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?
-        .ok_or_else(|| ImapError::Protocol(format!("folder not found: {folder_id}")))?;
-    if folder.account_id != account.id {
-        return Err(ImapError::Protocol(format!(
-            "folder '{folder_id}' does not belong to account '{}'",
-            account.id
-        )));
-    }
-    let policy = store
-        .get_account_sync_policy(&account.id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-    let (oldest_date, min_uid_opt) = store
-        .get_oldest_folder_date_and_uid(folder_id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-    let local_rows = store
-        .list_folder_uid_states(folder_id)
-        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-    let local_uids: HashSet<u32> = local_rows.into_iter().map(|(_, u, _, _)| u).collect();
-
-    let client = cancel.run(connect_imap_tls(account)).await?;
-    let (mut session, caps) = cancel
-        .run(login_and_prepare_session(
-            client,
-            &account.username,
-            password,
-            account.send_imap_id,
-        ))
-        .await?;
-    let res = sync_folder_older_on_session_cancellable(
-        store,
-        eml_store,
-        account,
-        &mut session,
-        &caps,
-        &folder,
-        &policy,
-        oldest_date,
-        min_uid_opt,
-        &local_uids,
-        limit,
-        &mut cancel,
-    )
-    .await;
-    if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
-        logout_with_timeout(&mut session).await;
-        store
-            .refresh_folder_unread_count(folder_id)
+    Box::pin(async move {
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
+        if account.kind != AccountKind::Imap {
+            return Ok(SyncSummary::default());
+        }
+        let folder = store
+            .get_folder(folder_id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?
+            .ok_or_else(|| ImapError::Protocol(format!("folder not found: {folder_id}")))?;
+        if folder.account_id != account.id {
+            return Err(ImapError::Protocol(format!(
+                "folder '{folder_id}' does not belong to account '{}'",
+                account.id
+            )));
+        }
+        let policy = store
+            .get_account_sync_policy(&account.id)
             .map_err(|e| ImapError::Protocol(e.to_string()))?;
-    }
-    res
+        let (oldest_date, min_uid_opt) = store
+            .get_oldest_folder_date_and_uid(folder_id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        let local_rows = store
+            .list_folder_uid_states(folder_id)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        let local_uids: HashSet<u32> = local_rows.into_iter().map(|(_, u, _, _)| u).collect();
+
+        let client = cancel.run(connect_imap_tls(account)).await?;
+        let (mut session, caps) = cancel
+            .run(login_and_prepare_session(
+                client,
+                &account.username,
+                password,
+                account.send_imap_id,
+            ))
+            .await?;
+        let res = sync_folder_older_on_session_cancellable(
+            store,
+            eml_store,
+            account,
+            &mut session,
+            &caps,
+            &folder,
+            &policy,
+            oldest_date,
+            min_uid_opt,
+            &local_uids,
+            limit,
+            &mut cancel,
+        )
+        .await;
+        if !cancel.is_cancelled() && !matches!(res, Err(ImapError::Cancelled)) {
+            logout_with_timeout(&mut session).await;
+            store
+                .refresh_folder_unread_count(folder_id)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?;
+        }
+        res
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
