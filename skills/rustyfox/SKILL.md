@@ -53,9 +53,9 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 3. Use `delete_message` cautiously: `permanent: false` moves to Trash (`allow_delete`); `permanent: true` is irreversible (`allow_permanent_delete`). Never chain unrequested permanent deletes.
 
 ### E. Folder Sync Divergences (Mass Disappearance Protection)
-1. Call `list_sync_divergences` to see folders where a large share of server-side mail or an entire folder disappeared while local copies remain safely preserved (including merge-upload preview counts/sizes and header-only counts).
-2. **Never auto-choose a resolution on the user's behalf**: report the affected folders and counts to the user and let them choose (`accept_server`, `keep_local_archive`, or `merge_upload` — none deletes mail on the server).
-3. Only call `resolve_sync_divergence` after explicit user choice; it always requires interactive desktop confirmation via the approval modal and returns `approval_unavailable` when RustyFox Desktop is closed or in standalone mode.
+1. Call `list_sync_divergences` to see folders where a large share of server-side mail or an entire folder disappeared while local copies remain safely preserved (including `headers_only_count` and merge-upload preview counts/sizes).
+2. **Never auto-choose a resolution on the user's behalf**: report the affected folders, counts, and any header-only count to the user and let them choose (`accept_server` moves local-only mail to the local `Quarantine` folder kept 30 days for manual `.eml` recovery—header-only messages have no `.eml` to recover; `keep_local_archive` moves to read-only `LocalArchive`; `merge_upload` deduplicates and uploads to IMAP; none deletes mail on the server).
+3. Only call `resolve_sync_divergence` after explicit user choice; it acquires the account sync lock, always requires interactive desktop confirmation via the approval modal, and returns `approval_unavailable` when RustyFox Desktop is closed or in standalone mode.
 
 ---
 
@@ -74,7 +74,7 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 | `get_draft` | `allow_read` | Reads full content of a saved local draft |
 | `sync_now` | `allow_read` | Incremental IMAP sync for an online IMAP account |
 | `list_sync_divergences` | `allow_read` | Lists folders awaiting user choice after mass server disappearance or folder removal (with missing counts & optional merge-upload preview); AI must report to user and never auto-choose |
-| `resolve_sync_divergence` | `allow_delete` (`accept_server`) or `allow_move_archive_label` (`keep_local_archive` / `merge_upload`) + **mandatory desktop confirmation** | Executes a user-chosen sync divergence resolution (never deletes server mail; always requires interactive desktop approval, returns `approval_unavailable` if Desktop is closed) |
+| `resolve_sync_divergence` | `allow_delete` (`accept_server`) or `allow_move_archive_label` (`keep_local_archive` / `merge_upload`) + **mandatory desktop confirmation** | Executes a user-chosen sync divergence resolution under account sync lock (never deletes server mail; `accept_server` moves `.eml` to local Quarantine kept 30 days for manual recovery; always requires interactive desktop approval, returns `approval_unavailable` if Desktop is closed) |
 | `extract_attachment` | `allow_read` (+ `allow_attachment_write` if `output_path` set) | Base64 up to 256 KiB, or single-filename export under `<data_dir>/McpExports/` |
 | `create_draft` | `allow_draft` | Creates local draft (`to`/`cc` string or array) |
 | `create_reply_draft` | `allow_draft` + `allow_read` | Prefills `Reply-To`/`From`, `Re:` subject, `In-Reply-To`; supports `reply_all` & `cc` |

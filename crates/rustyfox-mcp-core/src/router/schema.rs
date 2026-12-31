@@ -511,7 +511,8 @@ pub struct ListSyncDivergencesOutput {
 pub struct ResolveSyncDivergenceInput {
     /// Diverged folder ID returned by `list_sync_divergences`.
     pub folder_id: String,
-    /// User-chosen resolution: `"accept_server"` (move local-only mail to 30-day quarantine),
+    /// User-chosen resolution: `"accept_server"` (move local-only mail to local Quarantine folder,
+    /// kept 30 days for manual `.eml` recovery; header-only messages have no `.eml` to recover),
     /// `"keep_local_archive"` (move to read-only LocalArchive), or `"merge_upload"` (deduplicated IMAP upload).
     /// None of these actions deletes mail on the server.
     pub action: DivergenceResolutionAction,
@@ -836,7 +837,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_with::<ResolveSyncDivergenceInput, DivergenceResolutionReport>(
             "resolve_sync_divergence",
-            "Execute a user-chosen resolution for a diverged folder (accept_server, keep_local_archive, or merge_upload). Never deletes mail on the server. AI MUST NOT call this without explicit user instruction; requires allow_delete (ask or true) for accept_server or allow_move_archive_label for keep_local_archive/merge_upload, and ALWAYS requires interactive desktop confirmation (returns approval_unavailable when Desktop is not running).",
+            "Execute a user-chosen resolution for a diverged folder (accept_server moves local-only mail to local Quarantine kept 30 days for manual .eml recovery—header-only messages have no .eml; keep_local_archive moves to read-only LocalArchive; merge_upload deduplicates and uploads to IMAP). Never deletes mail on the server. AI MUST NOT call this without explicit user instruction; requires allow_delete (ask or true) for accept_server or allow_move_archive_label for keep_local_archive/merge_upload, and ALWAYS requires interactive desktop confirmation (returns approval_unavailable when Desktop is not running).",
             ann(false, true, false, true),
         ),
     ]

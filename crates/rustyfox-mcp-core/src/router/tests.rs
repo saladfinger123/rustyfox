@@ -2673,3 +2673,91 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn r3_mcp_resolve_sync_divergence_acquires_account_sync_lock_for_accept_and_keep_local() {
+        use rustyfox_core::model::DivergenceKind;
+        use crate::policy::WritePermission;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_r3_{}", Uuid::new_v4()));
+        let policy_path = dir.join("mcp_policy.toml");
+        let broker = McpApprovalBroker::new();
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http")
+            .with_approval_broker(broker.clone());
+        seed_two_accounts(&ctx);
+
+        let mut pol = McpPolicy::default();
+        pol.permissions.allow_move_archive_label = true;
+        pol.permissions.allow_delete = WritePermission::Allow;
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            store
+                .upsert_folder_sync_divergence("acc1", "fld_acc1_inbox", DivergenceKind::ServerEmpty, 1, 0, &["m_acc1".into()])
+                .unwrap();
+            store
+                .upsert_folder_sync_divergence("acc2", "fld_acc2_inbox", DivergenceKind::ServerEmpty, 1, 0, &["m_acc2".into()])
+                .unwrap();
+        }
+
+        // Hold account_sync_lock for acc1 -> keep_local_archive MUST wait until lock is released!
+        let lock1 = ctx.account_sync_lock("acc1").lock_owned().await;
+        let ctx1 = ctx.clone();
+        let mut t1 = tokio::spawn(async move {
+            handle_jsonrpc_value_compat(
+                &ctx1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc1_inbox", "action": "keep_local_archive" } }
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+        });
+        let p1 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() { break p; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        broker.resolve(&p1[0].request_id, &p1[0].content_hash, true).unwrap();
+        let early = tokio::time::timeout(std::time::Duration::from_millis(120), &mut t1).await;
+        assert!(early.is_err(), "R3: keep_local_archive must block while account_sync_lock is held");
+        drop(lock1);
+        let resp1 = t1.await.unwrap();
+        assert_eq!(resp1["result"]["isError"], false);
+
+        // Hold account_sync_lock for acc2 -> accept_server MUST wait until lock is released!
+        let lock2 = ctx.account_sync_lock("acc2").lock_owned().await;
+        let ctx2 = ctx.clone();
+        let mut t2 = tokio::spawn(async move {
+            handle_jsonrpc_value_compat(
+                &ctx2,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc2_inbox", "action": "accept_server" } }
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+        });
+        let p2 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() { break p; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        broker.resolve(&p2[0].request_id, &p2[0].content_hash, true).unwrap();
+        let early2 = tokio::time::timeout(std::time::Duration::from_millis(120), &mut t2).await;
+        assert!(early2.is_err(), "R3: accept_server must block while account_sync_lock is held");
+        drop(lock2);
+        let resp2 = t2.await.unwrap();
+        assert_eq!(resp2["result"]["isError"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

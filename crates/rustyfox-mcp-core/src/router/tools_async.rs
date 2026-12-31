@@ -1565,23 +1565,33 @@ pub(super) async fn handle_resolve_sync_divergence(
         );
 
         let (subject, detail_body) = match action {
-            DivergenceResolutionAction::AcceptServer => (
-                format!(
-                    "{} ({} messages) -> Use Server (Quarantine)",
-                    div.folder_display_name, div.missing_count
-                ),
-                format!(
-                    "Action: accept_server (Use Server)\n\
-                     Folder: {} ({})\n\
-                     Missing on server: {} message(s) (local synced: {}, server: {})\n\
-                     Effect: Move local-only messages to recoverable Quarantine ({QUARANTINE_RETENTION_DAYS}-day retention). No mail on the server will be deleted.",
-                    div.folder_display_name,
-                    div.folder_imap_name,
-                    div.missing_count,
-                    div.local_synced_count,
-                    div.server_count,
-                ),
-            ),
+            DivergenceResolutionAction::AcceptServer => {
+                let hdr_note = if div.headers_only_count > 0 {
+                    format!(
+                        "\nWarning: {} message(s) have headers only with no local .eml file and cannot be manually recovered from Quarantine.",
+                        div.headers_only_count
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    format!(
+                        "{} ({} messages) -> Use Server (Local Quarantine)",
+                        div.folder_display_name, div.missing_count
+                    ),
+                    format!(
+                        "Action: accept_server (Use Server)\n\
+                         Folder: {} ({})\n\
+                         Missing on server: {} message(s) (local synced: {}, server: {})\n\
+                         Effect: Move local-only messages to the local Quarantine folder (kept {QUARANTINE_RETENTION_DAYS} days; .eml files can be manually recovered). No mail on the server will be deleted.{hdr_note}",
+                        div.folder_display_name,
+                        div.folder_imap_name,
+                        div.missing_count,
+                        div.local_synced_count,
+                        div.server_count,
+                    ),
+                )
+            }
             DivergenceResolutionAction::KeepLocalArchive => (
                 format!(
                     "{} ({} messages) -> Keep Local Archive",
@@ -1681,12 +1691,10 @@ pub(super) async fn handle_resolve_sync_divergence(
         return Ok(err_val);
     }
 
+    // R3: Acquire both global_storage_lock and account_sync_lock for ALL three resolution
+    // actions (not only merge_upload) so concurrent sync cannot race with moved/quarantined rows.
     let _global_guard = ctx.global_storage_lock.read().await;
-    let _sync_guard = if action == DivergenceResolutionAction::MergeUpload {
-        Some(ctx.account_sync_lock(&plan.account_id).lock_owned().await)
-    } else {
-        None
-    };
+    let _sync_guard = ctx.account_sync_lock(&plan.account_id).lock_owned().await;
 
     let ctx_2 = ctx.clone();
     let args_2 = args.clone();
