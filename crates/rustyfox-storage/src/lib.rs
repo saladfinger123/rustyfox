@@ -15,10 +15,13 @@ pub use data_dir::{
 };
 
 pub use db::{
-    AuditLogEntry, FilterMatchPreview, FilterRunReport, FolderIdRedirect, FolderStats,
-    FolderSyncSnapshot, GhostFolderMergeItem, GhostFolderReconcileReport, ListedServerFolder,
-    McpAuditRecord, NewOutboxMessage, OutboxMessage, OutboxStatus, PendingEmlMove, PendingImapOp,
-    ResolvedRoleFolder, RolledBackMoveOp, SendSlotReservation, StorageError, StorageStore,
+    AuditLogEntry, DIVERGENCE_MASS_MISSING_MIN_COUNT, DIVERGENCE_MASS_MISSING_MIN_PERCENT,
+    DIVERGENCE_SERVER_EMPTY_MIN_LOCAL, DivergenceUploadCandidate, ExpungedClassification,
+    FilterMatchPreview, FilterRunReport, FolderIdRedirect, FolderStats, FolderSyncSnapshot,
+    GhostFolderMergeItem, GhostFolderReconcileReport, ListedServerFolder, McpAuditRecord,
+    NewOutboxMessage, OutboxMessage, OutboxStatus, PRESERVED_LOCAL_ARCHIVE_ACCOUNT_ID,
+    PendingEmlMove, PendingImapOp, ResolvedRoleFolder, RolledBackMoveOp, SendSlotReservation,
+    StorageError, StorageStore, evaluate_mass_disappearance_trigger,
 };
 pub use eml_store::EmlStore;
 pub use mbox::{

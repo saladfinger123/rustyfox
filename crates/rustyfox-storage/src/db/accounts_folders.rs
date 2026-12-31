@@ -753,6 +753,19 @@ impl StorageStore {
         Ok((deleted_count, uids))
     }
 
+    pub fn update_folder_sync_watermarks(
+        &self,
+        folder_id: &str,
+        uid_validity: Option<u32>,
+        last_uid: u32,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE folders SET uid_validity = ?1, last_uid = ?2 WHERE id = ?3",
+            params![uid_validity, last_uid, folder_id],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_folder(&self, folder: &Folder) -> Result<(), StorageError> {
         self.conn.execute(
             "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)

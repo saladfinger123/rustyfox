@@ -5538,3 +5538,97 @@ use crate::EmlStore;
             "displaced auto Junk folder must NOT be excluded as Junk when sync_junk_and_trash=false"
         );
     }
+
+    #[test]
+    fn b1_migration_v18_to_v19_preserves_existing_data_and_creates_divergence_tables() {
+        let dir = std::env::temp_dir().join(format!("rf_mig18_19_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        // Seed a realistic schema-v18 database with live data (account, folders, role override, message)
+        // by rolling back only the v19 tables + PRAGMA user_version = 18, then reopening via StorageStore::open_file.
+        {
+            let seed_store = StorageStore::open_file(&db_path).unwrap();
+            seed_store
+                .conn
+                .execute_batch(
+                    "DROP TABLE IF EXISTS folder_divergence_messages;
+                     DROP TABLE IF EXISTS folder_sync_divergences;
+                     PRAGMA user_version = 18;",
+                )
+                .unwrap();
+
+            seed_store
+                .conn
+                .execute(
+                    "INSERT INTO accounts (id, kind, email, display_name, imap_namespace_prefix, created_at)
+                     VALUES ('a18', 'imap', 'u18@example.com', 'U18', 'INBOX.', 1700000000)",
+                    [],
+                )
+                .unwrap();
+            seed_store
+                .conn
+                .execute(
+                    "INSERT INTO folders (id, account_id, imap_name, display_name, role, is_special_use, uid_validity, last_uid)
+                     VALUES ('f18_in', 'a18', 'INBOX', 'INBOX', 'inbox', 0, 10, 5)",
+                    [],
+                )
+                .unwrap();
+            seed_store
+                .conn
+                .execute(
+                    "INSERT INTO folders (id, account_id, imap_name, display_name, role, is_special_use, uid_validity, last_uid)
+                     VALUES ('f18_sent', 'a18', 'INBOX.MySent', 'INBOX.MySent', 'custom', 0, 11, 2)",
+                    [],
+                )
+                .unwrap();
+            seed_store
+                .conn
+                .execute(
+                    "INSERT INTO folder_role_overrides (account_id, role, folder_id, updated_at)
+                     VALUES ('a18', 'sent', 'f18_sent', 1700000000)",
+                    [],
+                )
+                .unwrap();
+            seed_store
+                .conn
+                .execute(
+                    "INSERT INTO messages (id, account_id, folder_id, imap_uid, rfc_message_id, thread_id, subject, from_addr, to_addrs, date_ts, eml_rel_path, content_sha256, sync_state)
+                     VALUES ('m18_1', 'a18', 'f18_in', 5, '<m18@example.com>', 't18', 'Existing V18 Mail', 's@example.com', 'u18@example.com', 1700000000, '', 'sha18', 'full')",
+                    [],
+                )
+                .unwrap();
+        }
+
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 19);
+
+        assert_eq!(store.get_account("a18").unwrap().unwrap().email, "u18@example.com");
+        assert_eq!(store.get_account_imap_namespace_prefix("a18").unwrap(), "INBOX.");
+        assert_eq!(store.find_folder_by_role("a18", FolderRole::Sent).unwrap().unwrap().id, "f18_sent");
+        assert_eq!(store.get_message_detail("m18_1").unwrap().unwrap().header.subject, "Existing V18 Mail");
+
+        let div = store
+            .upsert_folder_sync_divergence(
+                "a18",
+                "f18_in",
+                rustyfox_core::model::DivergenceKind::ServerEmpty,
+                35,
+                0,
+                &["m18_1".into()],
+            )
+            .unwrap();
+        assert_eq!(div.missing_count, 1);
+        drop(store);
+
+        let reopened = StorageStore::open_file(&db_path).unwrap();
+        let divs = reopened.list_folder_sync_divergences(Some("a18")).unwrap();
+        assert_eq!(divs.len(), 1);
+        assert_eq!(divs[0].folder_id, "f18_in");
+        assert_eq!(divs[0].kind, rustyfox_core::model::DivergenceKind::ServerEmpty);
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

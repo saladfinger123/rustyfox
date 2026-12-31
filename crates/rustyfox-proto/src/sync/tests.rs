@@ -3736,3 +3736,517 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_b1_local_messages(
+        store: &StorageStore,
+        eml_store: &EmlStore,
+        acct_id: &str,
+        folder_id: &str,
+        folder_seg: &str,
+        prefix: &str,
+        count: u32,
+        base_ts: i64,
+    ) {
+        for uid in 1..=count {
+            let mid = format!("{prefix}_{uid}");
+            let rfc_id = format!("<{mid}@b1.test>");
+            let raw = format!(
+                "From: sender@b1.test\r\nTo: me@b1.test\r\nSubject: {mid}\r\nMessage-ID: {rfc_id}\r\nDate: Wed, 15 Nov 2023 12:00:00 +0000\r\n\r\nBody for {mid}\r\n"
+            );
+            let ts = base_ts + i64::from(uid);
+            let (rel, sha) = eml_store
+                .write_eml(acct_id, folder_seg, ts, &mid, raw.as_bytes())
+                .unwrap();
+            store
+                .insert_message(&rustyfox_core::model::MessageDetail {
+                    header: rustyfox_core::model::MessageHeader {
+                        id: mid.clone(),
+                        account_id: acct_id.into(),
+                        folder_id: folder_id.into(),
+                        imap_uid: Some(uid),
+                        rfc_message_id: Some(rfc_id),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("thr_{mid}"),
+                        subject: mid.clone(),
+                        from_name: Some("Sender".into()),
+                        from_addr: "sender@b1.test".into(),
+                        to_addrs: "me@b1.test".into(),
+                        cc_addrs: String::new(),
+                        date_ts: ts,
+                        snippet: format!("Body for {mid}"),
+                        is_read: uid % 2 == 0,
+                        is_starred: uid % 5 == 0,
+                        has_attachment: false,
+                        size_bytes: raw.len() as u64,
+                        eml_rel_path: rel,
+                        content_sha256: sha,
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: format!("Body for {mid}"),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn b1_triggers_server_empty_mass_disappear_folder_vanished_new_mail_and_auto_recovery() {
+        use std::sync::Mutex;
+        #[derive(Clone)]
+        struct ServerState {
+            inbox_uids: Vec<u32>,
+            work_uids: Vec<u32>,
+            include_vanished: bool,
+            other_uids: Vec<u32>,
+            new_inbox_uid: Option<u32>,
+        }
+        let srv_state = Arc::new(Mutex::new(ServerState {
+            inbox_uids: vec![],
+            work_uids: (51..=60).collect(),
+            include_vanished: false,
+            other_uids: vec![1, 2],
+            new_inbox_uid: None,
+        }));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = srv_state.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                let st_conn = st_srv.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await;
+                    let mut cur_folder = String::new();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                        let mut parts = line.trim().splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        let rest = parts.next().unwrap_or("");
+                        match cmd.as_str() {
+                            "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let inc = st_conn.lock().unwrap().include_vanished;
+                                let mut resp = String::from(
+                                    "* LIST () \"/\" \"INBOX\"\r\n\
+                                     * LIST () \"/\" \"Work\"\r\n\
+                                     * LIST () \"/\" \"Other\"\r\n",
+                                );
+                                if inc {
+                                    resp.push_str("* LIST () \"/\" \"Projects\"\r\n");
+                                }
+                                resp.push_str(&format!("{tag} OK LIST\r\n"));
+                                let _ = wr.write_all(resp.as_bytes()).await;
+                            }
+                            "SELECT" | "EXAMINE" => {
+                                cur_folder = rest.trim().trim_matches('"').to_string();
+                                let st = st_conn.lock().unwrap().clone();
+                                let uids: Vec<u32> = match cur_folder.as_str() {
+                                    "INBOX" => {
+                                        let mut u = st.inbox_uids.clone();
+                                        if let Some(nu) = st.new_inbox_uid { u.push(nu); }
+                                        u
+                                    }
+                                    "Work" => st.work_uids.clone(),
+                                    "Other" => st.other_uids.clone(),
+                                    "Projects" => vec![1, 2, 3],
+                                    _ => vec![],
+                                };
+                                let next = uids.iter().copied().max().unwrap_or(0) + 1;
+                                let resp = format!(
+                                    "* {} EXISTS\r\n* OK [UIDVALIDITY 100] ok\r\n* OK [UIDNEXT {next}] ok\r\n{tag} OK SELECT\r\n",
+                                    uids.len()
+                                );
+                                let _ = wr.write_all(resp.as_bytes()).await;
+                            }
+                            "STATUS" => {
+                                let _ = wr.write_all(format!("{tag} NO STATUS\r\n").as_bytes()).await;
+                            }
+                            "UID" => {
+                                let upper = rest.to_ascii_uppercase();
+                                let st = st_conn.lock().unwrap().clone();
+                                let uids: Vec<u32> = match cur_folder.as_str() {
+                                    "INBOX" => {
+                                        let mut u = st.inbox_uids.clone();
+                                        if let Some(nu) = st.new_inbox_uid { u.push(nu); }
+                                        u
+                                    }
+                                    "Work" => st.work_uids.clone(),
+                                    "Other" => st.other_uids.clone(),
+                                    "Projects" => vec![1, 2, 3],
+                                    _ => vec![],
+                                };
+                                if upper.starts_with("FETCH") && upper.contains("FLAGS") && !upper.contains("BODY") {
+                                    let mut resp = String::new();
+                                    for (idx, u) in uids.iter().enumerate() {
+                                        resp.push_str(&format!("* {} FETCH (UID {u} FLAGS (\\Seen))\r\n", idx + 1));
+                                    }
+                                    resp.push_str(&format!("{tag} OK FETCH\r\n"));
+                                    let _ = wr.write_all(resp.as_bytes()).await;
+                                } else if upper.starts_with("FETCH") {
+                                    let raw = b"From: fresh@b1.test\r\nTo: me@b1.test\r\nSubject: Brand New Mail\r\nMessage-ID: <new999@b1.test>\r\n\r\nFresh arrival!\r\n";
+                                    let hdr = format!("* 1 FETCH (UID 999 FLAGS () BODY[] {{{}}}\r\n", raw.len());
+                                    let _ = wr.write_all(hdr.as_bytes()).await;
+                                    let _ = wr.write_all(raw).await;
+                                    let _ = wr.write_all(format!(")\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                            _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_b1_trig_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_b1".into(),
+            kind: AccountKind::Imap,
+            email: "me@b1.test".into(),
+            display_name: "B1".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@b1.test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        let (f_inbox, f_work, f_proj, f_other) = {
+            let store = StorageStore::open_file(&db_path).unwrap();
+            store.upsert_account(&acct).unwrap();
+            let mk = |id: &str, name: &str, role: FolderRole, last_uid: u32| {
+                let f = Folder {
+                    id: id.into(),
+                    account_id: acct.id.clone(),
+                    imap_name: name.into(),
+                    display_name: name.into(),
+                    role,
+                    uid_validity: Some(100),
+                    last_uid,
+                    unread_count: 0,
+                };
+                store.upsert_folder(&f).unwrap();
+                store.mark_folder_sync_initialized(&f.id).unwrap();
+                f
+            };
+            let fi = mk("f_in", "INBOX", FolderRole::Inbox, 30);
+            let fw = mk("f_work", "Work", FolderRole::Custom, 60);
+            let fp = mk("f_proj", "Projects", FolderRole::Custom, 3);
+            let fo = mk("f_other", "Other", FolderRole::Custom, 3);
+            seed_b1_local_messages(&store, &eml_store, &acct.id, &fi.id, "INBOX", "in", 30, 1_700_000_000);
+            seed_b1_local_messages(&store, &eml_store, &acct.id, &fw.id, "Work", "wk", 60, 1_700_001_000);
+            seed_b1_local_messages(&store, &eml_store, &acct.id, &fp.id, "Projects", "pj", 3, 1_700_002_000);
+            seed_b1_local_messages(&store, &eml_store, &acct.id, &fo.id, "Other", "ot", 3, 1_700_003_000);
+            (fi, fw, fp, fo)
+        };
+
+        let pol = AccountSyncPolicy::default_for_account(&acct.id);
+        let mut never = SyncCancelReceiver::never();
+
+        {
+            let store = StorageStore::open_file(&db_path).unwrap();
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, mut caps) = login_and_prepare_session(c, "me@b1.test", "pw", false).await.unwrap();
+            let sum = sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 200, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+            assert_eq!(sum.diverged_folder_ids.len(), 3);
+        }
+
+        {
+            let store = StorageStore::open_file(&db_path).unwrap();
+            assert_eq!(store.list_folder_message_ids(&f_inbox.id).unwrap().len(), 30);
+            assert_eq!(store.list_folder_message_ids(&f_work.id).unwrap().len(), 60);
+            assert_eq!(store.list_folder_message_ids(&f_proj.id).unwrap().len(), 3);
+            assert_eq!(store.list_folder_message_ids(&f_other.id).unwrap().len(), 2, "normal 1-msg deletion must reconcile");
+
+            let d_in = store.get_folder_sync_divergence(&f_inbox.id).unwrap().unwrap();
+            assert_eq!(d_in.kind, rustyfox_core::model::DivergenceKind::ServerEmpty);
+            assert_eq!(d_in.missing_count, 30);
+            let d_wk = store.get_folder_sync_divergence(&f_work.id).unwrap().unwrap();
+            assert_eq!(d_wk.kind, rustyfox_core::model::DivergenceKind::MassDisappeared);
+            assert_eq!(d_wk.missing_count, 50);
+            let d_pj = store.get_folder_sync_divergence(&f_proj.id).unwrap().unwrap();
+            assert_eq!(d_pj.kind, rustyfox_core::model::DivergenceKind::FolderVanished);
+            assert_eq!(d_pj.missing_count, 3);
+        }
+
+        srv_state.lock().unwrap().new_inbox_uid = Some(999);
+        {
+            let store = StorageStore::open_file(&db_path).unwrap();
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, mut caps) = login_and_prepare_session(c, "me@b1.test", "pw", false).await.unwrap();
+            sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 200, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+
+            assert_eq!(store.list_folder_message_ids(&f_inbox.id).unwrap().len(), 31);
+            let d_in = store.get_folder_sync_divergence(&f_inbox.id).unwrap().unwrap();
+            assert_eq!(d_in.missing_count, 30);
+        }
+
+        {
+            let mut st = srv_state.lock().unwrap();
+            st.inbox_uids = (1..=30).collect();
+            st.work_uids = (1..=60).collect();
+            st.include_vanished = true;
+        }
+        {
+            let store = StorageStore::open_file(&db_path).unwrap();
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, mut caps) = login_and_prepare_session(c, "me@b1.test", "pw", false).await.unwrap();
+            let sum = sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 200, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+            assert!(sum.diverged_folder_ids.is_empty());
+            assert!(store.list_folder_sync_divergences(Some(&acct.id)).unwrap().is_empty());
+            assert_eq!(store.list_folder_message_ids(&f_inbox.id).unwrap().len(), 31);
+            assert_eq!(store.list_folder_message_ids(&f_work.id).unwrap().len(), 60);
+            assert_eq!(store.list_folder_message_ids(&f_proj.id).unwrap().len(), 3);
+        }
+
+        assert_eq!(evaluate_mass_disappearance_trigger(29, 29, 0), None);
+        assert_eq!(evaluate_mass_disappearance_trigger(30, 30, 0), Some(rustyfox_core::model::DivergenceKind::ServerEmpty));
+        assert_eq!(evaluate_mass_disappearance_trigger(50, 49, 1), None);
+        assert_eq!(evaluate_mass_disappearance_trigger(100, 50, 50), None);
+        assert_eq!(evaluate_mass_disappearance_trigger(60, 50, 10), Some(rustyfox_core::model::DivergenceKind::MassDisappeared));
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn b1_exclusions_junk_trash_moved_elsewhere_time_window_uidvalidity_local_op_and_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fail_fetch_folder = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_srv = fail_fetch_folder.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                let fail = fail_srv.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] ready\r\n").await;
+                    let mut cur_folder = String::new();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                        let mut parts = line.trim().splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        let rest = parts.next().unwrap_or("");
+                        match cmd.as_str() {
+                            "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let resp = format!(
+                                    "* LIST () \"/\" \"INBOX\"\r\n\
+                                     * LIST () \"/\" \"Archive\"\r\n\
+                                     * LIST (\\Trash) \"/\" \"Trash\"\r\n\
+                                     * LIST () \"/\" \"CustomSpam\"\r\n\
+                                     * LIST () \"/\" \"OldWindow\"\r\n\
+                                     * LIST () \"/\" \"UvReset\"\r\n\
+                                     * LIST () \"/\" \"ErrFolder\"\r\n\
+                                     {tag} OK LIST\r\n"
+                                );
+                                let _ = wr.write_all(resp.as_bytes()).await;
+                            }
+                            "SELECT" | "EXAMINE" => {
+                                cur_folder = rest.trim().trim_matches('"').to_string();
+                                let (exists, uv) = match cur_folder.as_str() {
+                                    "INBOX" => (0, 100),
+                                    "Archive" => (35, 100),
+                                    "Trash" => (0, 100),
+                                    "CustomSpam" => (0, 100),
+                                    "OldWindow" => (0, 100),
+                                    "UvReset" => (35, 200),
+                                    "ErrFolder" => (35, 100),
+                                    _ => (0, 100),
+                                };
+                                let resp = format!(
+                                    "* {exists} EXISTS\r\n* OK [UIDVALIDITY {uv}] ok\r\n* OK [UIDNEXT {}] ok\r\n{tag} OK SELECT\r\n",
+                                    exists + 1
+                                );
+                                let _ = wr.write_all(resp.as_bytes()).await;
+                            }
+                            "STATUS" => {
+                                let _ = wr.write_all(format!("{tag} NO STATUS\r\n").as_bytes()).await;
+                            }
+                            "UID" => {
+                                let upper = rest.to_ascii_uppercase();
+                                if cur_folder == "ErrFolder" && fail.load(std::sync::atomic::Ordering::SeqCst) {
+                                    let _ = wr.write_all(format!("{tag} NO Backend error during FETCH\r\n").as_bytes()).await;
+                                    continue;
+                                }
+                                if upper.starts_with("SEARCH") {
+                                    if cur_folder == "OldWindow" {
+                                        let _ = wr.write_all(format!("* SEARCH\r\n{tag} OK SEARCH\r\n").as_bytes()).await;
+                                    } else {
+                                        let nums = (1..=35).map(|n| n.to_string()).collect::<Vec<_>>().join(" ");
+                                        let _ = wr.write_all(format!("* SEARCH {nums}\r\n{tag} OK SEARCH\r\n").as_bytes()).await;
+                                    }
+                                } else if upper.starts_with("FETCH") && upper.contains("FLAGS") && !upper.contains("BODY") {
+                                    let mut resp = String::new();
+                                    for u in 1..=35 {
+                                        resp.push_str(&format!("* {u} FETCH (UID {u} FLAGS (\\Seen))\r\n"));
+                                    }
+                                    resp.push_str(&format!("{tag} OK FETCH\r\n"));
+                                    let _ = wr.write_all(resp.as_bytes()).await;
+                                } else if upper.starts_with("FETCH") {
+                                    let uid_tok = rest.split_whitespace().nth(1).unwrap_or("1");
+                                    let mut uids = Vec::new();
+                                    for part in uid_tok.split(',') {
+                                        if let Some((a, b)) = part.split_once(':') {
+                                            if let (Ok(s), Ok(e)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                                                for u in s..=e { uids.push(u); }
+                                            }
+                                        } else if let Ok(u) = part.parse::<u32>() {
+                                            uids.push(u);
+                                        }
+                                    }
+                                    let pref = if cur_folder == "Archive" { "mv" } else { "uv" };
+                                    for (idx, u) in uids.into_iter().enumerate() {
+                                        let raw = format!(
+                                            "From: sender@b1.test\r\nTo: me@b1.test\r\nSubject: {pref}_{u}\r\nMessage-ID: <{pref}_{u}@b1.test>\r\nDate: Wed, 15 Nov 2023 12:00:00 +0000\r\n\r\nBody for {pref}_{u}\r\n"
+                                        );
+                                        let hdr = format!("* {} FETCH (UID {u} FLAGS (\\Seen) BODY[] {{{}}}\r\n", idx + 1, raw.len());
+                                        let _ = wr.write_all(hdr.as_bytes()).await;
+                                        let _ = wr.write_all(raw.as_bytes()).await;
+                                        let _ = wr.write_all(b")\r\n").await;
+                                    }
+                                    let _ = wr.write_all(format!("{tag} OK FETCH\r\n").as_bytes()).await;
+                                } else {
+                                    let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                                }
+                            }
+                            "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                            _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_b1_excl_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_b1_ex".into(),
+            kind: AccountKind::Imap,
+            email: "me@b1.test".into(),
+            display_name: "B1Ex".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@b1.test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let mk = |id: &str, name: &str, role: FolderRole| {
+            let f = Folder {
+                id: id.into(),
+                account_id: acct.id.clone(),
+                imap_name: name.into(),
+                display_name: name.into(),
+                role,
+                uid_validity: Some(100),
+                last_uid: 35,
+                unread_count: 0,
+            };
+            store.upsert_folder(&f).unwrap();
+            store.mark_folder_sync_initialized(&f.id).unwrap();
+            f
+        };
+        let f_in = mk("fe_in", "INBOX", FolderRole::Inbox);
+        let f_arch = mk("fe_arch", "Archive", FolderRole::Archive);
+        let f_trash = mk("fe_trash", "Trash", FolderRole::Trash);
+        let f_cspam = mk("fe_cspam", "CustomSpam", FolderRole::Custom);
+        let f_oldwin = mk("fe_oldwin", "OldWindow", FolderRole::Custom);
+        let f_uv = mk("fe_uv", "UvReset", FolderRole::Custom);
+        let f_err = mk("fe_err", "ErrFolder", FolderRole::Custom);
+
+        store
+            .set_folder_role_overrides(
+                &acct.id,
+                &[rustyfox_core::model::FolderRoleOverride {
+                    role: FolderRole::Junk,
+                    folder_id: f_cspam.id.clone(),
+                }],
+            )
+            .unwrap();
+
+        let recent_ts = Utc::now().timestamp() - 3600;
+        let ancient_ts = Utc::now().timestamp() - 200 * 86_400;
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_in.id, "INBOX", "mv", 35, recent_ts);
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_trash.id, "Trash", "tr", 35, recent_ts);
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_cspam.id, "CustomSpam", "sp", 35, recent_ts);
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_oldwin.id, "OldWindow", "ow", 35, ancient_ts);
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_uv.id, "UvReset", "uv", 35, recent_ts);
+        seed_b1_local_messages(&store, &eml_store, &acct.id, &f_err.id, "ErrFolder", "er", 35, recent_ts);
+
+        fail_fetch_folder.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let mut pol = AccountSyncPolicy::default_for_account(&acct.id);
+        pol.time_window = SyncTimeWindow::Days30;
+        pol.sync_junk_and_trash = true;
+        let mut never = SyncCancelReceiver::never();
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, mut caps) = login_and_prepare_session(c, "me@b1.test", "pw", false).await.unwrap();
+        let sum = sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 200, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+            .await
+            .unwrap();
+        let _ = s.logout().await;
+
+        assert!(sum.diverged_folder_ids.is_empty(), "got unexpected divergences: {:?}", sum.diverged_folder_ids);
+        assert!(store.list_folder_sync_divergences(Some(&acct.id)).unwrap().is_empty());
+
+        assert_eq!(store.list_folder_message_ids(&f_in.id).unwrap().len(), 0);
+        assert_eq!(store.list_folder_message_ids(&f_arch.id).unwrap().len(), 35);
+        assert_eq!(store.list_folder_message_ids(&f_trash.id).unwrap().len(), 0);
+        assert_eq!(store.list_folder_message_ids(&f_cspam.id).unwrap().len(), 0);
+        assert_eq!(store.list_folder_message_ids(&f_oldwin.id).unwrap().len(), 35);
+        assert_eq!(store.list_folder_message_ids(&f_uv.id).unwrap().len(), 35);
+        assert_eq!(store.list_folder_message_ids(&f_err.id).unwrap().len(), 35);
+
+        srv.abort();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

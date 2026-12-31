@@ -2702,6 +2702,7 @@ export const previewApi = {
       rolled_back_moves: [],
       merged_ghost_folders: 0,
       reset_role_overrides: [],
+      diverged_folder_ids: [],
     };
   },
 
@@ -2716,6 +2717,7 @@ export const previewApi = {
       rolled_back_moves: [],
       merged_ghost_folders: 0,
       reset_role_overrides: [],
+      diverged_folder_ids: [],
     };
   },
 
@@ -3403,6 +3405,7 @@ export const previewApi = {
       rolled_back_moves: [],
       merged_ghost_folders: 0,
       reset_role_overrides: [],
+      diverged_folder_ids: [],
     };
   },
 

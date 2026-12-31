@@ -11,6 +11,7 @@ use crate::eml_store::EmlStore;
 
 mod accounts_folders;
 mod contacts_signatures;
+mod divergence;
 mod drafts_imap;
 mod filters_labels;
 mod mcp_audit;
@@ -23,6 +24,11 @@ mod tests;
 pub use accounts_folders::{
     FolderIdRedirect, FolderStats, FolderSyncSnapshot, GhostFolderMergeItem,
     GhostFolderReconcileReport, ListedServerFolder, RebuildMessageRow, ResolvedRoleFolder,
+};
+pub use divergence::{
+    DIVERGENCE_MASS_MISSING_MIN_COUNT, DIVERGENCE_MASS_MISSING_MIN_PERCENT,
+    DIVERGENCE_SERVER_EMPTY_MIN_LOCAL, DivergenceUploadCandidate, ExpungedClassification,
+    PRESERVED_LOCAL_ARCHIVE_ACCOUNT_ID, evaluate_mass_disappearance_trigger,
 };
 pub use drafts_imap::PendingImapOp;
 pub use rustyfox_core::model::RolledBackMoveOp;
@@ -49,7 +55,8 @@ const MIGRATION_0015: &str = include_str!("../../migrations/0015_maintenance_tas
 const MIGRATION_0016: &str = include_str!("../../migrations/0016_search_cc_codes_and_coverage.sql");
 const MIGRATION_0017: &str = include_str!("../../migrations/0017_saved_searches.sql");
 const MIGRATION_0018: &str = include_str!("../../migrations/0018_folder_alignment.sql");
-const LATEST_SCHEMA_VERSION: i64 = 18;
+const MIGRATION_0019: &str = include_str!("../../migrations/0019_sync_divergence.sql");
+const LATEST_SCHEMA_VERSION: i64 = 19;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -315,6 +322,10 @@ impl StorageStore {
                 if cur < 18 {
                     conn.execute_batch(MIGRATION_0018)?;
                     conn.execute_batch("PRAGMA user_version = 18;")?;
+                }
+                if cur < 19 {
+                    conn.execute_batch(MIGRATION_0019)?;
+                    conn.execute_batch("PRAGMA user_version = 19;")?;
                 }
                 Ok(())
             })();

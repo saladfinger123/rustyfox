@@ -217,6 +217,64 @@ pub struct ResetRoleOverride {
     pub old_display_name: String,
 }
 
+/// Retention period in days for `.eml` files moved to `<data_dir>/Quarantine/` (enforced by
+/// `EmlStore::purge_expired_quarantine(QUARANTINE_RETENTION_DAYS as i64)`).
+pub const QUARANTINE_RETENTION_DAYS: u32 = 30;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DivergenceKind {
+    ServerEmpty,
+    MassDisappeared,
+    FolderVanished,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct FolderSyncDivergence {
+    pub folder_id: String,
+    pub account_id: String,
+    pub folder_display_name: String,
+    pub folder_imap_name: String,
+    pub kind: DivergenceKind,
+    pub local_synced_count: u32,
+    pub missing_count: u32,
+    pub server_count: u32,
+    pub detected_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct DivergenceMergePreview {
+    pub folder_id: String,
+    pub total_missing_count: u32,
+    pub uploadable_count: u32,
+    pub uploadable_bytes: u64,
+    pub headers_only_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DivergenceResolutionAction {
+    AcceptServer,
+    KeepLocalArchive,
+    MergeUpload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct DivergenceResolutionReport {
+    pub folder_id: String,
+    pub action: DivergenceResolutionAction,
+    pub resolved: bool,
+    pub processed_count: u32,
+    pub skipped_headers_only_count: u32,
+    pub deduplicated_count: u32,
+    pub remaining_count: u32,
+    pub quarantine_retention_days: u32,
+    pub archive_account_id: Option<String>,
+    pub archive_folder_id: Option<String>,
+    pub stopped_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
 pub struct Folder {
     pub id: String,
