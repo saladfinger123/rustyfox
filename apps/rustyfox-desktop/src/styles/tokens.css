@@ -3343,8 +3343,60 @@ button.rf-label-pill {
   border-bottom: 1px solid var(--list-divider);
 }
 
-.rf-reading-head .rf-attachments {
-  margin-top: 16px;
+.rf-reading-attach-bar {
+  padding: 10px 36px 0;
+  flex-shrink: 0;
+}
+
+.rf-reading-attach-bar > .rf-reading-measure {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--list-divider);
+}
+
+.rf-headers-only-banner {
+  padding: 10px 36px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.rf-headers-only-banner-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.rf-inline-img-bar {
+  padding: 7px 36px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.rf-inline-img-bar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.rf-inline-img-bar-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rf-inline-img-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
 }
 
 .rf-reading-meta-row {
@@ -3391,7 +3443,19 @@ button.rf-label-pill {
 
 @media (max-width: 1080px) {
   .rf-reading-head {
-    padding: 16px 20px 14px;
+    padding: 10px 20px 0;
+  }
+
+  .rf-reading-attach-bar {
+    padding: 10px 20px 0;
+  }
+
+  .rf-headers-only-banner {
+    padding: 10px 20px;
+  }
+
+  .rf-inline-img-bar {
+    padding: 7px 20px;
   }
 }
 
@@ -5353,10 +5417,57 @@ select option,
   min-height: 30px;
 }
 
+.rf-attach-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rf-attach-strip .rf-attachments {
+  margin-top: 0;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rf-attach-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.rf-attach-bar-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  min-width: 0;
+}
+
+.rf-attach-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.rf-attach-bar-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  gap: 5px;
+}
+
 .rf-attach-card {
   position: relative;
-  min-width: 184px;
-  max-width: 244px;
+  min-width: 0;
+  max-width: min(260px, 100%);
   padding: 5px 8px 5px 6px;
   gap: 4px;
   border-radius: 10px;
@@ -5364,9 +5475,46 @@ select option,
   transition: background var(--ease-fast);
 }
 
+.rf-attach-strip.is-single .rf-attach-card {
+  max-width: min(360px, 100%);
+}
+
 .rf-attach-card:hover,
 .rf-attach-card:focus-within {
   background: color-mix(in oklch, var(--content-0) 7.5%, var(--surface-canvas));
+}
+
+.rf-attach-card.is-downloading {
+  background: color-mix(in oklch, var(--accent) 8%, var(--surface-canvas));
+}
+
+.rf-attach-card.is-downloading .rf-attach-card-sub {
+  color: var(--accent);
+}
+
+.rf-attach-card.is-error {
+  background: color-mix(in oklch, var(--status-danger) 9%, var(--surface-canvas));
+}
+
+.rf-attach-card.is-error .rf-attach-card-sub {
+  color: var(--status-danger);
+}
+
+.rf-attach-cloud-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-secondary);
+  flex-shrink: 0;
+}
+
+.rf-attach-status-icon {
+  flex-shrink: 0;
+}
+
+.rf-attach-error-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .rf-attach-chip-main {
@@ -5641,7 +5789,9 @@ select option,
 }
 
 .rf-conv-card-attach {
-  padding: 2px 0 8px;
+  padding: 4px 0 10px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--list-divider);
 }
 
 .rf-conv-iframe {

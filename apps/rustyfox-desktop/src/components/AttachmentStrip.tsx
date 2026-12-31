@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   Cloud,
   Download,
   Eye,
@@ -10,6 +11,7 @@ import {
   FileSpreadsheet,
   FileText,
   FolderDown,
+  Loader2,
   Paperclip,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -76,6 +78,9 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const [singleRowLimit, setSingleRowLimit] = useState<number | null>(null);
+  const [downloadState, setDownloadState] = useState<
+    Record<string, { status: "downloading" | "done" | "error"; error?: string }>
+  >({});
   const [tnefState, setTnefState] = useState<
     Record<string, { open: boolean; loading: boolean; listing?: TnefListing; error?: string }>
   >({});
@@ -86,6 +91,7 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   useEffect(() => {
     setExpanded(false);
     setSingleRowLimit(null);
+    setDownloadState({});
     setTnefState({});
   }, [messageId]);
   useEffect(() => {
@@ -98,6 +104,10 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const visibleAttachments = useMemo(
     () => filterVisibleAttachments(attachments, htmlBody),
     [attachments, htmlBody],
+  );
+  const totalSizeBytes = useMemo(
+    () => visibleAttachments.reduce((sum, att) => sum + Math.max(0, att.size_bytes || 0), 0),
+    [visibleAttachments],
   );
 
   useEffect(() => {
@@ -112,11 +122,8 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
         setSingleRowLimit(null);
         return;
       }
-      // Reserve space for "+N more" + "Save all" controls so collapsed strip stays strictly on 1 row
-      const reservePx = visibleAttachments.length > 1 ? 150 : 0;
-      const budget = Math.max(180, w - reservePx);
-      const estimatedChipPx = 210;
-      const fit = Math.max(1, Math.floor(budget / estimatedChipPx));
+      const estimatedChipPx = 200;
+      const fit = Math.max(1, Math.floor(w / estimatedChipPx));
       setSingleRowLimit(fit < visibleAttachments.length ? fit : null);
     };
     recompute();
@@ -136,10 +143,45 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
   const displayedAttachments =
     hiddenCount > 0 ? visibleAttachments.slice(0, effectiveThreshold) : visibleAttachments;
 
+  const handleDownloadAttachment = async (att: AttachmentMeta) => {
+    const reqMessageId = messageId;
+    const key = `${reqMessageId}:${att.part_index}`;
+    if (downloadState[key]?.status === "downloading") return;
+    setDownloadState((prev) => ({ ...prev, [key]: { status: "downloading" } }));
+    try {
+      const dest = await api.extractAttachment(reqMessageId, att.part_index, att.filename);
+      if (currentMessageIdRef.current !== reqMessageId) return;
+      setDownloadState((prev) => ({ ...prev, [key]: { status: "done" } }));
+      toast.success(t("reading.downloadedTo", { path: dest }));
+    } catch (err) {
+      if (currentMessageIdRef.current !== reqMessageId) return;
+      const errMsg = String(err);
+      setDownloadState((prev) => ({ ...prev, [key]: { status: "error", error: errMsg } }));
+      toast.error(t("reading.downloadFailed", { err: errMsg }));
+    }
+  };
+
   const handleOpenSystemApp = (att: AttachmentMeta) => {
+    const reqMessageId = messageId;
+    const key = `${reqMessageId}:${att.part_index}`;
+    const shouldTrack = att.is_cached === false && downloadState[key]?.status !== "done";
+    if (shouldTrack) {
+      setDownloadState((prev) => ({ ...prev, [key]: { status: "downloading" } }));
+    }
     void api
-      .openAttachmentWithSystemApp(messageId, att.part_index, att.filename)
-      .catch((err) => toast.error(t("reading.openAttachmentFailed", { err: String(err) })));
+      .openAttachmentWithSystemApp(reqMessageId, att.part_index, att.filename)
+      .then(() => {
+        if (shouldTrack && currentMessageIdRef.current === reqMessageId) {
+          setDownloadState((prev) => ({ ...prev, [key]: { status: "done" } }));
+        }
+      })
+      .catch((err) => {
+        const errMsg = String(err);
+        if (shouldTrack && currentMessageIdRef.current === reqMessageId) {
+          setDownloadState((prev) => ({ ...prev, [key]: { status: "error", error: errMsg } }));
+        }
+        toast.error(t("reading.openAttachmentFailed", { err: errMsg }));
+      });
   };
 
   const handleSaveAs = async (att: AttachmentMeta) => {
@@ -214,25 +256,92 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
     (att) => isTnefAttachmentMeta(att) && tnefState[`${messageId}:${att.part_index}`]?.open,
   );
 
+  const summaryText =
+    visibleAttachments.length === 1
+      ? t("reading.attachBarSummarySingle", { size: formatSize(totalSizeBytes) })
+      : t("reading.attachBarSummary", {
+          count: visibleAttachments.length,
+          size: formatSize(totalSizeBytes),
+        });
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+    <div className={`rf-attach-strip${visibleAttachments.length === 1 ? " is-single" : ""}`}>
+      <div className="rf-attach-bar-head">
+        <span className="rf-attach-bar-summary tabular">
+          <Paperclip size={12} strokeWidth={strokeW} aria-hidden="true" />
+          <span>{summaryText}</span>
+        </span>
+        <span className="rf-attach-bar-actions">
+          {hiddenCount > 0 && (
+            <button
+              type="button"
+              className="rf-btn-ghost rf-attach-bar-btn"
+              onClick={() => setExpanded(true)}
+            >
+              <span>{t("reading.showMoreAttach", { count: hiddenCount })}</span>
+            </button>
+          )}
+          {expanded && visibleAttachments.length > effectiveThreshold && (
+            <button
+              type="button"
+              className="rf-btn-ghost rf-attach-bar-btn"
+              onClick={() => setExpanded(false)}
+            >
+              <span>{t("reading.collapseAttach")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="rf-btn-ghost rf-attach-bar-btn"
+            onClick={() => void handleSaveAll()}
+          >
+            <FolderDown size={12} strokeWidth={strokeW} aria-hidden="true" />
+            <span>{t("reading.saveAllBtn")}</span>
+          </button>
+        </span>
+      </div>
+
       <div
         ref={containerRef}
         className={`rf-attachments${!expanded && hiddenCount > 0 ? " rf-attachments-collapsed" : ""}`}
       >
         {displayedAttachments.map((att) => {
           const isTnef = isTnefAttachmentMeta(att);
-          const tState = tnefState[`${messageId}:${att.part_index}`];
+          const key = `${messageId}:${att.part_index}`;
+          const tState = tnefState[key];
+          const dlState = downloadState[key];
+          const isDownloading = dlState?.status === "downloading";
+          const isError = dlState?.status === "error";
+          const isUncached = att.is_cached === false && dlState?.status !== "done";
           const fileMeta = getAttachmentFileMeta(att.filename, att.content_type);
+          const cardTitle = isError
+            ? `${att.filename}\n${t("reading.attachDownloadFailedRetry")}${dlState?.error ? `: ${dlState.error}` : ""}`
+            : isDownloading
+              ? `${att.filename}\n${t("reading.attachDownloading")}`
+              : isUncached
+                ? `${att.filename}\n${t("reading.uncachedAttachmentTip")}`
+                : `${att.filename}\n${t("reading.openAttachmentSystemTip")}`;
           return (
-            <div key={att.id} className="rf-attach-chip-group rf-attach-card" data-file-kind={fileMeta.kind}>
+            <div
+              key={att.id}
+              className={`rf-attach-chip-group rf-attach-card${isDownloading ? " is-downloading" : ""}${isError ? " is-error" : ""}`}
+              data-file-kind={fileMeta.kind}
+              data-cached={isUncached ? "false" : "true"}
+            >
               <button
                 type="button"
                 className="rf-attach-chip-main rf-attach-card-main"
                 aria-expanded={isTnef ? Boolean(tState?.open) : undefined}
+                aria-busy={isDownloading || undefined}
+                disabled={isDownloading}
                 onClick={() => {
+                  if (isDownloading) return;
                   if (isTnef) {
                     handleToggleTnef(att);
+                    return;
+                  }
+                  if (isError) {
+                    void handleDownloadAttachment(att);
                     return;
                   }
                   if (clickTimerRef.current !== null) {
@@ -240,11 +349,15 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
                   }
                   clickTimerRef.current = window.setTimeout(() => {
                     clickTimerRef.current = null;
-                    onPreview(messageId, att);
+                    if (isUncached) {
+                      void handleDownloadAttachment(att);
+                    } else {
+                      onPreview(messageId, att);
+                    }
                   }, 220);
                 }}
                 onDoubleClick={(e) => {
-                  if (isTnef) return;
+                  if (isTnef || isDownloading) return;
                   e.preventDefault();
                   if (clickTimerRef.current !== null) {
                     window.clearTimeout(clickTimerRef.current);
@@ -252,11 +365,7 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
                   }
                   handleOpenSystemApp(att);
                 }}
-                title={
-                  att.is_cached === false
-                    ? `${t("reading.uncachedAttachmentTip")} · ${t("reading.openAttachmentSystemTip")}`
-                    : t("reading.openAttachmentSystemTip")
-                }
+                title={cardTitle}
               >
                 <span className="rf-attach-card-icon" data-file-kind={fileMeta.kind} aria-hidden="true">
                   {renderFileTypeIcon(fileMeta.kind, strokeW)}
@@ -264,93 +373,82 @@ export function AttachmentStrip({ messageId, attachments, htmlBody, strokeW, onP
                 <span className="rf-attach-card-meta">
                   <span className="rf-attach-card-name">{att.filename}</span>
                   <span className="rf-attach-card-sub tabular">
-                    {att.is_cached === false && (
-                      <span title={t("reading.uncachedAttachmentTip")} style={{ display: "inline-flex", verticalAlign: "middle", marginRight: 3 }}>
-                        <Cloud size={10} />
-                      </span>
+                    {isDownloading ? (
+                      <>
+                        <Loader2 size={10} className="spin rf-attach-status-icon" aria-hidden="true" />
+                        <span>{t("reading.attachDownloading")}</span>
+                      </>
+                    ) : isError ? (
+                      <>
+                        <AlertCircle size={10} className="rf-attach-status-icon" aria-hidden="true" />
+                        <span className="rf-attach-error-text">{t("reading.attachDownloadFailedRetry")}</span>
+                      </>
+                    ) : (
+                      <>
+                        {isUncached && (
+                          <span
+                            className="rf-attach-cloud-icon"
+                            title={t("reading.uncachedAttachmentTip")}
+                            aria-label={t("reading.uncachedAttachmentTip")}
+                          >
+                            <Cloud size={11} strokeWidth={strokeW} />
+                          </span>
+                        )}
+                        <span>{fileMeta.extLabel}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatSize(att.size_bytes)}</span>
+                      </>
                     )}
-                    <span>{fileMeta.extLabel}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{formatSize(att.size_bytes)}</span>
                   </span>
                 </span>
               </button>
-              <span className="rf-attach-card-actions">
-                {isTnef ? (
+              {!isDownloading && (
+                <span className="rf-attach-card-actions">
+                  {isTnef ? (
+                    <button
+                      type="button"
+                      className="rf-attach-chip-act"
+                      style={{ width: "auto", padding: "0 6px", fontSize: 11, whiteSpace: "nowrap" }}
+                      aria-expanded={Boolean(tState?.open)}
+                      onClick={() => handleToggleTnef(att)}
+                      title={tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
+                    >
+                      {tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="rf-attach-chip-act"
+                      onClick={() => onPreview(messageId, att)}
+                      title={t("attach.previewBtn")}
+                      aria-label={t("reading.previewAria", { filename: att.filename })}
+                    >
+                      <Eye size={12} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="rf-attach-chip-act"
-                    style={{ width: "auto", padding: "0 6px", fontSize: 11, whiteSpace: "nowrap" }}
-                    aria-expanded={Boolean(tState?.open)}
-                    onClick={() => handleToggleTnef(att)}
-                    title={tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
+                    onClick={() => void handleDownloadAttachment(att)}
+                    title={t("reading.quickDownloadTip")}
+                    aria-label={t("reading.downloadAria", { filename: att.filename })}
                   >
-                    {tState?.open ? t("reading.tnefCollapse") : t("reading.tnefExpand")}
+                    <Download size={12} />
                   </button>
-                ) : (
                   <button
                     type="button"
                     className="rf-attach-chip-act"
-                    onClick={() => onPreview(messageId, att)}
-                    title={t("attach.previewBtn")}
-                    aria-label={t("reading.previewAria", { filename: att.filename })}
+                    onClick={() => void handleSaveAs(att)}
+                    title={t("preview.saveAsEllipsis")}
+                    aria-label={t("reading.saveAsAria", { filename: att.filename })}
                   >
-                    <Eye size={12} />
+                    <FileDown size={12} />
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="rf-attach-chip-act"
-                  onClick={() => {
-                    void api
-                      .extractAttachment(messageId, att.part_index, att.filename)
-                      .then((dest) => toast.success(t("reading.downloadedTo", { path: dest })))
-                      .catch((err) => toast.error(t("reading.downloadFailed", { err: String(err) })));
-                  }}
-                  title={t("reading.quickDownloadTip")}
-                  aria-label={t("reading.downloadAria", { filename: att.filename })}
-                >
-                  <Download size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="rf-attach-chip-act"
-                  onClick={() => void handleSaveAs(att)}
-                  title={t("preview.saveAsEllipsis")}
-                  aria-label={t("reading.saveAsAria", { filename: att.filename })}
-                >
-                  <FileDown size={12} />
-                </button>
-              </span>
+                </span>
+              )}
             </div>
           );
         })}
-        {hiddenCount > 0 && (
-          <button
-            type="button"
-            className="rf-btn-ghost"
-            style={{ height: 28, fontSize: 11.5 }}
-            onClick={() => setExpanded(true)}
-          >
-            <span>{t("reading.showMoreAttach", { count: hiddenCount })}</span>
-          </button>
-        )}
-        {expanded && visibleAttachments.length > effectiveThreshold && (
-          <button
-            type="button"
-            className="rf-btn-ghost"
-            style={{ height: 28, fontSize: 11.5 }}
-            onClick={() => setExpanded(false)}
-          >
-            <span>{t("reading.collapseAttach")}</span>
-          </button>
-        )}
-        {visibleAttachments.length > 1 && (
-          <button type="button" className="rf-btn-ghost" style={{ height: 28, fontSize: 11.5 }} onClick={() => void handleSaveAll()}>
-            <FolderDown size={12} />
-            <span>{t("reading.saveAllBtn", { count: visibleAttachments.length })}</span>
-          </button>
-        )}
       </div>
       {openTnefEntries.map((att) => {
         const st = tnefState[`${messageId}:${att.part_index}`];

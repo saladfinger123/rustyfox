@@ -1977,8 +1977,67 @@ export const previewApi = {
   },
 
   async getMessageDetail(messageId: string): Promise<RenderedMessage | null> {
-    const item = previewDetails[messageId];
-    if (!item) return null;
+    const rawItem = previewDetails[messageId];
+    if (!rawItem) return null;
+    const attachScenario = getPreviewQueryParam("attachScenario");
+    const item =
+      attachScenario === "multi"
+        ? {
+            ...rawItem,
+            header: { ...rawItem.header, has_attachment: true },
+            attachments: [
+              { id: "att_sc_1", message_id: messageId, filename: "Q3费用明细表.csv", content_type: "text/csv", size_bytes: 18420, content_id: null, part_index: 0, imap_section: null, is_cached: true, is_inline: false },
+              { id: "att_sc_2", message_id: messageId, filename: "增值税专用发票_2026Q3.pdf", content_type: "application/pdf", size_bytes: 165900, content_id: null, part_index: 1, imap_section: null, is_cached: true, is_inline: false },
+              { id: "att_sc_3", message_id: messageId, filename: "现场验收照片汇总.png", content_type: "image/png", size_bytes: 492000, content_id: null, part_index: 2, imap_section: "3", is_cached: false, is_inline: false },
+              { id: "att_sc_4", message_id: messageId, filename: "施工图会签归档包.zip", content_type: "application/zip", size_bytes: 3420000, content_id: null, part_index: 3, imap_section: "4", is_cached: false, is_inline: false },
+            ],
+          }
+        : attachScenario === "longname"
+          ? {
+              ...rawItem,
+              header: { ...rawItem.header, has_attachment: true },
+              attachments: [
+                {
+                  id: "att_sc_long_1",
+                  message_id: messageId,
+                  filename: "2026年度华东研发中心二期暖通与配电系统施工图联合审查会议纪要_最终修订版_v3.2_已签批.pdf",
+                  content_type: "application/pdf",
+                  size_bytes: 1840000,
+                  content_id: null,
+                  part_index: 0,
+                  imap_section: "2",
+                  is_cached: false,
+                  is_inline: false,
+                },
+                {
+                  id: "att_sc_long_2",
+                  message_id: messageId,
+                  filename: "quarterly-consolidated-financial-reconciliation-schedule-apac-2026-q3-final-reviewed.xlsx",
+                  content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                  size_bytes: 642000,
+                  content_id: null,
+                  part_index: 1,
+                  imap_section: null,
+                  is_cached: true,
+                  is_inline: false,
+                },
+              ],
+            }
+          : attachScenario === "missing_cid"
+            ? {
+                ...rawItem,
+                header: { ...rawItem.header, sync_state: "body_only" as const },
+                sanitized_html:
+                  `${rawItem.sanitized_html ?? "<p>正文内容</p>"}` +
+                  `<p><img src="cid:chart-01" alt="成本对比图" /> <img src="cid:chart-02" alt="资源趋势图" /></p>`,
+              }
+            : attachScenario === "none"
+              ? {
+                  ...rawItem,
+                  header: { ...rawItem.header, has_attachment: false },
+                  attachments: [],
+                }
+              : rawItem;
     const thread: ThreadItem[] = Object.values(previewDetails)
       .filter((d) => d.header.thread_id === item.header.thread_id)
       .sort((a, b) => a.header.date_ts - b.header.date_ts)
@@ -1986,13 +2045,13 @@ export const previewApi = {
         const isSelected = d.header.id === item.header.id;
         return {
           header: d.header,
-          text_body: isSelected ? d.text_body : "",
-          sanitized_html: isSelected ? d.sanitized_html : null,
-          attachments: isSelected ? d.attachments : [],
+          text_body: isSelected ? item.text_body : "",
+          sanitized_html: isSelected ? item.sanitized_html : null,
+          attachments: isSelected ? item.attachments : [],
           body_loaded: isSelected,
-          reply_to: isSelected ? (d.reply_to ?? null) : null,
+          reply_to: isSelected ? (item.reply_to ?? null) : null,
           warnings: isSelected
-            ? (d.warnings ?? [])
+            ? (item.warnings ?? [])
             : (d.warnings ?? []).filter((w) => w.kind !== "reply_to_mismatch"),
         };
       });

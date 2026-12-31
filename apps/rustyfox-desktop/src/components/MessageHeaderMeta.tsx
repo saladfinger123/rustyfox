@@ -717,12 +717,12 @@ export function MessageHeaderMeta({
                 {header.imap_uid === null ? (
                   <span className="rf-hdr-sync-pill">{t("reading.localArchiveTag")}</span>
                 ) : header.sync_state === "headers_only" ? (
-                  <span className="rf-hdr-sync-pill">
+                  <span className="rf-hdr-sync-pill" title={t("reading.headersOnlyTagTip")}>
                     <Cloud size={11} strokeWidth={strokeW} />
                     <span>{t("reading.headersOnlyTag")}</span>
                   </span>
                 ) : header.sync_state === "body_only" ? (
-                  <span className="rf-hdr-sync-pill">
+                  <span className="rf-hdr-sync-pill" title={t("reading.bodyOnlyTagTip")}>
                     <Cloud size={11} strokeWidth={strokeW} />
                     <span>{t("reading.bodyOnlyTag")}</span>
                   </span>
@@ -884,7 +884,18 @@ export function MessageHeaderMeta({
                     <span>{localizeFolderName(matchedFolder.role, matchedFolder.display_name, lang)}</span>
                   </button>
                 )}
-                <span style={{ color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 3 }}>
+                <span
+                  style={{ color: "var(--ink-tertiary)", display: "inline-flex", alignItems: "center", gap: 3 }}
+                  title={
+                    header.imap_uid === null
+                      ? undefined
+                      : header.sync_state === "headers_only"
+                        ? t("reading.headersOnlyTagTip")
+                        : header.sync_state === "body_only"
+                          ? t("reading.bodyOnlyTagTip")
+                          : undefined
+                  }
+                >
                   {header.imap_uid === null ? (
                     t("reading.localArchiveTag")
                   ) : header.sync_state === "headers_only" ? (

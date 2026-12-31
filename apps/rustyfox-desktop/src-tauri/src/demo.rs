@@ -373,7 +373,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                 to_addrs: "demo@rustyfox.local".into(),
                 cc_addrs: String::new(),
                 date_ts: 1_797_640_000,
-                snippet: "正文已按「仅正文」策略缓存至本地；点击右侧云端附件或上方按钮可按需拉取原件。".into(),
+                snippet: "正文已按「仅正文」策略缓存至本地；点击附件栏中的云端附件可按需下载。".into(),
                 is_read: true,
                 is_starred: false,
                 has_attachment: true,
@@ -385,7 +385,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
             },
             text_body: "你好，已整理 Q4 云资源扩容报价汇总。邮件正文已离线缓存，较大附件仅在查看或双击打开时按需拉取。".into(),
             html_body: Some(
-                "<div><p>你好，</p><p>已整理 <strong>Q4 云资源扩容报价汇总</strong>。本封演示邮件处于 <code>body_only</code> 状态，附件尚未落盘，点击「下载完整原件 (.eml)」即可补全标准 .eml 文件。</p></div>"
+                "<div><p>你好，</p><p>已整理 <strong>Q4 云资源扩容报价汇总</strong>。本封演示邮件处于 <code>body_only</code> 状态，附件尚未落盘，点击附件栏中的云端附件即可按需下载。</p></div>"
                     .into(),
             ),
             attachments: vec![AttachmentMeta {
@@ -420,7 +420,7 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
                 to_addrs: "demo@rustyfox.local".into(),
                 cc_addrs: String::new(),
                 date_ts: 1_797_630_000,
-                snippet: "此封邮件仅同步了信头摘要，点击「下载正文」或启用自动拉取即可查看完整内容。".into(),
+                snippet: "此封邮件仅同步了信头摘要，点击「加载正文」或启用自动拉取即可查看完整内容。".into(),
                 is_read: true,
                 is_starred: false,
                 has_attachment: false,

@@ -473,8 +473,8 @@ pub(crate) async fn resolve_attachment_bytes(
             if state.demo_mode {
                 return Err(state
                     .tr(
-                        "演示附件尚未缓存到本地，请点击「下载完整原件 (.eml)」",
-                        "Demo attachment is not cached locally yet; download full .eml first",
+                        "演示模式未连接真实邮件服务器，无法从云端拉取该演示附件",
+                        "Demo mode is offline and cannot fetch uncached attachments from a mail server",
                     )
                     .to_string());
             }

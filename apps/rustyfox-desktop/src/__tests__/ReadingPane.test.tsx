@@ -562,7 +562,10 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "下载正文" }));
+    // headers_only without error shows only "加载正文" (fallback full-message button stays hidden)
+    expect(screen.queryByRole("button", { name: "改为加载完整邮件" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "下载完整原件 (.eml)" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "加载正文" }));
     await waitFor(() =>
       expect(hydrateCalls).toContainEqual({ messageId: "msg_hdr_only", downloadFull: false }),
     );
@@ -613,10 +616,21 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
       />,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "下载完整原件 (.eml)" }));
-    await waitFor(() =>
-      expect(hydrateCalls).toContainEqual({ messageId: "msg_body_only", downloadFull: true }),
-    );
+    // body_only without missing inline images no longer shows the redundant full-.eml banner
+    expect(screen.queryByRole("button", { name: "下载完整原件 (.eml)" })).toBeNull();
+    expect(container.querySelector(".rf-inline-img-bar")).toBeNull();
+
+    // Attachment bar sits below .rf-reading-head (never duplicated inside header) with count, total size, Save All, and cloud indicator
+    expect(container.querySelector(".rf-reading-head .rf-attach-strip")).toBeNull();
+    const attachBar = container.querySelector(".rf-reading-attach-bar");
+    expect(attachBar).toBeTruthy();
+    expect(screen.getByText("1 个附件 · 2.0 KB")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "全部保存" })).toBeTruthy();
+    expect(attachBar?.querySelector(".rf-attach-cloud-icon")).toBeTruthy();
+
+    // "仅正文" pill carries an explanatory hover tooltip without extra controls
+    const bodyOnlyPill = screen.getByText("仅正文").closest(".rf-hdr-sync-pill");
+    expect(bodyOnlyPill?.getAttribute("title")).toContain("本地仅缓存正文");
 
     const chip = screen.getByText("report.pdf").closest("button")!;
     fireEvent.click(chip);
@@ -991,9 +1005,9 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     fireEvent.click(screen.getByText("展开其余 2 个"));
     expect(screen.getByText("spec_6.pdf")).toBeTruthy();
 
-    // 2. Sync badge accurately shows 仅信头 (not 已同步), and full .eml button is promoted to primary
+    // 2. Sync badge accurately shows 仅信头 (not 已同步), and fallback full-message button is promoted to primary on error
     expect(screen.getByText("仅信头")).toBeTruthy();
-    const fullBtn = screen.getByRole("button", { name: "下载完整原件 (.eml)" });
+    const fullBtn = screen.getByRole("button", { name: "改为加载完整邮件" });
     expect(fullBtn.className).toContain("rf-btn-primary");
 
     // 3. Remote draft read-only banner triggers edit callback
@@ -1387,5 +1401,278 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     fireEvent.click(replyBtns[0]);
     await new Promise((r) => setTimeout(r, 30));
     expect(onReply).not.toHaveBeenCalled();
+  });
+
+  it("hides attachment bar with zero blank wrapper when there are no visible attachments", () => {
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+
+    const d = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_no_vis_attach",
+        sync_state: "body_only",
+        has_attachment: false,
+      },
+      sanitized_html: '<p>正文 <img src="cid:logo1@example" alt="logo" /></p>',
+      attachments: [
+        {
+          id: "att_inline_only",
+          message_id: "msg_no_vis_attach",
+          filename: "logo.png",
+          content_type: "image/png",
+          size_bytes: 1200,
+          content_id: "<logo1@example>",
+          part_index: 0,
+          imap_section: null,
+          is_cached: true,
+          is_inline: true,
+        },
+      ],
+    });
+
+    const { container } = render(
+      <ReadingPane
+        detail={d}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector(".rf-reading-attach-bar")).toBeNull();
+    expect(container.querySelector(".rf-attach-strip")).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部保存" })).toBeNull();
+  });
+
+  it("coexists compact missing-inline-image bar with attachment bar on body_only messages", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+    const onHydrateMessage = vi.fn(async () => {});
+    const d = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_cid_and_att",
+        sync_state: "body_only",
+        has_attachment: true,
+      },
+      sanitized_html: '<p>图表见下：<img src="cid:chart1" /><img src="cid:chart2" /></p>',
+      attachments: [
+        {
+          id: "att_pdf_1",
+          message_id: "msg_cid_and_att",
+          filename: "报价单.pdf",
+          content_type: "application/pdf",
+          size_bytes: 51200,
+          content_id: null,
+          part_index: 0,
+          imap_section: "2",
+          is_cached: false,
+          is_inline: false,
+        },
+      ],
+    });
+
+    const { container } = render(
+      <ReadingPane
+        detail={d}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="dark"
+        fontSize={14}
+        onHydrateMessage={onHydrateMessage}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    expect(container.querySelector(".rf-reading-attach-bar")).toBeTruthy();
+    expect(screen.getByText("1 个附件 · 50.0 KB")).toBeTruthy();
+    expect(container.querySelector(".rf-inline-img-bar")).toBeTruthy();
+    expect(screen.getByText("当前正文有 2 张内嵌图片未下载")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "加载内嵌图片" }));
+    await waitFor(() => expect(onHydrateMessage).toHaveBeenCalledWith("msg_cid_and_att", true));
+  });
+
+  it("downloads uncached cloud attachment on single click with in-progress, error retry, and completion states", async () => {
+    let attempt = 0;
+    const pending: { resolve?: (val: string) => void } = {};
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      if (cmd === "extract_attachment_to_downloads") {
+        attempt += 1;
+        if (attempt === 1) {
+          return Promise.reject(new Error("IMAP timeout"));
+        }
+        return new Promise<string>((resolve) => {
+          pending.resolve = resolve;
+        });
+      }
+      return null;
+    });
+
+    const d = sampleDetail({
+      header: {
+        ...sampleDetail().header,
+        id: "msg_cloud_click",
+        sync_state: "body_only",
+        has_attachment: true,
+      },
+      attachments: [
+        {
+          id: "att_cloud_1",
+          message_id: "msg_cloud_click",
+          filename: "cloud_spec.pdf",
+          content_type: "application/pdf",
+          size_bytes: 102400,
+          content_id: null,
+          part_index: 0,
+          imap_section: "2",
+          is_cached: false,
+          is_inline: false,
+        },
+      ],
+    });
+
+    const { container } = render(
+      <ReadingPane
+        detail={d}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    const cardBtn = screen.getByText("cloud_spec.pdf").closest("button")!;
+    expect(container.querySelector(".rf-attach-cloud-icon")).toBeTruthy();
+
+    // First single click triggers automatic download after 220ms debounce -> fails -> shows retry state
+    fireEvent.click(cardBtn);
+    await waitFor(() => expect(screen.getByText("下载失败，点击重试")).toBeTruthy(), { timeout: 1500 });
+    expect(attempt).toBe(1);
+
+    // Clicking failed card retries immediately -> shows in-progress state
+    fireEvent.click(cardBtn);
+    await waitFor(() => expect(screen.getByText("正在下载...")).toBeTruthy());
+    expect(attempt).toBe(2);
+
+    // Resolve retry -> clears cloud icon & downloading state
+    pending.resolve?.("C:\\Downloads\\cloud_spec.pdf");
+    await waitFor(() => expect(container.querySelector(".rf-attach-cloud-icon")).toBeNull());
+    expect(screen.queryByText("正在下载...")).toBeNull();
+    expect(screen.queryByText("下载失败，点击重试")).toBeNull();
+  });
+
+  it("renders consistent attachment bar inside stacked conversation cards", () => {
+    mockIPC((cmd) => {
+      if (cmd === "get_draft") return null;
+      return null;
+    });
+
+    const base = sampleDetail();
+    const convDetail: RenderedMessage = {
+      ...base,
+      thread: [
+        {
+          header: { ...base.header, id: "m_stack_1", from_name: "甲", from_addr: "a@example.com" },
+          text_body: "无附件消息",
+          sanitized_html: "<p>无附件消息</p>",
+          attachments: [],
+          body_loaded: true,
+          reply_to: null,
+          warnings: [],
+        },
+        {
+          header: { ...base.header, id: "m_stack_2", from_name: "乙", from_addr: "b@example.com", has_attachment: true, sync_state: "body_only" },
+          text_body: "含附件消息",
+          sanitized_html: "<p>含附件消息</p>",
+          attachments: [
+            {
+              id: "att_stack_1",
+              message_id: "m_stack_2",
+              filename: "方案附图.pdf",
+              content_type: "application/pdf",
+              size_bytes: 204800,
+              content_id: null,
+              part_index: 0,
+              imap_section: "2",
+              is_cached: false,
+              is_inline: false,
+            },
+          ],
+          body_loaded: true,
+          reply_to: null,
+          warnings: [],
+        },
+      ],
+    };
+
+    const { container } = render(
+      <ReadingPane
+        detail={convDetail}
+        allLabels={[]}
+        trustedSenders={[]}
+        resolvedTheme="light"
+        fontSize={14}
+        conversationMode
+        onZoom={vi.fn()}
+        onSelectMessage={vi.fn()}
+        onReply={vi.fn()}
+        onMailto={vi.fn()}
+        onQuickSend={vi.fn(async () => {})}
+        onTrustSender={vi.fn(async () => {})}
+        onToggleStar={vi.fn()}
+        onToggleRead={vi.fn()}
+        onToggleLabel={vi.fn(async () => {})}
+        onClickLabelFilter={vi.fn()}
+        onMoveRole={vi.fn()}
+      />,
+    );
+
+    // Top-level .rf-reading-attach-bar is not duplicated in stacked mode
+    expect(container.querySelector(".rf-reading-attach-bar")).toBeNull();
+    // Expanded stacked card renders the same AttachmentStrip bar with summary, Save All, and cloud icon
+    const cardAttach = container.querySelector(".rf-conv-card-attach");
+    expect(cardAttach).toBeTruthy();
+    expect(screen.getByText("1 个附件 · 200.0 KB")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "全部保存" })).toBeTruthy();
+    expect(cardAttach?.querySelector(".rf-attach-cloud-icon")).toBeTruthy();
   });
 });

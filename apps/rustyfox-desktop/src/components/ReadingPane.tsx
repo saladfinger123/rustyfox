@@ -16,6 +16,7 @@ import {
   FolderDown,
   FolderInput,
   Forward,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   Mail,
@@ -762,6 +763,10 @@ export function ReadingPane({
     const matches = detail.sanitized_html.match(/<img\b[^>]*\bsrc\s*=\s*["']cid:[^"']+["']/gi);
     return matches ? matches.length : 0;
   }, [detail]);
+  const visibleAttachments = useMemo(
+    () => (detail ? filterVisibleAttachments(detail.attachments, detail.sanitized_html) : []),
+    [detail],
+  );
   const isRemoteDraftMsg = useMemo(() => {
     if (!detail) return false;
     return folders.some((f) => f.id === detail.header.folder_id && f.role === "drafts");
@@ -2135,40 +2140,45 @@ export function ReadingPane({
         </div>
 
         {!isStackedConv && (
-          <>
-            <div className="rf-reading-meta-row">
-              <SenderAvatar
-                name={detail.header.from_name}
-                email={detail.header.from_addr}
-                size="lg"
-                className="rf-reading-avatar"
+          <div className="rf-reading-meta-row">
+            <SenderAvatar
+              name={detail.header.from_name}
+              email={detail.header.from_addr}
+              size="lg"
+              className="rf-reading-avatar"
+            />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <MessageHeaderMeta
+                header={detail.header}
+                replyTo={detail.reply_to}
+                warnings={detail.warnings}
+                variant="main"
+                expanded={headerExpanded}
+                onToggleExpanded={toggleHeaderExpanded}
+                accounts={accounts}
+                folders={folders}
+                trustedSenders={trustedSenders}
+                strokeW={strokeW}
+                onMailto={(to) => onMailto(to)}
+                onReplyOnly={
+                  onReplyToAddress ? (addr) => onReplyToAddress(detail, addr) : undefined
+                }
+                onSearchAddress={onSearchAddress}
+                onOpenContacts={onOpenContacts}
+                onTrustSender={onTrustSender}
+                onUntrustSender={onUntrustSender}
+                onRejectSender={onRejectSender}
+                onSelectFolder={onSelectFolder}
               />
-              <div style={{ flex: 1, minWidth: 0 }}>
-                <MessageHeaderMeta
-                  header={detail.header}
-                  replyTo={detail.reply_to}
-                  warnings={detail.warnings}
-                  variant="main"
-                  expanded={headerExpanded}
-                  onToggleExpanded={toggleHeaderExpanded}
-                  accounts={accounts}
-                  folders={folders}
-                  trustedSenders={trustedSenders}
-                  strokeW={strokeW}
-                  onMailto={(to) => onMailto(to)}
-                  onReplyOnly={
-                    onReplyToAddress ? (addr) => onReplyToAddress(detail, addr) : undefined
-                  }
-                  onSearchAddress={onSearchAddress}
-                  onOpenContacts={onOpenContacts}
-                  onTrustSender={onTrustSender}
-                  onUntrustSender={onUntrustSender}
-                  onRejectSender={onRejectSender}
-                  onSelectFolder={onSelectFolder}
-                />
-              </div>
             </div>
+          </div>
+        )}
+        </div>
+      </div>
 
+      {!isStackedConv && visibleAttachments.length > 0 && (
+        <div className="rf-reading-attach-bar" role="region" aria-label={t("reading.attachBarRegionAria")}>
+          <div className="rf-reading-measure">
             <AttachmentStrip
               messageId={detail.header.id}
               attachments={detail.attachments}
@@ -2183,10 +2193,9 @@ export function ReadingPane({
                 })
               }
             />
-          </>
-        )}
+          </div>
         </div>
-      </div>
+      )}
 
       {!isStackedConv && detail.thread.length > 1 && (
         <div className="rf-thread-strip">
@@ -2282,107 +2291,81 @@ export function ReadingPane({
       )}
 
       {detail.header.sync_state === "headers_only" && (
-        <div
-          role="status"
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            padding: "10px 16px",
-            background: "var(--surface-1)",
-            borderBottom: "1px solid var(--border-hairline)",
-            fontSize: 12,
-            flexWrap: "wrap",
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-secondary)" }}>
-            <Cloud size={15} strokeWidth={strokeW} />
-            <div>
-              <div style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
-                {t("reading.headersOnlyBannerTitle")}
-              </div>
-              <div
-                style={{
-                  fontSize: 11.5,
-                  color: effectiveHydrationError ? "var(--status-danger)" : undefined,
-                }}
-              >
-                {effectiveHydrationError
-                  ? preferFullHydrateFallback
-                    ? t("reading.hydrateFallbackHint", { err: effectiveHydrationError })
-                    : t("reading.hydrateFailed", { err: effectiveHydrationError })
-                  : t("reading.headersOnlyBannerDesc")}
+        <div role="status" className="rf-headers-only-banner">
+          <div className="rf-reading-measure rf-headers-only-banner-inner">
+            <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--ink-secondary)" }}>
+              <Cloud size={15} strokeWidth={strokeW} />
+              <div>
+                <div style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
+                  {t("reading.headersOnlyBannerTitle")}
+                </div>
+                <div
+                  style={{
+                    fontSize: 11.5,
+                    color: effectiveHydrationError ? "var(--status-danger)" : undefined,
+                  }}
+                >
+                  {effectiveHydrationError
+                    ? preferFullHydrateFallback
+                      ? t("reading.hydrateFallbackHint", { err: effectiveHydrationError })
+                      : t("reading.hydrateFailed", { err: effectiveHydrationError })
+                    : t("reading.headersOnlyBannerDesc")}
+                </div>
               </div>
             </div>
-          </div>
-          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <button
-              type="button"
-              className={preferFullHydrateFallback ? "rf-btn-secondary" : "rf-btn-primary"}
-              disabled={isHydratingCurrent}
-              onClick={() => void triggerHydrate(detail.header.id, false)}
-            >
-              {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
-              <span>
-                {isHydratingCurrent
-                  ? t("reading.hydratingBtn")
-                  : effectiveHydrationError
-                    ? t("reading.retryLoad")
-                    : t("reading.downloadBodyBtn")}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={preferFullHydrateFallback ? "rf-btn-primary" : "rf-btn-secondary"}
-              disabled={isHydratingCurrent}
-              onClick={() => void triggerHydrate(detail.header.id, true)}
-            >
-              <FileDown size={12} />
-              <span>{t("reading.downloadFullEmlBtn")}</span>
-            </button>
+            <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className={preferFullHydrateFallback ? "rf-btn-secondary" : "rf-btn-primary"}
+                disabled={isHydratingCurrent}
+                onClick={() => void triggerHydrate(detail.header.id, false)}
+              >
+                {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <Download size={12} />}
+                <span>
+                  {isHydratingCurrent
+                    ? t("reading.hydratingBtn")
+                    : effectiveHydrationError
+                      ? t("reading.retryLoad")
+                      : t("reading.downloadBodyBtn")}
+                </span>
+              </button>
+              {effectiveHydrationError && (
+                <button
+                  type="button"
+                  className={preferFullHydrateFallback ? "rf-btn-primary" : "rf-btn-secondary"}
+                  disabled={isHydratingCurrent}
+                  onClick={() => void triggerHydrate(detail.header.id, true)}
+                >
+                  <FileDown size={12} />
+                  <span>{t("reading.loadFullMessageFallbackBtn")}</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}
 
-      {detail.header.sync_state === "body_only" && (
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            padding: "6px 16px",
-            background: "var(--surface-1)",
-            borderBottom: "1px solid var(--border-hairline)",
-            fontSize: 12,
-            color: "var(--ink-secondary)",
-            flexWrap: "wrap",
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <Cloud size={13} strokeWidth={strokeW} />
-            <span>
-              {unresolvedCidCount > 0
-                ? t("reading.missingInlineBanner", { count: unresolvedCidCount })
-                : t("reading.bodyOnlyBanner")}
+      {detail.header.sync_state === "body_only" && unresolvedCidCount > 0 && (
+        <div role="status" className="rf-inline-img-bar">
+          <div className="rf-reading-measure rf-inline-img-bar-inner">
+            <span className="rf-inline-img-bar-text">
+              <ImageIcon size={13} strokeWidth={strokeW} aria-hidden="true" />
+              <span>{t("reading.missingInlineBanner", { count: unresolvedCidCount })}</span>
             </span>
-          </span>
-          <button
-            type="button"
-            className={unresolvedCidCount > 0 ? "rf-btn-primary" : "rf-btn-secondary"}
-            disabled={isHydratingCurrent}
-            onClick={() => void triggerHydrate(detail.header.id, true)}
-          >
-            {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <FileDown size={12} />}
-            <span>
-              {isHydratingCurrent
-                ? t("reading.hydratingBtn")
-                : unresolvedCidCount > 0
-                  ? t("reading.loadMissingInlineBtn")
-                  : t("reading.downloadFullEmlBtn")}
-            </span>
-          </button>
+            <button
+              type="button"
+              className="rf-btn-secondary rf-inline-img-btn"
+              disabled={isHydratingCurrent}
+              onClick={() => void triggerHydrate(detail.header.id, true)}
+            >
+              {isHydratingCurrent ? <Loader2 size={12} className="spin" /> : <ImageIcon size={12} strokeWidth={strokeW} />}
+              <span>
+                {isHydratingCurrent
+                  ? t("reading.hydratingBtn")
+                  : t("reading.loadMissingInlineBtn")}
+              </span>
+            </button>
+          </div>
         </div>
       )}
 
