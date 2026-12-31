@@ -36,19 +36,41 @@ function makeSnapshot(): McpSettingsSnapshot {
     stdio_config_json: "{\"mcpServers\":{\"rustyfox\":{\"command\":\"rustyfox-mcp.exe\",\"args\":[]}}}",
     mcp_client_configs: [
       {
-        id: "standard_mcp_servers",
-        label_en: "Claude Code / Cursor",
-        label_zh: "Claude Code / Cursor",
-        target_file: "~/.cursor/mcp.json",
+        id: "claude_code",
+        label_en: "Claude Code",
+        label_zh: "Claude Code",
+        target_file: "~/.claude.json (project: .mcp.json)",
+        target_file_zh: "~/.claude.json（项目级：.mcp.json）",
         format: "json",
         snippet: "{\"mcpServers\":{\"rustyfox\":{\"command\":\"rustyfox-mcp.exe\",\"args\":[]}}}",
-        doc_url: "https://cursor.com/docs/context/mcp",
+        doc_url: "https://code.claude.com/docs/en/mcp",
+      },
+      {
+        id: "gemini_cli",
+        label_en: "Gemini CLI",
+        label_zh: "Gemini CLI",
+        target_file: "~/.gemini/settings.json (project: .gemini/settings.json)",
+        target_file_zh: "~/.gemini/settings.json（项目级：.gemini/settings.json）",
+        format: "json",
+        snippet: "{\"mcpServers\":{\"rustyfox\":{\"command\":\"rustyfox-mcp.exe\",\"args\":[]}}}",
+        doc_url: "https://geminicli.com/docs/tools/mcp-server/",
+      },
+      {
+        id: "windsurf",
+        label_en: "Windsurf / Devin",
+        label_zh: "Windsurf / Devin",
+        target_file: "~/.config/devin/mcp_config.json (older Windsurf Cascade: see client documentation)",
+        target_file_zh: "~/.config/devin/mcp_config.json（旧版 Windsurf Cascade 请见该客户端文档）",
+        format: "json",
+        snippet: "{\"mcpServers\":{\"rustyfox\":{\"command\":\"rustyfox-mcp.exe\",\"args\":[]}}}",
+        doc_url: "https://docs.windsurf.com/windsurf/cascade/mcp",
       },
       {
         id: "codex",
         label_en: "OpenAI Codex",
         label_zh: "OpenAI Codex",
-        target_file: "~/.codex/config.toml",
+        target_file: "~/.codex/config.toml (project: .codex/config.toml)",
+        target_file_zh: "~/.codex/config.toml（项目级：.codex/config.toml）",
         format: "toml",
         snippet: "[mcp_servers.rustyfox]\ncommand = \"rustyfox-mcp.exe\"\nargs = []\n",
         doc_url: "https://developers.openai.com/codex/mcp",
@@ -187,9 +209,15 @@ describe("C5 Multi-agent Skill Installer & MCP Client Config Snippets", () => {
       expect(exportCalls).toEqual([{ destDir: "C:\\Temp\\exported-skills", force: false }]);
     });
 
-    // Client MCP config selector switches snippet to Codex TOML
+    // Client MCP config selector shows each client's own config path and switches cleanly
+    expect(screen.getByText(/~\/\.claude\.json/)).toBeTruthy();
     const select = screen.getByRole("combobox");
+    fireEvent.change(select, { target: { value: "gemini_cli" } });
+    expect(screen.getByText(/~\/\.gemini\/settings\.json/)).toBeTruthy();
+    fireEvent.change(select, { target: { value: "windsurf" } });
+    expect(screen.getByText(/~\/\.config\/devin\/mcp_config\.json/)).toBeTruthy();
     fireEvent.change(select, { target: { value: "codex" } });
+    expect(screen.getByText(/~\/\.codex\/config\.toml/)).toBeTruthy();
     expect(screen.getByText(/\[mcp_servers\.rustyfox\]/)).toBeTruthy();
   });
 

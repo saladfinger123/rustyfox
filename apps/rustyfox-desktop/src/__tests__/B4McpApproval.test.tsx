@@ -77,13 +77,14 @@ function makeMcpSnapshot(
     stdio_config_json: "{}",
     mcp_client_configs: [
       {
-        id: "standard_mcp_servers",
-        label_en: "Claude Code / Cursor",
-        label_zh: "Claude Code / Cursor",
-        target_file: "~/.cursor/mcp.json",
+        id: "claude_code",
+        label_en: "Claude Code",
+        label_zh: "Claude Code",
+        target_file: "~/.claude.json (project: .mcp.json)",
+        target_file_zh: "~/.claude.json（项目级：.mcp.json）",
         format: "json",
         snippet: "{}",
-        doc_url: "https://cursor.com/docs/context/mcp",
+        doc_url: "https://code.claude.com/docs/en/mcp",
       },
     ],
   };

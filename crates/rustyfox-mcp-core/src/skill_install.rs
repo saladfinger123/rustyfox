@@ -284,6 +284,7 @@ pub struct McpClientConfigSnippet {
     pub label_en: String,
     pub label_zh: String,
     pub target_file: String,
+    pub target_file_zh: String,
     pub format: String,
     pub snippet: String,
     pub doc_url: String,
@@ -833,7 +834,8 @@ pub fn export_skill_to_folder(dest_parent: &Path, force: bool) -> Result<PathBuf
 }
 
 /// Build copy-only MCP client configuration snippets for mainstream agents (never auto-edits
-/// external agent configuration files). Every format matches its cited official documentation.
+/// external agent configuration files). Every client is listed individually with its own official
+/// configuration file path verified on `2026-12-31` (unverified legacy paths point to client docs).
 pub fn build_mcp_client_config_snippets(mcp_command: &str) -> Vec<McpClientConfigSnippet> {
     let std_json = serde_json::to_string_pretty(&serde_json::json!({
         "mcpServers": {
@@ -845,12 +847,13 @@ pub fn build_mcp_client_config_snippets(mcp_command: &str) -> Vec<McpClientConfi
     }))
     .unwrap_or_default();
 
-    let vscode_json = serde_json::to_string_pretty(&serde_json::json!({
-        "servers": {
+    let copilot_json = serde_json::to_string_pretty(&serde_json::json!({
+        "mcpServers": {
             "rustyfox": {
                 "type": "stdio",
                 "command": mcp_command,
-                "args": []
+                "args": [],
+                "tools": ["*"]
             }
         }
     }))
@@ -880,28 +883,71 @@ pub fn build_mcp_client_config_snippets(mcp_command: &str) -> Vec<McpClientConfi
 
     vec![
         McpClientConfigSnippet {
-            id: "standard_mcp_servers".into(),
-            label_en: "Claude Code / Cursor / Gemini CLI / Antigravity / Windsurf".into(),
-            label_zh: "Claude Code / Cursor / Gemini CLI / Antigravity / Windsurf".into(),
-            target_file: "mcpServers JSON (~/.cursor/mcp.json, ~/.gemini/settings.json, ~/.codeium/mcp_config.json)".into(),
+            id: "claude_code".into(),
+            label_en: "Claude Code".into(),
+            label_zh: "Claude Code".into(),
+            target_file: "~/.claude.json (project: .mcp.json)".into(),
+            target_file_zh: "~/.claude.json（项目级：.mcp.json）".into(),
+            format: "json".into(),
+            snippet: std_json.clone(),
+            doc_url: "https://code.claude.com/docs/en/mcp".into(),
+        },
+        McpClientConfigSnippet {
+            id: "cursor".into(),
+            label_en: "Cursor".into(),
+            label_zh: "Cursor".into(),
+            target_file: "~/.cursor/mcp.json (project: .cursor/mcp.json)".into(),
+            target_file_zh: "~/.cursor/mcp.json（项目级：.cursor/mcp.json）".into(),
+            format: "json".into(),
+            snippet: std_json.clone(),
+            doc_url: "https://cursor.com/docs/context/mcp".into(),
+        },
+        McpClientConfigSnippet {
+            id: "gemini_cli".into(),
+            label_en: "Gemini CLI".into(),
+            label_zh: "Gemini CLI".into(),
+            target_file: "~/.gemini/settings.json (project: .gemini/settings.json)".into(),
+            target_file_zh: "~/.gemini/settings.json（项目级：.gemini/settings.json）".into(),
+            format: "json".into(),
+            snippet: std_json.clone(),
+            doc_url: "https://geminicli.com/docs/tools/mcp-server/".into(),
+        },
+        McpClientConfigSnippet {
+            id: "antigravity".into(),
+            label_en: "Google Antigravity".into(),
+            label_zh: "Google Antigravity".into(),
+            target_file: "~/.gemini/config/mcp_config.json".into(),
+            target_file_zh: "~/.gemini/config/mcp_config.json".into(),
+            format: "json".into(),
+            snippet: std_json.clone(),
+            doc_url: "https://antigravity.google/docs/mcp".into(),
+        },
+        McpClientConfigSnippet {
+            id: "windsurf".into(),
+            label_en: "Windsurf / Devin".into(),
+            label_zh: "Windsurf / Devin".into(),
+            target_file: "~/.config/devin/mcp_config.json (older Windsurf Cascade: see client documentation)".into(),
+            target_file_zh: "~/.config/devin/mcp_config.json（旧版 Windsurf Cascade 请见该客户端文档）".into(),
             format: "json".into(),
             snippet: std_json,
-            doc_url: "https://cursor.com/docs/context/mcp".into(),
+            doc_url: "https://docs.windsurf.com/windsurf/cascade/mcp".into(),
         },
         McpClientConfigSnippet {
             id: "vscode_copilot".into(),
             label_en: "VS Code / GitHub Copilot".into(),
             label_zh: "VS Code / GitHub Copilot".into(),
-            target_file: ".vscode/mcp.json".into(),
+            target_file: "~/.copilot/mcp-config.json (workspace: .mcp.json; legacy Local harness: .vscode/mcp.json)".into(),
+            target_file_zh: "~/.copilot/mcp-config.json（工作区：.mcp.json；旧版 Local 模式：.vscode/mcp.json）".into(),
             format: "json".into(),
-            snippet: vscode_json,
-            doc_url: "https://code.visualstudio.com/docs/copilot/customization/mcp-servers".into(),
+            snippet: copilot_json,
+            doc_url: "https://code.visualstudio.com/docs/agents/reference/mcp-configuration".into(),
         },
         McpClientConfigSnippet {
             id: "codex".into(),
             label_en: "OpenAI Codex".into(),
             label_zh: "OpenAI Codex".into(),
-            target_file: "~/.codex/config.toml".into(),
+            target_file: "~/.codex/config.toml (project: .codex/config.toml)".into(),
+            target_file_zh: "~/.codex/config.toml（项目级：.codex/config.toml）".into(),
             format: "toml".into(),
             snippet: codex_toml,
             doc_url: "https://developers.openai.com/codex/mcp".into(),
@@ -910,7 +956,8 @@ pub fn build_mcp_client_config_snippets(mcp_command: &str) -> Vec<McpClientConfi
             id: "opencode".into(),
             label_en: "OpenCode".into(),
             label_zh: "OpenCode".into(),
-            target_file: "~/.config/opencode/opencode.json".into(),
+            target_file: "~/.config/opencode/opencode.json (or opencode.jsonc)".into(),
+            target_file_zh: "~/.config/opencode/opencode.json（或 opencode.jsonc）".into(),
             format: "json".into(),
             snippet: opencode_json,
             doc_url: "https://opencode.ai/docs/mcp-servers/".into(),
@@ -919,10 +966,11 @@ pub fn build_mcp_client_config_snippets(mcp_command: &str) -> Vec<McpClientConfi
             id: "goose".into(),
             label_en: "Goose".into(),
             label_zh: "Goose".into(),
-            target_file: "%APPDATA%\\Block\\goose\\config\\config.yaml".into(),
+            target_file: "%APPDATA%\\Block\\goose\\config\\config.yaml (macOS/Linux: ~/.config/goose/config.yaml)".into(),
+            target_file_zh: "%APPDATA%\\Block\\goose\\config\\config.yaml（macOS/Linux：~/.config/goose/config.yaml）".into(),
             format: "yaml".into(),
             snippet: goose_yaml,
-            doc_url: "https://block.github.io/goose/docs/getting-started/using-extensions/".into(),
+            doc_url: "https://github.com/block/goose/blob/main/documentation/docs/guides/config-files.md".into(),
         },
     ]
 }
@@ -1059,6 +1107,46 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&exported).unwrap(), SKILL_MD_CONTENT);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_client_config_snippets_list_each_client_individually_with_verified_paths() {
+        let snippets = build_mcp_client_config_snippets("C:\\Program Files\\RustyFox\\rustyfox-mcp.exe");
+        let ids: Vec<&str> = snippets.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "claude_code",
+                "cursor",
+                "gemini_cli",
+                "antigravity",
+                "windsurf",
+                "vscode_copilot",
+                "codex",
+                "opencode",
+                "goose",
+            ]
+        );
+        for s in &snippets {
+            assert!(!s.target_file.trim().is_empty(), "empty target_file for {}", s.id);
+            assert!(!s.target_file_zh.trim().is_empty(), "empty target_file_zh for {}", s.id);
+            assert!(s.doc_url.starts_with("https://"), "missing doc_url for {}", s.id);
+            if s.format == "json" {
+                let _: serde_json::Value =
+                    serde_json::from_str(&s.snippet).expect("valid JSON snippet");
+            }
+        }
+        let claude = snippets.iter().find(|s| s.id == "claude_code").unwrap();
+        assert!(claude.target_file.contains("~/.claude.json"));
+        let cursor = snippets.iter().find(|s| s.id == "cursor").unwrap();
+        assert!(cursor.target_file.contains("~/.cursor/mcp.json"));
+        let gemini = snippets.iter().find(|s| s.id == "gemini_cli").unwrap();
+        assert!(gemini.target_file.contains("~/.gemini/settings.json"));
+        let agy = snippets.iter().find(|s| s.id == "antigravity").unwrap();
+        assert!(agy.target_file.contains("~/.gemini/config/mcp_config.json"));
+        let windsurf = snippets.iter().find(|s| s.id == "windsurf").unwrap();
+        assert!(windsurf.target_file_zh.contains("请见该客户端文档"));
+        assert!(windsurf.target_file.contains("see client documentation"));
     }
 
     #[test]

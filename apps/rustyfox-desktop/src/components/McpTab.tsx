@@ -56,7 +56,9 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
   const [skillBusy, setSkillBusy] = useState(false);
   const [pendingOverwriteTarget, setPendingOverwriteTarget] = useState<SkillTargetStatus | null>(null);
   const [pendingExportConflictDir, setPendingExportConflictDir] = useState<string | null>(null);
-  const [selectedClientConfigId, setSelectedClientConfigId] = useState<string>("standard_mcp_servers");
+  const [selectedClientConfigId, setSelectedClientConfigId] = useState<string>(
+    () => getPreviewQueryParam("clientConfig") ?? "claude_code",
+  );
   const [auditFilter, setAuditFilter] = useState<"all" | "denied" | "allowed">("all");
   const [showToken, setShowToken] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -797,8 +799,10 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
                         ))}
                       </select>
                       {activeClientConfig && (
-                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
-                          {t("mcp.clientConfigTarget", { file: activeClientConfig.target_file })}
+                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)", overflowWrap: "anywhere" }}>
+                          {t("mcp.clientConfigTarget", {
+                            file: isZh ? activeClientConfig.target_file_zh : activeClientConfig.target_file,
+                          })}
                         </div>
                       )}
                     </div>

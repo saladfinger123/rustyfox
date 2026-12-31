@@ -900,6 +900,7 @@ export type McpClientConfigSnippet = {
 	label_en: string,
 	label_zh: string,
 	target_file: string,
+	target_file_zh: string,
 	format: string,
 	snippet: string,
 	doc_url: string,
