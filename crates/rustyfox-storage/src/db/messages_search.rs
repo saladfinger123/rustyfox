@@ -2422,7 +2422,7 @@ impl StorageStore {
                 }
                 RetentionPolicy::PruneLocal => {
                     for cand in candidates {
-                        if let Some((_, rel)) = self.delete_message_db_only(&cand.id)?
+                        if let Some((_, rel)) = self.delete_message_db_only_impl(&cand.id, None, false)?
                             && !rel.is_empty()
                         {
                             emls_to_unlink.push(rel);
@@ -2495,18 +2495,30 @@ impl StorageStore {
         Ok(out)
     }
 
-    /// Delete a message row + FTS5 entry inside an existing or standalone DB transaction
-    /// without touching disk, returning `(folder_id, eml_rel_path)` so callers unlink `.eml`
-    /// only after the transaction commits.
-    pub fn delete_message_db_only(
+    fn delete_message_db_only_impl(
         &self,
         message_id: &str,
+        expected_folder_id: Option<&str>,
+        refresh_divergence: bool,
     ) -> Result<Option<(String, String)>, StorageError> {
-        let target: Option<(i64, String, String)> = self
-            .conn
-            .prepare_cached("SELECT rowid, folder_id, eml_rel_path FROM messages WHERE id = ?1")?
-            .query_row(params![message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?;
+        let target: Option<(i64, String, String)> = match expected_folder_id {
+            Some(exp_fid) => self
+                .conn
+                .prepare_cached(
+                    "SELECT rowid, folder_id, eml_rel_path
+                     FROM messages
+                     WHERE id = ?1 AND folder_id = ?2",
+                )?
+                .query_row(params![message_id, exp_fid], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?,
+            None => self
+                .conn
+                .prepare_cached("SELECT rowid, folder_id, eml_rel_path FROM messages WHERE id = ?1")?
+                .query_row(params![message_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .optional()?,
+        };
         let Some((msg_rowid, folder_id, eml_rel_path)) = target else {
             return Ok(None);
         };
@@ -2518,11 +2530,23 @@ impl StorageStore {
             .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
             .execute(params![msg_rowid])?;
         if n > 0 {
-            self.prune_empty_folder_sync_divergence(&folder_id)?;
+            if refresh_divergence {
+                self.prune_empty_folder_sync_divergence(&folder_id)?;
+            }
             Ok(Some((folder_id, eml_rel_path)))
         } else {
             Ok(None)
         }
+    }
+
+    /// Delete a message row + FTS5 entry inside an existing or standalone DB transaction
+    /// without touching disk, returning `(folder_id, eml_rel_path)` so callers unlink `.eml`
+    /// only after the transaction commits.
+    pub fn delete_message_db_only(
+        &self,
+        message_id: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        self.delete_message_db_only_impl(message_id, None, true)
     }
 
     /// Folder-scoped variant of `delete_message_db_only`: refuses to delete the message if it has
@@ -2532,33 +2556,18 @@ impl StorageStore {
         message_id: &str,
         expected_folder_id: &str,
     ) -> Result<Option<(String, String)>, StorageError> {
-        let target: Option<(i64, String, String)> = self
-            .conn
-            .prepare_cached(
-                "SELECT rowid, folder_id, eml_rel_path
-                 FROM messages
-                 WHERE id = ?1 AND folder_id = ?2",
-            )?
-            .query_row(params![message_id, expected_folder_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
-            .optional()?;
-        let Some((msg_rowid, folder_id, eml_rel_path)) = target else {
-            return Ok(None);
-        };
-        self.conn
-            .prepare_cached("DELETE FROM messages_fts WHERE rowid = ?1")?
-            .execute(params![msg_rowid])?;
-        let n = self
-            .conn
-            .prepare_cached("DELETE FROM messages WHERE rowid = ?1")?
-            .execute(params![msg_rowid])?;
-        if n > 0 {
-            self.prune_empty_folder_sync_divergence(&folder_id)?;
-            Ok(Some((folder_id, eml_rel_path)))
-        } else {
-            Ok(None)
-        }
+        self.delete_message_db_only_impl(message_id, Some(expected_folder_id), true)
+    }
+
+    /// Batch variant of `delete_message_db_only_in_folder` that skips per-row divergence count
+    /// recomputation. Callers must call `refresh_folder_sync_divergence_count`,
+    /// `upsert_folder_sync_divergence`, or `clear_folder_sync_divergence` once after the batch.
+    pub fn delete_message_db_only_in_folder_batch(
+        &self,
+        message_id: &str,
+        expected_folder_id: &str,
+    ) -> Result<Option<(String, String)>, StorageError> {
+        self.delete_message_db_only_impl(message_id, Some(expected_folder_id), false)
     }
 
     pub fn delete_message_permanently(&self, message_id: &str) -> Result<bool, StorageError> {

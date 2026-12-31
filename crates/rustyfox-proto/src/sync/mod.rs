@@ -2022,9 +2022,10 @@ where
                     .begin_tx()
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
                 let prune_res = (|| -> Result<(), ImapError> {
+                    let deleted_any = !ids_to_delete.is_empty();
                     for id in ids_to_delete {
                         if let Some((_, rel)) = store
-                            .delete_message_db_only_in_folder(&id, &folder.id)
+                            .delete_message_db_only_in_folder_batch(&id, &folder.id)
                             .map_err(|e| ImapError::Protocol(e.to_string()))?
                             && !rel.is_empty()
                         {
@@ -2041,6 +2042,10 @@ where
                                 mailbox.exists as usize,
                                 &missing_ids,
                             )
+                            .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                    } else if deleted_any {
+                        store
+                            .refresh_folder_sync_divergence_count(&folder.id)
                             .map_err(|e| ImapError::Protocol(e.to_string()))?;
                     }
                     Ok(())
@@ -2254,9 +2259,10 @@ fn apply_phase1_expunges_with_protection(
                     .set_message_flags_quiet(&id, Some(r), Some(s))
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
             }
+            let deleted_any = !ids_to_delete.is_empty();
             for id in ids_to_delete {
                 if let Some((_, rel)) = store
-                    .delete_message_db_only_in_folder(&id, &folder.id)
+                    .delete_message_db_only_in_folder_batch(&id, &folder.id)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?
                     && !rel.is_empty()
                 {
@@ -2273,6 +2279,10 @@ fn apply_phase1_expunges_with_protection(
                         server_exists,
                         &missing_ids,
                     )
+                    .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            } else if deleted_any {
+                store
+                    .refresh_folder_sync_divergence_count(&folder.id)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
             }
             Ok(())

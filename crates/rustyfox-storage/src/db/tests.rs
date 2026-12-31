@@ -5868,3 +5868,190 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v17_to_v19_upgrade_preserves_duplicate_folders_messages_labels_filters_pending_ops_and_drafts() {
+        let dir = std::env::temp_dir().join(format!("rf_v17_v19_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let (rel_in, sha_in) = eml_store
+            .write_eml(
+                "a17",
+                "INBOX",
+                1_700_000_001,
+                "m17_in",
+                b"From: sender@example.test\r\nTo: u17@example.test\r\nSubject: V17 Inbox\r\nMessage-ID: <m17_in@example.test>\r\n\r\nhello inbox\r\n",
+            )
+            .unwrap();
+        let (rel_sent_ghost, sha_sent_ghost) = eml_store
+            .write_eml(
+                "a17",
+                "Sent",
+                1_700_000_002,
+                "m17_ghost_sent",
+                b"From: u17@example.test\r\nTo: bob@example.test\r\nSubject: V17 Local Sent\r\nMessage-ID: <m17_gs@example.test>\r\n\r\nlocal sent copy\r\n",
+            )
+            .unwrap();
+        let (rel_sent_real, sha_sent_real) = eml_store
+            .write_eml(
+                "a17",
+                "已发送",
+                1_700_000_003,
+                "m17_real_sent",
+                b"From: u17@example.test\r\nTo: carol@example.test\r\nSubject: V17 Server Sent\r\nMessage-ID: <m17_rs@example.test>\r\n\r\nserver sent copy\r\n",
+            )
+            .unwrap();
+
+        // Build a genuine v0.4.1 schema v17 database (migrations 0001..=0017 only, no 0018/0019)
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+            conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(rustyfox_core::search::normalize_fullwidth_alnum(&s))
+            }).unwrap();
+            conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(&s)))
+            }).unwrap();
+            conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+                let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+                let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                Ok(rustyfox_core::search::format_code_tokens_column(&[&s0, &s1, &s2]))
+            }).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            for sql in [
+                MIGRATION_0001,
+                MIGRATION_0002,
+                MIGRATION_0003,
+                MIGRATION_0004,
+                MIGRATION_0005,
+                MIGRATION_0006,
+                MIGRATION_0007,
+                MIGRATION_0008,
+                MIGRATION_0009,
+                MIGRATION_0010,
+                MIGRATION_0011,
+                MIGRATION_0012,
+                MIGRATION_0013,
+                MIGRATION_0014,
+                MIGRATION_0015,
+                MIGRATION_0016,
+                MIGRATION_0017,
+            ] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 17;").unwrap();
+
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, imap_delimiter, created_at)
+                 VALUES ('a17', 'imap', 'u17@example.test', 'U17', 'imap.example.test', 993, 'implicit_tls', 'smtp.example.test', 465, 'implicit_tls', 'u17@example.test', 0, 1, '/', 1700000000)",
+                [],
+            ).unwrap();
+            // Duplicate English shell + real localized server folders (typical v0.4.1 163/QQ layout)
+            for (fid, imap_name, display, role, uv, last_uid) in [
+                ("f17_in", "INBOX", "INBOX", "inbox", Some(10i64), 5i64),
+                ("f17_sent_ghost", "Sent", "Sent", "sent", None, 0i64),
+                ("f17_sent_real", "已发送", "已发送", "sent", Some(11i64), 20i64),
+                ("f17_drafts_ghost", "Drafts", "Drafts", "drafts", None, 0i64),
+                ("f17_drafts_real", "草稿箱", "草稿箱", "drafts", Some(12i64), 2i64),
+                ("f17_trash_ghost", "Trash", "Trash", "trash", None, 0i64),
+                ("f17_trash_real", "已删除", "已删除", "trash", Some(13i64), 3i64),
+            ] {
+                conn.execute(
+                    "INSERT INTO folders (id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count)
+                     VALUES (?1, 'a17', ?2, ?3, ?4, ?5, ?6, 0)",
+                    params![fid, imap_name, display, role, uv, last_uid],
+                ).unwrap();
+            }
+
+            // Messages across INBOX, Sent shell, and 已发送 real folder
+            for (mid, fid, uid, rfc_mid, subj, rel, sha) in [
+                ("m17_in", "f17_in", Some(1i64), "<m17_in@example.test>", "V17 Inbox", &rel_in, &sha_in),
+                ("m17_ghost_sent", "f17_sent_ghost", None, "<m17_gs@example.test>", "V17 Local Sent", &rel_sent_ghost, &sha_sent_ghost),
+                ("m17_real_sent", "f17_sent_real", Some(20i64), "<m17_rs@example.test>", "V17 Server Sent", &rel_sent_real, &sha_sent_real),
+            ] {
+                conn.execute(
+                    "INSERT INTO messages (id, account_id, folder_id, imap_uid, rfc_message_id, thread_id, subject, from_addr, to_addrs, date_ts, eml_rel_path, content_sha256, sync_state)
+                     VALUES (?1, 'a17', ?2, ?3, ?4, ?1, ?5, 'u17@example.test', 'bob@example.test', 1700000000, ?6, ?7, 'full')",
+                    params![mid, fid, uid, rfc_mid, subj, rel, sha],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO message_bodies (message_id, text_body, html_body) VALUES (?1, 'body', NULL)",
+                    params![mid],
+                ).unwrap();
+            }
+
+            // Labels, filter targeting Sent shell, saved search targeting Sent shell, pending IMAP op, and draft
+            conn.execute("INSERT INTO labels (id, name, color) VALUES ('lbl17', '重要', '#d97706')", []).unwrap();
+            conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('m17_in', 'lbl17')", []).unwrap();
+            conn.execute("INSERT INTO message_labels (message_id, label_id) VALUES ('m17_ghost_sent', 'lbl17')", []).unwrap();
+            conn.execute(
+                "INSERT INTO filters (id, account_id, name, enabled, priority, match_mode, conditions_json, actions_json, stop_processing, created_at, updated_at)
+                 VALUES ('flt17', 'a17', 'Move to Sent', 1, 0, 'all', '[{\"field\":\"subject\",\"op\":\"contains\",\"value\":\"report\"}]', '[{\"type\":\"move_to_folder\",\"folder_id\":\"f17_sent_ghost\"}]', 1, 1700000000, 1700000000)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO saved_searches (id, name, query, account_id, folder_id, folder_label, created_at, updated_at)
+                 VALUES ('ss17', 'Sent Reports', 'report', 'a17', 'f17_sent_ghost', 'Sent', 1700000000, 1700000000)",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO imap_pending_ops (account_id, op_kind, src_folder_imap, uid, target_folder_imap, attempts, last_error, created_at, message_id)
+                 VALUES ('a17', 'move', 'INBOX', 1, 'Sent', 5, 'TRYCREATE', 1700000000, 'm17_in')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO drafts (id, account_id, to_addrs, cc_addrs, subject, text_body, updated_at)
+                 VALUES ('drf17', 'a17', 'team@example.test', '', 'V17 Draft', 'draft body', 1700000000)",
+                [],
+            ).unwrap();
+        }
+
+        // Open with v0.4.2 StorageStore -> automatically migrates v17 -> v18 -> v19
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver, 19);
+
+        // Zero data loss across upgrade
+        assert!(store.get_message_detail("m17_in").unwrap().is_some());
+        assert!(store.get_message_detail("m17_ghost_sent").unwrap().is_some());
+        assert!(store.get_message_detail("m17_real_sent").unwrap().is_some());
+        let lbls = store.get_labels_for_messages(&["m17_in".into(), "m17_ghost_sent".into()]).unwrap();
+        assert_eq!(lbls.get("m17_in").map(|v| v.len()).unwrap_or(0), 1);
+        assert_eq!(lbls.get("m17_ghost_sent").map(|v| v.len()).unwrap_or(0), 1);
+        assert_eq!(store.list_drafts(Some("a17")).unwrap().len(), 1);
+        assert_eq!(store.list_filters().unwrap().len(), 1);
+        assert_eq!(store.list_saved_searches().unwrap().len(), 1);
+        assert_eq!(store.list_pending_imap_ops("a17").unwrap().len(), 1);
+
+        // First full LIST after upgrade auto-merges duplicate Sent/Drafts/Trash without losing a single item
+        let listed = vec![
+            ListedServerFolder { imap_name: "INBOX".into(), display_name: "INBOX".into(), role: FolderRole::Inbox, from_special_use: false, is_all_mail: false },
+            ListedServerFolder { imap_name: "已发送".into(), display_name: "已发送".into(), role: FolderRole::Sent, from_special_use: true, is_all_mail: false },
+            ListedServerFolder { imap_name: "草稿箱".into(), display_name: "草稿箱".into(), role: FolderRole::Drafts, from_special_use: true, is_all_mail: false },
+            ListedServerFolder { imap_name: "已删除".into(), display_name: "已删除".into(), role: FolderRole::Trash, from_special_use: true, is_all_mail: false },
+        ];
+        let merge_rep = store.reconcile_legacy_ghost_folders("a17", &listed).unwrap();
+        assert_eq!(merge_rep.merged.len(), 3);
+        assert_eq!(store.list_folders("a17").unwrap().len(), 4);
+        assert_eq!(store.get_message_detail("m17_ghost_sent").unwrap().unwrap().header.folder_id, "f17_sent_real");
+        assert_eq!(store.get_labels_for_messages(&["m17_ghost_sent".into()]).unwrap().get("m17_ghost_sent").map(|v| v.len()).unwrap_or(0), 1);
+        assert_eq!(store.list_drafts(Some("a17")).unwrap().len(), 1);
+        let flts = store.list_filters().unwrap();
+        assert_eq!(flts.len(), 1);
+        assert!(matches!(flts[0].actions[0], FilterAction::MoveToFolder { ref folder_id } if folder_id == "f17_sent_real"));
+        let sss = store.list_saved_searches().unwrap();
+        assert_eq!(sss[0].folder_id.as_deref(), Some("f17_sent_real"));
+        let ops = store.list_pending_imap_ops("a17").unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].target_folder_imap.as_deref(), Some("已发送"));
+        assert_eq!(ops[0].attempts, 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

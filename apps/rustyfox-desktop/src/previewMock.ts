@@ -266,7 +266,7 @@ let previewSavedSearches: SavedSearch[] = [
   {
     id: "saved_demo_broken",
     name: "2024旧项目图纸",
-    query: "QX-042 filetype:pdf",
+    query: "DOC-204 filetype:pdf",
     account_id: "demo_acc_1",
     folder_id: "deleted_folder_2024",
     account_label: "Sam",
@@ -751,9 +751,9 @@ const previewDetails: Record<
       sync_state: "full",
       sender_auth: "pass",
     },
-    text_body: "你好，请核对 2026 年 Q3 增值税专用发票与预算明细表（含 PKG-3 标段核对），确认无误后请在本周五 17:00 前回复。",
+    text_body: "你好，请核对 2026 年 Q3 增值税专用发票与预算明细表（对应华东区第三季度结算），确认无误后请在本周五 17:00 前回复。",
     sanitized_html:
-      `<div><p>你好，</p><p>请核对附件中的 <strong>2026年Q3增值税专用发票</strong> 与 <strong>Q3费用明细表.csv</strong>（对应 <strong>PKG-3</strong> 标段结算）。如有税号或分项金额需要调整，请直接回复此邮件，或联系 <a href="mailto:finance@partner.cn">finance@partner.cn</a>。</p>` +
+      `<div><p>你好，</p><p>请核对附件中的 <strong>2026年Q3增值税专用发票</strong> 与 <strong>Q3费用明细表.csv</strong>（对应 <strong>华东区第三季度</strong> 结算）。如有税号或分项金额需要调整，请直接回复此邮件，或联系 <a href="mailto:finance@partner.cn">finance@partner.cn</a>。</p>` +
       `<table cellpadding="8" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#d4d1c9;font-size:13px;margin:14px 0;width:100%;max-width:560px;">` +
       `<tr bgcolor="#f3f2ef"><th align="left">费用明细</th><th align="right">不含税金额</th><th align="right">税额 (6%)</th></tr>` +
       `<tr><td>华东区工程设计咨询费（第三期）</td><td align="right">¥128,000.00</td><td align="right">¥7,680.00</td></tr>` +
@@ -784,7 +784,7 @@ const previewDetails: Record<
       to_addrs: "demo@rustyfox.local, linhua@qq.com",
       cc_addrs: "sarah.lin@eastlab.cn",
       date_ts: TS_YEST_0930,
-      snippet: "附上昨天二期方案评审纪要与 QX-042 变电室压降复核记录，请各专业在周四前反馈意见。",
+      snippet: "附上昨天二期方案评审纪要与 DOC-204 办公区照明复核记录，请各组在周四前反馈意见。",
       is_read: true,
       is_starred: false,
       has_attachment: true,
@@ -794,9 +794,9 @@ const previewDetails: Record<
       sync_state: "full",
       sender_auth: "pass",
     },
-    text_body: "各位好，附上昨天华东研发中心二期方案评审纪要及 QX-042 压降复核记录，请电气与暖通团队确认主通道净高与配电间荷载。",
+    text_body: "各位好，附上昨天华东研发中心二期方案评审纪要及 DOC-204 办公区照明复核记录，请建筑与设施团队确认主通道净高与空间布局。",
     sanitized_html:
-      `<div><p>各位好，</p><p>昨天下午的华东研发中心二期方案评审已达成三项结论（同步更新 <strong>QX-042</strong> 变电室压降复核记录）：</p><ol>` +
+      `<div><p>各位好，</p><p>昨天下午的华东研发中心二期方案评审已达成三项结论（同步更新 <strong>DOC-204</strong> 办公区照明复核记录）：</p><ol>` +
       `<li>主楼三层实验区净高维持 <strong>3.8 m</strong>，风管与桥架改走北侧管廊；</li>` +
       `<li>地下配电间新增一组冗余冷备回路，设备进场窗口锁定下月 15 日；</li>` +
       `<li>外立面幕墙样板段将于下周二下午在现场封样确认。</li></ol>` +

@@ -382,6 +382,13 @@ impl StorageStore {
         Ok(hit.is_some())
     }
 
+    pub fn refresh_folder_sync_divergence_count(
+        &self,
+        folder_id: &str,
+    ) -> Result<(), StorageError> {
+        self.prune_empty_folder_sync_divergence(folder_id)
+    }
+
     pub(crate) fn prune_empty_folder_sync_divergence(
         &self,
         folder_id: &str,
@@ -557,7 +564,8 @@ impl StorageStore {
             let tx_res = (|| -> Result<Vec<String>, StorageError> {
                 let mut emls = Vec::new();
                 for id in &classified.moved_elsewhere_ids {
-                    if let Some((_, rel)) = self.delete_message_db_only_in_folder(id, &div.folder_id)?
+                    if let Some((_, rel)) =
+                        self.delete_message_db_only_in_folder_batch(id, &div.folder_id)?
                         && !rel.is_empty()
                     {
                         emls.push(rel);
@@ -567,7 +575,8 @@ impl StorageStore {
                     // Remaining truly missing count fell below trigger threshold (normal small diff);
                     // reconcile them too and clear divergence.
                     for id in &classified.truly_missing_ids {
-                        if let Some((_, rel)) = self.delete_message_db_only_in_folder(id, &div.folder_id)?
+                        if let Some((_, rel)) =
+                            self.delete_message_db_only_in_folder_batch(id, &div.folder_id)?
                             && !rel.is_empty()
                         {
                             emls.push(rel);
@@ -693,7 +702,7 @@ impl StorageStore {
         self.begin_tx()?;
         let tx_res = (|| -> Result<(), StorageError> {
             for id in &missing_ids {
-                if let Some((_, rel)) = self.delete_message_db_only_in_folder(id, folder_id)? {
+                if let Some((_, rel)) = self.delete_message_db_only_in_folder_batch(id, folder_id)? {
                     processed += 1;
                     if !rel.is_empty() {
                         emls_to_quarantine.push(rel);
