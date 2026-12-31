@@ -888,7 +888,17 @@ use crate::{
 
         let legacy_dir = tmp.join("RustyFox");
         std::fs::create_dir_all(&legacy_dir).unwrap();
+        // Empty 0-byte shell must NOT hijack fresh/new data dir; only real legacy data keeps legacy dir.
         std::fs::write(legacy_dir.join("rustyfox.db"), b"").unwrap();
+        let recovered = crate::state::resolve_data_dir(false, None, tmp.to_str());
+        assert_eq!(recovered, tmp.join("dev.rustyfox.mail"));
+
+        std::fs::remove_file(legacy_dir.join("rustyfox.db")).unwrap();
+        let legacy_store = rustyfox_storage::StorageStore::open_file(&legacy_dir.join("rustyfox.db")).unwrap();
+        legacy_store
+            .upsert_account(&rustyfox_core::model::Account::new_local_archive("a_legacy", "Legacy"))
+            .unwrap();
+        drop(legacy_store);
         let legacy = crate::state::resolve_data_dir(false, None, tmp.to_str());
         assert_eq!(legacy, legacy_dir);
 

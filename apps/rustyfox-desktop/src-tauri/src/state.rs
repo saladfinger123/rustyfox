@@ -913,24 +913,11 @@ pub(crate) fn resolve_data_dir(
     if demo_mode {
         return std::env::temp_dir().join("rustyfox-demo-data");
     }
-    if let Some(custom) = custom_data_dir
-        && !custom.trim().is_empty()
-    {
-        return PathBuf::from(custom);
+    let res = rustyfox_storage::resolve_data_dir_with(custom_data_dir, local_appdata);
+    if let Some(ref warn) = res.warning {
+        eprintln!("[rustyfox-desktop] {warn}");
     }
-    if let Some(local) = local_appdata
-        && !local.trim().is_empty()
-    {
-        // Preserve legacy `%LOCALAPPDATA%\RustyFox` data dir for existing upgrades so users never
-        // lose their database or `.eml` tree; fresh installs use `%LOCALAPPDATA%\dev.rustyfox.mail`
-        // to stay cleanly isolated from the NSIS install directory (`%LOCALAPPDATA%\RustyFox`).
-        let legacy = PathBuf::from(local).join("RustyFox");
-        if legacy.join("rustyfox.db").exists() || legacy.join("Mail").exists() {
-            return legacy;
-        }
-        return PathBuf::from(local).join("dev.rustyfox.mail");
-    }
-    PathBuf::from(".rustyfox-data")
+    res.path
 }
 
 pub(crate) fn default_data_dir(demo_mode: bool) -> PathBuf {

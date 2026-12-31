@@ -48,11 +48,28 @@ const PROTOCOL_VERSION: &str = "2025-11-25";
 
 pub type SyncLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
 
+#[derive(Debug, Clone)]
+pub enum StoreOpenError {
+    MissingDataDir(String),
+    Other(String),
+}
+
+impl std::fmt::Display for StoreOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingDataDir(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct McpContext {
     pub data_dir: PathBuf,
     pub policy_path: PathBuf,
     pub transport_name: String,
+    /// When `true` (standalone stdio MCP), refuse to create a brand-new database or `Mail/`
+    /// directory if `<data_dir>/rustyfox.db` does not already exist.
+    pub require_existing_store: bool,
     /// Optional password override used only in headless tests / app-replay gates.
     pub test_password_override: Option<String>,
     pub db_pool: StoragePool,
@@ -75,6 +92,7 @@ impl McpContext {
             data_dir,
             policy_path,
             transport_name: transport_name.into(),
+            require_existing_store: false,
             test_password_override: None,
             db_pool,
             event_bus: McpEventBus::default(),
@@ -83,6 +101,11 @@ impl McpContext {
             global_storage_lock: Arc::new(tokio::sync::RwLock::new(())),
             approval_broker: None,
         }
+    }
+
+    pub fn with_require_existing_store(mut self, require: bool) -> Self {
+        self.require_existing_store = require;
+        self
     }
 
     pub fn with_approval_broker(mut self, broker: McpApprovalBroker) -> Self {
@@ -131,10 +154,32 @@ impl McpContext {
         self
     }
 
-    pub fn open_stores(&self) -> Result<(PooledStorage, EmlStore), String> {
-        let eml = EmlStore::new(&self.data_dir).map_err(|e| e.to_string())?;
-        let db = self.db_pool.get().map_err(|e| e.to_string())?;
+    pub fn open_stores_checked(&self) -> Result<(PooledStorage, EmlStore), StoreOpenError> {
+        if self.require_existing_store {
+            let db_path = self.db_pool.db_path();
+            if !db_path.is_file() {
+                return Err(StoreOpenError::MissingDataDir(format!(
+                    "RustyFox mailbox database not found at {}. Standalone MCP will not create an empty database. Launch RustyFox Desktop first, or set RUSTYFOX_DATA_DIR to an existing data directory.",
+                    db_path.display()
+                )));
+            }
+            let eml = EmlStore::open_lazy(&self.data_dir);
+            let db = self
+                .db_pool
+                .get()
+                .map_err(|e| StoreOpenError::Other(e.to_string()))?;
+            return Ok((db, eml));
+        }
+        let eml = EmlStore::new(&self.data_dir).map_err(|e| StoreOpenError::Other(e.to_string()))?;
+        let db = self
+            .db_pool
+            .get()
+            .map_err(|e| StoreOpenError::Other(e.to_string()))?;
         Ok((db, eml))
+    }
+
+    pub fn open_stores(&self) -> Result<(PooledStorage, EmlStore), String> {
+        self.open_stores_checked().map_err(|e| e.to_string())
     }
 
     pub fn load_policy(&self) -> McpPolicy {
@@ -506,6 +551,56 @@ pub(super) fn tool_err(message: impl Into<String>) -> Value {
         "content": [{ "type": "text", "text": message.into() }],
         "isError": true
     })
+}
+
+pub(super) fn parse_tool_input<T: serde::de::DeserializeOwned>(
+    tool_name: &str,
+    args: &Value,
+    format_hint: &str,
+) -> Result<T, (i32, String)> {
+    let normalized = match args {
+        Value::Null => json!({}),
+        Value::Object(_) => args.clone(),
+        other => {
+            let kind = match other {
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::String(_) => "string",
+                Value::Array(_) => "array",
+                Value::Null | Value::Object(_) => unreachable!(),
+            };
+            return Err((
+                -32602,
+                format!(
+                    "Invalid parameters for `{tool_name}`: expected a JSON object, got {kind}. {format_hint}"
+                ),
+            ));
+        }
+    };
+    serde_json::from_value(normalized).map_err(|e| {
+        (
+            -32602,
+            format!("Invalid parameters for `{tool_name}`: {e}. {format_hint}"),
+        )
+    })
+}
+
+pub(super) fn require_non_empty_param<'a>(
+    tool_name: &str,
+    field: &str,
+    value: &'a str,
+    format_hint: &str,
+) -> Result<&'a str, (i32, String)> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err((
+            -32602,
+            format!(
+                "Invalid parameters for `{tool_name}`: `{field}` must be a non-empty string. {format_hint}"
+            ),
+        ));
+    }
+    Ok(trimmed)
 }
 
 #[allow(clippy::too_many_arguments)]

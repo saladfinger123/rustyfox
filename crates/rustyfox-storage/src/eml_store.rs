@@ -103,6 +103,14 @@ impl EmlStore {
         Ok(Self { data_root })
     }
 
+    /// Open an `EmlStore` handle without creating `<data_root>/Mail` on disk.
+    /// Used by read-only / standalone MCP probes so missing data dirs stay untouched.
+    pub fn open_lazy(data_root: impl Into<PathBuf>) -> Self {
+        Self {
+            data_root: data_root.into(),
+        }
+    }
+
     pub fn data_root(&self) -> &Path {
         &self.data_root
     }

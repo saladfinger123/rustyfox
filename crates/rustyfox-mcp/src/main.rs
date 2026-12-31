@@ -18,15 +18,11 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("RUSTYFOX_DATA_DIR")
-        && !custom.trim().is_empty()
-    {
-        return PathBuf::from(custom);
+    let res = rustyfox_storage::resolve_default_data_dir();
+    if let Some(ref warn) = res.warning {
+        eprintln!("[rustyfox-mcp] {warn}");
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("RustyFox");
-    }
-    PathBuf::from(".rustyfox-data")
+    res.path
 }
 
 fn resolve_stdio_bearer_token(env_tok: Option<&str>, cred_tok: Option<String>) -> Option<String> {
@@ -702,6 +698,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or(false);
 
     let ctx = McpContext::new(data_dir, policy_path, "stdio")
+        .with_require_existing_store(true)
         .with_test_password(std::env::var("RUSTYFOX_TEST_PASSWORD").ok());
 
     let policy = ctx.load_policy();

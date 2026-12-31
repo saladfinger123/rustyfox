@@ -16,3 +16,7 @@ rustyfox-storage = { path = "../rustyfox-storage" }
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+
+[dev-dependencies]
+rustyfox-core = { path = "../rustyfox-core" }
+uuid.workspace = true

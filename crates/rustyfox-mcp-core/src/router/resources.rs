@@ -60,7 +60,10 @@ fn authorize_subscribe_uri_sync(ctx: &McpContext, uri: &str) -> Result<(), (i32,
         _ => {
             if let Some(account_id) = parse_account_inbox_uri(uri) {
                 authorize_account(&policy, account_id).map_err(|m| (-32001, m))?;
-                let (store, _) = ctx.open_stores().map_err(|e| (-32000, e))?;
+                let (store, _) = ctx.open_stores_checked().map_err(|e| match e {
+                    super::StoreOpenError::MissingDataDir(m) => (-32004, m),
+                    super::StoreOpenError::Other(m) => (-32000, m),
+                })?;
                 let exists = store
                     .get_account(account_id)
                     .map_err(|e| (-32000, e.to_string()))?
@@ -73,7 +76,10 @@ fn authorize_subscribe_uri_sync(ctx: &McpContext, uri: &str) -> Result<(), (i32,
             if let Some(msg_id) = uri.strip_prefix("rustyfox://message/")
                 && !msg_id.is_empty()
             {
-                let (store, _) = ctx.open_stores().map_err(|e| (-32000, e))?;
+                let (store, _) = ctx.open_stores_checked().map_err(|e| match e {
+                    super::StoreOpenError::MissingDataDir(m) => (-32004, m),
+                    super::StoreOpenError::Other(m) => (-32000, m),
+                })?;
                 match super::authz::authorize_message(&store, &policy, msg_id) {
                     Ok(_) => return Ok(()),
                     Err(AuthzError::NotFound(msg)) => return Err((-32004, msg)),
@@ -100,7 +106,10 @@ fn read_resource_contents_sync(
     if !policy.permissions.allow_read {
         return Err((-32001, "MCP policy denies allow_read".to_string()));
     }
-    let (store, _) = ctx.open_stores().map_err(|e| (-32000, e))?;
+    let (store, _) = ctx.open_stores_checked().map_err(|e| match e {
+                    super::StoreOpenError::MissingDataDir(m) => (-32004, m),
+                    super::StoreOpenError::Other(m) => (-32000, m),
+                })?;
 
     if uri == "rustyfox://accounts" {
         let accounts: Vec<_> = store

@@ -1,10 +1,16 @@
 #![forbid(unsafe_code)]
 
+pub mod data_dir;
 pub mod db;
 pub mod eml_store;
 pub mod mbox;
 pub mod pool;
 pub mod secrets;
+
+pub use data_dir::{
+    DataDirConflict, DataDirProbe, DataDirResolution, DataDirSource, LEGACY_DATA_DIR_NAME,
+    NEW_DATA_DIR_NAME, probe_data_dir, resolve_data_dir_with, resolve_default_data_dir,
+};
 
 pub use db::{
     AuditLogEntry, FilterMatchPreview, FilterRunReport, FolderStats, FolderSyncSnapshot,

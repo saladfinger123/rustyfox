@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use rmcp::model::{JsonObject, Resource, ResourceTemplate, Tool, ToolAnnotations};
 use rustyfox_core::{
@@ -7,7 +7,7 @@ use rustyfox_core::{
     search::{SearchMatchContext, SearchWarning},
 };
 use rustyfox_proto::sync::SyncSummary;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::authz::UntrustedMessageOutput;
 
@@ -19,90 +19,291 @@ fn default_max_per_folder() -> u64 {
     200
 }
 
+/// Split a comma- or semicolon-separated RFC 5322 recipient list without breaking
+/// quoted display names such as `"Doe, Alice" <alice@example.test>`.
+pub fn split_address_header_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut angle_depth = 0usize;
+
+    for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if !in_quotes {
+            if ch == '<' {
+                angle_depth += 1;
+            } else if ch == '>' {
+                angle_depth = angle_depth.saturating_sub(1);
+            } else if (ch == ',' || ch == ';') && angle_depth == 0 {
+                let item = cur.trim();
+                if !item.is_empty() {
+                    out.push(item.to_string());
+                }
+                cur.clear();
+                continue;
+            }
+        }
+        cur.push(ch);
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Recipient string input for draft tools: accepts a comma-separated string (preferred, e.g.
+/// `"alice@example.test, bob@example.test"`) or a JSON array of email strings.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddressStringInput(pub String);
+
+impl AddressStringInput {
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for AddressStringInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Str(String),
+            List(Vec<String>),
+        }
+        match Wire::deserialize(deserializer) {
+            Ok(Wire::Str(s)) => Ok(Self(s)),
+            Ok(Wire::List(list)) => {
+                let joined = list
+                    .into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(Self(joined))
+            }
+            Err(_) => Err(de::Error::custom(
+                "expected a comma-separated email string (e.g. \"a@example.test\") or an array of email strings",
+            )),
+        }
+    }
+}
+
+impl schemars::JsonSchema for AddressStringInput {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("AddressStringInput")
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "string" },
+                { "type": "array", "items": { "type": "string" } }
+            ]
+        })
+    }
+}
+
+/// Recipient list input for send/forward/reply tools: accepts a JSON array of email strings
+/// (preferred, e.g. `["alice@example.test"]`) or a comma-separated string.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddressListInput(pub Vec<String>);
+
+impl AddressListInput {
+    pub fn into_vec(self) -> Vec<String> {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for AddressListInput {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            List(Vec<String>),
+            Str(String),
+        }
+        match Wire::deserialize(deserializer) {
+            Ok(Wire::List(list)) => Ok(Self(
+                list.into_iter()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+            )),
+            Ok(Wire::Str(s)) => Ok(Self(split_address_header_list(&s))),
+            Err(_) => Err(de::Error::custom(
+                "expected an array of email strings (e.g. [\"a@example.test\"]) or a comma-separated email string",
+            )),
+        }
+    }
+}
+
+impl schemars::JsonSchema for AddressListInput {
+    fn schema_name() -> Cow<'static, str> {
+        Cow::Borrowed("AddressListInput")
+    }
+
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "anyOf": [
+                { "type": "array", "items": { "type": "string" } },
+                { "type": "string" }
+            ]
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyInput {}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ListFoldersInput {
+    /// Account ID from `list_accounts`, e.g. `"acc_1"`.
     pub account_id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SearchMessagesInput {
+    /// Search query with keywords or operators (`from:`, `to:`, `cc:`, `subject:`, `folder:`, `label:`, `has:attachment`, `is:unread|read|starred`, `after:`/`before:` `YYYY-MM-DD|7d|2w|3m|1y`, `filename:`, `filetype:`, `larger:`/`smaller:` `K|M|G`); empty string lists recent mail.
     pub query: String,
+    /// Max results to return (1..=500, default 50).
     #[serde(default = "default_search_limit")]
     pub limit: u64,
+    /// When true, includes `match_contexts` showing matched fields and a short body/header excerpt per hit (default false).
     #[serde(default)]
     pub include_match_contexts: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetMessageInput {
+    /// Internal message ID from `search_messages` or `get_thread`, e.g. `"msg_123"`.
     pub message_id: String,
+    /// When true, also returns `sanitized_html` in addition to display text (default false).
     #[serde(default)]
     pub include_html: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GetThreadInput {
+    /// Thread ID from `MessageHeader.thread_id`, e.g. `"thr_abc"`.
     pub thread_id: String,
+    /// Optional account ID to scope the thread when IDs collide across accounts, e.g. `"acc_1"`.
     #[serde(default)]
     pub account_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ExtractAttachmentInput {
+    /// Internal message ID containing the attachment, e.g. `"msg_123"`.
     pub message_id: String,
+    /// Zero-based attachment `part_index` from `get_message.attachments` (default 0).
     #[serde(default)]
     pub part_index: u64,
+    /// Optional single filename only (no `/`, `\`, `:`, or `..`, e.g. `"invoice.pdf"`); saves under `<data_dir>/McpExports/` when `allow_attachment_write=true`. Omit to return inline base64.
     #[serde(default)]
     pub output_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct CreateDraftInput {
+    /// Account ID to store the draft under, e.g. `"acc_1"`.
     pub account_id: String,
+    /// Recipients as comma-separated string (native for drafts, e.g. `"a@example.test, b@example.test"`) or string array.
     #[serde(default)]
-    pub to: String,
+    pub to: AddressStringInput,
+    /// CC recipients as comma-separated string or string array (optional).
     #[serde(default)]
-    pub cc: String,
+    pub cc: AddressStringInput,
+    /// Draft subject line.
     pub subject: String,
+    /// Plain-text body of the draft.
     pub text_body: String,
+    /// Optional HTML body of the draft.
     #[serde(default)]
     pub html_body: String,
+    /// Optional RFC 5322 `Message-ID` header value from `header.rfc_message_id` (e.g. `"<msg1@example.test>"`), NOT internal `message_id`.
     #[serde(default)]
     pub in_reply_to: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateDraftInput {
+    /// Draft ID from `create_draft`, e.g. `"drf_..."`.
     pub draft_id: String,
+    /// Updated `To` recipients as comma-separated string or string array.
     #[serde(default)]
-    pub to: Option<String>,
+    pub to: Option<AddressStringInput>,
+    /// Updated `Cc` recipients as comma-separated string or string array.
     #[serde(default)]
-    pub cc: Option<String>,
+    pub cc: Option<AddressStringInput>,
+    /// Updated subject line.
     #[serde(default)]
     pub subject: Option<String>,
+    /// Updated plain-text body.
     #[serde(default)]
     pub text_body: Option<String>,
+    /// Updated HTML body.
     #[serde(default)]
     pub html_body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SetMessageFlagsInput {
+    /// Internal message ID to update, e.g. `"msg_123"`.
     pub message_id: String,
+    /// Set read state (`true` = read, `false` = unread; omit to keep unchanged).
     #[serde(default)]
     pub is_read: Option<bool>,
+    /// Set starred state (`true` = starred, `false` = unstarred; omit to keep unchanged).
     #[serde(default)]
     pub is_starred: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct MoveMessageInput {
+    /// Internal message ID to move, e.g. `"msg_123"`.
     pub message_id: String,
+    /// Destination folder ID from `list_folders` in the same account, e.g. `"fld_archive"`.
     pub target_folder_id: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ArchiveMessageInput {
+    /// Internal message ID to move to its account's Archive folder, e.g. `"msg_123"`.
     pub message_id: String,
 }
 
@@ -123,53 +324,79 @@ impl ManageLabelAction {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ManageLabelsInput {
+    /// Single internal message ID (use `message_id` or `message_ids`, e.g. `"msg_123"`).
     #[serde(default)]
     pub message_id: Option<String>,
+    /// Multiple internal message IDs, e.g. `["msg_1", "msg_2"]`.
     #[serde(default)]
     pub message_ids: Option<Vec<String>>,
+    /// Label operation: `"add"` or `"remove"`.
     pub action: ManageLabelAction,
+    /// Label name (existing or new), e.g. `"Finance"`.
     pub label: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteMessageInput {
+    /// Internal message ID to delete, e.g. `"msg_123"`.
     pub message_id: String,
+    /// `false` (default) moves to Trash (`allow_delete`); `true` permanently deletes (`allow_permanent_delete`).
     #[serde(default)]
     pub permanent: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendEmailInput {
+    /// Online IMAP account ID to send from, e.g. `"acc_1"`.
     pub account_id: String,
-    pub to: Vec<String>,
+    /// Recipients as email array (preferred for send, e.g. `["alice@example.test"]`) or comma-separated string.
+    pub to: AddressListInput,
+    /// Optional CC recipients as email array or comma-separated string.
     #[serde(default)]
-    pub cc: Vec<String>,
+    pub cc: AddressListInput,
+    /// Email subject line.
     pub subject: String,
+    /// Plain-text email body.
     pub text_body: String,
+    /// Optional HTML email body.
     #[serde(default)]
     pub html_body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ReplyEmailInput {
+    /// Internal message ID to reply to, e.g. `"msg_123"`.
     pub message_id: String,
+    /// Plain-text reply body.
     pub text_body: String,
+    /// Optional HTML reply body.
     #[serde(default)]
     pub html_body: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ForwardEmailInput {
+    /// Internal message ID to forward, e.g. `"msg_123"`.
     pub message_id: String,
-    pub to: Vec<String>,
+    /// Forward recipients as email array (e.g. `["bob@example.test"]`) or comma-separated string.
+    pub to: AddressListInput,
+    /// Optional cover note prepended above the forwarded message.
     #[serde(default)]
     pub note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SyncNowInput {
+    /// Online IMAP account ID to sync, e.g. `"acc_1"`.
     pub account_id: String,
+    /// Max messages fetched per folder during this sync (1..=5000, default 200).
     #[serde(default = "default_max_per_folder")]
     pub max_per_folder: u64,
 }
@@ -303,6 +530,7 @@ where
     Out: schemars::JsonSchema + 'static,
 {
     Tool::new(name, desc, empty_input_schema())
+        .with_input_schema::<EmptyInput>()
         .with_output_schema::<Out>()
         .with_annotations(annotations)
 }

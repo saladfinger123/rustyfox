@@ -1900,11 +1900,13 @@ name = "rustyfox-mcp"
 version = "0.4.0"
 dependencies = [
  "rmcp",
+ "rustyfox-core",
  "rustyfox-mcp-core",
  "rustyfox-storage",
  "serde_json",
  "tokio",
  "tokio-util",
+ "uuid",
 ]
 
 [[package]]

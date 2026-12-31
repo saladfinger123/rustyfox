@@ -975,7 +975,7 @@ use uuid::Uuid;
         assert!(denied_trash["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("allow_delete=true"));
+            .contains("allow_delete=\"ask\" or true"));
 
         // 2. Sending from a LocalArchive account MUST be denied
         let denied_local = call_tool(
@@ -1423,6 +1423,135 @@ use uuid::Uuid;
         assert_eq!(payload_bad["count"], 0);
         assert_eq!(payload_bad["warnings"][0]["kind"], "invalid_value");
         assert_eq!(payload_bad["warnings"][0]["operator"], "after");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn standalone_require_existing_store_never_creates_db_or_mail_dir() {
+        let root = std::env::temp_dir().join(format!("rustyfox_mcp_nocreate_{}", Uuid::new_v4().simple()));
+        let missing_data_dir = root.join("dev.rustyfox.mail");
+        let policy_path = root.join("mcp_policy.toml");
+        let ctx = McpContext::new(missing_data_dir.clone(), policy_path, "stdio")
+            .with_require_existing_store(true);
+
+        let res = call_tool(&ctx, 1, "list_accounts", json!({})).await;
+        assert_eq!(res["result"]["isError"], true);
+        let msg = res["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(msg.contains("not found"), "unexpected msg: {msg}");
+        assert!(!missing_data_dir.exists(), "data_dir must not be created");
+        assert!(!missing_data_dir.join("rustyfox.db").exists());
+        assert!(!missing_data_dir.join("Mail").exists());
+
+        let res_search = call_tool(&ctx, 2, "search_messages", json!({ "query": "hello" })).await;
+        assert_eq!(res_search["result"]["isError"], true);
+        assert!(!missing_data_dir.exists());
+
+        let res_resource = handle_jsonrpc_value(
+            &ctx,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": "rustyfox://accounts" } }),
+        )
+        .await
+        .expect("response");
+        assert_eq!(res_resource["error"]["code"], -32004);
+        assert!(!missing_data_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn strict_param_validation_rejects_unknown_fields_and_wrong_types() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_strict_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
+        seed_two_accounts(&ctx);
+
+        let mut pol = McpPolicy::default();
+        pol.permissions.allow_draft = true;
+        pol.permissions.allow_delete = crate::policy::WritePermission::Allow;
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        // Unknown field on search_messages (`{"q": "发票"}` must NOT silently become empty search)
+        let bad_search = call_tool(&ctx, 1, "search_messages", json!({ "q": "发票" })).await;
+        assert_eq!(bad_search["error"]["code"], -32602);
+        let msg = bad_search["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("unknown field `q`") || msg.contains("query"), "msg={msg}");
+
+        // Wrong type on delete_message (`permanent: "true"` string instead of bool)
+        let bad_del = call_tool(
+            &ctx,
+            2,
+            "delete_message",
+            json!({ "message_id": "m1", "permanent": "true" }),
+        )
+        .await;
+        assert_eq!(bad_del["error"]["code"], -32602);
+
+        // Unknown field on extract_attachment
+        let bad_att = call_tool(
+            &ctx,
+            3,
+            "extract_attachment",
+            json!({ "message_id": "m1", "attachment_index": 0 }),
+        )
+        .await;
+        assert_eq!(bad_att["error"]["code"], -32602);
+
+        // Empty required field on get_message and list_folders
+        let empty_msg = call_tool(&ctx, 4, "get_message", json!({ "message_id": "   " })).await;
+        assert_eq!(empty_msg["error"]["code"], -32602);
+        let empty_fld = call_tool(&ctx, 5, "list_folders", json!({ "account_id": "" })).await;
+        assert_eq!(empty_fld["error"]["code"], -32602);
+
+        // Unknown field on empty-arg tool list_accounts
+        let bad_list = call_tool(&ctx, 6, "list_accounts", json!({ "filter": "all" })).await;
+        assert_eq!(bad_list["error"]["code"], -32602);
+
+        // Unknown field on sync_now
+        let bad_sync = call_tool(&ctx, 7, "sync_now", json!({ "account": "acc1" })).await;
+        assert_eq!(bad_sync["error"]["code"], -32602);
+
+        // Flexible to/cc: create_draft accepts array as well as comma-separated string
+        let draft_arr = call_tool(
+            &ctx,
+            8,
+            "create_draft",
+            json!({
+                "account_id": "acc1",
+                "to": ["alice@example.test", "bob@example.test"],
+                "cc": ["carol@example.test"],
+                "subject": "Array draft",
+                "text_body": "Body"
+            }),
+        )
+        .await;
+        assert_eq!(draft_arr["result"]["isError"], false);
+        let draft_payload: Value =
+            serde_json::from_str(draft_arr["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(draft_payload["draft"]["to_addrs"], "alice@example.test, bob@example.test");
+        assert_eq!(draft_payload["draft"]["cc_addrs"], "carol@example.test");
+
+        // AddressListInput preserves quoted comma display names
+        let split = schema::split_address_header_list(
+            "\"Doe, Alice\" <alice@example.test>, bob@example.test",
+        );
+        assert_eq!(split, vec!["\"Doe, Alice\" <alice@example.test>", "bob@example.test"]);
+
+        // Schema check: every property of every tool input schema has a non-empty description
+        for tool in schema::tool_definitions() {
+            if let Some(props) = tool.input_schema.get("properties").and_then(Value::as_object) {
+                for (prop_name, prop_schema) in props {
+                    let desc = prop_schema.get("description").and_then(Value::as_str).unwrap_or("");
+                    assert!(
+                        !desc.trim().is_empty(),
+                        "tool `{}` property `{}` is missing schema description",
+                        tool.name,
+                        prop_name
+                    );
+                }
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

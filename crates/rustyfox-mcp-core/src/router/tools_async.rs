@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::{
-    McpContext,
+    McpContext, StoreOpenError, parse_tool_input, require_non_empty_param,
     authz::AuthzError,
     schema::{
         DeleteMessageInput, DeleteMessageOutput, ForwardEmailInput, MoveMessageInput,
@@ -144,26 +144,21 @@ pub(super) async fn handle_sync_now(
     args: &Value,
     include_structured: bool,
 ) -> Result<Value, (i32, String)> {
-    let (account_id, max_per_folder_raw) = match serde_json::from_value::<SyncNowInput>(args.clone()) {
-        Ok(v) => (v.account_id, v.max_per_folder),
-        Err(_) => (
-            args.get("account_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            args.get("max_per_folder")
-                .and_then(Value::as_u64)
-                .unwrap_or(200),
-        ),
-    };
-    let max_per_folder = max_per_folder_raw.clamp(1, 5000) as usize;
+    const HINT: &str = "Expected `{ \"account_id\": \"<id>\", \"max_per_folder\": 200 }` (`account_id` must be non-empty; `max_per_folder` 1..=5000).";
+    let input: SyncNowInput = parse_tool_input("sync_now", args, HINT)?;
+    let account_id = require_non_empty_param("sync_now", "account_id", &input.account_id, HINT)?.to_string();
+    let max_per_folder = input.max_per_folder.clamp(1, 5000) as usize;
 
     let ctx_a = ctx.clone();
     let args_a = args.clone();
     let aid_a = account_id.clone();
     let pre = tokio::task::spawn_blocking(move || -> Result<Result<(rustyfox_core::model::Account, String), Value>, (i32, String)> {
         let policy = ctx_a.load_policy();
-        let (store, _) = ctx_a.open_stores().map_err(|e| (-32000, e))?;
+        let (store, _) = match ctx_a.open_stores_checked() {
+            Ok(pair) => pair,
+            Err(StoreOpenError::MissingDataDir(msg)) => return Ok(Err(super::tool_err(msg))),
+            Err(StoreOpenError::Other(msg)) => return Err((-32000, msg)),
+        };
         if !policy.permissions.allow_read {
             super::audit(&store, &ctx_a, "sync_now", None, &args_a, false, "denied", "allow_read=false")?;
             return Ok(Err(super::tool_err("Policy denied: allow_read is disabled")));
@@ -294,28 +289,31 @@ pub(super) async fn handle_send_family(
     let validated_res = tokio::task::spawn_blocking(
         move || -> Result<Result<ValidatedSend, Value>, (i32, String)> {
             let policy = ctx_a1.load_policy();
-            let (store, _) = ctx_a1.open_stores().map_err(|e| (-32000, e))?;
+            let (store, _) = match ctx_a1.open_stores_checked() {
+                Ok(pair) => pair,
+                Err(StoreOpenError::MissingDataDir(msg)) => return Ok(Err(super::tool_err(msg))),
+                Err(StoreOpenError::Other(msg)) => return Err((-32000, msg)),
+            };
             if policy.permissions.allow_send.is_denied() {
                 super::audit(&store, &ctx_a1, &tool_a1, None, &args_a1, false, "denied", "allow_send=false")?;
                 return Ok(Err(super::tool_err(
-                    "Policy denied: allow_send is false. Use create_draft instead, or enable allow_send in RustyFox Settings.",
+                    "Policy denied: allow_send is false. Use create_draft instead, or set allow_send=\"ask\" or true in RustyFox Settings.",
                 )));
             }
 
             let (account_id, to, cc, subject, text_body, html_body, in_reply_to, references) = match tool_a1.as_str() {
                 "send_email" => {
-                    let input: SendEmailInput = match serde_json::from_value(args_a1.clone()) {
-                        Ok(v) => v,
-                        Err(e) => return Err((-32602, format!("invalid send_email params: {e}"))),
-                    };
-                    if let Err(msg) = super::authz::authorize_account(&policy, &input.account_id) {
-                        super::audit(&store, &ctx_a1, &tool_a1, Some(&input.account_id), &args_a1, false, "denied", "account not allowed")?;
+                    const HINT: &str = "Expected `{ \"account_id\": \"<id>\", \"to\": [\"a@example.test\"], \"cc\": [...], \"subject\": \"...\", \"text_body\": \"...\", \"html_body\": \"...\" }`.";
+                    let input: SendEmailInput = parse_tool_input("send_email", &args_a1, HINT)?;
+                    let account_id = require_non_empty_param("send_email", "account_id", &input.account_id, HINT)?.to_string();
+                    if let Err(msg) = super::authz::authorize_account(&policy, &account_id) {
+                        super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
                         return Ok(Err(super::tool_err(msg)));
                     }
                     (
-                        input.account_id,
-                        input.to,
-                        input.cc,
+                        account_id,
+                        input.to.into_vec(),
+                        input.cc.into_vec(),
                         input.subject,
                         input.text_body,
                         input.html_body,
@@ -330,11 +328,10 @@ pub(super) async fn handle_send_family(
                             "Policy denied: allow_read is false; enable allow_read before replying to existing messages.",
                         )));
                     }
-                    let input: ReplyEmailInput = match serde_json::from_value(args_a1.clone()) {
-                        Ok(v) => v,
-                        Err(e) => return Err((-32602, format!("invalid reply_email params: {e}"))),
-                    };
-                    let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
+                    const HINT: &str = "Expected `{ \"message_id\": \"<id>\", \"text_body\": \"...\", \"html_body\": \"...\" }`.";
+                    let input: ReplyEmailInput = parse_tool_input("reply_email", &args_a1, HINT)?;
+                    let mid = require_non_empty_param("reply_email", "message_id", &input.message_id, HINT)?;
+                    let orig = match super::authz::authorize_message(&store, &policy, mid) {
                         Ok(d) => d,
                         Err(AuthzError::NotFound(_)) => {
                             return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
@@ -383,14 +380,13 @@ pub(super) async fn handle_send_family(
                             "Policy denied: allow_read is false; enable allow_read before forwarding existing messages.",
                         )));
                     }
-                    let input: ForwardEmailInput = match serde_json::from_value(args_a1.clone()) {
-                        Ok(v) => v,
-                        Err(e) => return Err((-32602, format!("invalid forward_email params: {e}"))),
-                    };
-                    let orig = match super::authz::authorize_message(&store, &policy, &input.message_id) {
+                    const HINT: &str = "Expected `{ \"message_id\": \"<id>\", \"to\": [\"a@example.test\"], \"note\": \"...\" }`.";
+                    let input: ForwardEmailInput = parse_tool_input("forward_email", &args_a1, HINT)?;
+                    let mid = require_non_empty_param("forward_email", "message_id", &input.message_id, HINT)?;
+                    let orig = match super::authz::authorize_message(&store, &policy, mid) {
                         Ok(d) => d,
                         Err(AuthzError::NotFound(_)) => {
-                            return Ok(Err(super::tool_err(format!("Original message not found: {}", input.message_id))));
+                            return Ok(Err(super::tool_err(format!("Original message not found: {mid}"))));
                         }
                         Err(AuthzError::Denied { account_id, message }) => {
                             super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
@@ -412,7 +408,7 @@ pub(super) async fn handle_send_family(
                     );
                     (
                         orig.header.account_id,
-                        input.to,
+                        input.to.into_vec(),
                         vec![],
                         format!("Fwd: {clean_orig_subj}"),
                         body,
@@ -859,16 +855,10 @@ pub(super) async fn handle_delete_message(
     include_structured: bool,
     cancel: Option<CancellationToken>,
 ) -> Result<Value, (i32, String)> {
-    let (mid, permanent) = match serde_json::from_value::<DeleteMessageInput>(args.clone()) {
-        Ok(v) => (v.message_id, v.permanent),
-        Err(_) => (
-            args.get("message_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
-            args.get("permanent").and_then(Value::as_bool).unwrap_or(false),
-        ),
-    };
+    const HINT: &str = "Expected `{ \"message_id\": \"<id>\", \"permanent\": false }` (`message_id` must be non-empty; `permanent` is boolean).";
+    let input: DeleteMessageInput = parse_tool_input("delete_message", args, HINT)?;
+    let mid = require_non_empty_param("delete_message", "message_id", &input.message_id, HINT)?.to_string();
+    let permanent = input.permanent;
 
     struct DeletePlan {
         account_id: String,
@@ -883,14 +873,18 @@ pub(super) async fn handle_delete_message(
     let mid_1 = mid.clone();
     let plan_res = tokio::task::spawn_blocking(move || -> Result<Result<DeletePlan, Value>, (i32, String)> {
         let policy = ctx_1.load_policy();
-        let (store, _) = ctx_1.open_stores().map_err(|e| (-32000, e))?;
+        let (store, _) = match ctx_1.open_stores_checked() {
+            Ok(pair) => pair,
+            Err(StoreOpenError::MissingDataDir(msg)) => return Ok(Err(super::tool_err(msg))),
+            Err(StoreOpenError::Other(msg)) => return Err((-32000, msg)),
+        };
         if policy.permissions.allow_delete.is_denied() {
             super::audit(&store, &ctx_1, "delete_message", None, &args_1, false, "denied", "allow_delete=false")?;
-            return Ok(Err(super::tool_err("Policy denied: enable allow_delete in RustyFox Settings")));
+            return Ok(Err(super::tool_err("Policy denied: delete requires allow_delete=\"ask\" or true in RustyFox Settings")));
         }
         if permanent && policy.permissions.allow_permanent_delete.is_denied() {
             super::audit(&store, &ctx_1, "delete_message", None, &args_1, false, "denied", "allow_permanent_delete=false")?;
-            return Ok(Err(super::tool_err("Policy denied: permanent delete requires allow_permanent_delete=true")));
+            return Ok(Err(super::tool_err("Policy denied: permanent delete requires allow_permanent_delete=\"ask\" or true in RustyFox Settings")));
         }
         let detail = match super::authz::authorize_message(&store, &policy, &mid_1) {
             Ok(d) => d,
@@ -1125,10 +1119,10 @@ pub(super) async fn handle_move_message(
     include_structured: bool,
     cancel: Option<CancellationToken>,
 ) -> Result<Value, (i32, String)> {
-    let input: MoveMessageInput = match serde_json::from_value(args.clone()) {
-        Ok(v) => v,
-        Err(e) => return Err((-32602, format!("invalid move_message params: {e}"))),
-    };
+    const HINT: &str = "Expected `{ \"message_id\": \"<id>\", \"target_folder_id\": \"<folder_id>\" }` (both non-empty strings).";
+    let input: MoveMessageInput = parse_tool_input("move_message", args, HINT)?;
+    let _ = require_non_empty_param("move_message", "message_id", &input.message_id, HINT)?;
+    let _ = require_non_empty_param("move_message", "target_folder_id", &input.target_folder_id, HINT)?;
 
     struct MovePlan {
         account_id: String,
@@ -1147,7 +1141,11 @@ pub(super) async fn handle_move_message(
     };
     let plan_res = tokio::task::spawn_blocking(move || -> Result<Result<MovePlan, Value>, (i32, String)> {
         let policy = ctx_1.load_policy();
-        let (store, _) = ctx_1.open_stores().map_err(|e| (-32000, e))?;
+        let (store, _) = match ctx_1.open_stores_checked() {
+            Ok(pair) => pair,
+            Err(StoreOpenError::MissingDataDir(msg)) => return Ok(Err(super::tool_err(msg))),
+            Err(StoreOpenError::Other(msg)) => return Err((-32000, msg)),
+        };
         if !policy.permissions.allow_move_archive_label {
             super::audit(&store, &ctx_1, "move_message", None, &args_1, false, "denied", "allow_move_archive_label=false")?;
             return Ok(Err(super::tool_err("Policy denied: enable allow_move_archive_label in RustyFox Settings")));
@@ -1183,7 +1181,7 @@ pub(super) async fn handle_move_message(
         let target_is_trash = target_folder.role == FolderRole::Trash;
         if target_is_trash && policy.permissions.allow_delete.is_denied() {
             super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, false, "denied", "allow_delete=false for trash move")?;
-            return Ok(Err(super::tool_err("Policy denied: moving to Trash requires allow_delete=true in RustyFox Settings")));
+            return Ok(Err(super::tool_err("Policy denied: moving to Trash requires allow_delete=\"ask\" or true in RustyFox Settings")));
         }
         let needs_approval = target_is_trash && policy.permissions.allow_delete.is_ask();
         let (delete_hash, approval_payload) = if needs_approval {

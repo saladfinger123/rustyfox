@@ -174,15 +174,11 @@ impl<E: std::fmt::Display> From<E> for CliErr {
 }
 
 fn default_data_dir() -> PathBuf {
-    if let Ok(custom) = std::env::var("RUSTYFOX_DATA_DIR")
-        && !custom.trim().is_empty()
-    {
-        return PathBuf::from(custom);
+    let res = rustyfox_storage::resolve_default_data_dir();
+    if let Some(ref warn) = res.warning {
+        eprintln!("[rustyfox-cli] {warn}");
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("RustyFox");
-    }
-    PathBuf::from(".rustyfox-data")
+    res.path
 }
 
 fn frame_untrusted_message_json(detail: &rustyfox_core::model::MessageDetail, include_html: bool) -> Value {
