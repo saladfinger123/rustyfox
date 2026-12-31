@@ -1902,6 +1902,7 @@ export const zhCN = {
   "search.collapseChips": "收起",
   "folder.autoCreatedToast": "已在服务器创建文件夹“{name}”",
   "folder.moveRolledBackToast": "服务器拒绝移动，已将 {count} 封邮件恢复到原文件夹“{folder}”",
+  "folder.mergedToast": "已自动对齐并合并 {count} 个重复文件夹",
 } as const;
 
 export type I18nKey = keyof typeof zhCN;

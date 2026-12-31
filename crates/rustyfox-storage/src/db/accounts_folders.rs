@@ -1,6 +1,11 @@
+use std::collections::{HashMap, HashSet};
+
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
-use rustyfox_core::model::{Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, SyncTimeWindow};
+use rustyfox_core::{
+    filters::FilterAction,
+    model::{Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, SyncTimeWindow},
+};
 
 use super::{
     StorageError, StorageStore, kind_to_str, role_to_str, row_to_account, str_to_role, tls_to_str,
@@ -26,6 +31,54 @@ pub struct RebuildMessageRow {
     pub is_read: bool,
     pub is_starred: bool,
     pub sync_state: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedServerFolder {
+    pub imap_name: String,
+    pub display_name: String,
+    pub role: FolderRole,
+    pub from_special_use: bool,
+    pub is_all_mail: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct FolderIdRedirect {
+    pub old_folder_id: String,
+    pub new_folder_id: String,
+    pub account_id: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GhostFolderMergeItem {
+    pub old_folder_id: String,
+    pub old_imap_name: String,
+    pub new_folder_id: Option<String>,
+    pub new_imap_name: Option<String>,
+    pub messages_migrated: usize,
+    pub messages_deduplicated: usize,
+    pub removed_empty_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GhostFolderReconcileReport {
+    pub merged: Vec<GhostFolderMergeItem>,
+    pub redirects: Vec<FolderIdRedirect>,
+    pub quarantined_emls: Vec<String>,
+    pub relocated_emls: usize,
+    pub pruned_ghost_segs: Vec<String>,
+}
+
+/// Historical hardcoded non-INBOX folder names previously pre-created by RustyFox.
+pub(crate) fn is_hardcoded_legacy_folder_name(role: FolderRole, imap_name: &str) -> bool {
+    matches!(
+        (role, imap_name),
+        (FolderRole::Sent, "Sent")
+            | (FolderRole::Drafts, "Drafts")
+            | (FolderRole::Archive, "Archive")
+            | (FolderRole::Trash, "Trash")
+            | (FolderRole::Junk, "Junk")
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1427,5 +1480,796 @@ impl StorageStore {
             disk_size_bytes,
             storage_path,
         })
+    }
+
+    pub fn list_folder_id_redirects(&self) -> Result<Vec<FolderIdRedirect>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT old_folder_id, new_folder_id, account_id
+             FROM folder_id_redirects
+             ORDER BY created_at ASC, old_folder_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(FolderIdRedirect {
+                old_folder_id: r.get(0)?,
+                new_folder_id: r.get(1)?,
+                account_id: r.get(2)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn count_pending_eml_relocations(&self, account_id: Option<&str>) -> Result<usize, StorageError> {
+        let n: i64 = if let Some(aid) = account_id {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM pending_eml_relocations WHERE account_id = ?1",
+                params![aid],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM pending_eml_relocations", [], |r| r.get(0))?
+        };
+        Ok(n.max(0) as usize)
+    }
+
+    /// Relocate `.eml` files queued in `pending_eml_relocations` one by one after a ghost-folder
+    /// merge transaction has committed. Updates `messages.eml_rel_path` per message immediately
+    /// after each file move so paths remain valid at every instant and crashes resume cleanly.
+    pub fn drain_pending_eml_relocations(
+        &self,
+        account_id: Option<&str>,
+    ) -> Result<usize, StorageError> {
+        let Some(eml_store) = self.eml_store() else {
+            return Ok(0);
+        };
+        let queue: Vec<(String, String, String)> = if let Some(aid) = account_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT message_id, account_id, target_folder_id
+                 FROM pending_eml_relocations
+                 WHERE account_id = ?1
+                 ORDER BY created_at ASC, message_id ASC",
+            )?;
+            let rows = stmt.query_map(params![aid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT message_id, account_id, target_folder_id
+                 FROM pending_eml_relocations
+                 ORDER BY created_at ASC, message_id ASC",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut moved_count = 0usize;
+        for (message_id, acct_id, target_folder_id) in queue {
+            let msg_row: Option<(String, i64, String)> = self
+                .conn
+                .query_row(
+                    "SELECT folder_id, date_ts, eml_rel_path FROM messages WHERE id = ?1",
+                    params![message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((cur_folder_id, date_ts, old_rel)) = msg_row else {
+                let _ = self.conn.execute(
+                    "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
+                    params![message_id],
+                );
+                continue;
+            };
+            if cur_folder_id != target_folder_id || old_rel.trim().is_empty() {
+                let _ = self.conn.execute(
+                    "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
+                    params![message_id],
+                );
+                continue;
+            }
+            let Some(target_folder) = self.get_folder(&target_folder_id)? else {
+                let _ = self.conn.execute(
+                    "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
+                    params![message_id],
+                );
+                continue;
+            };
+            let target_seg = if !target_folder.display_name.trim().is_empty() {
+                target_folder.display_name.as_str()
+            } else {
+                target_folder.imap_name.as_str()
+            };
+            if !eml_store
+                .resolve_mail_path(&old_rel)
+                .is_ok_and(|p| p.is_file())
+            {
+                let _ = self.conn.execute(
+                    "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
+                    params![message_id],
+                );
+                continue;
+            }
+            let planned_rel = eml_store.plan_move_eml_rel_path(
+                &old_rel,
+                &acct_id,
+                target_seg,
+                date_ts,
+                &message_id,
+            )?;
+            if planned_rel == old_rel {
+                let _ = self.conn.execute(
+                    "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
+                    params![message_id],
+                );
+                continue;
+            }
+            if let Err(err) = eml_store.move_eml_to_rel(&old_rel, &planned_rel) {
+                eprintln!(
+                    "[storage] deferred .eml relocation failed for {message_id} ('{old_rel}' -> '{planned_rel}'): {err}; keeping queued for retry"
+                );
+                continue;
+            }
+            let db_upd = (|| -> Result<(), StorageError> {
+                self.begin_tx()?;
+                let r = (|| -> Result<(), StorageError> {
+                    self.conn.execute(
+                        "UPDATE messages SET eml_rel_path = ?1 WHERE id = ?2 AND eml_rel_path = ?3",
+                        params![planned_rel, message_id, old_rel],
+                    )?;
+                    self.conn.execute(
+                        "DELETE FROM pending_eml_relocations WHERE message_id = ?1",
+                        params![message_id],
+                    )?;
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => self.commit_tx(),
+                    Err(e) => {
+                        let _ = self.rollback_tx();
+                        Err(e)
+                    }
+                }
+            })();
+            match db_upd {
+                Ok(()) => {
+                    moved_count += 1;
+                }
+                Err(err) => {
+                    eml_store.rollback_move_eml(&planned_rel, &old_rel);
+                    eprintln!(
+                        "[storage] DB update after .eml relocation failed for {message_id}: {err}; rolled back file move"
+                    );
+                }
+            }
+        }
+        Ok(moved_count)
+    }
+
+    fn folder_has_any_reference(
+        &self,
+        account_id: &str,
+        folder: &Folder,
+    ) -> Result<bool, StorageError> {
+        let msg_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+            params![folder.id],
+            |r| r.get(0),
+        )?;
+        if msg_count > 0 {
+            return Ok(true);
+        }
+        let op_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM imap_pending_ops
+             WHERE account_id = ?1 AND (src_folder_imap = ?2 OR target_folder_imap = ?2)",
+            params![account_id, folder.imap_name],
+            |r| r.get(0),
+        )?;
+        if op_count > 0 {
+            return Ok(true);
+        }
+        let outbox_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM outbox_messages
+             WHERE account_id = ?1 AND sent_folder_imap = ?2
+               AND status NOT IN ('sent_copy_saved', 'cancelled')",
+            params![account_id, folder.imap_name],
+            |r| r.get(0),
+        )?;
+        if outbox_count > 0 {
+            return Ok(true);
+        }
+        let saved_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM saved_searches WHERE folder_id = ?1",
+            params![folder.id],
+            |r| r.get(0),
+        )?;
+        if saved_count > 0 {
+            return Ok(true);
+        }
+        {
+            let mut stmt = self.conn.prepare("SELECT actions_json FROM filters")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for raw in rows {
+                let raw = raw?;
+                let actions: Vec<FilterAction> = serde_json::from_str(&raw).unwrap_or_default();
+                if actions.iter().any(|a| {
+                    matches!(a, FilterAction::MoveToFolder { folder_id } if folder_id == &folder.id)
+                }) {
+                    return Ok(true);
+                }
+            }
+        }
+        let raw_pol: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT policy_json FROM account_sync_policies WHERE account_id = ?1",
+                params![account_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(json) = raw_pol
+            && let Ok(pol) = serde_json::from_str::<AccountSyncPolicy>(&json)
+            && pol.excluded_folders.iter().any(|ex| {
+                let t = ex.trim();
+                !t.is_empty()
+                    && (t.eq_ignore_ascii_case(&folder.imap_name)
+                        || t.eq_ignore_ascii_case(&folder.display_name))
+            })
+        {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn deduplicate_pending_ops_conservatively(&self, account_id: &str) -> Result<(), StorageError> {
+        let ops = self.list_pending_imap_ops(account_id)?;
+        if ops.len() < 2 {
+            return Ok(());
+        }
+        type AppendDedupKey = (String, Option<String>, String, Option<String>);
+        type MoveDedupKey = (String, String, Option<String>, u32, Option<String>);
+        type FlagDedupKey = (String, u32, Option<String>);
+
+        let mut seen_exact_append: HashSet<AppendDedupKey> = HashSet::new();
+        let mut seen_uid_moves: HashMap<MoveDedupKey, (i64, u32)> = HashMap::new();
+        let mut seen_uid_flags: HashMap<FlagDedupKey, (i64, String)> = HashMap::new();
+        let mut to_delete: Vec<i64> = Vec::new();
+        let mut to_update_flags: HashMap<i64, String> = HashMap::new();
+
+        for op in ops {
+            match op.op_kind.as_str() {
+                "append_sent" => {
+                    let key = (
+                        op.src_folder_imap.clone(),
+                        op.target_folder_imap.clone(),
+                        op.payload_json.clone(),
+                        op.message_id.clone(),
+                    );
+                    if !seen_exact_append.insert(key) {
+                        to_delete.push(op.id);
+                    }
+                }
+                "set_flags" if op.uid > 0 => {
+                    let key = (op.src_folder_imap.clone(), op.uid, op.message_id.clone());
+                    if let Some((prev_id, prev_payload)) = seen_uid_flags.get(&key) {
+                        let mut merged: serde_json::Value = serde_json::from_str(prev_payload)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        let incoming: serde_json::Value = serde_json::from_str(&op.payload_json)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        if let (Some(dst), Some(src)) = (merged.as_object_mut(), incoming.as_object()) {
+                            for k in ["is_read", "is_starred"] {
+                                if let Some(v) = src.get(k)
+                                    && !v.is_null()
+                                {
+                                    dst.insert(k.to_string(), v.clone());
+                                }
+                            }
+                        }
+                        let merged_str = serde_json::to_string(&merged)?;
+                        to_delete.push(*prev_id);
+                        to_update_flags.insert(op.id, merged_str.clone());
+                        seen_uid_flags.insert(key, (op.id, merged_str));
+                    } else {
+                        seen_uid_flags.insert(key, (op.id, op.payload_json.clone()));
+                    }
+                }
+                "move" | "delete_permanent" if op.uid > 0 => {
+                    let key = (
+                        op.op_kind.clone(),
+                        op.src_folder_imap.clone(),
+                        op.target_folder_imap.clone(),
+                        op.uid,
+                        op.message_id.clone(),
+                    );
+                    if let Some(&(prev_id, prev_attempts)) = seen_uid_moves.get(&key) {
+                        // Prefer keeping the row with fewer attempts (e.g. a freshly reset op),
+                        // breaking ties by keeping the newer row.
+                        if op.attempts <= prev_attempts {
+                            to_delete.push(prev_id);
+                            seen_uid_moves.insert(key, (op.id, op.attempts));
+                        } else {
+                            to_delete.push(op.id);
+                        }
+                    } else {
+                        seen_uid_moves.insert(key, (op.id, op.attempts));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (id, payload) in to_update_flags {
+            if !to_delete.contains(&id) {
+                self.conn.execute(
+                    "UPDATE imap_pending_ops SET payload_json = ?1 WHERE id = ?2",
+                    params![payload, id],
+                )?;
+            }
+        }
+        for id in to_delete {
+            self.delete_pending_imap_op(id)?;
+        }
+        Ok(())
+    }
+
+    /// Database-transaction-only phase of A3 ghost-folder reconciliation.
+    /// Migrates all SQLite references atomically in one transaction and queues `.eml` relocations
+    /// in `pending_eml_relocations` without touching disk; callers must quarantine `quarantined_emls`
+    /// and call `drain_pending_eml_relocations` after this returns `Ok`.
+    pub fn reconcile_legacy_ghost_folders_db_only(
+        &self,
+        account_id: &str,
+        listed_folders: &[ListedServerFolder],
+    ) -> Result<GhostFolderReconcileReport, StorageError> {
+        let mut report = GhostFolderReconcileReport::default();
+        if listed_folders.is_empty() {
+            return Ok(report);
+        }
+        let Some(account) = self.get_account(account_id)? else {
+            return Ok(report);
+        };
+        if account.kind != AccountKind::Imap {
+            return Ok(report);
+        }
+
+        let listed_map: HashMap<&str, &ListedServerFolder> = listed_folders
+            .iter()
+            .map(|f| (f.imap_name.as_str(), f))
+            .collect();
+
+        let all_folders = self.list_folders(account_id)?;
+        let ghost_candidates: Vec<Folder> = all_folders
+            .iter()
+            .filter(|f| {
+                !listed_map.contains_key(f.imap_name.as_str())
+                    && f.uid_validity.is_none()
+                    && f.last_uid == 0
+                    && f.role != FolderRole::Custom
+                    && f.role != FolderRole::Inbox
+                    && is_hardcoded_legacy_folder_name(f.role, &f.imap_name)
+            })
+            .cloned()
+            .collect();
+
+        if ghost_candidates.is_empty() {
+            return Ok(report);
+        }
+
+        // Choose deterministic primary server target per role from folders present in LIST.
+        // Server-existing folders are never merged; Gmail's `\All` (`is_all_mail`) is never
+        // selected as an A3 merge target for an `Archive` shell.
+        let pick_target = |role: FolderRole, ghost_id: &str| -> Option<Folder> {
+            let mut candidates: Vec<(&Folder, &ListedServerFolder)> = all_folders
+                .iter()
+                .filter_map(|f| {
+                    if f.id == ghost_id {
+                        return None;
+                    }
+                    let meta = *listed_map.get(f.imap_name.as_str())?;
+                    if meta.role != role {
+                        return None;
+                    }
+                    if role == FolderRole::Archive && meta.is_all_mail {
+                        return None;
+                    }
+                    Some((f, meta))
+                })
+                .collect();
+            candidates.sort_by(|(fa, ma), (fb, mb)| {
+                mb.from_special_use
+                    .cmp(&ma.from_special_use)
+                    .then_with(|| fb.uid_validity.is_some().cmp(&fa.uid_validity.is_some()))
+                    .then_with(|| fb.last_uid.cmp(&fa.last_uid))
+                    .then_with(|| fa.imap_name.to_lowercase().cmp(&fb.imap_name.to_lowercase()))
+                    .then_with(|| fa.imap_name.cmp(&fb.imap_name))
+                    .then_with(|| fa.id.cmp(&fb.id))
+            });
+            candidates.first().map(|(f, _)| (*f).clone())
+        };
+
+        let now = Utc::now().timestamp();
+        let own_tx = self.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let tx_res = (|| -> Result<(), StorageError> {
+            let mut touched_target_ids: HashSet<String> = HashSet::new();
+            let mut pending_ops_touched = false;
+
+            for ghost in &ghost_candidates {
+                let ghost_seg = if !ghost.display_name.trim().is_empty() {
+                    ghost.display_name.clone()
+                } else {
+                    ghost.imap_name.clone()
+                };
+
+                let Some(target) = pick_target(ghost.role, &ghost.id) else {
+                    if !self.folder_has_any_reference(account_id, ghost)? {
+                        let rem: i64 = self.conn.query_row(
+                            "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+                            params![ghost.id],
+                            |r| r.get(0),
+                        )?;
+                        if rem != 0 {
+                            return Err(StorageError::InvalidInput(format!(
+                                "refusing to delete non-empty ghost folder {}",
+                                ghost.id
+                            )));
+                        }
+                        self.conn
+                            .execute("DELETE FROM folders WHERE id = ?1", params![ghost.id])?;
+                        report.pruned_ghost_segs.push(ghost_seg);
+                        report.merged.push(GhostFolderMergeItem {
+                            old_folder_id: ghost.id.clone(),
+                            old_imap_name: ghost.imap_name.clone(),
+                            new_folder_id: None,
+                            new_imap_name: None,
+                            messages_migrated: 0,
+                            messages_deduplicated: 0,
+                            removed_empty_only: true,
+                        });
+                    }
+                    continue;
+                };
+
+                // 1. Migrate & conservatively deduplicate messages (keeping valid eml_rel_path).
+                let ghost_msgs: Vec<(String, Option<String>, String, bool, String)> = {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id, rfc_message_id, content_sha256, is_starred, eml_rel_path
+                         FROM messages
+                         WHERE folder_id = ?1
+                         ORDER BY id ASC",
+                    )?;
+                    let rows = stmt.query_map(params![ghost.id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)? != 0,
+                            r.get::<_, String>(4)?,
+                        ))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+
+                let mut messages_migrated = 0usize;
+                let mut messages_deduplicated = 0usize;
+
+                for (msg_id, rfc_id, content_sha, is_starred, eml_rel) in ghost_msgs {
+                    let has_pending: bool = self
+                        .conn
+                        .query_row(
+                            "SELECT 1 FROM imap_pending_ops
+                             WHERE account_id = ?1 AND message_id = ?2
+                             LIMIT 1",
+                            params![account_id, msg_id],
+                            |_| Ok(true),
+                        )
+                        .optional()?
+                        .unwrap_or(false);
+
+                    let dup_target_id: Option<String> = if has_pending {
+                        None
+                    } else if let Some(clean_rfc) =
+                        rfc_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        // Message-ID present: deduplicate ONLY by identical Message-ID against a UID-backed target.
+                        let mut stmt = self.conn.prepare(
+                            "SELECT id FROM messages
+                             WHERE folder_id = ?1 AND rfc_message_id = ?2 AND imap_uid IS NOT NULL
+                             LIMIT 2",
+                        )?;
+                        let hits: Vec<String> = stmt
+                            .query_map(params![target.id, clean_rfc], |r| r.get(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if hits.len() == 1 {
+                            hits.into_iter().next()
+                        } else {
+                            None
+                        }
+                    } else if !content_sha.trim().is_empty() {
+                        // No Message-ID: deduplicate ONLY by content hash against a UID-backed target without Message-ID.
+                        let mut stmt = self.conn.prepare(
+                            "SELECT id FROM messages
+                             WHERE folder_id = ?1
+                               AND (rfc_message_id IS NULL OR TRIM(rfc_message_id) = '')
+                               AND content_sha256 = ?2
+                               AND imap_uid IS NOT NULL
+                             LIMIT 2",
+                        )?;
+                        let hits: Vec<String> = stmt
+                            .query_map(params![target.id, content_sha], |r| r.get(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        if hits.len() == 1 {
+                            hits.into_iter().next()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some(surviving_id) = dup_target_id {
+                        self.conn.execute(
+                            "INSERT OR IGNORE INTO message_labels (message_id, label_id)
+                             SELECT ?1, label_id FROM message_labels WHERE message_id = ?2",
+                            params![surviving_id, msg_id],
+                        )?;
+                        if is_starred {
+                            self.conn.execute(
+                                "UPDATE messages SET is_starred = 1 WHERE id = ?1",
+                                params![surviving_id],
+                            )?;
+                        }
+                        self.conn.execute(
+                            "UPDATE outbox_messages SET sent_message_id = ?1 WHERE sent_message_id = ?2",
+                            params![surviving_id, msg_id],
+                        )?;
+                        let _ = self.delete_message_db_only(&msg_id)?;
+                        if !eml_rel.trim().is_empty() {
+                            report.quarantined_emls.push(eml_rel);
+                        }
+                        messages_deduplicated += 1;
+                    } else {
+                        // Keep message and migrate folder_id while keeping current valid eml_rel_path on disk.
+                        // Clear imap_uid only if non-null (ghost folders have uid_validity=NULL & last_uid=0).
+                        self.conn.execute(
+                            "UPDATE messages SET folder_id = ?1, imap_uid = NULL WHERE id = ?2",
+                            params![target.id, msg_id],
+                        )?;
+                        if !eml_rel.trim().is_empty() {
+                            self.conn.execute(
+                                "INSERT OR REPLACE INTO pending_eml_relocations
+                                    (message_id, account_id, target_folder_id, created_at)
+                                 VALUES (?1, ?2, ?3, ?4)",
+                                params![msg_id, account_id, target.id, now],
+                            )?;
+                        }
+                        messages_migrated += 1;
+                    }
+                }
+
+                // 2. Rewrite imap_pending_ops (src and target); reset dead-lettered move ops targeting ghost.
+                let n_src = self.conn.execute(
+                    "UPDATE imap_pending_ops
+                     SET src_folder_imap = ?1
+                     WHERE account_id = ?2 AND src_folder_imap = ?3",
+                    params![target.imap_name, account_id, ghost.imap_name],
+                )?;
+                let n_dead_dst = self.conn.execute(
+                    "UPDATE imap_pending_ops
+                     SET target_folder_imap = ?1, attempts = 0, last_error = ''
+                     WHERE account_id = ?2 AND target_folder_imap = ?3
+                       AND op_kind IN ('move', 'append_sent') AND attempts >= 5",
+                    params![target.imap_name, account_id, ghost.imap_name],
+                )?;
+                let n_live_dst = self.conn.execute(
+                    "UPDATE imap_pending_ops
+                     SET target_folder_imap = ?1
+                     WHERE account_id = ?2 AND target_folder_imap = ?3",
+                    params![target.imap_name, account_id, ghost.imap_name],
+                )?;
+                if n_src + n_dead_dst + n_live_dst > 0 {
+                    pending_ops_touched = true;
+                }
+
+                // Cancel any no-op self-move ops created by retargeting (src == target).
+                let self_moves: Vec<(i64, Option<String>, u32)> = {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT id, message_id, uid FROM imap_pending_ops
+                         WHERE account_id = ?1 AND op_kind = 'move'
+                           AND src_folder_imap = ?2 AND target_folder_imap = ?2",
+                    )?;
+                    let rows = stmt.query_map(params![account_id, target.imap_name], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for (op_id, msg_opt, uid) in self_moves {
+                    if let Some(mid) = msg_opt {
+                        self.cancel_pending_move_and_restore_uid(op_id, &mid, &target.id, uid)?;
+                    } else {
+                        self.delete_pending_imap_op(op_id)?;
+                    }
+                }
+
+                // 3. Rewrite unfinished outbox_messages.sent_folder_imap.
+                self.conn.execute(
+                    "UPDATE outbox_messages
+                     SET sent_folder_imap = ?1, updated_at = ?2
+                     WHERE account_id = ?3 AND sent_folder_imap = ?4
+                       AND status NOT IN ('sent_copy_saved', 'cancelled')",
+                    params![target.imap_name, now, account_id, ghost.imap_name],
+                )?;
+
+                // 4. Rewrite filter rules MoveToFolder { folder_id }.
+                let filter_rows: Vec<(String, String)> = {
+                    let mut stmt = self.conn.prepare("SELECT id, actions_json FROM filters")?;
+                    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for (flt_id, act_raw) in filter_rows {
+                    let mut actions: Vec<FilterAction> =
+                        serde_json::from_str(&act_raw).unwrap_or_default();
+                    let mut changed = false;
+                    for act in &mut actions {
+                        if let FilterAction::MoveToFolder { folder_id } = act
+                            && folder_id == &ghost.id
+                        {
+                            *folder_id = target.id.clone();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let next_json = serde_json::to_string(&actions)?;
+                        self.conn.execute(
+                            "UPDATE filters SET actions_json = ?1, updated_at = ?2 WHERE id = ?3",
+                            params![next_json, now, flt_id],
+                        )?;
+                    }
+                }
+
+                // 5. Rewrite saved_searches folder_id and folder_label.
+                let target_label = if !target.display_name.trim().is_empty() {
+                    target.display_name.as_str()
+                } else {
+                    target.imap_name.as_str()
+                };
+                self.conn.execute(
+                    "UPDATE saved_searches
+                     SET folder_id = ?1, folder_label = ?2, updated_at = ?3
+                     WHERE folder_id = ?4",
+                    params![target.id, target_label, now, ghost.id],
+                )?;
+
+                // 6. Rewrite account_sync_policies.excluded_folders if configured.
+                let raw_pol: Option<String> = self
+                    .conn
+                    .query_row(
+                        "SELECT policy_json FROM account_sync_policies WHERE account_id = ?1",
+                        params![account_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(json) = raw_pol
+                    && let Ok(mut pol) = serde_json::from_str::<AccountSyncPolicy>(&json)
+                {
+                    let mut changed = false;
+                    let mut next_excluded: Vec<String> = Vec::with_capacity(pol.excluded_folders.len());
+                    let mut seen_lower: HashSet<String> = HashSet::new();
+                    for ex in &pol.excluded_folders {
+                        let trimmed = ex.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let mapped = if trimmed.eq_ignore_ascii_case(&ghost.imap_name)
+                            || trimmed.eq_ignore_ascii_case(&ghost.display_name)
+                        {
+                            changed = true;
+                            target.imap_name.as_str()
+                        } else {
+                            trimmed
+                        };
+                        if seen_lower.insert(mapped.to_ascii_lowercase()) {
+                            next_excluded.push(mapped.to_string());
+                        }
+                    }
+                    if changed {
+                        pol.excluded_folders = next_excluded;
+                        let next_json = serde_json::to_string(&pol)?;
+                        self.conn.execute(
+                            "UPDATE account_sync_policies SET policy_json = ?1, updated_at = ?2 WHERE account_id = ?3",
+                            params![next_json, now, account_id],
+                        )?;
+                    }
+                }
+
+                // 7. Persist old->new folder ID redirect (flattening prior chains).
+                self.conn.execute(
+                    "UPDATE folder_id_redirects SET new_folder_id = ?1 WHERE new_folder_id = ?2",
+                    params![target.id, ghost.id],
+                )?;
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO folder_id_redirects
+                        (old_folder_id, new_folder_id, account_id, created_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![ghost.id, target.id, account_id, now],
+                )?;
+
+                // 8. Guard against ON DELETE CASCADE: verify 0 messages remain before deleting ghost!
+                let remaining: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM messages WHERE folder_id = ?1",
+                    params![ghost.id],
+                    |r| r.get(0),
+                )?;
+                if remaining != 0 {
+                    return Err(StorageError::InvalidInput(format!(
+                        "aborting ghost folder delete {}: {remaining} message(s) still attached",
+                        ghost.id
+                    )));
+                }
+                self.conn
+                    .execute("DELETE FROM folders WHERE id = ?1", params![ghost.id])?;
+
+                touched_target_ids.insert(target.id.clone());
+                report.pruned_ghost_segs.push(ghost_seg);
+                report.redirects.push(FolderIdRedirect {
+                    old_folder_id: ghost.id.clone(),
+                    new_folder_id: target.id.clone(),
+                    account_id: account_id.to_string(),
+                });
+                report.merged.push(GhostFolderMergeItem {
+                    old_folder_id: ghost.id.clone(),
+                    old_imap_name: ghost.imap_name.clone(),
+                    new_folder_id: Some(target.id.clone()),
+                    new_imap_name: Some(target.imap_name.clone()),
+                    messages_migrated,
+                    messages_deduplicated,
+                    removed_empty_only: false,
+                });
+            }
+
+            if pending_ops_touched {
+                self.deduplicate_pending_ops_conservatively(account_id)?;
+            }
+            for tid in touched_target_ids {
+                self.refresh_folder_unread_count(&tid)?;
+            }
+            Ok(())
+        })();
+
+        if own_tx {
+            match tx_res {
+                Ok(()) => self.commit_tx()?,
+                Err(e) => {
+                    let _ = self.rollback_tx();
+                    return Err(e);
+                }
+            }
+        } else {
+            tx_res?;
+        }
+
+        Ok(report)
+    }
+
+    /// Full A3 ghost-folder reconciliation: runs the atomic SQLite migration transaction,
+    /// then post-commit quarantines duplicate `.eml`s, relocates migrated `.eml`s one-by-one
+    /// with crash recovery, and prunes empty ghost directories.
+    pub fn reconcile_legacy_ghost_folders(
+        &self,
+        account_id: &str,
+        listed_folders: &[ListedServerFolder],
+    ) -> Result<GhostFolderReconcileReport, StorageError> {
+        let mut report = self.reconcile_legacy_ghost_folders_db_only(account_id, listed_folders)?;
+        if let Some(eml_store) = self.eml_store() {
+            for rel in &report.quarantined_emls {
+                let _ = eml_store.quarantine_eml(rel);
+            }
+        }
+        report.relocated_emls = self.drain_pending_eml_relocations(Some(account_id))?;
+        if let Some(eml_store) = self.eml_store() {
+            for seg in &report.pruned_ghost_segs {
+                eml_store.prune_empty_folder_dirs(account_id, seg);
+            }
+        }
+        Ok(report)
     }
 }

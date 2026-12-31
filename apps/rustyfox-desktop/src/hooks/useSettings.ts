@@ -22,6 +22,7 @@ import type {
   UndoSendSecs,
 } from "../types";
 import { getPreviewQueryParam, readStored } from "../utils/mail";
+import { remapFolderIdMapRecords, remapPinnedItems } from "../utils/folderRedirects";
 
 function readBooleanStored(key: string, fallback: boolean): boolean {
   try {
@@ -652,6 +653,13 @@ export function useSettings() {
     setPinnedItems((prev) => prev.filter((it) => !(it.kind === "label" && it.labelId === labelId)));
   }, []);
 
+  const applyFolderRedirects = useCallback((map: Record<string, string>) => {
+    if (Object.keys(map).length === 0) return;
+    setFolderManualOrders((prev) => remapFolderIdMapRecords(prev, map).next);
+    setHiddenFolderIds((prev) => remapFolderIdMapRecords(prev, map).next);
+    setPinnedItems((prev) => remapPinnedItems(prev, map).next);
+  }, []);
+
   const resetPreferences = useCallback(() => {
     setLanguagePref("system");
     setThemePref("system");
@@ -818,6 +826,7 @@ export function useSettings() {
     togglePinItem,
     renamePinnedLabel,
     removePinnedLabel,
+    applyFolderRedirects,
     setCloseToTray,
     setDesktopNotifications,
     setAutoCheckUpdates,

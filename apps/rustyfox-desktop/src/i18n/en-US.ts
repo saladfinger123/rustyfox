@@ -1904,4 +1904,5 @@ export const enUS: Record<I18nKey, string> = {
   "search.collapseChips": "Less",
   "folder.autoCreatedToast": "Created folder \"{name}\" on server",
   "folder.moveRolledBackToast": "Server rejected move; restored {count} message(s) to \"{folder}\"",
+  "folder.mergedToast": "Aligned and merged {count} duplicate folder(s)",
 };

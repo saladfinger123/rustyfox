@@ -36,6 +36,7 @@ import type { ListExitKind, ListMotionIntent } from "../motion/useListMotion";
 import type { ListItemEntry, ListSelectionState } from "./listSelection";
 import { UNDO_TOAST_DURATION_MS, UndoStack, type UndoEntry } from "./undoStack";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
+import { applyFolderIdRedirectsToLocalStorage, remapFolderId } from "../utils/folderRedirects";
 import { EMPTY_SEARCH_FILTER_DRAFT } from "../utils/searchUi";
 
 export function mergeHeadMessages(prev: MessageHeader[], incoming: MessageHeader[]): MessageHeader[] {
@@ -57,6 +58,7 @@ interface UseMailboxOptions {
   lang?: ResolvedLanguage;
   onMessagesRemoved?: (ids: string[]) => void;
   onDraftDeleted?: (draftId: string) => void;
+  onFolderRedirects?: (map: Record<string, string>) => void;
 }
 
 function escapeRegExp(s: string): string {
@@ -70,11 +72,14 @@ export function useMailbox({
   lang = "zh-CN",
   onMessagesRemoved,
   onDraftDeleted,
+  onFolderRedirects,
 }: UseMailboxOptions) {
   const onMessagesRemovedRef = useRef(onMessagesRemoved);
   onMessagesRemovedRef.current = onMessagesRemoved;
   const onDraftDeletedRef = useRef(onDraftDeleted);
   onDraftDeletedRef.current = onDraftDeleted;
+  const onFolderRedirectsRef = useRef(onFolderRedirects);
+  onFolderRedirectsRef.current = onFolderRedirects;
   const langRef = useRef<ResolvedLanguage>(lang);
   langRef.current = lang;
   const t = useCallback(
@@ -402,6 +407,19 @@ export function useMailbox({
   const specialViewRef = useRef(specialView);
   specialViewRef.current = specialView;
 
+  const syncFolderRedirects = useCallback(async () => {
+    try {
+      const redirects = await api.listFolderIdRedirects();
+      if (!redirects || redirects.length === 0) return;
+      const { map } = applyFolderIdRedirectsToLocalStorage(redirects);
+      if (Object.keys(map).length === 0) return;
+      onFolderRedirectsRef.current?.(map);
+      setActiveFolderId((cur) => (cur ? remapFolderId(cur, map) : cur));
+    } catch {
+      // Ignore transient lookup errors
+    }
+  }, []);
+
   const refreshShellAndAccounts = useCallback(async () => {
     const seq = ++shellReqSeqRef.current;
     try {
@@ -416,6 +434,7 @@ export function useMailbox({
         api.listAccountStatuses().catch(() => null),
         api.listSavedSearches().catch(() => null),
       ]);
+      await syncFolderRedirects();
       const folderPairs = await Promise.all(
         accts.map(async (a) => [a.id, await api.listFolders(a.id)] as const),
       );
@@ -1154,6 +1173,15 @@ export function useMailbox({
         if (evt.payload) {
           toast.success(t("otp.copiedToast", { code: evt.payload }));
         }
+      }),
+      listen<{ account_id: string; count: number }>("folders-merged", (evt) => {
+        const p = evt.payload;
+        if (!p || !p.count) return;
+        toast.info(t("folder.mergedToast", { count: p.count }));
+        void syncFolderRedirects().finally(() => {
+          void refreshFoldersAndLabelsRef.current();
+          void refreshMessagesRef.current({ background: true });
+        });
       }),
       listen<{ account_id: string; imap_name: string; display_name: string }>(
         "folder-auto-created",

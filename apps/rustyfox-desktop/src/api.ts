@@ -190,6 +190,13 @@ export const api = {
 
   listFolders: bridge("listFolders"),
 
+  async listFolderIdRedirects(): Promise<Array<{ old_folder_id: string; new_folder_id: string; account_id: string }>> {
+    if (isTauriRuntime()) {
+      return commands.listFolderIdRedirects();
+    }
+    return [];
+  },
+
   async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {
     if (isTauriRuntime()) return commands.createFolder(accountId, name, parentFolderId ?? null);
     return (await getPreviewApi()).createFolder(accountId, name, parentFolderId);

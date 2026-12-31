@@ -15,7 +15,10 @@ use rustyfox_core::{
         MessageDetail, MessageSyncState, RetentionPolicy, SyncDownloadScope, SyncTimeWindow,
     },
 };
-use rustyfox_storage::{EmlStore, FolderSyncSnapshot, RolledBackMoveOp, StorageStore, eml_store::hex_sha256};
+use rustyfox_storage::{
+    EmlStore, FolderSyncSnapshot, ListedServerFolder, RolledBackMoveOp, StorageStore,
+    eml_store::hex_sha256,
+};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
@@ -102,6 +105,8 @@ pub struct SyncSummary {
     pub auto_created_folders: Vec<String>,
     #[serde(default)]
     pub rolled_back_moves: Vec<RolledBackMoveOp>,
+    #[serde(default)]
+    pub merged_ghost_folders: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
@@ -851,6 +856,116 @@ where
     if cancel.is_cancelled() {
         return Err(ImapError::Cancelled);
     }
+
+    let explicit_targets = target_folder_ids.is_some();
+    let is_full_list_sync =
+        !explicit_targets && matches!(mode, SyncMode::Full | SyncMode::ManualFull);
+
+    let mut merged_ghost_folders = 0usize;
+    let mut folders_to_sync: Vec<Folder> = if is_full_list_sync {
+        emit_progress(
+            on_progress,
+            SyncProgressEvent {
+                account_id: account.id.clone(),
+                stage: "listing".to_string(),
+                host: Some(account.imap_host.clone()),
+                ..SyncProgressEvent::default()
+            },
+        );
+        let raw_folders: Vec<_> = {
+            let stream = cancel
+                .run(with_imap_timeout("IMAP LIST", async {
+                    session
+                        .list(Some(""), Some("*"))
+                        .await
+                        .map_err(|e| map_imap_err("LIST failed", e))
+                }))
+                .await?;
+            collect_stream_with_idle_timeout_cancellable(
+                "IMAP LIST",
+                stream,
+                IMAP_STREAM_IDLE_TIMEOUT,
+                IMAP_STREAM_MAX_TOTAL,
+                cancel,
+            )
+            .await?
+        };
+        if cancel.is_cancelled() {
+            return Err(ImapError::Cancelled);
+        }
+
+        let (discovered_folders, detected_delimiter, detected_ns_prefix) =
+            parse_imap_list_names(raw_folders);
+        let mut resolved = Vec::with_capacity(discovered_folders.len());
+        let mut listed_for_reconcile = Vec::with_capacity(discovered_folders.len());
+        for item in &discovered_folders {
+            let folder = store
+                .get_or_create_folder_with_display(
+                    &account.id,
+                    &item.imap_name,
+                    &item.display_name,
+                    item.role,
+                )
+                .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            resolved.push(folder);
+            listed_for_reconcile.push(ListedServerFolder {
+                imap_name: item.imap_name.clone(),
+                display_name: item.display_name.clone(),
+                role: item.role,
+                from_special_use: item.from_special_use,
+                is_all_mail: item.is_all_mail,
+            });
+        }
+        if let Some(ref delim) = detected_delimiter {
+            let _ = store.set_account_imap_delimiter(&account.id, delim);
+        }
+        if let Some(ref ns_prefix) = detected_ns_prefix {
+            let _ = store.set_account_imap_namespace_prefix(&account.id, ns_prefix);
+        }
+
+        // A3: Reconcile legacy hardcoded ghost folders only after a full LIST succeeds,
+        // before flushing pending ops so retargeted ops write directly to real server folders.
+        match store.reconcile_legacy_ghost_folders(&account.id, &listed_for_reconcile) {
+            Ok(rep) => {
+                merged_ghost_folders = rep.merged.len();
+            }
+            Err(err) => {
+                eprintln!(
+                    "[sync] legacy ghost folder reconciliation warning for {}: {err}",
+                    account.id
+                );
+            }
+        }
+        resolved
+    } else if let Some(ids) = target_folder_ids {
+        let mut selected = Vec::with_capacity(ids.len());
+        let mut seen = HashSet::new();
+        for fid in ids {
+            if !seen.insert(fid.as_str()) {
+                continue;
+            }
+            if let Some(folder) = store
+                .get_folder(fid)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?
+                && folder.account_id == account.id
+            {
+                selected.push(folder);
+            }
+        }
+        selected
+    } else {
+        let inbox = match store
+            .find_folder_by_role(&account.id, FolderRole::Inbox)
+            .map_err(|e| ImapError::Protocol(e.to_string()))?
+        {
+            Some(f) => f,
+            None => store
+                .get_or_create_folder_with_display(&account.id, "INBOX", "INBOX", FolderRole::Inbox)
+                .map_err(|e| ImapError::Protocol(e.to_string()))?,
+        };
+        vec![inbox]
+    };
+
     // Flush any offline local writebacks before fetching remote state so local edits win cleanly.
     let mut pre_created_folders: Vec<String> = Vec::new();
     let mut pre_rolled_back: Vec<RolledBackMoveOp> = Vec::new();
@@ -901,98 +1016,22 @@ where
             acc
         });
 
-    let explicit_targets = target_folder_ids.is_some();
-    let mut folders_to_sync: Vec<Folder> = if let Some(ids) = target_folder_ids {
-        let mut selected = Vec::with_capacity(ids.len());
-        let mut seen = HashSet::new();
-        for fid in ids {
-            if !seen.insert(fid.as_str()) {
-                continue;
-            }
-            if let Some(folder) = store
-                .get_folder(fid)
-                .map_err(|e| ImapError::Protocol(e.to_string()))?
-                && folder.account_id == account.id
-            {
-                selected.push(folder);
-            }
-        }
-        selected
+    let effective_policy_owned: Option<AccountSyncPolicy> = if merged_ghost_folders > 0 {
+        store.get_account_sync_policy(&account.id).ok()
     } else {
-        match mode {
-            SyncMode::IncrementalInbox => {
-                let inbox = match store
-                    .find_folder_by_role(&account.id, FolderRole::Inbox)
-                    .map_err(|e| ImapError::Protocol(e.to_string()))?
-                {
-                    Some(f) => f,
-                    None => store
-                        .get_or_create_folder_with_display(&account.id, "INBOX", "INBOX", FolderRole::Inbox)
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?,
-                };
-                vec![inbox]
-            }
-            SyncMode::Full | SyncMode::ManualFull => {
-                emit_progress(
-                    on_progress,
-                    SyncProgressEvent {
-                        account_id: account.id.clone(),
-                        stage: "listing".to_string(),
-                        host: Some(account.imap_host.clone()),
-                        ..SyncProgressEvent::default()
-                    },
-                );
-                let raw_folders: Vec<_> = {
-                    let stream = cancel
-                        .run(with_imap_timeout("IMAP LIST", async {
-                            session
-                                .list(Some(""), Some("*"))
-                                .await
-                                .map_err(|e| map_imap_err("LIST failed", e))
-                        }))
-                        .await?;
-                    collect_stream_with_idle_timeout_cancellable(
-                        "IMAP LIST",
-                        stream,
-                        IMAP_STREAM_IDLE_TIMEOUT,
-                        IMAP_STREAM_MAX_TOTAL,
-                        cancel,
-                    )
-                    .await?
-                };
-                if cancel.is_cancelled() {
-                    return Err(ImapError::Cancelled);
-                }
-
-                let (discovered_folders, detected_delimiter, detected_ns_prefix) =
-                    parse_imap_list_names(raw_folders);
-                let mut resolved = Vec::with_capacity(discovered_folders.len());
-                for item in &discovered_folders {
-                    let folder = store
-                        .get_or_create_folder_with_display(
-                            &account.id,
-                            &item.imap_name,
-                            &item.display_name,
-                            item.role,
-                        )
-                        .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                    resolved.push(folder);
-                }
-                if let Some(ref delim) = detected_delimiter {
-                    let _ = store.set_account_imap_delimiter(&account.id, delim);
-                }
-                if let Some(ref ns_prefix) = detected_ns_prefix {
-                    let _ = store.set_account_imap_namespace_prefix(&account.id, ns_prefix);
-                }
-                resolved
-            }
-        }
+        None
     };
+    let effective_policy = effective_policy_owned.as_ref().unwrap_or(policy);
+
     folders_to_sync.sort_by_key(|f| f.role != FolderRole::Inbox);
 
     let now_ts = Utc::now().timestamp();
-    let cutoff_ts = compute_window_cutoff(policy.time_window, policy.since_date.as_deref(), now_ts);
-    let policy_fp = compute_sync_policy_fingerprint(policy, max_per_folder);
+    let cutoff_ts = compute_window_cutoff(
+        effective_policy.time_window,
+        effective_policy.since_date.as_deref(),
+        now_ts,
+    );
+    let policy_fp = compute_sync_policy_fingerprint(effective_policy, max_per_folder);
 
     let mut summary = SyncSummary {
         account_id: account.id.clone(),
@@ -1002,13 +1041,14 @@ where
         newly_fetched_inbox_ids: Vec::new(),
         auto_created_folders: pre_created_folders,
         rolled_back_moves: pre_rolled_back,
+        merged_ghost_folders,
     };
     let mut synced_folder_ids: Vec<String> = Vec::new();
     let mut first_err: Option<ImapError> = None;
     let mut reconnect_budget: usize = MAX_FOLDER_RECONNECTS;
     let active_folders: Vec<Folder> = folders_to_sync
         .into_iter()
-        .filter(|folder| explicit_targets || !is_folder_excluded(policy, folder))
+        .filter(|folder| explicit_targets || !is_folder_excluded(effective_policy, folder))
         .collect();
     let folder_total = active_folders.len();
 

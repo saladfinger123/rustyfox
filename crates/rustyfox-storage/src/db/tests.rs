@@ -4365,3 +4365,532 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a3_legacy_ghost_merge_migrates_all_references_dedups_safely_and_is_idempotent() {
+        use rustyfox_core::filters::{
+            FilterAction, FilterCondition, FilterField, FilterMatchMode, FilterOp, FilterRule,
+        };
+        use rustyfox_core::model::AccountSyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!("rf_a3_full_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_163_legacy".into(),
+            kind: AccountKind::Imap,
+            email: "legacy@163.com".into(),
+            display_name: "Legacy 163".into(),
+            imap_host: "imap.163.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.163.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "legacy@163.com".into(),
+            send_imap_id: true,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Create INBOX, server 163 Sent ("&XfJT0ZAB-"), and legacy hardcoded ghost "Sent".
+        let inbox = Folder {
+            id: "fld_inbox".into(),
+            account_id: acct.id.clone(),
+            imap_name: "INBOX".into(),
+            display_name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: Some(1),
+            last_uid: 10,
+            unread_count: 0,
+        };
+        let srv_sent = Folder {
+            id: "fld_srv_sent".into(),
+            account_id: acct.id.clone(),
+            imap_name: "&XfJT0ZAB-".into(),
+            display_name: "已发送".into(),
+            role: FolderRole::Sent,
+            uid_validity: Some(2),
+            last_uid: 50,
+            unread_count: 0,
+        };
+        let ghost_sent = Folder {
+            id: "fld_ghost_sent".into(),
+            account_id: acct.id.clone(),
+            imap_name: "Sent".into(),
+            display_name: "已发送".into(),
+            role: FolderRole::Sent,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 0,
+        };
+        store.upsert_folder(&inbox).unwrap();
+        store.upsert_folder(&srv_sent).unwrap();
+        store.upsert_folder(&ghost_sent).unwrap();
+        // Simulate migration 0008 marking ghost_sent sync_initialized=1 because it had local mail.
+        store.mark_folder_sync_initialized(&ghost_sent.id).unwrap();
+
+        let make_msg = |id: &str,
+                        subject: &str,
+                        folder_id: &str,
+                        folder_seg: &str,
+                        uid: Option<u32>,
+                        rfc_id: Option<&str>,
+                        body: &str,
+                        starred: bool| {
+            let raw = format!(
+                "From: legacy@163.com\r\nTo: peer@example.com\r\nSubject: {subject}\r\n{}\r\n{body}\r\n",
+                rfc_id.map(|m| format!("Message-ID: {m}\r\n")).unwrap_or_default()
+            );
+            let (rel, sha) = eml_store
+                .write_eml(&acct.id, folder_seg, 1_700_000_000, id, raw.as_bytes())
+                .unwrap();
+            store
+                .insert_message(&MessageDetail {
+                    header: MessageHeader {
+                        id: id.into(),
+                        account_id: acct.id.clone(),
+                        folder_id: folder_id.into(),
+                        imap_uid: uid,
+                        rfc_message_id: rfc_id.map(str::to_string),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("thr_{id}"),
+                        subject: subject.into(),
+                        from_name: None,
+                        from_addr: "legacy@163.com".into(),
+                        to_addrs: "peer@example.com".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1_700_000_000,
+                        snippet: body.into(),
+                        is_read: true,
+                        is_starred: starred,
+                        has_attachment: false,
+                        size_bytes: raw.len() as u64,
+                        eml_rel_path: rel.clone(),
+                        content_sha256: sha,
+                        sync_state: MessageSyncState::Full,
+                        sender_auth: SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: body.into(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+            rel
+        };
+
+        // Server messages with UIDs in srv_sent:
+        make_msg("m_srv_mid", "Subj A", &srv_sent.id, "已发送", Some(10), Some("<dup-mid@163.com>"), "Body A", false);
+        make_msg("m_srv_hash", "No MID", &srv_sent.id, "已发送", Some(11), None, "Same Hash Body", false);
+        make_msg("m_srv_pend", "Subj P", &srv_sent.id, "已发送", Some(12), Some("<has-pending@163.com>"), "Body P", false);
+        make_msg("m_srv_amb1", "Ambig", &srv_sent.id, "已发送", Some(13), Some("<ambig@163.com>"), "Ambig", false);
+        make_msg("m_srv_amb2", "Ambig", &srv_sent.id, "已发送", Some(14), Some("<ambig@163.com>"), "Ambig", false);
+
+        // Ghost messages:
+        let dup_mid_rel = make_msg("m_ghost_dup_mid", "Subj A", &ghost_sent.id, "Sent", None, Some("<dup-mid@163.com>"), "Body A", true);
+        store.add_label_to_message("m_ghost_dup_mid", "VIP").unwrap();
+        let dup_hash_rel = make_msg("m_ghost_dup_hash", "No MID", &ghost_sent.id, "Sent", None, None, "Same Hash Body", false);
+        make_msg("m_ghost_pending", "Subj P", &ghost_sent.id, "Sent", None, Some("<has-pending@163.com>"), "Body P", false);
+        make_msg("m_ghost_unique", "Only Local", &ghost_sent.id, "Sent", None, Some("<unique@163.com>"), "Only Local", false);
+        make_msg("m_ghost_ambig", "Ambig", &ghost_sent.id, "Sent", None, Some("<ambig@163.com>"), "Ambig", false);
+
+        // Pending ops:
+        // 1) Dead-lettered move op (attempts=5) targeting ghost "Sent" for m_ghost_pending
+        let dead_op = store
+            .enqueue_imap_op_for_message(&acct.id, "move", "INBOX", Some("Sent"), 101, "{}", "NO missing", Some("m_ghost_pending"))
+            .unwrap();
+        for _ in 0..4 {
+            store.mark_pending_imap_op_failed(dead_op, "NO missing").unwrap();
+        }
+        assert_eq!(store.get_pending_imap_op(dead_op).unwrap().unwrap().attempts, 5);
+        // 2) Distinct move op for another message (uid=102)
+        store
+            .enqueue_imap_op_for_message(&acct.id, "move", "INBOX", Some("Sent"), 102, "{}", "", Some("m_other_move"))
+            .unwrap();
+        // 3) Two distinct append_sent ops (both uid=0, different payload/message_id) — MUST NOT drop either!
+        store
+            .enqueue_imap_op_for_message(&acct.id, "append_sent", "Sent", Some("Sent"), 0, r#"{"eml_rel_path":"a.eml"}"#, "", Some("m_app_1"))
+            .unwrap();
+        store
+            .enqueue_imap_op_for_message(&acct.id, "append_sent", "Sent", Some("Sent"), 0, r#"{"eml_rel_path":"b.eml"}"#, "", Some("m_app_2"))
+            .unwrap();
+
+        // Filter rule referencing ghost_sent.id
+        store
+            .upsert_filter(&FilterRule {
+                id: "flt_ghost".into(),
+                name: "Move to Sent".into(),
+                enabled: true,
+                priority: 10,
+                match_mode: FilterMatchMode::All,
+                account_id: Some(acct.id.clone()),
+                conditions: vec![FilterCondition {
+                    field: FilterField::Subject,
+                    op: FilterOp::Contains,
+                    value: "test".into(),
+                }],
+                actions: vec![FilterAction::MoveToFolder {
+                    folder_id: ghost_sent.id.clone(),
+                }],
+                stop_processing: false,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
+            })
+            .unwrap();
+
+        // Saved search referencing ghost_sent.id
+        let saved = store
+            .upsert_saved_search(
+                None,
+                "My Sent Search",
+                "invoice",
+                Some(&acct.id),
+                Some(&ghost_sent.id),
+            )
+            .unwrap();
+
+        // Outbox: one unfinished ('sent'), one finished ('sent_copy_saved')
+        let unfinished_out = store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "out_pending".into(),
+                account_id: acct.id.clone(),
+                rfc_message_id: "<out1@163.com>".into(),
+                subject: "Pending Sent".into(),
+                to_addrs: "[\"p@test\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: "Outbox/1.eml".into(),
+                content_sha256: "sha1".into(),
+                not_before: 0,
+                draft_id: None,
+                sent_folder_imap: Some("Sent".into()),
+            })
+            .unwrap();
+        let finished_out = store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "out_done".into(),
+                account_id: acct.id.clone(),
+                rfc_message_id: "<out2@163.com>".into(),
+                subject: "Done Sent".into(),
+                to_addrs: "[\"p@test\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: "Outbox/2.eml".into(),
+                content_sha256: "sha2".into(),
+                not_before: 0,
+                draft_id: None,
+                sent_folder_imap: Some("Sent".into()),
+            })
+            .unwrap();
+        assert!(store.claim_outbox_for_sending(&finished_out.id).unwrap());
+        assert!(store.mark_outbox_sent(&finished_out.id, Some("Sent")).unwrap());
+        assert!(store.mark_outbox_sent_copy_saved(&finished_out.id, None).unwrap());
+        assert_eq!(
+            store.get_outbox_message(&finished_out.id).unwrap().unwrap().status,
+            crate::OutboxStatus::SentCopySaved
+        );
+
+        // Sync policy excluding ghost "Sent"
+        let mut pol = AccountSyncPolicy::default_for_account(&acct.id);
+        pol.excluded_folders = vec!["Sent".into(), "OtherFolder".into()];
+        store.upsert_account_sync_policy(&pol).unwrap();
+
+        // Execute A3 reconciliation
+        let listed = vec![
+            crate::ListedServerFolder {
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                from_special_use: false,
+                is_all_mail: false,
+            },
+            crate::ListedServerFolder {
+                imap_name: "&XfJT0ZAB-".into(),
+                display_name: "已发送".into(),
+                role: FolderRole::Sent,
+                from_special_use: true,
+                is_all_mail: false,
+            },
+        ];
+        let rep = store.reconcile_legacy_ghost_folders(&acct.id, &listed).unwrap();
+        assert_eq!(rep.merged.len(), 1);
+        assert_eq!(rep.merged[0].old_folder_id, ghost_sent.id);
+        assert_eq!(rep.merged[0].new_folder_id.as_deref(), Some(srv_sent.id.as_str()));
+        assert_eq!(rep.merged[0].messages_deduplicated, 2); // dup_mid + dup_hash
+        assert_eq!(rep.merged[0].messages_migrated, 3); // pending + unique + ambig
+        assert!(store.get_folder(&ghost_sent.id).unwrap().is_none());
+
+        // Deduplicated dup_mid merged VIP label + star into m_srv_mid, and quarantined duplicate .eml.
+        let srv_mid = store.get_message_detail("m_srv_mid").unwrap().unwrap();
+        assert!(srv_mid.header.is_starred);
+        let lbls = store.get_labels_for_messages(&["m_srv_mid".into()]).unwrap();
+        assert!(lbls.get("m_srv_mid").unwrap().iter().any(|l| l.name == "VIP"));
+        assert!(!eml_store.resolve_mail_path(&dup_mid_rel).unwrap().exists());
+        assert!(!eml_store.resolve_mail_path(&dup_hash_rel).unwrap().exists());
+        assert!(eml_store.quarantine_root().exists());
+
+        // Non-deduplicated messages migrated and .eml files relocated & readable.
+        for mid in ["m_ghost_pending", "m_ghost_unique", "m_ghost_ambig"] {
+            let d = store.get_message_detail(mid).unwrap().unwrap();
+            assert_eq!(d.header.folder_id, srv_sent.id);
+            assert!(eml_store.resolve_mail_path(&d.header.eml_rel_path).unwrap().is_file());
+        }
+        assert_eq!(store.count_pending_eml_relocations(Some(&acct.id)).unwrap(), 0);
+
+        // Dead-lettered move op retargeted and reset to attempts=0, last_error="".
+        let ops = store.list_pending_imap_ops(&acct.id).unwrap();
+        assert_eq!(ops.len(), 4, "must preserve both move ops and both append_sent ops");
+        let reset_op = ops.iter().find(|o| o.id == dead_op).unwrap();
+        assert_eq!(reset_op.target_folder_imap.as_deref(), Some("&XfJT0ZAB-"));
+        assert_eq!(reset_op.attempts, 0);
+        assert!(reset_op.last_error.is_empty());
+        assert_eq!(ops.iter().filter(|o| o.op_kind == "append_sent").count(), 2);
+
+        // Filter rule updated
+        let flts = store.list_filters().unwrap();
+        assert!(matches!(
+            &flts[0].actions[0],
+            FilterAction::MoveToFolder { folder_id } if folder_id == &srv_sent.id
+        ));
+
+        // Saved search updated
+        let saved_after = store.list_saved_searches().unwrap();
+        let s_row = saved_after.iter().find(|s| s.id == saved.id).unwrap();
+        assert_eq!(s_row.folder_id.as_deref(), Some(srv_sent.id.as_str()));
+        assert_eq!(s_row.folder_label, "已发送");
+
+        // Outbox: unfinished updated, finished untouched
+        assert_eq!(
+            store.get_outbox_message(&unfinished_out.id).unwrap().unwrap().sent_folder_imap.as_deref(),
+            Some("&XfJT0ZAB-")
+        );
+        assert_eq!(
+            store.get_outbox_message(&finished_out.id).unwrap().unwrap().sent_folder_imap.as_deref(),
+            Some("Sent")
+        );
+
+        // Excluded folders updated
+        let pol_after = store.get_account_sync_policy(&acct.id).unwrap();
+        assert_eq!(pol_after.excluded_folders, vec!["&XfJT0ZAB-", "OtherFolder"]);
+
+        // Persistent redirect recorded
+        let redirects = store.list_folder_id_redirects().unwrap();
+        assert_eq!(redirects.len(), 1);
+        assert_eq!(redirects[0].old_folder_id, ghost_sent.id);
+        assert_eq!(redirects[0].new_folder_id, srv_sent.id);
+
+        // Repeat run is strictly idempotent with zero side effects.
+        let rep2 = store.reconcile_legacy_ghost_folders(&acct.id, &listed).unwrap();
+        assert!(rep2.merged.is_empty());
+        assert_eq!(store.list_folder_id_redirects().unwrap().len(), 1);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a3_custom_folder_unmerged_multi_role_priority_rollback_and_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!("rf_a3_edge_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = crate::EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_edge".into(),
+            kind: AccountKind::Imap,
+            email: "edge@example.com".into(),
+            display_name: "Edge".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "edge@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // 1. Custom user folder named "Sent" (role=Custom) MUST NOT be merged or deleted!
+        store
+            .upsert_folder(&Folder {
+                id: "fld_custom_sent".into(),
+                account_id: acct.id.clone(),
+                imap_name: "MySentLocal".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Custom,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        // 2. Two server Sent folders: one synced non-SPECIAL-USE, one SPECIAL-USE -> SPECIAL-USE wins, neither server folder merged!
+        store
+            .upsert_folder(&Folder {
+                id: "fld_srv_sent_plain".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent Messages".into(),
+                display_name: "Sent Messages".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(10),
+                last_uid: 99,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_srv_sent_su".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent Mail".into(),
+                display_name: "Sent Mail".into(),
+                role: FolderRole::Sent,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        // 3. Legacy ghost Sent with 1 local message (for crash recovery test)
+        store
+            .upsert_folder(&Folder {
+                id: "fld_ghost_sent".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Sent,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        // 4. Empty unreferenced Archive ghost (no server Archive) -> removed!
+        store
+            .upsert_folder(&Folder {
+                id: "fld_ghost_arch_empty".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Archive".into(),
+                display_name: "Archive".into(),
+                role: FolderRole::Archive,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        // 5. Junk ghost referenced by a saved search (no server Junk) -> MUST be kept!
+        store
+            .upsert_folder(&Folder {
+                id: "fld_ghost_junk_ref".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Junk".into(),
+                display_name: "Junk".into(),
+                role: FolderRole::Junk,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_saved_search(None, "Junk search", "promo", Some(&acct.id), Some("fld_ghost_junk_ref"))
+            .unwrap();
+
+        let raw = b"From: edge@example.com\r\nTo: p@example.com\r\nSubject: Crash Test\r\nMessage-ID: <crash@edge>\r\n\r\nHello\r\n";
+        let (orig_rel, sha) = eml_store.write_eml(&acct.id, "Sent", 1_700_000_000, "msg_crash", raw).unwrap();
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "msg_crash".into(),
+                    account_id: acct.id.clone(),
+                    folder_id: "fld_ghost_sent".into(),
+                    imap_uid: None,
+                    rfc_message_id: Some("<crash@edge>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_crash".into(),
+                    subject: "Crash Test".into(),
+                    from_name: None,
+                    from_addr: "edge@example.com".into(),
+                    to_addrs: "p@example.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_000,
+                    snippet: "Hello".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: raw.len() as u64,
+                    eml_rel_path: orig_rel.clone(),
+                    content_sha256: sha,
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: "Hello".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+
+        let listed = vec![
+            crate::ListedServerFolder {
+                imap_name: "Sent Messages".into(),
+                display_name: "Sent Messages".into(),
+                role: FolderRole::Sent,
+                from_special_use: false,
+                is_all_mail: false,
+            },
+            crate::ListedServerFolder {
+                imap_name: "Sent Mail".into(),
+                display_name: "Sent Mail".into(),
+                role: FolderRole::Sent,
+                from_special_use: true,
+                is_all_mail: false,
+            },
+        ];
+
+        // A) Inject a mid-transaction failure via trigger -> entire merge MUST roll back cleanly!
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_ghost_delete BEFORE DELETE ON folders
+                 WHEN OLD.id = 'fld_ghost_sent'
+                 BEGIN SELECT RAISE(ABORT, 'simulated tx failure'); END;",
+            )
+            .unwrap();
+        let err = store.reconcile_legacy_ghost_folders_db_only(&acct.id, &listed);
+        assert!(err.is_err(), "injected trigger error must fail transaction");
+        assert!(store.get_folder("fld_ghost_sent").unwrap().is_some());
+        assert!(store.get_folder("fld_ghost_arch_empty").unwrap().is_some());
+        assert_eq!(store.get_message_detail("msg_crash").unwrap().unwrap().header.folder_id, "fld_ghost_sent");
+        assert!(store.list_folder_id_redirects().unwrap().is_empty());
+        store.conn.execute_batch("DROP TRIGGER fail_ghost_delete;").unwrap();
+
+        // B) Simulate crash right after DB commit, BEFORE .eml relocation!
+        let rep = store.reconcile_legacy_ghost_folders_db_only(&acct.id, &listed).unwrap();
+        assert_eq!(rep.merged.len(), 2); // ghost_sent merged into Sent Mail (SPECIAL-USE) + ghost_arch_empty removed
+        assert!(store.get_folder("fld_custom_sent").unwrap().is_some(), "custom folder untouched");
+        assert!(store.get_folder("fld_srv_sent_plain").unwrap().is_some(), "server folders never merged");
+        assert!(store.get_folder("fld_srv_sent_su").unwrap().is_some());
+        assert!(store.get_folder("fld_ghost_arch_empty").unwrap().is_none(), "empty unreferenced ghost removed");
+        assert!(store.get_folder("fld_ghost_junk_ref").unwrap().is_some(), "referenced ghost without server match kept");
+
+        // Immediately after commit (before relocation): folder_id is updated to SPECIAL-USE target,
+        // eml_rel_path STILL points to existing valid file on disk, and queue has 1 pending relocation!
+        let mid_crash = store.get_message_detail("msg_crash").unwrap().unwrap();
+        assert_eq!(mid_crash.header.folder_id, "fld_srv_sent_su");
+        assert_eq!(mid_crash.header.eml_rel_path, orig_rel);
+        assert!(eml_store.resolve_mail_path(&mid_crash.header.eml_rel_path).unwrap().is_file());
+        assert_eq!(store.count_pending_eml_relocations(None).unwrap(), 1);
+
+        // C) Simulate restart recovery: drain_pending_eml_relocations moves file and updates DB path.
+        let moved = store.drain_pending_eml_relocations(None).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(store.count_pending_eml_relocations(None).unwrap(), 0);
+        let after_recover = store.get_message_detail("msg_crash").unwrap().unwrap();
+        assert_ne!(after_recover.header.eml_rel_path, orig_rel);
+        assert!(after_recover.header.eml_rel_path.contains("Sent Mail"));
+        assert!(eml_store.resolve_mail_path(&after_recover.header.eml_rel_path).unwrap().is_file());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

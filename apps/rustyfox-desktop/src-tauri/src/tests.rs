@@ -1302,6 +1302,7 @@ use crate::{
             ("accounts_folders::save_account_sync_policy", fut_size(|| crate::commands::accounts_folders::save_account_sync_policy(val(), val(), val()))),
             ("accounts_folders::delete_account", fut_size(|| crate::commands::accounts_folders::delete_account(val(), val(), val(), val()))),
             ("accounts_folders::list_folders", fut_size(|| crate::commands::accounts_folders::list_folders(val(), val()))),
+            ("accounts_folders::list_folder_id_redirects", fut_size(|| crate::commands::accounts_folders::list_folder_id_redirects(val()))),
             ("accounts_folders::create_folder", fut_size(|| crate::commands::accounts_folders::create_folder(val(), val(), val(), val()))),
             ("accounts_folders::rename_folder", fut_size(|| crate::commands::accounts_folders::rename_folder(val(), val(), val()))),
             ("accounts_folders::delete_folder", fut_size(|| crate::commands::accounts_folders::delete_folder(val(), val()))),

@@ -19,7 +19,7 @@ use rustyfox_proto::{
     },
     smtp::probe_smtp_tls,
 };
-use rustyfox_storage::{EmlStore, FolderStats, WindowsCredentialStore};
+use rustyfox_storage::{EmlStore, FolderIdRedirect, FolderStats, WindowsCredentialStore};
 use serde::Serialize;
 use tauri::{Emitter, State};
 use tauri_plugin_opener::OpenerExt;
@@ -897,6 +897,21 @@ pub(crate) async fn list_folders(state: State<'_, AppState>, account_id: String)
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         store.list_folders(&account_id).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn list_folder_id_redirects(
+    state: State<'_, AppState>,
+) -> Result<Vec<FolderIdRedirect>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_folder_id_redirects()
+            .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

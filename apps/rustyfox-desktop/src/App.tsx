@@ -514,6 +514,7 @@ export function App() {
     conversationMode: settings.conversationMode,
     mailSort: settings.mailSort,
     lang,
+    onFolderRedirects: settings.applyFolderRedirects,
     onMessagesRemoved: (removedIds) => {
       if (removedIds.length === 0) return;
       const removedSet = new Set(removedIds);

@@ -680,6 +680,15 @@ pub(crate) fn trigger_background_account_sync(
                     if mode == SyncMode::Full {
                         st.record_full_reconcile(&aid);
                     }
+                    if summary.merged_ghost_folders > 0 {
+                        let _ = app2.emit(
+                            "folders-merged",
+                            serde_json::json!({
+                                "account_id": aid,
+                                "count": summary.merged_ghost_folders,
+                            }),
+                        );
+                    }
                     for created_imap in &summary.auto_created_folders {
                         crate::commands::messages::emit_folder_auto_created(
                             Some(&app2),

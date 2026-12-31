@@ -15,7 +15,8 @@ pub use data_dir::{
 };
 
 pub use db::{
-    AuditLogEntry, FilterMatchPreview, FilterRunReport, FolderStats, FolderSyncSnapshot,
+    AuditLogEntry, FilterMatchPreview, FilterRunReport, FolderIdRedirect, FolderStats,
+    FolderSyncSnapshot, GhostFolderMergeItem, GhostFolderReconcileReport, ListedServerFolder,
     McpAuditRecord, NewOutboxMessage, OutboxMessage, OutboxStatus, PendingEmlMove, PendingImapOp,
     ResolvedRoleFolder, RolledBackMoveOp, SendSlotReservation, StorageError, StorageStore,
 };

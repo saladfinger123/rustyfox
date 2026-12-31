@@ -61,6 +61,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::accounts_folders::update_imap_account,
             commands::accounts_folders::delete_account,
             commands::accounts_folders::list_folders,
+            commands::accounts_folders::list_folder_id_redirects,
             commands::accounts_folders::create_folder,
             commands::accounts_folders::rename_folder,
             commands::accounts_folders::delete_folder,
@@ -465,9 +466,11 @@ pub fn run() {
                 let _ = builder.build(app);
             }
 
-            // Startup hygiene (A4 + A5): clean stale .eml.tmp.* files, purge >30d quarantine,
-            // prune >24h attachment cache, and write a sanitized startup log entry.
+            // Startup hygiene (A4 + A5 + A3 crash recovery): clean stale .eml.tmp.* files,
+            // purge >30d quarantine, prune >24h attachment cache, resume any interrupted
+            // ghost-folder .eml relocations, and write a sanitized startup log entry.
             let startup_dir = data_dir.clone();
+            let startup_pool = db_pool.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 let mut tmp_cleaned = 0usize;
                 let mut q_purged = 0usize;
@@ -476,11 +479,16 @@ pub fn run() {
                     q_purged = eml_store.purge_expired_quarantine(30);
                 }
                 let att_cleaned = commands::attachments::cleanup_attachment_cache(&startup_dir, 86_400);
+                let emls_relocated = startup_pool
+                    .get()
+                    .ok()
+                    .and_then(|store| store.drain_pending_eml_relocations(None).ok())
+                    .unwrap_or(0);
                 logging::log_info(
                     &startup_dir,
                     "startup",
                     &format!(
-                        "version={} tmp_cleaned={tmp_cleaned} quarantine_purged={q_purged} att_cache_pruned={att_cleaned}",
+                        "version={} tmp_cleaned={tmp_cleaned} quarantine_purged={q_purged} att_cache_pruned={att_cleaned} emls_relocated={emls_relocated}",
                         env!("CARGO_PKG_VERSION")
                     ),
                 );

@@ -248,6 +248,12 @@ export type CommandPaletteFilterChip =
   | { kind: "label"; name: string }
   | { kind: "range"; range: "today" | "7d" | "30d" };
 
+export interface FolderIdRedirect {
+  old_folder_id: string;
+  new_folder_id: string;
+  account_id: string;
+}
+
 export type RecentPaletteItem =
   | {
       kind: "mail";

@@ -1236,6 +1236,15 @@ pub(crate) async fn sync_account_ui(
 
     let unread = crate::tray_idle::compute_total_unread(&state.db_pool);
     crate::tray_idle::update_tray_tooltip(&app, unread);
+    if summary.merged_ghost_folders > 0 {
+        let _ = app.emit(
+            "folders-merged",
+            serde_json::json!({
+                "account_id": account.id,
+                "count": summary.merged_ghost_folders,
+            }),
+        );
+    }
     for created_imap in &summary.auto_created_folders {
         crate::commands::messages::emit_folder_auto_created(Some(&app), &account.id, created_imap);
     }

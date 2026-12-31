@@ -26,6 +26,7 @@ export const commands = {
 	updateImapAccount: (input: UpdateImapAccountInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Account>("update_imap_account", { input }, options),
 	deleteAccount: (accountId: string, deleteLocalEmls: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_account", { accountId, deleteLocalEmls }, options),
 	listFolders: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize[]>("list_folders", { accountId }, options),
+	listFolderIdRedirects: (options?: InvokeOptions) => __TAURI_INVOKE<FolderIdRedirect[]>("list_folder_id_redirects", undefined, options),
 	createFolder: (accountId: string, name: string, parentFolderId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("create_folder", { accountId, name, parentFolderId }, options),
 	renameFolder: (folderId: string, newName: string, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("rename_folder", { folderId, newName }, options),
 	deleteFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("delete_folder", { folderId }, options),
@@ -778,6 +779,12 @@ export type FilterRunReport = {
 
 export type Folder = Folder_Serialize | Folder_Deserialize;
 
+export type FolderIdRedirect = {
+	old_folder_id: string,
+	new_folder_id: string,
+	account_id: string,
+};
+
 export type FolderRole = "inbox" | "sent" | "drafts" | "trash" | "junk" | "archive" | "custom";
 
 export type FolderStats = {
@@ -1305,6 +1312,16 @@ export type RestoreFolderItem = {
 
 export type RetentionPolicy = "keep_local" | "prune_to_headers" | "prune_local";
 
+export type RolledBackMoveOp = {
+	op_id: number,
+	account_id: string,
+	message_id: string,
+	src_folder_imap: string,
+	target_folder_imap: string,
+	uid: number,
+	reason: string,
+};
+
 export type SavedSearch = SavedSearch_Serialize | SavedSearch_Deserialize;
 
 export type SavedSearchScopeStatus = "valid" | "missing_account" | "missing_folder";
@@ -1670,6 +1687,9 @@ export type SyncSummary_Deserialize = {
 	messages_fetched: number,
 	filters_matched: number,
 	newly_fetched_inbox_ids?: string[],
+	auto_created_folders?: string[],
+	rolled_back_moves?: RolledBackMoveOp[],
+	merged_ghost_folders?: number,
 };
 
 export type SyncSummary_Serialize = {
@@ -1678,6 +1698,9 @@ export type SyncSummary_Serialize = {
 	messages_fetched: number,
 	filters_matched: number,
 	newly_fetched_inbox_ids: string[],
+	auto_created_folders: string[],
+	rolled_back_moves: RolledBackMoveOp[],
+	merged_ghost_folders: number,
 };
 
 export type SyncTimeWindow = "all" | "days7" | "days30" | "days90" | "days180" | "days365" | "since_date" | "new_only";

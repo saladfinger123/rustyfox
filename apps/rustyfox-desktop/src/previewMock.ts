@@ -2677,7 +2677,16 @@ export const previewApi = {
   },
 
   async syncAccount(accountId: string): Promise<SyncSummary> {
-    return { account_id: accountId, folders_synced: 1, messages_fetched: 0, filters_matched: 0, newly_fetched_inbox_ids: [] };
+    return {
+      account_id: accountId,
+      folders_synced: 1,
+      messages_fetched: 0,
+      filters_matched: 0,
+      newly_fetched_inbox_ids: [],
+      auto_created_folders: [],
+      rolled_back_moves: [],
+      merged_ghost_folders: 0,
+    };
   },
 
   async syncFolder(accountId: string, _folderId: string, includeSubfolders = false): Promise<SyncSummary> {
@@ -2687,6 +2696,9 @@ export const previewApi = {
       messages_fetched: 0,
       filters_matched: 0,
       newly_fetched_inbox_ids: [],
+      auto_created_folders: [],
+      rolled_back_moves: [],
+      merged_ghost_folders: 0,
     };
   },
 
@@ -3345,7 +3357,16 @@ export const previewApi = {
   },
 
   async syncFolderOlder(accountId: string, _folderId: string, _limit?: number | null): Promise<SyncSummary> {
-    return { account_id: accountId, folders_synced: 1, messages_fetched: 0, filters_matched: 0, newly_fetched_inbox_ids: [] };
+    return {
+      account_id: accountId,
+      folders_synced: 1,
+      messages_fetched: 0,
+      filters_matched: 0,
+      newly_fetched_inbox_ids: [],
+      auto_created_folders: [],
+      rolled_back_moves: [],
+      merged_ghost_folders: 0,
+    };
   },
 
   async openAttachmentWithSystemApp(

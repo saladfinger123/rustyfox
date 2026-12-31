@@ -3334,3 +3334,164 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn a3_gmail_full_sync_merges_sent_skips_all_mail_merge_and_partial_sync_does_not_trigger() {
+        let now_rfc = Utc::now().to_rfc2822();
+        let inbox_raw = format!(
+            "From: peer@gmail.com\r\nTo: me@gmail.com\r\nMessage-ID: <gm-1@gmail.com>\r\nSubject: Gmail Inbox\r\nDate: {now_rfc}\r\n\r\nHello\r\n"
+        );
+        let state = Arc::new(Mutex::new(MultiFolderMockState {
+            folders: vec![
+                ("INBOX".into(), "\\HasNoChildren".into(), 201, vec![MockMsg { uid: 1, seen: false, flagged: false, raw: inbox_raw.into_bytes() }]),
+                ("[Gmail]".into(), "\\HasChildren \\Noselect".into(), 202, vec![]),
+                ("[Gmail]/All Mail".into(), "\\HasNoChildren \\All".into(), 203, vec![]),
+                ("[Gmail]/Sent Mail".into(), "\\HasNoChildren \\Sent".into(), 204, vec![]),
+                ("[Gmail]/Drafts".into(), "\\HasNoChildren \\Drafts".into(), 205, vec![]),
+                ("[Gmail]/Trash".into(), "\\HasNoChildren \\Trash".into(), 206, vec![]),
+                ("[Gmail]/Spam".into(), "\\HasNoChildren \\Junk".into(), 207, vec![]),
+            ],
+            ..Default::default()
+        }));
+        let addr = spawn_multi_folder_server(state.clone()).await;
+
+        let dir = std::env::temp_dir().join(format!("rf_a3_gmail_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_gm".into(),
+            kind: AccountKind::Imap,
+            email: "me@gmail.com".into(),
+            display_name: "Gmail".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@gmail.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Pre-populate legacy pre-A1 shells (INBOX, Sent, Drafts, Archive, Trash)
+        let inbox = store.get_or_create_folder(&acct.id, "INBOX", FolderRole::Inbox).unwrap();
+        let ghost_sent = store.get_or_create_folder(&acct.id, "Sent", FolderRole::Sent).unwrap();
+        let ghost_drafts = store.get_or_create_folder(&acct.id, "Drafts", FolderRole::Drafts).unwrap();
+        let ghost_archive = store.get_or_create_folder(&acct.id, "Archive", FolderRole::Archive).unwrap();
+        let ghost_trash = store.get_or_create_folder(&acct.id, "Trash", FolderRole::Trash).unwrap();
+
+        // Put 1 local message in ghost Archive to confirm Gmail's [Gmail]/All Mail is NOT used as merge target!
+        let local_arch_raw = b"From: me@gmail.com\r\nTo: peer@gmail.com\r\nSubject: Local Archived\r\nMessage-ID: <local-arch@gm>\r\n\r\nKeep separate\r\n";
+        let (rel, sha) = eml_store.write_eml(&acct.id, "Archive", Utc::now().timestamp(), "msg_local_arch", local_arch_raw).unwrap();
+        let det = rustyfox_core::eml::parse_eml_bytes(
+            local_arch_raw,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "msg_local_arch".into(),
+                account_id: &acct.id,
+                folder_id: &ghost_archive.id,
+                imap_uid: None,
+                eml_rel_path: rel,
+                content_sha256: sha,
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&det).unwrap();
+
+        let pol = AccountSyncPolicy::default_for_account(&acct.id);
+        let mut never = SyncCancelReceiver::never();
+
+        // 1. Specified-folder partial sync MUST NOT trigger A3 ghost merge.
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, mut caps1) = login_and_prepare_session(c1, "me@gmail.com", "pw", false).await.unwrap();
+        let partial_sum = sync_session_imap_with_target(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s1,
+            &mut caps1,
+            200,
+            SyncMode::ManualFull,
+            &pol,
+            Some(std::slice::from_ref(&inbox.id)),
+            None::<&mut NoReconnect>,
+            None,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = s1.logout().await;
+        assert_eq!(partial_sum.merged_ghost_folders, 0);
+        assert!(store.get_folder(&ghost_sent.id).unwrap().is_some(), "partial sync must not touch ghosts");
+
+        // 2. Full sync triggers A3: Sent/Drafts/Trash merge into [Gmail]/*, while non-empty Archive shell
+        // is NOT merged into [Gmail]/All Mail!
+        let mut c2 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c2.read_response().await.unwrap();
+        let (mut s2, mut caps2) = login_and_prepare_session(c2, "me@gmail.com", "pw", false).await.unwrap();
+        let full_sum = sync_session_imap_with_target(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s2,
+            &mut caps2,
+            200,
+            SyncMode::ManualFull,
+            &pol,
+            None,
+            None::<&mut NoReconnect>,
+            None,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = s2.logout().await;
+        assert_eq!(full_sum.merged_ghost_folders, 3); // Sent, Drafts, Trash merged
+        assert!(store.get_folder(&ghost_sent.id).unwrap().is_none());
+        assert!(store.get_folder(&ghost_drafts.id).unwrap().is_none());
+        assert!(store.get_folder(&ghost_trash.id).unwrap().is_none());
+        // Non-empty Archive shell kept (NOT merged into [Gmail]/All Mail)!
+        assert!(store.get_folder(&ghost_archive.id).unwrap().is_some());
+        assert_eq!(
+            store.get_message_detail("msg_local_arch").unwrap().unwrap().header.folder_id,
+            ghost_archive.id
+        );
+        let all_mail = store
+            .list_folders(&acct.id)
+            .unwrap()
+            .into_iter()
+            .find(|f| f.imap_name == "[Gmail]/All Mail")
+            .unwrap();
+        assert_eq!(all_mail.role, FolderRole::Archive);
+        assert!(store.list_folder_message_ids(&all_mail.id).unwrap().is_empty());
+
+        // 3. Repeat full sync is a complete no-op (0 merges).
+        let mut c3 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c3.read_response().await.unwrap();
+        let (mut s3, mut caps3) = login_and_prepare_session(c3, "me@gmail.com", "pw", false).await.unwrap();
+        let repeat_sum = sync_session_imap_with_target(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s3,
+            &mut caps3,
+            200,
+            SyncMode::ManualFull,
+            &pol,
+            None,
+            None::<&mut NoReconnect>,
+            None,
+            &mut never,
+        )
+        .await
+        .unwrap();
+        let _ = s3.logout().await;
+        assert_eq!(repeat_sum.merged_ghost_folders, 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

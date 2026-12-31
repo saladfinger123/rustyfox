@@ -20,7 +20,10 @@ mod outbox;
 #[cfg(test)]
 mod tests;
 
-pub use accounts_folders::{FolderStats, FolderSyncSnapshot, RebuildMessageRow, ResolvedRoleFolder};
+pub use accounts_folders::{
+    FolderIdRedirect, FolderStats, FolderSyncSnapshot, GhostFolderMergeItem,
+    GhostFolderReconcileReport, ListedServerFolder, RebuildMessageRow, ResolvedRoleFolder,
+};
 pub use drafts_imap::PendingImapOp;
 pub use rustyfox_core::model::RolledBackMoveOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
