@@ -887,6 +887,7 @@ pub(crate) struct McpSettingsSnapshot {
     pub(crate) mode_badge: String,
     pub(crate) policy_path: String,
     pub(crate) stdio_config_json: String,
+    pub(crate) mcp_client_configs: Vec<rustyfox_mcp_core::McpClientConfigSnippet>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]

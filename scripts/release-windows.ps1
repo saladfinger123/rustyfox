@@ -48,6 +48,7 @@ $rootCargoPath = Join-Path $repoRoot 'Cargo.toml'
 $pkgJsonPath = Join-Path $repoRoot 'apps\rustyfox-desktop\package.json'
 $tauriCargoPath = Join-Path $repoRoot 'apps\rustyfox-desktop\src-tauri\Cargo.toml'
 $tauriConfPath = Join-Path $repoRoot 'apps\rustyfox-desktop\src-tauri\tauri.conf.json'
+$skillMdPath = Join-Path $repoRoot 'skills\rustyfox\SKILL.md'
 $changelogPath = Join-Path $repoRoot 'CHANGELOG.md'
 
 $archSpecs = [ordered]@{
@@ -72,15 +73,18 @@ function Read-ManifestVersions {
     $pkgJson = Get-Content -Raw -Encoding UTF8 $pkgJsonPath | ConvertFrom-Json
     $tauriCargo = Get-Content -Raw -Encoding UTF8 $tauriCargoPath
     $tauriConf = Get-Content -Raw -Encoding UTF8 $tauriConfPath | ConvertFrom-Json
+    $skillMd = Get-Content -Raw -Encoding UTF8 $skillMdPath
 
     $rootMatch = [regex]::Match($rootCargo, '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
     $tauriMatch = [regex]::Match($tauriCargo, '(?ms)\[package\].*?^version\s*=\s*"([^"]+)"')
+    $skillMatch = [regex]::Match($skillMd, '(?ms)\A---\r?\n.*?^version:\s*"?([^"\r\n]+)"?\r?$.*?^---')
 
     return [ordered]@{
         'Cargo.toml' = $(if ($rootMatch.Success) { $rootMatch.Groups[1].Value } else { '<missing>' })
         'package.json' = [string]$pkgJson.version
         'src-tauri/Cargo.toml' = $(if ($tauriMatch.Success) { $tauriMatch.Groups[1].Value } else { '<missing>' })
         'tauri.conf.json' = [string]$tauriConf.version
+        'skills/rustyfox/SKILL.md' = $(if ($skillMatch.Success) { $skillMatch.Groups[1].Value.Trim() } else { '<missing>' })
     }
 }
 
@@ -104,6 +108,10 @@ function Set-ManifestVersions {
     $tauriConf = Get-Content -Raw -Encoding UTF8 $tauriConfPath
     $confNext = [regex]::Replace($tauriConf, '(?m)^(\s*"version"\s*:\s*")[^"]+(")', "`${1}$TargetVersion`${2}", 1)
     [System.IO.File]::WriteAllText($tauriConfPath, $confNext, $utf8NoBom)
+
+    $skillMd = Get-Content -Raw -Encoding UTF8 $skillMdPath
+    $skillNext = [regex]::Replace($skillMd, '(?m)^(version:\s*")[^"]+(")', "`${1}$TargetVersion`${2}", 1)
+    [System.IO.File]::WriteAllText($skillMdPath, $skillNext, $utf8NoBom)
 }
 
 function Run-Checked {
@@ -150,7 +158,7 @@ try {
 
     $versionsBefore = Read-ManifestVersions
     if ($BumpVersion -and -not $DryRun) {
-        Write-Host "Bumping 4 version manifests to $Version..." -ForegroundColor Yellow
+        Write-Host "Bumping 5 version manifests (incl. skills/rustyfox/SKILL.md) to $Version..." -ForegroundColor Yellow
         Set-ManifestVersions -TargetVersion $Version
         $versionsBefore = Read-ManifestVersions
     }
@@ -158,7 +166,7 @@ try {
     if (-not $BumpVersion) {
         foreach ($entry in $versionsBefore.GetEnumerator()) {
             if ($entry.Value -ne $Version) {
-                throw "Version mismatch in $($entry.Key): found '$($entry.Value)', expected '$Version' (pass -BumpVersion to update all 4 files)."
+                throw "Version mismatch in $($entry.Key): found '$($entry.Value)', expected '$Version' (pass -BumpVersion to update all 5 files)."
             }
         }
     }

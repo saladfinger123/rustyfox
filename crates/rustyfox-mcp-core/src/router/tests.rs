@@ -2056,3 +2056,156 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn c3_c4_sep2640_skills_and_instructions_work_with_2025_03_26_and_2025_11_25() {
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_c4_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = McpContext::new(dir.clone(), dir.join("mcp_policy.toml"), "http");
+        let tok = "sep2640-test-token-0123456789abcdef";
+        let handle = crate::http::spawn_embedded_http_server(ctx.clone(), "127.0.0.1:0", tok.into())
+            .await
+            .unwrap();
+        let addr = handle.bind_addr;
+
+        // Helper for Streamable HTTP POST
+        async fn post(addr: std::net::SocketAddr, tok: &str, sid: Option<&str>, body: Value) -> (u16, Option<String>, Value) {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let raw_body = body.to_string();
+            let sid_hdr = sid.map(|s| format!("Mcp-Session-Id: {s}\r\n")).unwrap_or_default();
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\n{sid_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{raw_body}",
+                raw_body.len()
+            );
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).await.unwrap();
+            let sep = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&resp[..sep]);
+            let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            let next_sid = head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("mcp-session-id").then(|| v.trim().to_string())
+            });
+            let is_chunked = head.lines().any(|l| {
+                l.split_once(':').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                })
+            });
+            let raw_slice = &resp[sep + 4..];
+            let decoded_bytes = if is_chunked {
+                let mut out = Vec::new();
+                let mut i = 0usize;
+                while i < raw_slice.len() {
+                    let Some(rel) = raw_slice[i..].windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    let sz_str = std::str::from_utf8(&raw_slice[i..i + rel]).unwrap_or("").trim();
+                    let Ok(sz) = usize::from_str_radix(sz_str.split(';').next().unwrap_or(""), 16) else {
+                        break;
+                    };
+                    i += rel + 2;
+                    if sz == 0 || i + sz > raw_slice.len() {
+                        break;
+                    }
+                    out.extend_from_slice(&raw_slice[i..i + sz]);
+                    i += sz + 2;
+                }
+                out
+            } else {
+                raw_slice.to_vec()
+            };
+            let body_str = String::from_utf8_lossy(&decoded_bytes).trim().to_string();
+            let val = if body_str.is_empty() {
+                Value::Null
+            } else if let Ok(v) = serde_json::from_str::<Value>(&body_str) {
+                v
+            } else {
+                body_str
+                    .lines()
+                    .filter_map(|l| l.trim().strip_prefix("data:"))
+                    .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+                    .next()
+                    .unwrap_or_else(|| panic!("failed to parse HTTP body: {body_str:?}"))
+            };
+            (status, next_sid, val)
+        }
+
+        // 1. 2025-11-25 client gets instructions, SEP-2640 capability, skills/list, skills/get, and resources/read
+        let (st, sid_opt, init_11) = post(
+            addr,
+            tok,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }
+            }),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sid = sid_opt.unwrap();
+        assert_eq!(init_11["result"]["protocolVersion"], "2025-11-25");
+        assert!(init_11["result"]["instructions"].as_str().unwrap().chars().count() <= crate::MAX_INSTRUCTIONS_CHARS);
+        assert!(init_11["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"].is_object());
+
+        let _ = post(addr, tok, Some(&sid), json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} })).await;
+
+        let (st_ls, _, ls_val) = post(addr, tok, Some(&sid), json!({ "jsonrpc": "2.0", "id": 2, "method": "skills/list", "params": {} })).await;
+        assert_eq!(st_ls, 200);
+        assert_eq!(ls_val["result"]["skills"][0]["uri"], crate::RUSTYFOX_SKILL_URI);
+
+        let (st_gs, _, gs_val) = post(
+            addr,
+            tok,
+            Some(&sid),
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "skills/get", "params": { "uri": crate::RUSTYFOX_SKILL_URI } }),
+        )
+        .await;
+        assert_eq!(st_gs, 200);
+        assert_eq!(gs_val["result"]["skill"]["frontmatter"]["name"], "rustyfox");
+
+        let (st_rr, _, rr_val) = post(
+            addr,
+            tok,
+            Some(&sid),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": { "uri": crate::RUSTYFOX_SKILL_URI } }),
+        )
+        .await;
+        assert_eq!(st_rr, 200);
+        assert_eq!(rr_val["result"]["contents"][0]["text"], crate::SKILL_MD_CONTENT);
+
+        // 2. Older 2025-03-26 client continues to negotiate cleanly without breakage
+        let (st_old, sid_old_opt, init_old) = post(
+            addr,
+            tok,
+            None,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "legacy", "version": "1" } }
+            }),
+        )
+        .await;
+        assert_eq!(st_old, 200);
+        let sid_old = sid_old_opt.unwrap();
+        assert_eq!(init_old["result"]["protocolVersion"], "2025-03-26");
+        let _ = post(addr, tok, Some(&sid_old), json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} })).await;
+        let (st_call_old, _, call_old) = post(
+            addr,
+            tok,
+            Some(&sid_old),
+            json!({ "jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": { "name": "list_accounts", "arguments": {} } }),
+        )
+        .await;
+        assert_eq!(st_call_old, 200);
+        assert_eq!(call_old["result"]["isError"], false);
+        assert!(call_old["result"].get("structuredContent").is_none(), "2025-03-26 must omit structuredContent");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+

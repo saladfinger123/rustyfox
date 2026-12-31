@@ -743,6 +743,23 @@ export const api = {
 
   listMcpApprovals: bridge("listMcpApprovals"),
 
+  listSkillTargets: bridge("listSkillTargets"),
+
+  async installSkillTargets(targetIds: string[], force = false) {
+    if (isTauriRuntime()) return commands.installSkillTargets(targetIds, force);
+    return (await getPreviewApi()).installSkillTargets(targetIds, force);
+  },
+
+  async uninstallSkillTarget(targetId: string): Promise<boolean> {
+    if (isTauriRuntime()) return commands.uninstallSkillTarget(targetId);
+    return (await getPreviewApi()).uninstallSkillTarget(targetId);
+  },
+
+  async exportSkillToDir(destDir: string, force = false): Promise<string> {
+    if (isTauriRuntime()) return commands.exportSkillToDir(destDir, force);
+    return (await getPreviewApi()).exportSkillToDir(destDir, force);
+  },
+
   async resolveMcpApproval(
     requestId: string,
     contentHash: string,

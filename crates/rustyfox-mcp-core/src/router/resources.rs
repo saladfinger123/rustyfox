@@ -102,6 +102,11 @@ fn read_resource_contents_sync(
     ctx: &McpContext,
     uri: &str,
 ) -> Result<Vec<ResourceContents>, (i32, String)> {
+    // Bundled SEP-2640 skill documentation contains zero user mailbox data and stays readable
+    // even before a local mailbox database has been initialized.
+    if uri == crate::skill::RUSTYFOX_SKILL_URI {
+        return Ok(crate::skill::bundled_skill_resource_contents());
+    }
     let policy = ctx.load_policy();
     if !policy.permissions.allow_read {
         return Err((-32001, "MCP policy denies allow_read".to_string()));

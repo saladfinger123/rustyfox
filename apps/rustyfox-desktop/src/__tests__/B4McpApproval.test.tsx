@@ -75,6 +75,17 @@ function makeMcpSnapshot(
     mode_badge: allowSend === false ? "RO" : "RW",
     policy_path: "C:\\demo\\mcp_policy.toml",
     stdio_config_json: "{}",
+    mcp_client_configs: [
+      {
+        id: "standard_mcp_servers",
+        label_en: "Claude Code / Cursor",
+        label_zh: "Claude Code / Cursor",
+        target_file: "~/.cursor/mcp.json",
+        format: "json",
+        snippet: "{}",
+        doc_url: "https://cursor.com/docs/context/mcp",
+      },
+    ],
   };
 }
 
@@ -247,6 +258,7 @@ describe("B4 MCP interactive ask approval modal & tri-state McpTab", () => {
     mockIPC((cmd, args) => {
       if (cmd === "get_mcp_settings") return currentSnapshot;
       if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_skill_targets") return [];
       if (cmd === "save_mcp_policy_ui") {
         const pol = (args as { policy: McpSettingsSnapshot["policy"] }).policy;
         savedPolicies.push(pol);

@@ -2780,6 +2780,30 @@ export const previewApi = {
         null,
         2,
       ),
+      mcp_client_configs: [
+        {
+          id: "standard_mcp_servers",
+          label_en: "Claude Code / Cursor / Gemini CLI / Antigravity / Windsurf",
+          label_zh: "Claude Code / Cursor / Gemini CLI / Antigravity / Windsurf",
+          target_file: "~/.cursor/mcp.json",
+          format: "json",
+          snippet: JSON.stringify(
+            { mcpServers: { rustyfox: { command: "rustyfox-mcp.exe", args: [] } } },
+            null,
+            2,
+          ),
+          doc_url: "https://cursor.com/docs/context/mcp",
+        },
+        {
+          id: "codex",
+          label_en: "OpenAI Codex",
+          label_zh: "OpenAI Codex",
+          target_file: "~/.codex/config.toml",
+          format: "toml",
+          snippet: "[mcp_servers.rustyfox]\ncommand = \"rustyfox-mcp.exe\"\nargs = []\n",
+          doc_url: "https://developers.openai.com/codex/mcp",
+        },
+      ],
     };
   },
 
@@ -2795,6 +2819,69 @@ export const previewApi = {
 
   async listMcpApprovals() {
     return [];
+  },
+
+  async listSkillTargets(): Promise<import("./types").SkillTargetStatus[]> {
+    return [
+      {
+        target_id: "shared_agents",
+        title_en: "Shared Agent Skills Standard",
+        title_zh: "通用 Agent Skills 标准目录",
+        display_dir: "~/.agents/skills/rustyfox/",
+        resolved_path: "C:\\Users\\demo\\.agents\\skills\\rustyfox",
+        doc_url: "https://developers.openai.com/codex/skills",
+        verified_date: "2026-12-31",
+        detected: true,
+        detected_agents: ["Codex", "Cursor"],
+        covered_agents: [
+          "Codex",
+          "Gemini CLI",
+          "Cursor",
+          "GitHub Copilot / VS Code",
+          "OpenCode",
+          "Goose",
+          "Pi",
+        ],
+        state: "not_installed",
+        installed_version: null,
+        bundled_version: "0.4.0",
+      },
+      {
+        target_id: "claude_code",
+        title_en: "Claude Code",
+        title_zh: "Claude Code",
+        display_dir: "~/.claude/skills/rustyfox/",
+        resolved_path: "C:\\Users\\demo\\.claude\\skills\\rustyfox",
+        doc_url: "https://code.claude.com/docs/en/skills",
+        verified_date: "2026-12-31",
+        detected: true,
+        detected_agents: ["Claude Code"],
+        covered_agents: ["Claude Code"],
+        state: "up_to_date",
+        installed_version: "0.4.0",
+        bundled_version: "0.4.0",
+      },
+    ];
+  },
+
+  async installSkillTargets(
+    targetIds: string[],
+    _force = false,
+  ): Promise<import("./types").SkillInstallOutcome[]> {
+    return targetIds.map((id) => ({
+      target_id: id,
+      installed_path: `C:\\Users\\demo\\skills\\${id}\\SKILL.md`,
+      state: "up_to_date",
+      skipped_conflict: false,
+    }));
+  },
+
+  async uninstallSkillTarget(_targetId: string): Promise<boolean> {
+    return true;
+  },
+
+  async exportSkillToDir(destDir: string, _force = false): Promise<string> {
+    return `${destDir}\\rustyfox\\SKILL.md`;
   },
 
   async resolveMcpApproval(_requestId: string, _contentHash: string, _approved: boolean): Promise<void> {},

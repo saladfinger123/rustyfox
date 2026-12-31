@@ -32,7 +32,12 @@
    - **Never expose any MCP tool that edits `mcp_policy.toml` or approves requests**. Policy changes happen only in desktop UI or by editing the file directly; approvals happen only via desktop UI IPC.
    - `max_sends_per_hour` is enforced by rolling 1-hour aggregation over SQLite `mcp_audit_log` (never process-local in-memory counters).
 
-5. **Anti-AI-Slop Desktop UI (`docs/DESIGN.md`)**:
+5. **MCP & Agent Skill Sync (Permanent Release Rule)**:
+   - Every release MUST keep the MCP server (`rustyfox-mcp-core`, `rustyfox-mcp`) and the single-source skill (`skills/rustyfox/SKILL.md`, embedded into both `rustyfox-mcp` and Desktop) in sync, including tool names, permissions, search operators, and version (`scripts/release-windows.ps1` bumps and checks `skills/rustyfox/SKILL.md` alongside the Cargo/Tauri/npm manifests; `check-all.ps1` and CI fail on drift).
+   - Whenever adding or changing a user-facing capability, evaluate whether AI agents should also access it via MCP; if intentionally omitted (e.g., policy modification, credential/account deletion, or destructive bulk ops), record the reason in `docs/FEATURE_MAPPING.md` or the PR/release notes.
+   - Desktop, `rustyfox-mcp`, and `rustyfox-cli` MUST share `rustyfox_storage::resolve_default_data_dir` so all three resolve the exact same data directory; standalone MCP must never create an empty database or `Mail/` directory on missing data.
+
+6. **Anti-AI-Slop Desktop UI (`docs/DESIGN.md`)**:
    - Macro-inspired 5-tier neutral Light (`#F5F5F5`/`#FCFCFC`/`#FFFFFF`) & Dark (`#0E0E0E`/`#121212`/`#191919`) surfaces with persisted `Light` / `Dark` / `System` theme switching, 1px crisp edge-to-edge hairlines, restrained Macro Blue (default) or Rust-Fox Copper accents, and Thunderbird-style multi-tab workspace (`mail`, `message`, `compose`, `filters_labels`, `accounts_archive`, `mcp`).
    - **Forbidden**: CSS gradients, purple/indigo AI palettes, `backdrop-filter`/fake glass inside content panes (native Windows 11 Mica applies only to outer frame/sidebar via `window-vibrancy`), `Sparkles`/`Wand2`/`Bot` icons, SaaS card-in-card nesting, heavy drop shadows (`shadow-xl`/`2xl`), oversized `rounded-2xl`/`3xl`.
    - Reading pane `<iframe>` must enforce strict CSP (`default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'`), route `mailto:` clicks to an in-app Compose tab, and route external `http(s)` links to the system default browser via `open_external_url`.

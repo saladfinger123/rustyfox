@@ -1,0 +1,195 @@
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { afterEach, describe, expect, it } from "vitest";
+import { McpTab } from "../components/McpTab";
+import type { McpSettingsSnapshot, SkillTargetStatus } from "../types";
+
+function makeSnapshot(): McpSettingsSnapshot {
+  return {
+    policy: {
+      server: { http_enabled: true, http_bind: "127.0.0.1:47291", require_bearer_token: true },
+      permissions: {
+        allow_read: true,
+        allow_draft: false,
+        allow_attachment_write: false,
+        allow_mark_read_flag: false,
+        allow_move_archive_label: false,
+        allow_delete: false,
+        allow_permanent_delete: false,
+        allow_send: false,
+      },
+      limits: {
+        max_sends_per_hour: 20,
+        max_attachment_read_mb: 10,
+        max_recipients_per_send: 20,
+        approval_timeout_secs: 55,
+        allowed_accounts: [],
+        allowed_recipient_domains: [],
+      },
+    },
+    bearer_token: "rfx_test_1234567890abcdef1234567890",
+    token_warning: null,
+    endpoint: "127.0.0.1:47291",
+    running: true,
+    mode_badge: "RO",
+    policy_path: "C:\\demo\\mcp_policy.toml",
+    stdio_config_json: "{\"mcpServers\":{\"rustyfox\":{\"command\":\"rustyfox-mcp.exe\",\"args\":[]}}}",
+    mcp_client_configs: [
+      {
+        id: "standard_mcp_servers",
+        label_en: "Claude Code / Cursor",
+        label_zh: "Claude Code / Cursor",
+        target_file: "~/.cursor/mcp.json",
+        format: "json",
+        snippet: "{\"mcpServers\":{\"rustyfox\":{\"command\":\"rustyfox-mcp.exe\",\"args\":[]}}}",
+        doc_url: "https://cursor.com/docs/context/mcp",
+      },
+      {
+        id: "codex",
+        label_en: "OpenAI Codex",
+        label_zh: "OpenAI Codex",
+        target_file: "~/.codex/config.toml",
+        format: "toml",
+        snippet: "[mcp_servers.rustyfox]\ncommand = \"rustyfox-mcp.exe\"\nargs = []\n",
+        doc_url: "https://developers.openai.com/codex/mcp",
+      },
+    ],
+  };
+}
+
+function makeTargets(): SkillTargetStatus[] {
+  return [
+    {
+      target_id: "shared_agents",
+      title_en: "Shared Agent Skills Standard",
+      title_zh: "通用 Agent Skills 标准目录",
+      display_dir: "~/.agents/skills/rustyfox/",
+      resolved_path: "C:\\Temp\\home\\.agents\\skills\\rustyfox",
+      doc_url: "https://developers.openai.com/codex/skills",
+      verified_date: "2026-12-31",
+      detected: true,
+      detected_agents: ["Codex", "Cursor"],
+      covered_agents: ["Codex", "Gemini CLI", "Cursor", "OpenCode", "Goose", "Pi"],
+      state: "not_installed",
+      installed_version: null,
+      bundled_version: "0.4.0",
+    },
+    {
+      target_id: "claude_code",
+      title_en: "Claude Code",
+      title_zh: "Claude Code",
+      display_dir: "~/.claude/skills/rustyfox/",
+      resolved_path: "C:\\Temp\\home\\.claude\\skills\\rustyfox",
+      doc_url: "https://code.claude.com/docs/en/skills",
+      verified_date: "2026-12-31",
+      detected: true,
+      detected_agents: ["Claude Code"],
+      covered_agents: ["Claude Code"],
+      state: "user_modified",
+      installed_version: "0.4.0",
+      bundled_version: "0.4.0",
+    },
+    {
+      target_id: "windsurf",
+      title_en: "Windsurf (Cascade)",
+      title_zh: "Windsurf (Cascade)",
+      display_dir: "~/.codeium/windsurf/skills/rustyfox/",
+      resolved_path: "C:\\Temp\\home\\.codeium\\windsurf\\skills\\rustyfox",
+      doc_url: "https://docs.windsurf.com/windsurf/cascade/skills",
+      verified_date: "2026-12-31",
+      detected: false,
+      detected_agents: [],
+      covered_agents: ["Windsurf"],
+      state: "not_installed",
+      installed_version: null,
+      bundled_version: "0.4.0",
+    },
+  ];
+}
+
+describe("C5 Multi-agent Skill Installer & MCP Client Config Snippets", () => {
+  afterEach(() => {
+    cleanup();
+    clearMocks();
+  });
+
+  it("sorts detected targets first, collapses undetected targets, installs selected, confirms conflict overwrite, uninstalls, and switches MCP config format", async () => {
+    const installCalls: Array<{ targetIds: string[]; force: boolean }> = [];
+    const uninstallCalls: string[] = [];
+    const exportCalls: Array<{ destDir: string; force: boolean }> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "get_mcp_settings") return makeSnapshot();
+      if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_skill_targets") return makeTargets();
+      if (cmd === "install_skill_targets") {
+        const a = args as { targetIds: string[]; force: boolean };
+        installCalls.push(a);
+        return a.targetIds.map((id) => ({
+          target_id: id,
+          installed_path: `C:\\Temp\\${id}\\SKILL.md`,
+          state: "up_to_date",
+          skipped_conflict: false,
+        }));
+      }
+      if (cmd === "uninstall_skill_target") {
+        const a = args as { targetId: string };
+        uninstallCalls.push(a.targetId);
+        return true;
+      }
+      if (cmd === "pick_dialog_path") return "C:\\Temp\\exported-skills";
+      if (cmd === "export_skill_to_dir") {
+        const a = args as { destDir: string; force: boolean };
+        exportCalls.push(a);
+        return `${a.destDir}\\rustyfox\\SKILL.md`;
+      }
+      return null;
+    });
+
+    render(<McpTab onPolicySaved={() => {}} />);
+
+    // Detected targets render immediately; undetected Windsurf is collapsed initially
+    await waitFor(() => {
+      expect(screen.getByText("~/.agents/skills/rustyfox/")).toBeTruthy();
+      expect(screen.getByText("~/.claude/skills/rustyfox/")).toBeTruthy();
+    });
+    expect(screen.queryByText("~/.codeium/windsurf/skills/rustyfox/")).toBeNull();
+
+    // Expanding undetected group reveals Windsurf
+    fireEvent.click(screen.getByRole("button", { name: /未检测到|undetected/i }));
+    expect(screen.getByText("~/.codeium/windsurf/skills/rustyfox/")).toBeTruthy();
+
+    // Clicking batch install invokes install_skill_targets with force=false
+    fireEvent.click(screen.getByRole("button", { name: /安装所选|Install Selected/i }));
+    await waitFor(() => {
+      expect(installCalls.length).toBe(1);
+    });
+    expect(installCalls[0].force).toBe(false);
+    expect(installCalls[0].targetIds).toContain("shared_agents");
+
+    // Clicking Overwrite on user_modified Claude Code opens confirmation dialog; confirming passes force=true
+    fireEvent.click(screen.getByRole("button", { name: /覆盖为最新版|Overwrite with Latest/i }));
+    const confirmBtn = await screen.findByRole("button", { name: /确认覆盖|Overwrite$/i });
+    fireEvent.click(confirmBtn);
+    await waitFor(() => {
+      expect(installCalls.some((c) => c.force === true && c.targetIds.includes("claude_code"))).toBe(true);
+    });
+
+    // Uninstall calls uninstall_skill_target for claude_code
+    fireEvent.click(screen.getByRole("button", { name: /卸载|Uninstall/i }));
+    await waitFor(() => {
+      expect(uninstallCalls).toContain("claude_code");
+    });
+
+    // Export to folder picks dir and calls export_skill_to_dir
+    fireEvent.click(screen.getByRole("button", { name: /导出 Skill 到文件夹|Export Skill to Folder/i }));
+    await waitFor(() => {
+      expect(exportCalls).toEqual([{ destDir: "C:\\Temp\\exported-skills", force: false }]);
+    });
+
+    // Client MCP config selector switches snippet to Codex TOML
+    const select = screen.getByRole("combobox");
+    fireEvent.change(select, { target: { value: "codex" } });
+    expect(screen.getByText(/\[mcp_servers\.rustyfox\]/)).toBeTruthy();
+  });
+});

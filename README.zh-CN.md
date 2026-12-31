@@ -25,7 +25,7 @@
 - **搜索**：支持中文，一两个字的词也能搜到。支持 `from:`、`has:attachment`、`after:` 等筛选语法。
 - **迁移**：可以导入 Thunderbird 的 `mbox` 归档，大文件也行。
 - **日常功能**：多标签页、会话视图、附件中心、通讯录、一键退订、`Ctrl+K` 命令面板。
-- **给 AI 助手用**：内置本机 MCP 服务。默认只读，发信和删信要你自己打开。
+- **给 AI 助手用**：内置本机 MCP 服务（支持自动重连、SEP-2640 Skills 扩展与内置多 Agent Skill 一键安装，覆盖 Claude Code、Antigravity、Windsurf 及 `~/.agents/skills/` 通用目录对应的 Codex、Gemini CLI、Cursor、GitHub Copilot / VS Code、OpenCode、Goose、Pi）。默认只读，草稿、整理、删信和发信均需手动开启。
 
 界面有简体中文和英文两种。
 

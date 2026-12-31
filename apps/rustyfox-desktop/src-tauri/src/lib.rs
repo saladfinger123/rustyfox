@@ -159,6 +159,10 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::org_mcp::list_mcp_approvals,
             commands::org_mcp::resolve_mcp_approval,
             commands::org_mcp::list_mcp_audit_log,
+            commands::org_mcp::list_skill_targets,
+            commands::org_mcp::install_skill_targets,
+            commands::org_mcp::uninstall_skill_target,
+            commands::org_mcp::export_skill_to_dir,
             commands::org_mcp::open_external_url,
             commands::org_mcp::open_data_dir,
             logging::get_diagnostics_summary,
@@ -244,6 +248,23 @@ pub fn run() {
     } else {
         let _ = std::fs::create_dir_all(&data_dir);
         let _ = StorageStore::open_file(&data_dir.join("rustyfox.db"));
+        // Silently update previously-installed, unmodified Agent Skill files after app upgrades.
+        // Never installs new targets on first launch and never overwrites user-modified files.
+        let skill_data_dir = data_dir.clone();
+        std::thread::spawn(move || {
+            if let Some(env) = rustyfox_mcp_core::DetectionEnv::from_system() {
+                let updated = rustyfox_mcp_core::auto_update_installed_skills(
+                    &skill_data_dir,
+                    &env.home_dir,
+                );
+                if !updated.is_empty() {
+                    eprintln!(
+                        "[rustyfox-desktop] auto-updated installed skill targets: {}",
+                        updated.join(", ")
+                    );
+                }
+            }
+        });
     }
 
     let (bearer_token, token_warning) = if demo_mode {

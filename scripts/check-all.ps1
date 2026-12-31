@@ -56,8 +56,12 @@ try {
         }
     }
 
-    Invoke-Step 'cargo-nextest (root workspace)' {
+    Invoke-Step 'cargo-nextest (root workspace, incl. SKILL.md <-> MCP consistency gate)' {
         & $cargoArm64 nextest run --workspace --target aarch64-pc-windows-msvc
+    }
+
+    Invoke-Step 'MCP & SKILL.md release consistency check' {
+        & $cargoArm64 nextest run -p rustyfox-mcp-core --target aarch64-pc-windows-msvc -E 'test(c6_skill_md_matches_code) | test(c3_server_instructions) | test(c4_sep2640)'
     }
 
     if (-not $SkipTauri) {

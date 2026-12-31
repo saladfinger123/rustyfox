@@ -25,7 +25,7 @@
 - **Search.** Works with Chinese, including one and two character words. Supports filters such as `from:`, `has:attachment` and `after:`.
 - **Migration.** Imports Thunderbird `mbox` archives, including very large ones.
 - **Everyday tools.** Tabs, conversation view, attachment center, contacts, one-click unsubscribe, `Ctrl+K` command palette.
-- **For AI assistants.** A local MCP server. It is read-only until you allow sending or deleting.
+- **For AI assistants.** A local MCP server with SEP-2640 skill discovery, auto-reconnect, and a built-in multi-agent skill installer (Claude Code, Antigravity, Windsurf, and the shared `~/.agents/skills/` standard for Codex, Gemini CLI, Cursor, GitHub Copilot / VS Code, OpenCode, Goose, and Pi). It is read-only until you allow drafts, organizing, deleting, or sending.
 
 The interface is available in English and Simplified Chinese.
 

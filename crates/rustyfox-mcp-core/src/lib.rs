@@ -5,6 +5,8 @@ pub mod events;
 pub mod http;
 pub mod policy;
 pub mod router;
+pub mod skill;
+pub mod skill_install;
 
 pub use approval::{
     ApprovalBrokerEvent, ApprovalDecision, ApprovalKind, ApprovalRequestPayload,
@@ -24,4 +26,16 @@ pub use policy::{
 pub use router::{
     McpContext, RustyFoxMcpServer, handle_jsonrpc_line, handle_jsonrpc_value,
     handle_jsonrpc_value_compat,
+};
+pub use skill::{
+    MAX_INSTRUCTIONS_CHARS, MCP_SERVER_INSTRUCTIONS, RUSTYFOX_SKILL_NAME, RUSTYFOX_SKILL_URI,
+    SKILL_MD_CONTENT, bundled_sep2640_skill, bundled_skill_resource,
+    bundled_skill_resource_contents, bundled_skill_sha256_hex,
+};
+pub use skill_install::{
+    AGENT_CATALOG, AGENT_DOCS_VERIFIED_DATE, AgentCatalogEntry, DetectionEnv,
+    McpClientConfigSnippet, SKILL_TARGETS, SkillInstallOutcome, SkillInstallState,
+    SkillTargetSpec, SkillTargetStatus, auto_update_installed_skills,
+    build_mcp_client_config_snippets, export_skill_to_folder, install_skill_targets,
+    list_skill_targets, uninstall_skill_target,
 };

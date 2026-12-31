@@ -80,11 +80,13 @@ describe("Phase 5 secondary tabs", () => {
       mode_badge: "RO",
       policy_path: "C:\\demo\\mcp_policy.toml",
       stdio_config_json: "{}",
+      mcp_client_configs: [],
     };
 
     mockIPC((cmd, args) => {
       if (cmd === "get_mcp_settings") return snapshot;
       if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_skill_targets") return [];
       if (cmd === "save_mcp_policy_ui") {
         savedPolicies.push((args as { policy: unknown }).policy);
         return (args as { policy: unknown }).policy;
@@ -587,11 +589,13 @@ describe("Phase 5 secondary tabs", () => {
       mode_badge: "RO",
       policy_path: "C:\\demo\\mcp_policy.toml",
       stdio_config_json: "{}",
+      mcp_client_configs: [],
     };
 
     mockIPC((cmd) => {
       if (cmd === "get_mcp_settings") return snapshot;
       if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_skill_targets") return [];
       if (cmd === "list_filters") return [];
       return null;
     });

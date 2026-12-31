@@ -124,6 +124,10 @@ export const commands = {
 	listMcpApprovals: (options?: InvokeOptions) => __TAURI_INVOKE<ApprovalRequestPayload_Serialize[]>("list_mcp_approvals", undefined, options),
 	resolveMcpApproval: (requestId: string, contentHash: string, approved: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("resolve_mcp_approval", { requestId, contentHash, approved }, options),
 	listMcpAuditLog: (limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<AuditLogEntry_Serialize[]>("list_mcp_audit_log", { limit }, options),
+	listSkillTargets: (options?: InvokeOptions) => __TAURI_INVOKE<SkillTargetStatus_Serialize[]>("list_skill_targets", undefined, options),
+	installSkillTargets: (targetIds: string[], force: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SkillInstallOutcome[]>("install_skill_targets", { targetIds, force }, options),
+	uninstallSkillTarget: (targetId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("uninstall_skill_target", { targetId }, options),
+	exportSkillToDir: (destDir: string, force: boolean, options?: InvokeOptions) => __TAURI_INVOKE<string>("export_skill_to_dir", { destDir, force }, options),
 	openExternalUrl: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("open_external_url", { url }, options),
 	openDataDir: (options?: InvokeOptions) => __TAURI_INVOKE<null>("open_data_dir", undefined, options),
 	getDiagnosticsSummary: (options?: InvokeOptions) => __TAURI_INVOKE<string>("get_diagnostics_summary", undefined, options),
@@ -881,6 +885,16 @@ export type MailtoPayload = {
 	body: string,
 };
 
+export type McpClientConfigSnippet = {
+	id: string,
+	label_en: string,
+	label_zh: string,
+	target_file: string,
+	format: string,
+	snippet: string,
+	doc_url: string,
+};
+
 export type McpLimits = McpLimits_Serialize | McpLimits_Deserialize;
 
 export type McpLimits_Deserialize = {
@@ -982,6 +996,7 @@ export type McpSettingsSnapshot_Deserialize = {
 	mode_badge: string,
 	policy_path: string,
 	stdio_config_json: string,
+	mcp_client_configs: McpClientConfigSnippet[],
 };
 
 export type McpSettingsSnapshot_Serialize = {
@@ -993,6 +1008,7 @@ export type McpSettingsSnapshot_Serialize = {
 	mode_badge: string,
 	policy_path: string,
 	stdio_config_json: string,
+	mcp_client_configs: McpClientConfigSnippet[],
 };
 
 export type MessageHeader = MessageHeader_Serialize | MessageHeader_Deserialize;
@@ -1567,6 +1583,49 @@ export type Signature_Serialize = {
 	is_default_new: boolean,
 	is_default_reply: boolean,
 	updated_at: number,
+};
+
+export type SkillInstallOutcome = {
+	target_id: string,
+	installed_path: string,
+	state: SkillInstallState,
+	skipped_conflict: boolean,
+};
+
+export type SkillInstallState = "not_installed" | "up_to_date" | "update_available" | "user_modified";
+
+export type SkillTargetStatus = SkillTargetStatus_Serialize | SkillTargetStatus_Deserialize;
+
+export type SkillTargetStatus_Deserialize = {
+	target_id: string,
+	title_en: string,
+	title_zh: string,
+	display_dir: string,
+	resolved_path: string,
+	doc_url: string,
+	verified_date: string,
+	detected: boolean,
+	detected_agents: string[],
+	covered_agents: string[],
+	state: SkillInstallState,
+	installed_version?: string | null,
+	bundled_version: string,
+};
+
+export type SkillTargetStatus_Serialize = {
+	target_id: string,
+	title_en: string,
+	title_zh: string,
+	display_dir: string,
+	resolved_path: string,
+	doc_url: string,
+	verified_date: string,
+	detected: boolean,
+	detected_agents: string[],
+	covered_agents: string[],
+	state: SkillInstallState,
+	installed_version: string | null,
+	bundled_version: string,
 };
 
 export type SyncDownloadScope = "headers_only" | "body_only" | "full";

@@ -776,6 +776,7 @@ pub fn resource_definitions() -> Vec<Resource> {
         Resource::new("rustyfox://mailbox/inbox", "Recent Inbox Messages")
             .with_description("Recent inbox message headers across all allowed accounts with untrusted content framing notice.")
             .with_mime_type("application/json"),
+        crate::skill::bundled_skill_resource(),
     ]
 }
 

@@ -12,11 +12,13 @@ use chrono::Utc;
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-        InitializeResult, ListResourceTemplatesResult, ListResourcesResult, ListToolsResult,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        GetSkillRequestParams, GetSkillResult, Implementation, InitializeResult,
+        ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
         ReadResourceResult, ResourceUpdatedNotificationParam, ResourcesCapability,
-        ServerCapabilities, ServerConfig, SubscribeRequestParams, UnsubscribeRequestParams,
+        SKILLS_EXTENSION_ID, ServerCapabilities, ServerConfig, SubscribeRequestParams,
+        UnsubscribeRequestParams,
     },
     service::{Peer, RequestContext},
 };
@@ -37,7 +39,7 @@ use crate::{
 
 mod authz;
 mod resources;
-mod schema;
+pub(crate) mod schema;
 mod tools_async;
 mod tools_sync;
 
@@ -333,10 +335,12 @@ impl ServerHandler for RustyFoxMcpServer {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources_with(res_cap)
+            .enable_skills()
             .build();
         let mut info = InitializeResult::new(capabilities);
         info.protocol_version = ProtocolVersion::V_2025_11_25;
         info.server_info = Implementation::new("rustyfox-mcp", env!("CARGO_PKG_VERSION"));
+        info.instructions = Some(crate::skill::MCP_SERVER_INSTRUCTIONS.to_string());
         info
     }
 
@@ -347,6 +351,31 @@ impl ServerHandler for RustyFoxMcpServer {
             ProtocolVersion::V_2025_11_25,
         ];
         Cow::Borrowed(VERSIONS)
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(ListSkillsResult::with_all_items(vec![
+            crate::skill::bundled_sep2640_skill(),
+        ]))
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        if request.uri == crate::skill::RUSTYFOX_SKILL_URI {
+            Ok(GetSkillResult::new(crate::skill::bundled_sep2640_skill()))
+        } else {
+            Err(McpError::invalid_params(
+                format!("unknown skill {}", request.uri),
+                None,
+            ))
+        }
     }
 
     async fn list_tools(
@@ -527,12 +556,16 @@ pub async fn handle_jsonrpc_value_compat(
                 "protocolVersion": negotiated,
                 "capabilities": {
                     "tools": { "listChanged": false },
-                    "resources": { "subscribe": true, "listChanged": false }
+                    "resources": { "subscribe": true, "listChanged": false },
+                    "extensions": {
+                        SKILLS_EXTENSION_ID: {}
+                    }
                 },
                 "serverInfo": {
                     "name": "rustyfox-mcp",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": crate::skill::MCP_SERVER_INSTRUCTIONS
             }))
         }
         "ping" => Ok(json!({})),
@@ -543,6 +576,22 @@ pub async fn handle_jsonrpc_value_compat(
             Ok(json!({ "resourceTemplates": schema::resource_template_definitions() }))
         }
         "resources/read" => resources::dispatch_resource_read(ctx, params).await,
+        "skills/list" => Ok(json!({
+            "skills": [crate::skill::bundled_sep2640_skill()]
+        })),
+        "skills/get" => {
+            let uri = params
+                .get("uri")
+                .and_then(Value::as_str)
+                .ok_or((-32602, "missing skill uri".to_string()));
+            match uri {
+                Ok(u) if u == crate::skill::RUSTYFOX_SKILL_URI => Ok(json!({
+                    "skill": crate::skill::bundled_sep2640_skill()
+                })),
+                Ok(u) => Err((-32602, format!("unknown skill {u}"))),
+                Err(e) => Err(e),
+            }
+        }
         "resources/subscribe" => {
             let uri = params
                 .get("uri")

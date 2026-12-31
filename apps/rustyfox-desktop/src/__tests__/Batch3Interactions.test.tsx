@@ -238,10 +238,12 @@ describe("Batch 3 (D5 TitleBar/StatusBar MCP, D6 Header/Attachments, D7 List-fir
       mode_badge: "RO",
       policy_path: "C:\\demo\\mcp_policy.toml",
       stdio_config_json: "{}",
+      mcp_client_configs: [],
     };
     mockIPC((cmd) => {
       if (cmd === "get_mcp_settings") return snapshot;
       if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_skill_targets") return [];
       return null;
     });
 

@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **Unified Data Directory Resolution & Standalone MCP Guard**:
+  - Extracted shared read-only `rustyfox_storage::resolve_data_dir_with` / `resolve_default_data_dir` used by Desktop, `rustyfox-mcp`, and `rustyfox-cli`. Automatically recovers users whose `%LOCALAPPDATA%\RustyFox` received an accidental empty shell while real data lives in `%LOCALAPPDATA%\dev.rustyfox.mail`, preserves legacy `%LOCALAPPDATA%\RustyFox` installs with real data, applies a deterministic richness/recency tie-breaker with explicit warning when both directories hold real data (never deleting, moving, or merging user files), and prevents standalone `rustyfox-mcp` from creating an empty database or `Mail/` directory on read-only calls.
+- **Strict MCP Input Validation & Parameter Docs**:
+  - Replaced silent deserialization fallbacks across MCP tools with strict `#[serde(deny_unknown_fields)]` validation and actionable `-32602` error messages naming expected fields and formats; added concise schema descriptions for every tool input field, flexible string/array `to`/`cc` support, and updated tri-state policy denial wording (`"ask"` or `true`).
+- **Faster Windows NSIS Installer PATH Broadcast**:
+  - Replaced blocking `SendMessage ... /TIMEOUT=5000` in `nsis/hooks.nsh` (install and uninstall) with `user32::SendMessageTimeoutW(..., SMTO_ABORTIFHUNG, 200, ...)` so hung desktop windows are skipped immediately while keeping the UTF-16 `"Environment"` pointer valid during the broadcast.
+
+### Added
+- **Enhanced MCP Tools (22 total) & Dynamic Auto-Reconnect**:
+  - Upgraded `search_messages` with optional `account_id`, `folder_id`, `offset`, `total`, `has_more`, `local_coverage`, and `has_blocking_error` / `blocking_notice`, enforcing `allowed_accounts` across pagination, totals, and local coverage with zero unauthorized-account leakage.
+  - Added `create_reply_draft`, `list_drafts`, and `get_draft`, and extended `reply_email` with `reply_all` (default `false`), extra `cc`, `Reply-To` honoring, own-address exclusion, and deduplication across all recipient checks and approval prompts.
+  - Added default body truncation limits (`get_message` 8,000 chars + `body_offset` continuation; `get_thread` pagination + 4,000-char per-message cap) without breaking untrusted-content nonce boundaries, a 256 KiB inline base64 cap on `extract_attachment` with file-export guidance, and compact `content` summary handling to avoid duplicating large `structuredContent` payloads.
+  - Upgraded `rustyfox-mcp` stdio bridge to auto-connect when Desktop starts after the AI client, seamlessly fall back to local SQLite for read-only calls if Desktop closes mid-session, and reconnect when Desktop reopens, while never falling back or retrying send tools or uncertain post-dispatch writes.
+- **Single-Source Skill Distribution, SEP-2640 & Multi-Agent Installer**:
+  - Embedded `skills/rustyfox/SKILL.md` as the single source of truth into both `rustyfox-mcp` and Desktop, added concise `<=2,000`-char server `instructions`, and exposed the official SEP-2640 (`io.modelcontextprotocol/skills`) extension (`skills/list`, `skills/get`, `skill://rustyfox/SKILL.md`) via `rmcp 3.16.0` while preserving `2025-03-26`–`2025-11-25` client compatibility.
+  - Added a declarative multi-agent skill installer in **Settings -> MCP & Security** (detecting local agents by existence checks only, deduplicating shared `~/.agents/skills/` targets, requiring explicit user click for first-time install, auto-updating unmodified skills on upgrade, protecting user-modified files, uninstalling only RustyFox's `SKILL.md`, blocking symlink/NTFS junction escapes, exporting to arbitrary folders, and providing copy-only per-agent MCP config snippets).
+  - Added automated `SKILL.md` <-> MCP code consistency checks to `check-all.ps1`, CI, and `release-windows.ps1`.
+
 ## [0.4.0] - 2026-12-31
 
 ### Added

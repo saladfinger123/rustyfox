@@ -35,6 +35,7 @@ import type {
   LabelWithCounts,
   LocalCoverageReason,
   MailtoPayload,
+  McpClientConfigSnippet,
   McpPolicy_Serialize,
   McpSettingsSnapshot_Serialize,
   MessageHeader_Serialize,
@@ -58,6 +59,9 @@ import type {
   SearchFilterDraft_Serialize,
   SearchLocalCoverage_Serialize,
   SearchMatchContext,
+  SkillInstallOutcome,
+  SkillInstallState,
+  SkillTargetStatus_Serialize,
   SearchMatchField,
   SearchWarningKind,
   SearchWarning_Serialize,
@@ -98,6 +102,7 @@ export type {
   LabelWithCounts,
   LocalCoverageReason,
   MailtoPayload,
+  McpClientConfigSnippet,
   MessageSyncState,
   MessageWarning,
   MessageWarningKind,
@@ -113,6 +118,8 @@ export type {
   SearchWarningKind,
   SenderAuthStatus,
   ShellStatus,
+  SkillInstallOutcome,
+  SkillInstallState,
   SyncDownloadScope,
   SyncTimeWindow,
   TlsMode,
@@ -142,6 +149,7 @@ export type WritePermission = boolean | "ask";
 export type ApprovalRequestPayload = ApprovalRequestPayload_Serialize;
 export type McpPolicy = McpPolicy_Serialize;
 export type McpSettingsSnapshot = McpSettingsSnapshot_Serialize;
+export type SkillTargetStatus = SkillTargetStatus_Serialize;
 export type MessageHeader = MessageHeader_Serialize;
 export type MessageListPage = MessageListPage_Serialize;
 export type ParsedSearchQueryResult = ParsedSearchQueryResult_Serialize;

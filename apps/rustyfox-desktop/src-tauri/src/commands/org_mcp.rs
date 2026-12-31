@@ -478,15 +478,11 @@ pub(crate) async fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSe
         let policy = load_or_default_policy(&policy_path).map_err(|e| e.to_string())?;
         let endpoint = endpoint.unwrap_or_else(|| policy.server.http_bind.clone());
         let mcp_command = resolve_mcp_stdio_command_from_exe(std::env::current_exe().ok().as_deref());
-        let stdio_config_json = serde_json::to_string_pretty(&serde_json::json!({
-            "mcpServers": {
-                "rustyfox": {
-                    "command": mcp_command,
-                    "args": []
-                }
-            }
-        }))
-        .unwrap_or_default();
+        let mcp_client_configs = rustyfox_mcp_core::build_mcp_client_config_snippets(&mcp_command);
+        let stdio_config_json = mcp_client_configs
+            .first()
+            .map(|c| c.snippet.clone())
+            .unwrap_or_default();
         Ok(McpSettingsSnapshot {
             mode_badge: if !policy.server.http_enabled {
                 "OFF".into()
@@ -500,7 +496,64 @@ pub(crate) async fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSe
             running,
             policy_path: policy_path.to_string_lossy().to_string(),
             stdio_config_json,
+            mcp_client_configs,
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn list_skill_targets(
+    state: State<'_, AppState>,
+) -> Result<Vec<rustyfox_mcp_core::SkillTargetStatus>, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let env = rustyfox_mcp_core::DetectionEnv::from_system()
+            .ok_or_else(|| "Unable to resolve user home directory".to_string())?;
+        Ok(rustyfox_mcp_core::list_skill_targets(&data_dir, &env))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn install_skill_targets(
+    state: State<'_, AppState>,
+    target_ids: Vec<String>,
+    force: bool,
+) -> Result<Vec<rustyfox_mcp_core::SkillInstallOutcome>, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let env = rustyfox_mcp_core::DetectionEnv::from_system()
+            .ok_or_else(|| "Unable to resolve user home directory".to_string())?;
+        rustyfox_mcp_core::install_skill_targets(&data_dir, &env.home_dir, &target_ids, force)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn uninstall_skill_target(
+    state: State<'_, AppState>,
+    target_id: String,
+) -> Result<bool, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let env = rustyfox_mcp_core::DetectionEnv::from_system()
+            .ok_or_else(|| "Unable to resolve user home directory".to_string())?;
+        rustyfox_mcp_core::uninstall_skill_target(&data_dir, &env.home_dir, &target_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn export_skill_to_dir(dest_dir: String, force: bool) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let dest = std::path::PathBuf::from(dest_dir.trim());
+        let written = rustyfox_mcp_core::export_skill_to_folder(&dest, force)?;
+        Ok(written.to_string_lossy().to_string())
     })
     .await
     .map_err(|e| e.to_string())?

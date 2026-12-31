@@ -127,6 +127,9 @@ jobs:
       - name: cargo-nextest (root workspace)
         run: cargo nextest run --workspace --target aarch64-pc-windows-msvc
 
+      - name: Verify MCP & SKILL.md consistency (C6)
+        run: cargo nextest run -p rustyfox-mcp-core --target aarch64-pc-windows-msvc -E 'test(c6_skill_md_matches_code) | test(c3_server_instructions) | test(c4_sep2640)'
+
       - name: cargo-nextest (apps/rustyfox-desktop/src-tauri) & zero bindings drift
         shell: pwsh
         run: |
@@ -265,6 +268,9 @@ jobs:
 
       - name: cargo-nextest (root workspace, x64)
         run: cargo nextest run --workspace --target x86_64-pc-windows-msvc
+
+      - name: Verify MCP & SKILL.md consistency (x64, C6)
+        run: cargo nextest run -p rustyfox-mcp-core --target x86_64-pc-windows-msvc -E 'test(c6_skill_md_matches_code) | test(c3_server_instructions) | test(c4_sep2640)'
 
       - name: cargo-nextest (apps/rustyfox-desktop/src-tauri, x64) & zero bindings drift
         shell: pwsh

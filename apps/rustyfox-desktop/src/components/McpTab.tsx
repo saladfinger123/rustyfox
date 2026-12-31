@@ -1,9 +1,28 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { Check, Copy, Eye, EyeOff, RefreshCw, Shield } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  FolderOutput,
+  RefreshCw,
+  Shield,
+  Trash2,
+} from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { AuditLogEntry, McpPolicy, McpSettingsSnapshot, WritePermission } from "../types";
+import type {
+  AuditLogEntry,
+  McpPolicy,
+  McpSettingsSnapshot,
+  SkillInstallState,
+  SkillTargetStatus,
+  WritePermission,
+} from "../types";
 import { ConfirmDialog } from "./ConfirmDialog";
 
 interface McpTabProps {
@@ -18,13 +37,22 @@ function fmtTs(ts: number): string {
 }
 
 export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
+  const isZh = lang.startsWith("zh");
   const tokenInputId = useId();
   const accountsInputId = useId();
   const domainsInputId = useId();
+  const clientConfigSelectId = useId();
   const [snapshot, setSnapshot] = useState<McpSettingsSnapshot | null>(null);
   const [policy, setPolicy] = useState<McpPolicy | null>(null);
   const [audits, setAudits] = useState<AuditLogEntry[]>([]);
+  const [skillTargets, setSkillTargets] = useState<SkillTargetStatus[]>([]);
+  const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
+  const [showOtherSkills, setShowOtherSkills] = useState(false);
+  const [skillBusy, setSkillBusy] = useState(false);
+  const [pendingOverwriteTarget, setPendingOverwriteTarget] = useState<SkillTargetStatus | null>(null);
+  const [pendingExportConflictDir, setPendingExportConflictDir] = useState<string | null>(null);
+  const [selectedClientConfigId, setSelectedClientConfigId] = useState<string>("standard_mcp_servers");
   const [auditFilter, setAuditFilter] = useState<"all" | "denied" | "allowed">("all");
   const [showToken, setShowToken] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -54,15 +82,54 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
     setApprovalTimeoutDraft(String(p.limits.approval_timeout_secs ?? 55));
   }, []);
 
+  const refreshSkillTargets = useCallback(async () => {
+    try {
+      const targets = await api.listSkillTargets();
+      setSkillTargets(targets);
+      setSelectedSkillIds((prev) => {
+        if (prev.length > 0) {
+          const valid = new Set(targets.map((item) => item.target_id));
+          return prev.filter((id) => valid.has(id));
+        }
+        return targets
+          .filter((item) => item.detected && item.state !== "up_to_date")
+          .map((item) => item.target_id);
+      });
+    } catch {
+      setSkillTargets([]);
+    }
+  }, []);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
     try {
-      const [s, logs] = await Promise.all([api.getMcpSettings(), api.listMcpAuditLog(100)]);
+      const [s, logs, targets] = await Promise.all([
+        api.getMcpSettings(),
+        api.listMcpAuditLog(100),
+        api.listSkillTargets().catch(() => [] as SkillTargetStatus[]),
+      ]);
       setSnapshot(s);
       setPolicy(s.policy);
       syncDraftsFromPolicy(s.policy);
-      setAudits(logs);
+      const safeLogs = Array.isArray(logs) ? logs : [];
+      const safeTargets = Array.isArray(targets) ? targets : [];
+      setAudits(safeLogs);
+      setSkillTargets(safeTargets);
+      setSelectedSkillIds((prev) => {
+        if (prev.length > 0) {
+          const valid = new Set(safeTargets.map((item) => item.target_id));
+          return prev.filter((id) => valid.has(id));
+        }
+        return safeTargets
+          .filter((item) => item.detected && item.state !== "up_to_date")
+          .map((item) => item.target_id);
+      });
+      if (s.mcp_client_configs && s.mcp_client_configs.length > 0) {
+        setSelectedClientConfigId((cur) =>
+          s.mcp_client_configs.some((c) => c.id === cur) ? cur : s.mcp_client_configs[0].id,
+        );
+      }
     } catch (err) {
       const msg = String(err);
       setLoadError(msg);
@@ -291,6 +358,188 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
     }
   };
 
+  const toggleSkillSelection = (targetId: string) => {
+    setSelectedSkillIds((prev) =>
+      prev.includes(targetId) ? prev.filter((id) => id !== targetId) : [...prev, targetId],
+    );
+  };
+
+  const runSkillInstall = async (targetIds: string[], force: boolean) => {
+    if (targetIds.length === 0) return;
+    setSkillBusy(true);
+    try {
+      const outcomes = await api.installSkillTargets(targetIds, force);
+      const installedCount = outcomes.filter((o) => !o.skipped_conflict).length;
+      const conflictCount = outcomes.filter((o) => o.skipped_conflict).length;
+      if (installedCount > 0) {
+        toast.success(t("mcp.skillsInstalledToast", { count: installedCount }));
+      }
+      if (conflictCount > 0) {
+        toast.warning(t("mcp.skillsConflictToast", { count: conflictCount }));
+      }
+      await refreshSkillTargets();
+    } catch (err) {
+      toast.error(t("mcp.skillsInstallFailed", { err: String(err) }));
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleUninstallSkill = async (target: SkillTargetStatus) => {
+    setSkillBusy(true);
+    try {
+      await api.uninstallSkillTarget(target.target_id);
+      toast.success(
+        t("mcp.skillsUninstalledToast", { name: isZh ? target.title_zh : target.title_en }),
+      );
+      await refreshSkillTargets();
+    } catch (err) {
+      toast.error(t("mcp.skillsUninstallFailed", { err: String(err) }));
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleExportSkill = async (force = false, explicitDir?: string) => {
+    const dest = explicitDir ?? (await api.pickDirectory(t("mcp.skillsExportFolder")));
+    if (!dest) return;
+    setSkillBusy(true);
+    try {
+      const written = await api.exportSkillToDir(dest, force);
+      toast.success(t("mcp.skillsExportedToast", { path: written }));
+    } catch (err) {
+      const msg = String(err);
+      if (!force && msg.includes("Existing modified SKILL.md")) {
+        setPendingExportConflictDir(dest);
+      } else {
+        toast.error(t("mcp.skillsExportFailed", { err: msg }));
+      }
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const skillStateMeta = (state: SkillInstallState) => {
+    switch (state) {
+      case "up_to_date":
+        return { text: t("mcp.skillsStateUpToDate"), color: "var(--status-ok)" };
+      case "update_available":
+        return { text: t("mcp.skillsStateUpdateAvailable"), color: "var(--accent)" };
+      case "user_modified":
+        return { text: t("mcp.skillsStateUserModified"), color: "var(--status-warn)" };
+      default:
+        return { text: t("mcp.skillsStateNotInstalled"), color: "var(--ink-tertiary)" };
+    }
+  };
+
+  const detectedSkillTargets = useMemo(
+    () => skillTargets.filter((item) => item.detected),
+    [skillTargets],
+  );
+  const undetectedSkillTargets = useMemo(
+    () => skillTargets.filter((item) => !item.detected),
+    [skillTargets],
+  );
+  const activeClientConfig = useMemo(() => {
+    const list = snapshot?.mcp_client_configs ?? [];
+    return list.find((c) => c.id === selectedClientConfigId) ?? list[0] ?? null;
+  }, [snapshot, selectedClientConfigId]);
+
+  const renderSkillRow = (item: SkillTargetStatus) => {
+    const checked = selectedSkillIds.includes(item.target_id);
+    const meta = skillStateMeta(item.state);
+    const title = isZh ? item.title_zh : item.title_en;
+    return (
+      <div
+        key={item.target_id}
+        style={{
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 10,
+          padding: "8px 10px",
+          border: "1px solid var(--edge)",
+          borderRadius: 6,
+          background: "var(--surface-0)",
+        }}
+      >
+        <label style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: 1, cursor: "pointer" }}>
+          <input
+            type="checkbox"
+            checked={checked}
+            disabled={skillBusy}
+            onChange={() => toggleSkillSelection(item.target_id)}
+            style={{ marginTop: 2 }}
+          />
+          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span style={{ fontWeight: 500, fontSize: 12.5, color: "var(--ink-primary)" }}>{title}</span>
+              <span
+                className="mono"
+                style={{
+                  fontSize: 11,
+                  padding: "0 5px",
+                  borderRadius: 4,
+                  border: "1px solid var(--edge)",
+                  color: meta.color,
+                }}
+              >
+                {meta.text}
+              </span>
+            </div>
+            <div className="mono" style={{ fontSize: 11, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
+              {item.display_dir}
+            </div>
+            {item.covered_agents.length > 1 && (
+              <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+                {t("mcp.skillsCoversAgents", { agents: item.covered_agents.join(" · ") })}
+              </div>
+            )}
+            {item.detected_agents.length > 0 && (
+              <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                {t("mcp.skillsDetectedAgents", { agents: item.detected_agents.join(" · ") })}
+              </div>
+            )}
+          </div>
+        </label>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+          {item.state === "update_available" && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              disabled={skillBusy}
+              onClick={() => void runSkillInstall([item.target_id], false)}
+            >
+              {t("mcp.skillsUpdateOne")}
+            </button>
+          )}
+          {item.state === "user_modified" && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              disabled={skillBusy}
+              onClick={() => setPendingOverwriteTarget(item)}
+            >
+              {t("mcp.skillsOverwriteOne")}
+            </button>
+          )}
+          {item.state !== "not_installed" && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              disabled={skillBusy}
+              aria-label={`${t("mcp.skillsUninstallOne")} ${title}`}
+              onClick={() => void handleUninstallSkill(item)}
+            >
+              <Trash2 size={12} />
+              <span>{t("mcp.skillsUninstallOne")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   const filteredAudits = audits.filter((a) => {
     if (auditFilter === "denied") return !a.allowed;
     if (auditFilter === "allowed") return a.allowed;
@@ -429,18 +678,46 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
                 </div>
 
                 <div className="rf-field">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                    <label>{t("mcp.stdioLabel")}</label>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <label htmlFor={clientConfigSelectId}>{t("mcp.clientConfigLabel")}</label>
                     <button
                       type="button"
                       className="rf-btn-secondary"
-                      onClick={() => copyText("stdio", snapshot.stdio_config_json)}
+                      onClick={() =>
+                        copyText(
+                          "stdio",
+                          activeClientConfig ? activeClientConfig.snippet : snapshot.stdio_config_json,
+                        )
+                      }
                     >
                       {copiedKey === "stdio" ? <Check size={12} /> : <Copy size={12} />}
-                      <span>{t("mcp.copyJson")}</span>
+                      <span>{t("mcp.copySnippet")}</span>
                     </button>
                   </div>
-                  <pre className="rf-code-block">{snapshot.stdio_config_json}</pre>
+                  {snapshot.mcp_client_configs && snapshot.mcp_client_configs.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <select
+                        id={clientConfigSelectId}
+                        className="rf-input"
+                        value={activeClientConfig?.id ?? ""}
+                        onChange={(e) => setSelectedClientConfigId(e.target.value)}
+                      >
+                        {snapshot.mcp_client_configs.map((cfg) => (
+                          <option key={cfg.id} value={cfg.id}>
+                            {isZh ? cfg.label_zh : cfg.label_en}
+                          </option>
+                        ))}
+                      </select>
+                      {activeClientConfig && (
+                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+                          {t("mcp.clientConfigTarget", { file: activeClientConfig.target_file })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <pre className="rf-code-block">
+                    {activeClientConfig ? activeClientConfig.snippet : snapshot.stdio_config_json}
+                  </pre>
                 </div>
               </div>
 
@@ -651,6 +928,75 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
 
             <div className="rf-section-box">
               <div className="rf-section-heading">
+                <span>
+                  {t("mcp.skillsHeading", {
+                    version: skillTargets[0]?.bundled_version ?? "0.4.0",
+                  })}
+                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    disabled={skillBusy}
+                    onClick={() => void handleExportSkill(false)}
+                  >
+                    <FolderOutput size={13} />
+                    <span>{t("mcp.skillsExportFolder")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="rf-btn-primary"
+                    disabled={skillBusy || selectedSkillIds.length === 0}
+                    onClick={() => void runSkillInstall(selectedSkillIds, false)}
+                  >
+                    <Download size={13} />
+                    <span>
+                      {skillBusy
+                        ? t("mcp.skillsInstalling")
+                        : t("mcp.skillsInstallSelected", { count: selectedSkillIds.length })}
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                {t("mcp.skillsSubnote")}
+              </div>
+              {detectedSkillTargets.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                    {t("mcp.skillsDetectedGroup", { count: detectedSkillTargets.length })}
+                  </div>
+                  {detectedSkillTargets.map(renderSkillRow)}
+                </div>
+              )}
+              {undetectedSkillTargets.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={() => setShowOtherSkills((v) => !v)}
+                  >
+                    {showOtherSkills ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>
+                      {showOtherSkills ? t("mcp.skillsHideOther") : t("mcp.skillsShowOther")} (
+                      {undetectedSkillTargets.length})
+                    </span>
+                  </button>
+                  {showOtherSkills && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-tertiary)" }}>
+                        {t("mcp.skillsOtherGroup", { count: undetectedSkillTargets.length })}
+                      </div>
+                      {undetectedSkillTargets.map(renderSkillRow)}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="rf-section-box">
+              <div className="rf-section-heading">
                 <span>{t("mcp.auditHeading", { count: filteredAudits.length })}</span>
                 <div style={{ display: "flex", gap: 4 }}>
                   {(["all", "allowed", "denied"] as const).map((f) => (
@@ -742,6 +1088,45 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
               ? { ...prev, permissions: { ...prev.permissions, [field]: true } }
               : prev,
           );
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingOverwriteTarget)}
+        title={t("mcp.skillsConflictTitle")}
+        description={
+          pendingOverwriteTarget
+            ? t("mcp.skillsConflictDesc", {
+                path: pendingOverwriteTarget.display_dir,
+                version: pendingOverwriteTarget.bundled_version,
+              })
+            : ""
+        }
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("mcp.skillsConflictConfirmBtn")}
+        confirmDanger
+        onCancel={() => setPendingOverwriteTarget(null)}
+        onConfirm={() => {
+          if (!pendingOverwriteTarget) return;
+          const tid = pendingOverwriteTarget.target_id;
+          setPendingOverwriteTarget(null);
+          void runSkillInstall([tid], true);
+        }}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingExportConflictDir)}
+        title={t("mcp.skillsExportConflictTitle")}
+        description={t("mcp.skillsExportConflictDesc")}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("mcp.skillsConflictConfirmBtn")}
+        confirmDanger
+        onCancel={() => setPendingExportConflictDir(null)}
+        onConfirm={() => {
+          if (!pendingExportConflictDir) return;
+          const dir = pendingExportConflictDir;
+          setPendingExportConflictDir(null);
+          void handleExportSkill(true, dir);
         }}
       />
     </div>
