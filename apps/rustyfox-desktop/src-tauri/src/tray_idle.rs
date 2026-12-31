@@ -44,6 +44,7 @@ pub(crate) fn get_shell_status(state: State<'_, AppState>) -> ShellStatus {
         arch: std::env::consts::ARCH,
         demo_mode: state.demo_mode,
         data_dir: state.data_dir.to_string_lossy().to_string(),
+        data_dir_conflict: state.data_dir_conflict.clone(),
         mica_applied: state.mica_applied,
         mica_status: state.mica_status.clone(),
         decorum_status: state.decorum_status.clone(),

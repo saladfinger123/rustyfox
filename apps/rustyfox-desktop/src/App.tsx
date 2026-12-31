@@ -496,6 +496,7 @@ export function App() {
   const filterMoreInitiallyExpanded = getPreviewQueryParam("filterMore") === "1";
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [updateCheckTrigger, setUpdateCheckTrigger] = useState(0);
+  const [dataDirBannerDismissed, setDataDirBannerDismissed] = useState(false);
 
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
@@ -1994,6 +1995,50 @@ export function App() {
         onMaximizeMouseLeave={handleMaximizeMouseLeave}
         onCloseWindow={handleClose}
       />
+
+      {mailbox.status?.data_dir_conflict && !dataDirBannerDismissed && activeTab.kind !== "mcp" && (
+        <div
+          role="alert"
+          data-testid="global-data-dir-conflict-banner"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+            padding: "6px 14px",
+            borderBottom: "1px solid color-mix(in oklch, var(--status-warn) 42%, var(--edge))",
+            background: "color-mix(in oklch, var(--status-warn) 10%, var(--surface-0))",
+            color: "var(--ink-primary)",
+            fontSize: 12,
+          }}
+        >
+          <span style={{ flex: "1 1 260px", minWidth: 0, wordBreak: "break-all" }}>
+            {translate(lang, "mcp.dataDirBannerText", {
+              active: mailbox.status.data_dir_conflict.active_path,
+              alternate: mailbox.status.data_dir_conflict.alternate_path,
+            })}
+          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => openSingletonTab("mcp")}
+            >
+              {translate(lang, "mcp.dataDirBannerDetails")}
+            </button>
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 24, fontSize: 11.5 }}
+              onClick={() => setDataDirBannerDismissed(true)}
+            >
+              {translate(lang, "common.close")}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Body — Keep each Compose tab mounted with its own key to preserve isolated editor & undo stack */}
       <div ref={bodyRef} className={`rf-body${activeTab.kind !== "mail" ? " is-page-view" : ""}`}>

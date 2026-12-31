@@ -40,7 +40,11 @@ pub struct AgentCatalogEntry {
     /// so `rustyfox/SKILL.md` is installed once and never double-loaded.
     pub target_id: &'static str,
     /// Relative directories under `home_dir` whose existence indicates the agent is present.
+    /// Must be agent-specific (never shared directories like `.agents` or bare `.gemini`).
     pub detect_home_dirs: &'static [&'static str],
+    /// Relative files under `home_dir` whose existence indicates the agent is present
+    /// (checked with `symlink_metadata` only; file contents are NEVER read).
+    pub detect_home_files: &'static [&'static str],
     /// Relative directories under `%APPDATA%` whose existence indicates the agent is present.
     pub detect_appdata_dirs: &'static [&'static str],
     /// Executable basenames checked on `PATH` (existence only; never executed).
@@ -107,14 +111,38 @@ pub const SKILL_TARGETS: &[SkillTargetSpec] = &[
     },
 ];
 
-/// Declarative catalog of supported agents mapped to their deduplicated skill directories.
+    /// Declarative catalog of supported agents mapped to their deduplicated skill directories.
 /// Every entry has an official documentation / repository source verified on `2026-12-31`.
+///
+/// Cross-directory loading audit (verified 2026-12-31):
+/// - VS Code / GitHub Copilot (Local sessions): reads `~/.claude/skills/` AND `~/.agents/skills/`
+///   (`https://code.visualstudio.com/docs/agents/reference/agent-skills-reference`). Official docs
+///   state that if another supported location contains a skill with the same name, both appear on
+///   the Skills page.
+/// - Cursor: reads `~/.agents/skills/` AND `~/.claude/skills/` for compatibility
+///   (`https://cursor.com/docs/context/skills`). Same-name cross-directory deduplication/precedence
+///   is not documented in official docs (unverified).
+/// - OpenCode: reads `~/.claude/skills/` AND `~/.agents/skills/` (`https://opencode.ai/docs/skills/`).
+///   Deduplicates by skill ID; higher precedence wins (`~/.agents/skills/` overrides `~/.claude/skills/`).
+/// - Goose: reads `~/.agents/skills/` AND `~/.claude/skills/` (`crates/goose/src/skills/mod.rs`).
+///   Deduplicates by `skill.name` (`seen.insert`, first-found wins: `~/.agents/skills/` before `~/.claude/skills/`).
+/// - Claude Code: reads `~/.claude/skills/` only (`https://code.claude.com/docs/en/skills`).
+/// - Codex: reads `~/.agents/skills/` only (`https://developers.openai.com/codex/skills`).
+/// - Gemini CLI: reads `~/.agents/skills/` and `~/.gemini/skills/` (`~/.agents/skills/` wins within user tier);
+///   does not list `~/.claude/skills/` (`https://geminicli.com/docs/cli/skills/`).
+/// - Google Antigravity: global discovery is `~/.gemini/config/skills/` only (`agy-customizations`).
+/// - Pi: reads `~/.pi/agent/skills/` and `~/.agents/skills/`; collisions keep first discovered + warning;
+///   does not list `~/.claude/skills/` (`packages/coding-agent/docs/skills.md`).
+/// - Windsurf: newer Windsurf/Devin docs (`https://docs.windsurf.com/windsurf/cascade/skills` ->
+///   `https://docs.devin.ai/desktop/devin-local/customizations`) state `~/.agents/skills/` is also read;
+///   legacy Windsurf Cascade uses `~/.codeium/windsurf/skills/`. Cross-dir collision behavior is unverified.
 pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
     AgentCatalogEntry {
         id: "claude_code",
         display_name: "Claude Code",
         target_id: "claude_code",
         detect_home_dirs: &[".claude"],
+        detect_home_files: &[],
         detect_appdata_dirs: &[],
         detect_path_bins: &["claude"],
         skill_doc_url: "https://code.claude.com/docs/en/skills",
@@ -124,7 +152,8 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         id: "antigravity",
         display_name: "Antigravity",
         target_id: "antigravity",
-        detect_home_dirs: &[".gemini/config"],
+        detect_home_dirs: &[".gemini/config", ".gemini/antigravity"],
+        detect_home_files: &[],
         detect_appdata_dirs: &[],
         detect_path_bins: &["agy", "antigravity"],
         skill_doc_url: "https://antigravity.google/docs/skills",
@@ -134,7 +163,9 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         id: "codex",
         display_name: "Codex",
         target_id: "shared_agents",
-        detect_home_dirs: &[".codex", ".agents"],
+        // Strictly Codex-specific markers only (never shared `.agents`, which caused false positives).
+        detect_home_dirs: &[".codex"],
+        detect_home_files: &[],
         detect_appdata_dirs: &[],
         detect_path_bins: &["codex"],
         skill_doc_url: "https://developers.openai.com/codex/skills",
@@ -144,7 +175,9 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         id: "gemini_cli",
         display_name: "Gemini CLI",
         target_id: "shared_agents",
-        detect_home_dirs: &[".gemini"],
+        // Avoid bare `~/.gemini` because Google Antigravity also creates `~/.gemini/config/`.
+        detect_home_dirs: &[".gemini/skills"],
+        detect_home_files: &[".gemini/settings.json", ".gemini/GEMINI.md"],
         detect_appdata_dirs: &[],
         detect_path_bins: &["gemini"],
         skill_doc_url: "https://geminicli.com/docs/cli/skills/",
@@ -155,6 +188,7 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         display_name: "Cursor",
         target_id: "shared_agents",
         detect_home_dirs: &[".cursor"],
+        detect_home_files: &[],
         detect_appdata_dirs: &["Cursor"],
         detect_path_bins: &["cursor"],
         skill_doc_url: "https://cursor.com/docs/context/skills",
@@ -165,9 +199,10 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         display_name: "GitHub Copilot / VS Code",
         target_id: "shared_agents",
         detect_home_dirs: &[".copilot", ".vscode"],
+        detect_home_files: &[],
         detect_appdata_dirs: &["Code"],
         detect_path_bins: &["code"],
-        skill_doc_url: "https://code.visualstudio.com/docs/copilot/customization/agent-skills",
+        skill_doc_url: "https://code.visualstudio.com/docs/agents/reference/agent-skills-reference",
         verified_date: AGENT_DOCS_VERIFIED_DATE,
     },
     AgentCatalogEntry {
@@ -175,6 +210,7 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         display_name: "OpenCode",
         target_id: "shared_agents",
         detect_home_dirs: &[".config/opencode"],
+        detect_home_files: &[],
         detect_appdata_dirs: &[],
         detect_path_bins: &["opencode"],
         skill_doc_url: "https://opencode.ai/docs/skills/",
@@ -185,16 +221,19 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         display_name: "Goose",
         target_id: "shared_agents",
         detect_home_dirs: &[".config/goose"],
+        detect_home_files: &[],
         detect_appdata_dirs: &["Block/goose"],
         detect_path_bins: &["goose"],
-        skill_doc_url: "https://block.github.io/goose/docs/guides/context-engineering/using-skills/",
+        skill_doc_url: "https://github.com/block/goose/blob/main/documentation/docs/guides/context-engineering/using-skills.md",
         verified_date: AGENT_DOCS_VERIFIED_DATE,
     },
     AgentCatalogEntry {
         id: "pi",
         display_name: "Pi",
         target_id: "shared_agents",
-        detect_home_dirs: &[".pi"],
+        // Tighten to `~/.pi/agent` (Pi's documented config root) rather than bare `~/.pi`.
+        detect_home_dirs: &[".pi/agent"],
+        detect_home_files: &[],
         detect_appdata_dirs: &[],
         detect_path_bins: &["pi"],
         skill_doc_url: "https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/docs/skills.md",
@@ -205,6 +244,7 @@ pub const AGENT_CATALOG: &[AgentCatalogEntry] = &[
         display_name: "Windsurf",
         target_id: "windsurf",
         detect_home_dirs: &[".codeium/windsurf"],
+        detect_home_files: &[],
         detect_appdata_dirs: &["Windsurf"],
         detect_path_bins: &["windsurf"],
         skill_doc_url: "https://docs.windsurf.com/windsurf/cascade/skills",
@@ -493,7 +533,22 @@ fn is_agent_detected(entry: &AgentCatalogEntry, env: &DetectionEnv) -> bool {
         for seg in rel.split('/') {
             p.push(seg);
         }
-        if std::fs::symlink_metadata(&p).is_ok() {
+        if std::fs::symlink_metadata(&p)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    for rel in entry.detect_home_files {
+        let mut p = env.home_dir.clone();
+        for seg in rel.split('/') {
+            p.push(seg);
+        }
+        if std::fs::symlink_metadata(&p)
+            .map(|m| m.is_file())
+            .unwrap_or(false)
+        {
             return true;
         }
     }
@@ -503,7 +558,10 @@ fn is_agent_detected(entry: &AgentCatalogEntry, env: &DetectionEnv) -> bool {
             for seg in rel.split('/') {
                 p.push(seg);
             }
-            if std::fs::symlink_metadata(&p).is_ok() {
+            if std::fs::symlink_metadata(&p)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -999,6 +1057,51 @@ mod tests {
         std::fs::create_dir_all(&export_dir).unwrap();
         let exported = export_skill_to_folder(&export_dir, false).unwrap();
         assert_eq!(std::fs::read_to_string(&exported).unwrap(), SKILL_MD_CONTENT);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_detection_avoids_shared_directory_false_positives() {
+        let root = temp_dir("detect_no_fp");
+        let data_dir = root.join("data");
+        let home_dir = root.join("home");
+
+        // 1. Having ONLY `~/.agents/skills/` must NOT falsely detect Codex.
+        // 2. Having ONLY `~/.gemini/config/` (Antigravity) must NOT falsely detect Gemini CLI.
+        // 3. Having ONLY bare `~/.pi/` (without `~/.pi/agent`) must NOT falsely detect Pi.
+        std::fs::create_dir_all(home_dir.join(".agents").join("skills")).unwrap();
+        std::fs::create_dir_all(home_dir.join(".gemini").join("config")).unwrap();
+        std::fs::create_dir_all(home_dir.join(".pi")).unwrap();
+
+        let env = DetectionEnv {
+            home_dir: home_dir.clone(),
+            appdata_dir: None,
+            path_var: None,
+        };
+        let list = list_skill_targets(&data_dir, &env);
+        let shared = list.iter().find(|t| t.target_id == "shared_agents").unwrap();
+        assert!(
+            !shared.detected && shared.detected_agents.is_empty(),
+            "shared ~/.agents, Antigravity ~/.gemini/config, or bare ~/.pi must not falsely detect shared_agents: {:?}",
+            shared.detected_agents
+        );
+        let agy = list.iter().find(|t| t.target_id == "antigravity").unwrap();
+        assert!(agy.detected);
+        assert_eq!(agy.detected_agents, vec!["Antigravity"]);
+
+        // 4. Adding Codex's own `~/.codex` and Gemini CLI's `~/.gemini/settings.json` + `~/.pi/agent`
+        // detects those specific agents without reading file contents.
+        std::fs::create_dir_all(home_dir.join(".codex")).unwrap();
+        std::fs::write(home_dir.join(".gemini").join("settings.json"), b"").unwrap();
+        std::fs::create_dir_all(home_dir.join(".pi").join("agent")).unwrap();
+
+        let list2 = list_skill_targets(&data_dir, &env);
+        let shared2 = list2.iter().find(|t| t.target_id == "shared_agents").unwrap();
+        assert!(shared2.detected);
+        assert!(shared2.detected_agents.contains(&"Codex".to_string()));
+        assert!(shared2.detected_agents.contains(&"Gemini CLI".to_string()));
+        assert!(shared2.detected_agents.contains(&"Pi".to_string()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

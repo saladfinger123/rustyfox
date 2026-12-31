@@ -6,7 +6,7 @@ import * as __TAURI_EVENT from "@tauri-apps/api/event";
 
 /** Commands */
 export const commands = {
-	getShellStatus: (options?: InvokeOptions) => __TAURI_INVOKE<ShellStatus>("get_shell_status", undefined, options),
+	getShellStatus: (options?: InvokeOptions) => __TAURI_INVOKE<ShellStatus_Serialize>("get_shell_status", undefined, options),
 	setWindowTheme: (isDark: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_window_theme", { isDark }, options),
 	setAppBehaviorPrefs: (closeToTray: boolean, desktopNotifications: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_app_behavior_prefs", { closeToTray, desktopNotifications }, options),
 	setAppLanguage: (language: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_app_language", { language }, options),
@@ -512,6 +512,16 @@ export type ContactSuggestion = {
 	is_saved_contact: boolean,
 };
 
+export type DataDirConflictInfo = {
+	active_path: string,
+	alternate_path: string,
+	persisted: boolean,
+	active_messages: number,
+	active_accounts: number,
+	alternate_messages: number,
+	alternate_accounts: number,
+};
+
 export type DetectedAuthInfo = DetectedAuthInfo_Serialize | DetectedAuthInfo_Deserialize;
 
 export type DetectedAuthInfo_Deserialize = {
@@ -997,6 +1007,7 @@ export type McpSettingsSnapshot_Deserialize = {
 	policy_path: string,
 	stdio_config_json: string,
 	mcp_client_configs: McpClientConfigSnippet[],
+	data_dir_conflict?: DataDirConflictInfo | null,
 };
 
 export type McpSettingsSnapshot_Serialize = {
@@ -1009,6 +1020,7 @@ export type McpSettingsSnapshot_Serialize = {
 	policy_path: string,
 	stdio_config_json: string,
 	mcp_client_configs: McpClientConfigSnippet[],
+	data_dir_conflict?: DataDirConflictInfo | null,
 };
 
 export type MessageHeader = MessageHeader_Serialize | MessageHeader_Deserialize;
@@ -1524,12 +1536,31 @@ export type SendEmailOutput_Serialize = {
 
 export type SenderAuthStatus = "pass" | "fail" | "unverifiable";
 
-export type ShellStatus = {
+export type ShellStatus = ShellStatus_Serialize | ShellStatus_Deserialize;
+
+export type ShellStatus_Deserialize = {
 	app_name: string,
 	app_version: string,
 	arch: string,
 	demo_mode: boolean,
 	data_dir: string,
+	data_dir_conflict?: DataDirConflictInfo | null,
+	mica_applied: boolean,
+	mica_status: string,
+	decorum_status: string,
+	mcp_endpoint: string,
+	mcp_running: boolean,
+	mcp_mode: string,
+	policy_path: string,
+};
+
+export type ShellStatus_Serialize = {
+	app_name: string,
+	app_version: string,
+	arch: string,
+	demo_mode: boolean,
+	data_dir: string,
+	data_dir_conflict?: DataDirConflictInfo | null,
 	mica_applied: boolean,
 	mica_status: string,
 	decorum_status: string,

@@ -8,8 +8,10 @@ pub mod pool;
 pub mod secrets;
 
 pub use data_dir::{
-    DataDirConflict, DataDirProbe, DataDirResolution, DataDirSource, LEGACY_DATA_DIR_NAME,
-    NEW_DATA_DIR_NAME, probe_data_dir, resolve_data_dir_with, resolve_default_data_dir,
+    DATA_DIR_SELECTION_FILENAME, DataDirConflict, DataDirProbe, DataDirResolution, DataDirSource,
+    LEGACY_DATA_DIR_NAME, NEW_DATA_DIR_NAME, SelectedDataDirKind, probe_data_dir,
+    resolve_and_persist_data_dir_with, resolve_and_persist_default_data_dir,
+    resolve_data_dir_with, resolve_default_data_dir,
 };
 
 pub use db::{

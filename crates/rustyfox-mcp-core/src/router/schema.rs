@@ -621,6 +621,22 @@ fn ann(read_only: bool, destructive: bool, idempotent: bool, open_world: bool) -
     a
 }
 
+/// Tools whose payloads can be large (message/thread bodies, search pages, draft listings/bodies,
+/// attachment base64). They intentionally omit `outputSchema` and `structuredContent` so full
+/// compact JSON is returned once in `content[0].text` without duplicating large payloads or
+/// breaking clients that only forward `content` to the model.
+pub fn tool_has_output_schema(name: &str) -> bool {
+    !matches!(
+        name,
+        "search_messages"
+            | "get_message"
+            | "get_thread"
+            | "get_draft"
+            | "list_drafts"
+            | "extract_attachment"
+    )
+}
+
 fn tool_with<In, Out>(name: &'static str, desc: &'static str, annotations: ToolAnnotations) -> Tool
 where
     In: schemars::JsonSchema + 'static,
@@ -629,6 +645,15 @@ where
     Tool::new(name, desc, empty_input_schema())
         .with_input_schema::<In>()
         .with_output_schema::<Out>()
+        .with_annotations(annotations)
+}
+
+fn tool_content_only<In>(name: &'static str, desc: &'static str, annotations: ToolAnnotations) -> Tool
+where
+    In: schemars::JsonSchema + 'static,
+{
+    Tool::new(name, desc, empty_input_schema())
+        .with_input_schema::<In>()
         .with_annotations(annotations)
 }
 
@@ -662,22 +687,22 @@ pub fn tool_definitions() -> Vec<Tool> {
             "List folders and unread counts for an account.",
             read_only.clone(),
         ),
-        tool_with::<SearchMessagesInput, SearchMessagesOutput>(
+        tool_content_only::<SearchMessagesInput>(
             "search_messages",
             "Search local messages with RustyFox query syntax (from:, to:, cc:, subject:, folder:, label:, has:attachment, is:unread/read/starred, after:/before: YYYY-MM-DD|YYYY/M/D|7d|2w|3m|1y, filename:, filetype:, larger:/smaller: K|M|G, CC direct search, code-variant matching, 1-2 char CJK & 3+ char FTS5).",
             read_only.clone(),
         ),
-        tool_with::<GetMessageInput, UntrustedMessageOutput>(
+        tool_content_only::<GetMessageInput>(
             "get_message",
             "Read a single message's headers, untrusted display body (aligned with the reading pane; HTML takes precedence when present, with explicit inline hidden CSS stripped—does not claim to catch visual tricks like white-on-white text), optional sanitized HTML, and attachment metadata.",
             read_only.clone(),
         ),
-        tool_with::<GetThreadInput, GetThreadOutput>(
+        tool_content_only::<GetThreadInput>(
             "get_thread",
             "Return all messages in a conversation thread ordered chronologically with untrusted content framing and reading-pane-aligned display text.",
             read_only.clone(),
         ),
-        tool_with::<ExtractAttachmentInput, ExtractAttachmentOutput>(
+        tool_content_only::<ExtractAttachmentInput>(
             "extract_attachment",
             "Extract an attachment from its SSOT .eml file (returns base64 by default, or saves a single filename strictly inside <data_dir>/McpExports/ when allow_attachment_write=true).",
             local_mut_non_idemp.clone(),
@@ -697,12 +722,12 @@ pub fn tool_definitions() -> Vec<Tool> {
             "Update an existing local draft (requires allow_draft and allow_read).",
             local_mut_idemp.clone(),
         ),
-        tool_with::<ListDraftsInput, ListDraftsOutput>(
+        tool_content_only::<ListDraftsInput>(
             "list_drafts",
             "List saved local drafts ordered by most recently updated (requires allow_read).",
             read_only.clone(),
         ),
-        tool_with::<GetDraftInput, DraftOutput>(
+        tool_content_only::<GetDraftInput>(
             "get_draft",
             "Read a single saved local draft by draft_id (requires allow_read).",
             read_only.clone(),

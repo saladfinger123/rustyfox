@@ -192,4 +192,47 @@ describe("C5 Multi-agent Skill Installer & MCP Client Config Snippets", () => {
     fireEvent.change(select, { target: { value: "codex" } });
     expect(screen.getByText(/\[mcp_servers\.rustyfox\]/)).toBeTruthy();
   });
+
+  it("renders dual-data-dir conflict warning card, shows Claude+shared overlap note, and avoids auto-checking Windsurf when shared_agents is detected", async () => {
+    const snap = makeSnapshot();
+    snap.data_dir_conflict = {
+      active_path: "C:\\Users\\demo\\AppData\\Local\\dev.rustyfox.mail",
+      alternate_path: "C:\\Users\\demo\\AppData\\Local\\RustyFox",
+      persisted: true,
+      active_messages: 42,
+      active_accounts: 2,
+      alternate_messages: 318,
+      alternate_accounts: 1,
+    };
+    const targets = makeTargets().map((item) =>
+      item.target_id === "windsurf"
+        ? { ...item, detected: true, detected_agents: ["Windsurf"], state: "not_installed" as const }
+        : item,
+    );
+
+    mockIPC((cmd) => {
+      if (cmd === "get_mcp_settings") return snap;
+      if (cmd === "list_mcp_audit_log") return [];
+      if (cmd === "list_skill_targets") return targets;
+      return null;
+    });
+
+    render(<McpTab onPolicySaved={() => {}} />);
+
+    const conflictCard = await screen.findByTestId("data-dir-conflict-card");
+    expect(conflictCard.textContent).toContain("dev.rustyfox.mail");
+    expect(conflictCard.textContent).toContain("RustyFox");
+    expect(conflictCard.textContent).toContain("42");
+    expect(conflictCard.textContent).toContain("318");
+
+    // Overlap note is shown because both shared_agents and claude_code are active
+    const overlapNote = screen.getByTestId("skills-overlap-note");
+    expect(overlapNote.textContent).toContain("~/.agents/skills/");
+    expect(overlapNote.textContent).toContain("~/.claude/skills/");
+
+    // Windsurf checkbox must NOT be pre-checked when shared_agents is already detected
+    const windsurfLabel = screen.getByText("~/.codeium/windsurf/skills/rustyfox/").closest("label");
+    const windsurfCheckbox = windsurfLabel?.querySelector("input[type='checkbox']") as HTMLInputElement;
+    expect(windsurfCheckbox.checked).toBe(false);
+  });
 });

@@ -100,6 +100,7 @@ pub(crate) struct UnsubscribeResult {
 
 pub(crate) struct AppState {
     pub(crate) data_dir: PathBuf,
+    pub(crate) data_dir_conflict: Option<DataDirConflictInfo>,
     pub(crate) policy_path: PathBuf,
     pub(crate) db_pool: StoragePool,
     pub(crate) demo_mode: bool,
@@ -597,6 +598,31 @@ pub(crate) fn is_forbidden_write_target(target: &Path, data_dir: &Path, policy_p
     })
 }
 
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct DataDirConflictInfo {
+    pub(crate) active_path: String,
+    pub(crate) alternate_path: String,
+    pub(crate) persisted: bool,
+    pub(crate) active_messages: u64,
+    pub(crate) active_accounts: u64,
+    pub(crate) alternate_messages: u64,
+    pub(crate) alternate_accounts: u64,
+}
+
+impl From<&rustyfox_storage::DataDirConflict> for DataDirConflictInfo {
+    fn from(c: &rustyfox_storage::DataDirConflict) -> Self {
+        Self {
+            active_path: c.chosen.to_string_lossy().to_string(),
+            alternate_path: c.alternate.to_string_lossy().to_string(),
+            persisted: c.persisted,
+            active_messages: c.chosen_probe.messages_count,
+            active_accounts: c.chosen_probe.accounts_count,
+            alternate_messages: c.alternate_probe.messages_count,
+            alternate_accounts: c.alternate_probe.accounts_count,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, specta::Type)]
 pub(crate) struct ShellStatus {
     pub(crate) app_name: &'static str,
@@ -604,6 +630,8 @@ pub(crate) struct ShellStatus {
     pub(crate) arch: &'static str,
     pub(crate) demo_mode: bool,
     pub(crate) data_dir: String,
+    #[specta(optional)]
+    pub(crate) data_dir_conflict: Option<DataDirConflictInfo>,
     pub(crate) mica_applied: bool,
     pub(crate) mica_status: String,
     pub(crate) decorum_status: String,
@@ -888,6 +916,8 @@ pub(crate) struct McpSettingsSnapshot {
     pub(crate) policy_path: String,
     pub(crate) stdio_config_json: String,
     pub(crate) mcp_client_configs: Vec<rustyfox_mcp_core::McpClientConfigSnippet>,
+    #[specta(optional)]
+    pub(crate) data_dir_conflict: Option<DataDirConflictInfo>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]
@@ -905,26 +935,38 @@ pub(crate) struct FilterRuleInput {
 
 pub(crate) const DEMO_MARKER_FILE: &str = ".rustyfox-demo";
 
+pub(crate) fn resolve_data_dir_with_conflict(
+    demo_mode: bool,
+    custom_data_dir: Option<&str>,
+    local_appdata: Option<&str>,
+) -> (PathBuf, Option<DataDirConflictInfo>) {
+    // Demo mode MUST ignore RUSTYFOX_DATA_DIR so a stray env var never points seed_demo_data at real mail.
+    if demo_mode {
+        return (std::env::temp_dir().join("rustyfox-demo-data"), None);
+    }
+    let res = rustyfox_storage::resolve_and_persist_data_dir_with(custom_data_dir, local_appdata);
+    if let Some(ref warn) = res.warning {
+        eprintln!("[rustyfox-desktop] {warn}");
+    }
+    let conflict = res.conflict.as_ref().map(DataDirConflictInfo::from);
+    (res.path, conflict)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_data_dir(
     demo_mode: bool,
     custom_data_dir: Option<&str>,
     local_appdata: Option<&str>,
 ) -> PathBuf {
-    // Demo mode MUST ignore RUSTYFOX_DATA_DIR so a stray env var never points seed_demo_data at real mail.
-    if demo_mode {
-        return std::env::temp_dir().join("rustyfox-demo-data");
-    }
-    let res = rustyfox_storage::resolve_data_dir_with(custom_data_dir, local_appdata);
-    if let Some(ref warn) = res.warning {
-        eprintln!("[rustyfox-desktop] {warn}");
-    }
-    res.path
+    resolve_data_dir_with_conflict(demo_mode, custom_data_dir, local_appdata).0
 }
 
-pub(crate) fn default_data_dir(demo_mode: bool) -> PathBuf {
+pub(crate) fn default_data_dir_with_conflict(
+    demo_mode: bool,
+) -> (PathBuf, Option<DataDirConflictInfo>) {
     let custom = std::env::var("RUSTYFOX_DATA_DIR").ok();
     let local = std::env::var("LOCALAPPDATA").ok();
-    resolve_data_dir(demo_mode, custom.as_deref(), local.as_deref())
+    resolve_data_dir_with_conflict(demo_mode, custom.as_deref(), local.as_deref())
 }
 
 pub(crate) fn prepare_demo_dir(data_dir: &Path) -> Result<(), String> {

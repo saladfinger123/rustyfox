@@ -173,8 +173,12 @@ impl<E: std::fmt::Display> From<E> for CliErr {
     }
 }
 
-fn default_data_dir() -> PathBuf {
-    let res = rustyfox_storage::resolve_default_data_dir();
+fn default_data_dir(is_write_cmd: bool) -> PathBuf {
+    let res = if is_write_cmd {
+        rustyfox_storage::resolve_and_persist_default_data_dir()
+    } else {
+        rustyfox_storage::resolve_default_data_dir()
+    };
     if let Some(ref warn) = res.warning {
         eprintln!("[rustyfox-cli] {warn}");
     }
@@ -226,7 +230,15 @@ fn frame_untrusted_message_json(detail: &rustyfox_core::model::MessageDetail, in
 }
 
 async fn run_command(cli: Cli) -> Result<(Value, bool), CliErr> {
-    let data_dir = cli.data_dir.unwrap_or_else(default_data_dir);
+    let is_write_cmd = !matches!(
+        cli.cmd,
+        Commands::ListAccounts
+            | Commands::ListFolders { .. }
+            | Commands::Search { .. }
+            | Commands::GetMessage { .. }
+            | Commands::ExportMbox { .. }
+    );
+    let data_dir = cli.data_dir.unwrap_or_else(|| default_data_dir(is_write_cmd));
     let db_path = data_dir.join("rustyfox.db");
     let eml_store = EmlStore::new(&data_dir)?;
     let store = StorageStore::open_file(&db_path)?;

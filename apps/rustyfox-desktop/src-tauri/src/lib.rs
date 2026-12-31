@@ -32,7 +32,7 @@ mod tests;
 
 use demo::seed_demo_data;
 use mailto::{extract_mailto_from_args, parse_mailto_uri};
-use state::{AppState, default_data_dir, load_or_create_bearer_token};
+use state::{AppState, default_data_dir_with_conflict, load_or_create_bearer_token};
 use tray_idle::{
     TRAY_ID, build_tray_menu, compute_total_unread, format_tray_tooltip, handle_tray_otp_click,
     reveal_main_window, spawn_idle_for_account,
@@ -236,7 +236,7 @@ pub fn run() {
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let data_dir = default_data_dir(demo_mode);
+    let (data_dir, data_dir_conflict) = default_data_dir_with_conflict(demo_mode);
     let policy_path = if demo_mode {
         data_dir.join("mcp_policy.toml")
     } else {
@@ -353,6 +353,7 @@ pub fn run() {
             };
             app.manage(AppState {
                 data_dir: data_dir.clone(),
+                data_dir_conflict: data_dir_conflict.clone(),
                 policy_path: policy_path.clone(),
                 db_pool: db_pool.clone(),
                 demo_mode,

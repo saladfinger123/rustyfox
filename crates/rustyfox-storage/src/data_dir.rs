@@ -1,14 +1,28 @@
 use std::{
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
+use chrono::Utc;
 use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
 
 /// Canonical data directory name under `%LOCALAPPDATA%` for v0.4+ installs.
 pub const NEW_DATA_DIR_NAME: &str = "dev.rustyfox.mail";
 /// Legacy data directory name under `%LOCALAPPDATA%` used prior to v0.4.
 pub const LEGACY_DATA_DIR_NAME: &str = "RustyFox";
+/// Shared persisted choice record stored inside `<local_appdata>/dev.rustyfox.mail/`
+/// once a dual-data-directory conflict is resolved by Desktop or a writable CLI command.
+/// Read-only callers (including standalone `rustyfox-mcp`) read this file when present
+/// and never create or modify it.
+pub const DATA_DIR_SELECTION_FILENAME: &str = "data_dir_selection.json";
+
+/// Clock-skew tolerance (seconds) when capping `messages.date_ts` so a forged future `Date:`
+/// header (e.g. spam dated year 2099) cannot hijack recency selection.
+const FUTURE_DATE_CAP_SKEW_SECS: i64 = 300;
+const EML_MTIME_SCAN_BUDGET: usize = 2_000;
 
 /// Tables that contain real user mailbox/configuration data (explicitly excluding
 /// `mcp_audit_log`, `schema_migrations`, and internal metadata so an accidental
@@ -26,6 +40,46 @@ const USER_DATA_TABLES: &[&str] = &[
     "saved_searches",
 ];
 
+/// User-activity `(table, timestamp_column)` pairs queried read-only to determine which
+/// directory was actually used more recently. Explicitly excludes `mcp_audit_log` and
+/// raw SQLite file mtime so read-only probing and MCP audit logging cannot skew recency.
+///
+/// Known limitations:
+/// - Pure read-only UI browsing or toggling read/star flags on existing messages does not
+///   update a dedicated per-row timestamp in SQLite, so those actions do not advance recency.
+/// - `messages.date_ts` is capped at `now + 300s` to neutralize future-dated spam headers.
+/// - `.eml` file mtime reflects local download/import time, which can be reset by third-party
+///   backup tools that do not preserve file timestamps.
+const ACTIVITY_TIMESTAMP_COLUMNS: &[(&str, &str)] = &[
+    ("drafts", "updated_at"),
+    ("outbox", "updated_at"),
+    ("accounts", "created_at"),
+    ("filters", "updated_at"),
+    ("signatures", "updated_at"),
+    ("contacts", "created_at"),
+    ("saved_searches", "updated_at"),
+    ("account_sync_policy", "updated_at"),
+    ("maintenance_tasks", "updated_at"),
+    ("thread_rules", "updated_at"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectedDataDirKind {
+    New,
+    Legacy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDataDirSelection {
+    version: u32,
+    selected: SelectedDataDirKind,
+    selected_path: String,
+    alternate_path: String,
+    decided_at: String,
+    reason: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataDirSource {
     /// Explicitly specified via `RUSTYFOX_DATA_DIR`.
@@ -37,10 +91,14 @@ pub enum DataDirSource {
     /// Legacy `%LOCALAPPDATA%\RustyFox` contained only an empty shell (no real user data);
     /// automatically recovered to `%LOCALAPPDATA%\dev.rustyfox.mail`.
     RecoveredFromLegacyEmptyShell,
-    /// Both legacy and new directories contained real data; deterministically chose new.
+    /// Both legacy and new directories contained real data; first-time recency rule chose new.
     ConflictResolvedToNew,
-    /// Both legacy and new directories contained real data; deterministically chose legacy.
+    /// Both legacy and new directories contained real data; first-time recency rule chose legacy.
     ConflictResolvedToLegacy,
+    /// Reused persisted conflict choice pointing to `%LOCALAPPDATA%\dev.rustyfox.mail`.
+    PersistedChoiceToNew,
+    /// Reused persisted conflict choice pointing to `%LOCALAPPDATA%\RustyFox`.
+    PersistedChoiceToLegacy,
     /// Fallback when neither `RUSTYFOX_DATA_DIR` nor `LOCALAPPDATA` is available.
     FallbackRelative,
 }
@@ -58,7 +116,10 @@ pub struct DataDirProbe {
     pub messages_count: u64,
     pub other_rows_count: u64,
     pub has_eml_files: bool,
-    pub latest_mtime_secs: Option<i64>,
+    /// Most recent actual user/mailbox activity timestamp (epoch seconds) derived from user
+    /// tables (excluding `mcp_audit_log`) and `.eml` files under `Mail/` & `Outbox/`.
+    /// Does NOT use `rustyfox.db` / `-wal` mtime when the DB is readable.
+    pub latest_activity_ts: Option<i64>,
 }
 
 impl DataDirProbe {
@@ -78,14 +139,15 @@ impl DataDirProbe {
         self.dir_exists && (self.db_exists || self.mail_dir_exists) && !self.has_real_data()
     }
 
-    fn richness_key(&self) -> (u64, u64, u64, u8, u8, i64) {
+    /// Deterministic conflict tie-breaker prioritizing most recent actual usage first.
+    fn recency_key(&self) -> (i64, u64, u64, u64, u8, u8) {
         (
+            self.latest_activity_ts.unwrap_or(i64::MIN),
             self.messages_count,
             self.accounts_count,
             self.other_rows_count,
             u8::from(self.has_eml_files),
             u8::from(self.db_unreadable_nonempty),
-            self.latest_mtime_secs.unwrap_or(i64::MIN),
         )
     }
 }
@@ -96,6 +158,8 @@ pub struct DataDirConflict {
     pub alternate: PathBuf,
     pub chosen_probe: DataDirProbe,
     pub alternate_probe: DataDirProbe,
+    /// `true` once the selection has been locked in `data_dir_selection.json`.
+    pub persisted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +213,62 @@ fn dir_contains_eml(root: &Path, max_depth: usize) -> bool {
         }
     }
     false
+}
+
+/// Bounded scan for the newest `.eml` file mtime (newest `<YYYY-MM>` buckets visited first).
+/// Only invoked during dual-directory conflict evaluation so single-directory startups pay zero cost.
+fn latest_eml_mtime_secs(root: &Path, max_depth: usize, remaining_budget: &mut usize) -> Option<i64> {
+    if max_depth == 0 || *remaining_budget == 0 {
+        return None;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return None;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return None;
+    };
+    let mut dirs = Vec::new();
+    let mut max_ts: Option<i64> = None;
+    for entry in entries.flatten() {
+        if *remaining_budget == 0 {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_file() {
+            if path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
+            {
+                *remaining_budget = remaining_budget.saturating_sub(1);
+                if let Some(ts) = path_mtime_secs(&path) {
+                    max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+                }
+            }
+        } else if ft.is_dir() {
+            dirs.push(path);
+        }
+    }
+    // Visit lexicographically newest subdirectories (e.g. `2026-12` before `2025-01`) first.
+    dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+    for sub in dirs {
+        if *remaining_budget == 0 {
+            break;
+        }
+        if let Some(ts) = latest_eml_mtime_secs(&sub, max_depth - 1, remaining_budget) {
+            max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+        }
+    }
+    max_ts
 }
 
 fn encode_sqlite_uri_path(path: &Path) -> String {
@@ -212,6 +332,52 @@ fn count_table_rows(conn: &Connection, table: &str) -> Result<u64, rusqlite::Err
     }
 }
 
+fn max_column_i64(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    max_allowed: Option<i64>,
+) -> Option<i64> {
+    // Only ever called with static compile-time constants from ACTIVITY_TIMESTAMP_COLUMNS / messages.
+    let res = if let Some(cap) = max_allowed {
+        let sql = format!("SELECT MAX(\"{col}\") FROM \"{table}\" WHERE \"{col}\" <= ?1");
+        conn.query_row(&sql, [cap], |row| row.get::<_, Option<i64>>(0))
+    } else {
+        let sql = format!("SELECT MAX(\"{col}\") FROM \"{table}\"");
+        conn.query_row(&sql, [], |row| row.get::<_, Option<i64>>(0))
+    };
+    match res {
+        Ok(Some(v)) if v > 0 => Some(v),
+        _ => None,
+    }
+}
+
+fn query_db_latest_activity_ts(conn: &Connection) -> Option<i64> {
+    let cap = Utc::now().timestamp().saturating_add(FUTURE_DATE_CAP_SKEW_SECS);
+    let mut best = max_column_i64(conn, "messages", "date_ts", Some(cap));
+    for &(table, col) in ACTIVITY_TIMESTAMP_COLUMNS {
+        if let Some(ts) = max_column_i64(conn, table, col, Some(cap)) {
+            best = Some(best.map_or(ts, |cur| cur.max(ts)));
+        }
+    }
+    best
+}
+
+fn enrich_conflict_activity(dir: &Path, probe: &mut DataDirProbe) {
+    let mut budget = EML_MTIME_SCAN_BUDGET;
+    let eml_mail = latest_eml_mtime_secs(&dir.join("Mail"), 12, &mut budget);
+    let eml_outbox = latest_eml_mtime_secs(&dir.join("Outbox"), 8, &mut budget);
+    for ts in [eml_mail, eml_outbox].into_iter().flatten() {
+        probe.latest_activity_ts = Some(probe.latest_activity_ts.map_or(ts, |cur| cur.max(ts)));
+    }
+    // Only fall back to DB file mtime when the DB itself could not be opened read-only and no
+    // `.eml` timestamps exist; readable DBs deliberately ignore DB/-wal mtime so MCP audit writes
+    // and SQLite checkpoints cannot distort recency.
+    if probe.latest_activity_ts.is_none() && probe.db_unreadable_nonempty {
+        probe.latest_activity_ts = path_mtime_secs(&dir.join("rustyfox.db"));
+    }
+}
+
 /// Inspect a candidate RustyFox data directory strictly read-only (never creates, modifies,
 /// deletes, or moves any file or directory).
 pub fn probe_data_dir(dir: &Path) -> DataDirProbe {
@@ -233,16 +399,6 @@ pub fn probe_data_dir(dir: &Path) -> DataDirProbe {
         || dir_contains_eml(&dir.join("Quarantine"), 12);
 
     let db_path = dir.join("rustyfox.db");
-    let wal_path = dir.join("rustyfox.db-wal");
-    let mut latest_mtime = path_mtime_secs(&db_path);
-    if let Some(wm) = path_mtime_secs(&wal_path) {
-        latest_mtime = Some(latest_mtime.map_or(wm, |cur| cur.max(wm)));
-    }
-    if latest_mtime.is_none() && probe.mail_dir_exists {
-        latest_mtime = path_mtime_secs(&mail_dir);
-    }
-    probe.latest_mtime_secs = latest_mtime;
-
     if let Ok(db_meta) = std::fs::symlink_metadata(&db_path)
         && db_meta.is_file()
     {
@@ -272,6 +428,7 @@ pub fn probe_data_dir(dir: &Path) -> DataDirProbe {
                         probe.accounts_count = accounts;
                         probe.messages_count = messages;
                         probe.other_rows_count = other;
+                        probe.latest_activity_ts = query_db_latest_activity_ts(&conn);
                     } else {
                         probe.db_unreadable_nonempty = true;
                     }
@@ -286,20 +443,97 @@ pub fn probe_data_dir(dir: &Path) -> DataDirProbe {
     probe
 }
 
-/// Shared RustyFox data directory resolver used by Desktop, MCP (`rustyfox-mcp`), and CLI (`rustyfox-cli`).
+fn selection_file_path(local_appdata: &str) -> PathBuf {
+    PathBuf::from(local_appdata)
+        .join(NEW_DATA_DIR_NAME)
+        .join(DATA_DIR_SELECTION_FILENAME)
+}
+
+fn read_persisted_selection(local_appdata: &str) -> Option<PersistedDataDirSelection> {
+    let path = selection_file_path(local_appdata);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: PersistedDataDirSelection = serde_json::from_str(&raw).ok()?;
+    if parsed.version != 1 {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn write_persisted_selection(
+    local_appdata: &str,
+    selected: SelectedDataDirKind,
+    chosen: &Path,
+    alternate: &Path,
+) -> std::io::Result<()> {
+    let path = selection_file_path(local_appdata);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = PersistedDataDirSelection {
+        version: 1,
+        selected,
+        selected_path: chosen.to_string_lossy().to_string(),
+        alternate_path: alternate.to_string_lossy().to_string(),
+        decided_at: Utc::now().to_rfc3339(),
+        reason: "most_recent_activity".to_string(),
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)
+        .map_err(|e| std::io::Error::other(format!("serialize selection failed: {e}")))?;
+    let tmp = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    if path.exists() {
+        let _ = std::fs::remove_file(&path);
+    }
+    std::fs::rename(&tmp, &path)
+}
+
+fn format_conflict_warning(
+    chosen: &Path,
+    alternate: &Path,
+    chosen_probe: &DataDirProbe,
+    alternate_probe: &DataDirProbe,
+    persisted: bool,
+) -> String {
+    let mode = if persisted {
+        "locked persisted selection"
+    } else {
+        "most-recently-used rule"
+    };
+    format!(
+        "Both RustyFox data directories contain real data. Using {} (messages={}, accounts={}) instead of {} (messages={}, accounts={}) via {mode}. Nothing was deleted, moved, or merged; set RUSTYFOX_DATA_DIR to override.",
+        chosen.display(),
+        chosen_probe.messages_count,
+        chosen_probe.accounts_count,
+        alternate.display(),
+        alternate_probe.messages_count,
+        alternate_probe.accounts_count,
+    )
+}
+
+/// Shared read-only RustyFox data directory resolver used by Desktop, MCP (`rustyfox-mcp`), and
+/// CLI (`rustyfox-cli`).
 ///
-/// Inspection is strictly read-only: this function never creates, deletes, moves, or merges user data.
+/// Inspection is strictly read-only: this function never creates, modifies, deletes, moves, or
+/// merges any file or directory (including `data_dir_selection.json`).
 ///
 /// Resolution rules:
 /// 1. Non-empty `RUSTYFOX_DATA_DIR` always wins (`EnvOverride`).
-/// 2. Under `LOCALAPPDATA`, inspect `%LOCALAPPDATA%\dev.rustyfox.mail` (new) and `%LOCALAPPDATA%\RustyFox` (legacy):
+/// 2. If `<local_appdata>/dev.rustyfox.mail/data_dir_selection.json` exists and the recorded
+///    target directory still exists on disk, stick to that locked selection (`PersistedChoiceToNew`
+///    / `PersistedChoiceToLegacy`) so deleting messages or accounts never causes a sudden jump to
+///    the other directory. If the alternate directory still holds real data, `conflict` remains
+///    populated so Desktop UI can keep informing the user.
+/// 3. Otherwise inspect `%LOCALAPPDATA%\dev.rustyfox.mail` (new) and `%LOCALAPPDATA%\RustyFox` (legacy):
 ///    - Only legacy has real data -> legacy (`LegacyWithData`).
 ///    - Legacy is absent or only an empty shell -> new (`DefaultNew` or `RecoveredFromLegacyEmptyShell`).
-///    - Both have real data -> deterministic richness tie-breaker (`messages_count`, then
-///      `accounts_count`, then `other_rows_count`, then `.eml` presence, then unreadable non-empty DB,
-///      then latest mtime, then `dev.rustyfox.mail`), emitting a clear warning naming both directories
-///      and instructing how to pin either one via `RUSTYFOX_DATA_DIR`.
-/// 3. If neither `RUSTYFOX_DATA_DIR` nor `LOCALAPPDATA` is set -> `.rustyfox-data`.
+///    - Both have real data -> pick the directory with the most recent actual user/mailbox activity
+///      (`latest_activity_ts` from user tables & `.eml` mtime, excluding `mcp_audit_log` and raw
+///      DB mtime), falling back to data richness and then `dev.rustyfox.mail` on ties.
+/// 4. If neither `RUSTYFOX_DATA_DIR` nor `LOCALAPPDATA` is set -> `.rustyfox-data`.
 pub fn resolve_data_dir_with(
     custom_data_dir: Option<&str>,
     local_appdata: Option<&str>,
@@ -326,8 +560,52 @@ pub fn resolve_data_dir_with(
 
     let new_dir = PathBuf::from(local).join(NEW_DATA_DIR_NAME);
     let legacy_dir = PathBuf::from(local).join(LEGACY_DATA_DIR_NAME);
-    let new_probe = probe_data_dir(&new_dir);
-    let legacy_probe = probe_data_dir(&legacy_dir);
+
+    // Honor persisted conflict selection as long as the chosen directory still exists on disk.
+    if let Some(saved) = read_persisted_selection(local) {
+        let (chosen, alternate, source) = match saved.selected {
+            SelectedDataDirKind::New => {
+                (new_dir.clone(), legacy_dir.clone(), DataDirSource::PersistedChoiceToNew)
+            }
+            SelectedDataDirKind::Legacy => {
+                (legacy_dir.clone(), new_dir.clone(), DataDirSource::PersistedChoiceToLegacy)
+            }
+        };
+        if chosen.is_dir() {
+            let chosen_probe = probe_data_dir(&chosen);
+            let alternate_probe = probe_data_dir(&alternate);
+            let (warning, conflict) = if alternate_probe.has_real_data() {
+                let warn = format_conflict_warning(
+                    &chosen,
+                    &alternate,
+                    &chosen_probe,
+                    &alternate_probe,
+                    true,
+                );
+                (
+                    Some(warn),
+                    Some(DataDirConflict {
+                        chosen: chosen.clone(),
+                        alternate,
+                        chosen_probe,
+                        alternate_probe,
+                        persisted: true,
+                    }),
+                )
+            } else {
+                (None, None)
+            };
+            return DataDirResolution {
+                path: chosen,
+                source,
+                warning,
+                conflict,
+            };
+        }
+    }
+
+    let mut new_probe = probe_data_dir(&new_dir);
+    let mut legacy_probe = probe_data_dir(&legacy_dir);
 
     match (legacy_probe.has_real_data(), new_probe.has_real_data()) {
         (true, false) => DataDirResolution {
@@ -359,8 +637,10 @@ pub fn resolve_data_dir_with(
             }
         }
         (true, true) => {
-            let legacy_key = legacy_probe.richness_key();
-            let new_key = new_probe.richness_key();
+            enrich_conflict_activity(&new_dir, &mut new_probe);
+            enrich_conflict_activity(&legacy_dir, &mut legacy_probe);
+            let legacy_key = legacy_probe.recency_key();
+            let new_key = new_probe.recency_key();
             let choose_legacy = legacy_key > new_key;
             let (chosen, alternate, chosen_probe, alternate_probe, source) = if choose_legacy {
                 (
@@ -379,18 +659,12 @@ pub fn resolve_data_dir_with(
                     DataDirSource::ConflictResolvedToNew,
                 )
             };
-            let warning = format!(
-                "Both RustyFox data directories contain real data. Selected {} (messages={}, accounts={}, other_rows={}, has_eml={}) over {} (messages={}, accounts={}, other_rows={}, has_eml={}) by deterministic richness/recency rule. Nothing was deleted, moved, or merged; set RUSTYFOX_DATA_DIR to pin a specific directory.",
-                chosen.display(),
-                chosen_probe.messages_count,
-                chosen_probe.accounts_count,
-                chosen_probe.other_rows_count,
-                chosen_probe.has_eml_files,
-                alternate.display(),
-                alternate_probe.messages_count,
-                alternate_probe.accounts_count,
-                alternate_probe.other_rows_count,
-                alternate_probe.has_eml_files,
+            let warning = format_conflict_warning(
+                &chosen,
+                &alternate,
+                &chosen_probe,
+                &alternate_probe,
+                false,
             );
             DataDirResolution {
                 path: chosen.clone(),
@@ -401,17 +675,87 @@ pub fn resolve_data_dir_with(
                     alternate,
                     chosen_probe,
                     alternate_probe,
+                    persisted: false,
                 }),
             }
         }
     }
 }
 
-/// Resolve the default data directory from process environment variables (`RUSTYFOX_DATA_DIR`, `LOCALAPPDATA`).
+/// Resolve and (for writable processes such as Desktop or write CLI commands) persist a
+/// dual-directory conflict decision to `<local_appdata>/dev.rustyfox.mail/data_dir_selection.json`.
+/// Also cleans up a stale selection file if its recorded target directory no longer exists.
+///
+/// Never call this from read-only standalone `rustyfox-mcp`.
+pub fn resolve_and_persist_data_dir_with(
+    custom_data_dir: Option<&str>,
+    local_appdata: Option<&str>,
+) -> DataDirResolution {
+    let mut res = resolve_data_dir_with(custom_data_dir, local_appdata);
+    let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) else {
+        return res;
+    };
+    if custom_data_dir.is_some_and(|s| !s.trim().is_empty()) {
+        return res;
+    }
+
+    match res.source {
+        DataDirSource::ConflictResolvedToNew | DataDirSource::ConflictResolvedToLegacy => {
+            if let Some(ref mut conflict) = res.conflict {
+                let kind = if res.source == DataDirSource::ConflictResolvedToLegacy {
+                    SelectedDataDirKind::Legacy
+                } else {
+                    SelectedDataDirKind::New
+                };
+                if write_persisted_selection(local, kind, &conflict.chosen, &conflict.alternate)
+                    .is_ok()
+                {
+                    conflict.persisted = true;
+                    res.warning = Some(format_conflict_warning(
+                        &conflict.chosen,
+                        &conflict.alternate,
+                        &conflict.chosen_probe,
+                        &conflict.alternate_probe,
+                        true,
+                    ));
+                }
+            }
+        }
+        DataDirSource::DefaultNew
+        | DataDirSource::LegacyWithData
+        | DataDirSource::RecoveredFromLegacyEmptyShell => {
+            // If a stale selection file pointed to a directory that no longer exists, remove only
+            // our own selection marker file so recreating an empty folder later cannot resurrect it.
+            if let Some(saved) = read_persisted_selection(local) {
+                let target = match saved.selected {
+                    SelectedDataDirKind::New => PathBuf::from(local).join(NEW_DATA_DIR_NAME),
+                    SelectedDataDirKind::Legacy => PathBuf::from(local).join(LEGACY_DATA_DIR_NAME),
+                };
+                if !target.is_dir() {
+                    let _ = std::fs::remove_file(selection_file_path(local));
+                }
+            }
+        }
+        _ => {}
+    }
+
+    res
+}
+
+/// Resolve the default data directory read-only from process environment variables
+/// (`RUSTYFOX_DATA_DIR`, `LOCALAPPDATA`). Never creates or writes files.
 pub fn resolve_default_data_dir() -> DataDirResolution {
     let custom = std::env::var("RUSTYFOX_DATA_DIR").ok();
     let local = std::env::var("LOCALAPPDATA").ok();
     resolve_data_dir_with(custom.as_deref(), local.as_deref())
+}
+
+/// Resolve the default data directory and persist a first-time conflict choice for writable
+/// processes (Desktop startup and writable CLI commands).
+pub fn resolve_and_persist_default_data_dir() -> DataDirResolution {
+    let custom = std::env::var("RUSTYFOX_DATA_DIR").ok();
+    let local = std::env::var("LOCALAPPDATA").ok();
+    resolve_and_persist_data_dir_with(custom.as_deref(), local.as_deref())
 }
 
 #[cfg(test)]
@@ -429,9 +773,16 @@ mod tests {
         dir
     }
 
-    fn seed_account_and_messages(dir: &Path, account_id: &str, msg_count: usize) {
+    fn seed_account_and_messages_with_ts(
+        dir: &Path,
+        account_id: &str,
+        msg_count: usize,
+        date_ts: i64,
+        account_created_at: i64,
+    ) {
         let _eml = EmlStore::new(dir).unwrap();
-        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let store = StorageStore::open_file(&db_path).unwrap();
         let acct = Account::new_local_archive(account_id, "Archive");
         store.upsert_account(&acct).unwrap();
         let inbox = store
@@ -441,7 +792,7 @@ mod tests {
             let raw = format!(
                 "From: sender{idx}@example.test\r\nTo: user@example.test\r\nSubject: Msg {idx}\r\n\r\nHello {idx}\r\n"
             );
-            let detail = rustyfox_core::eml::parse_eml_bytes(
+            let mut detail = rustyfox_core::eml::parse_eml_bytes(
                 raw.as_bytes(),
                 rustyfox_core::eml::ParseEmlParams {
                     id: format!("m_{account_id}_{idx}"),
@@ -454,8 +805,22 @@ mod tests {
                     is_starred: false,
                 },
             );
+            detail.header.date_ts = date_ts;
             store.insert_message(&detail).unwrap();
         }
+        drop(store);
+        // Set deterministic account `created_at` so tests control SQLite user-activity timestamps.
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE accounts SET created_at = ?1 WHERE id = ?2",
+            rusqlite::params![account_created_at, account_id],
+        )
+        .unwrap();
+    }
+
+    fn seed_account_and_messages(dir: &Path, account_id: &str, msg_count: usize) {
+        let now = Utc::now().timestamp() - 120;
+        seed_account_and_messages_with_ts(dir, account_id, msg_count, now, now);
     }
 
     #[test]
@@ -497,7 +862,6 @@ mod tests {
         assert_eq!(res.source, DataDirSource::LegacyWithData);
         assert!(res.warning.is_none());
         assert!(res.conflict.is_none());
-        // Verify probing left no extra sidecar files when DB was cleanly closed.
         assert!(!legacy_dir.join("rustyfox.db-shm").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -508,15 +872,13 @@ mod tests {
         let new_dir = root.join(NEW_DATA_DIR_NAME);
         let legacy_dir = root.join(LEGACY_DATA_DIR_NAME);
 
-        // Real v0.4.0 data lives in dev.rustyfox.mail.
         seed_account_and_messages(&new_dir, "acc_real", 4);
 
-        // Simulate v0.4.0 standalone MCP bug: empty rustyfox.db + empty Mail/ + an audit row in legacy dir.
         let _eml = EmlStore::new(&legacy_dir).unwrap();
         let shell_db = StorageStore::open_file(&legacy_dir.join("rustyfox.db")).unwrap();
         shell_db
             .record_mcp_audit(&McpAuditRecord {
-                ts: 1_780_000_000,
+                ts: Utc::now().timestamp(),
                 transport: "stdio",
                 tool_name: "list_accounts",
                 account_id: None,
@@ -533,42 +895,160 @@ mod tests {
         assert_eq!(res.source, DataDirSource::RecoveredFromLegacyEmptyShell);
         assert!(res.warning.is_some());
         assert!(res.conflict.is_none());
-        // Read-only invariant: legacy shell is NOT deleted or moved.
         assert!(legacy_dir.join("rustyfox.db").is_file());
         assert!(legacy_dir.join("Mail").is_dir());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn both_dirs_with_real_data_applies_deterministic_rule_and_warns_without_mutating() {
-        let root = temp_root("both_data");
+    fn both_dirs_old_large_vs_new_small_picks_more_recent_and_ignores_mcp_audit_and_future_spam() {
+        let root = temp_root("old_large_new_small");
         let new_dir = root.join(NEW_DATA_DIR_NAME);
         let legacy_dir = root.join(LEGACY_DATA_DIR_NAME);
+        let now = Utc::now().timestamp();
 
-        // Case A: new_dir has more messages -> chooses new_dir with conflict warning.
-        seed_account_and_messages(&legacy_dir, "acc_old", 1);
-        seed_account_and_messages(&new_dir, "acc_new", 5);
+        // Old large legacy mailbox (25 messages from 2023)
+        seed_account_and_messages_with_ts(&legacy_dir, "acc_old", 25, 1_700_000_000, 1_700_000_000);
+        // Inject a forged future-dated spam message (year 2099) + recent MCP audit row into legacy DB
+        {
+            let store = StorageStore::open_file(&legacy_dir.join("rustyfox.db")).unwrap();
+            let inbox = store
+                .get_or_create_folder("acc_old", "INBOX", FolderRole::Inbox)
+                .unwrap();
+            let mut spam = rustyfox_core::eml::parse_eml_bytes(
+                b"From: spam@example.test\r\nSubject: Future\r\n\r\nSpam\r\n",
+                rustyfox_core::eml::ParseEmlParams {
+                    id: "m_future_spam".into(),
+                    account_id: "acc_old",
+                    folder_id: &inbox.id,
+                    imap_uid: None,
+                    eml_rel_path: String::new(),
+                    content_sha256: "sha_future_spam".into(),
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            spam.header.date_ts = 4_070_908_800; // 2099-01-01
+            store.insert_message(&spam).unwrap();
+            store
+                .record_mcp_audit(&McpAuditRecord {
+                    ts: now,
+                    transport: "stdio",
+                    tool_name: "list_accounts",
+                    account_id: None,
+                    args_digest: "fedcba9876543210",
+                    allowed: true,
+                    outcome: "ok",
+                    detail: "",
+                })
+                .unwrap();
+        }
 
-        let res_new = resolve_data_dir_with(None, root.to_str());
-        assert_eq!(res_new.path, new_dir);
-        assert_eq!(res_new.source, DataDirSource::ConflictResolvedToNew);
-        let warn = res_new.warning.as_deref().unwrap_or("");
-        assert!(warn.contains("RUSTYFOX_DATA_DIR"));
-        assert!(warn.contains("messages=5"));
-        assert!(warn.contains("messages=1"));
-        let conflict = res_new.conflict.expect("conflict details must be reported");
-        assert_eq!(conflict.chosen, new_dir);
-        assert_eq!(conflict.alternate, legacy_dir);
-        assert!(legacy_dir.join("rustyfox.db").is_file());
-        assert!(new_dir.join("rustyfox.db").is_file());
+        // Smaller, actively used new mailbox (2 messages from 1 minute ago)
+        seed_account_and_messages_with_ts(&new_dir, "acc_new", 2, now - 60, now - 120);
 
-        // Case B: legacy_dir has more messages -> chooses legacy_dir with conflict warning.
-        seed_account_and_messages(&legacy_dir, "acc_old_extra", 10);
-        let res_legacy = resolve_data_dir_with(None, root.to_str());
-        assert_eq!(res_legacy.path, legacy_dir);
-        assert_eq!(res_legacy.source, DataDirSource::ConflictResolvedToLegacy);
-        assert!(res_legacy.warning.is_some());
-        assert_eq!(res_legacy.conflict.unwrap().chosen, legacy_dir);
+        // Read-only resolution (standalone MCP) chooses new_dir and writes NOTHING
+        let ro_res = resolve_data_dir_with(None, root.to_str());
+        assert_eq!(ro_res.path, new_dir);
+        assert_eq!(ro_res.source, DataDirSource::ConflictResolvedToNew);
+        assert!(
+            !new_dir.join(DATA_DIR_SELECTION_FILENAME).exists(),
+            "read-only resolver must never persist selection file"
+        );
+        let ro_conflict = ro_res.conflict.expect("conflict details");
+        assert!(!ro_conflict.persisted);
+        assert_eq!(ro_conflict.chosen, new_dir);
+        assert_eq!(ro_conflict.alternate, legacy_dir);
+
+        // Writable resolution (Desktop / write CLI) picks the SAME dir and persists the choice
+        let rw_res = resolve_and_persist_data_dir_with(None, root.to_str());
+        assert_eq!(rw_res.path, new_dir);
+        assert_eq!(rw_res.source, DataDirSource::ConflictResolvedToNew);
+        assert!(new_dir.join(DATA_DIR_SELECTION_FILENAME).is_file());
+        assert!(rw_res.conflict.as_ref().unwrap().persisted);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persisted_choice_does_not_jump_after_deleting_messages_or_accounts_and_all_three_agree() {
+        let root = temp_root("persisted_no_jump");
+        let new_dir = root.join(NEW_DATA_DIR_NAME);
+        let legacy_dir = root.join(LEGACY_DATA_DIR_NAME);
+        let now = Utc::now().timestamp();
+
+        seed_account_and_messages_with_ts(&legacy_dir, "acc_old", 15, 1_700_000_000, 1_700_000_000);
+        seed_account_and_messages_with_ts(&new_dir, "acc_new", 2, now - 30, now - 60);
+
+        // 1. Desktop resolves & locks choice to new_dir
+        let desktop_initial = resolve_and_persist_data_dir_with(None, root.to_str());
+        assert_eq!(desktop_initial.path, new_dir);
+        assert!(new_dir.join(DATA_DIR_SELECTION_FILENAME).is_file());
+
+        // 2. User deletes ALL messages and the account in new_dir (new_dir is now empty of rows!)
+        {
+            let conn = Connection::open(new_dir.join("rustyfox.db")).unwrap();
+            conn.execute("DELETE FROM messages", []).unwrap();
+            conn.execute("DELETE FROM folders", []).unwrap();
+            conn.execute("DELETE FROM accounts", []).unwrap();
+        }
+
+        // 3. All three programs (Desktop, CLI, standalone MCP) MUST stick to new_dir and NOT jump to legacy_dir
+        let desktop_next = resolve_and_persist_data_dir_with(None, root.to_str());
+        let mcp_readonly = resolve_data_dir_with(None, root.to_str());
+        let cli_readonly = resolve_data_dir_with(None, root.to_str());
+        assert_eq!(desktop_next.path, new_dir);
+        assert_eq!(mcp_readonly.path, new_dir);
+        assert_eq!(cli_readonly.path, new_dir);
+        assert_eq!(desktop_next.source, DataDirSource::PersistedChoiceToNew);
+        assert_eq!(mcp_readonly.source, DataDirSource::PersistedChoiceToNew);
+        // Conflict remains reported while legacy_dir still holds real data
+        assert!(desktop_next.conflict.as_ref().is_some_and(|c| c.persisted && c.alternate == legacy_dir));
+
+        // 4. Only if the chosen directory itself is removed from disk does resolution re-evaluate
+        std::fs::remove_dir_all(&new_dir).unwrap();
+        let after_delete = resolve_data_dir_with(None, root.to_str());
+        assert_eq!(after_delete.path, legacy_dir);
+        assert_eq!(after_delete.source, DataDirSource::LegacyWithData);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persisted_choice_to_legacy_stays_locked_until_legacy_dir_removed() {
+        let root = temp_root("persisted_legacy");
+        let new_dir = root.join(NEW_DATA_DIR_NAME);
+        let legacy_dir = root.join(LEGACY_DATA_DIR_NAME);
+        let now = Utc::now().timestamp();
+
+        // Legacy is more recently used than new
+        seed_account_and_messages_with_ts(&new_dir, "acc_new", 10, 1_700_000_000, 1_700_000_000);
+        seed_account_and_messages_with_ts(&legacy_dir, "acc_legacy", 1, now - 10, now - 20);
+
+        let first = resolve_and_persist_data_dir_with(None, root.to_str());
+        assert_eq!(first.path, legacy_dir);
+        assert_eq!(first.source, DataDirSource::ConflictResolvedToLegacy);
+
+        // Delete all data inside legacy_dir while keeping the directory itself
+        {
+            let conn = Connection::open(legacy_dir.join("rustyfox.db")).unwrap();
+            conn.execute("DELETE FROM messages", []).unwrap();
+            conn.execute("DELETE FROM accounts", []).unwrap();
+        }
+
+        // Still locked to legacy_dir across read-only and writable callers
+        assert_eq!(resolve_data_dir_with(None, root.to_str()).path, legacy_dir);
+        assert_eq!(
+            resolve_and_persist_data_dir_with(None, root.to_str()).source,
+            DataDirSource::PersistedChoiceToLegacy
+        );
+
+        // Remove legacy_dir completely -> re-evaluates to new_dir and cleans up stale marker
+        std::fs::remove_dir_all(&legacy_dir).unwrap();
+        let after = resolve_and_persist_data_dir_with(None, root.to_str());
+        assert_eq!(after.path, new_dir);
+        assert_eq!(after.source, DataDirSource::DefaultNew);
+        assert!(!new_dir.join(DATA_DIR_SELECTION_FILENAME).exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

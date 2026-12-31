@@ -412,6 +412,7 @@ use crate::{
         let pool = rustyfox_storage::StoragePool::for_data_dir(&root);
         let state = crate::state::AppState {
             data_dir: root.clone(),
+            data_dir_conflict: None,
             policy_path: root.join("mcp_policy.toml"),
             db_pool: pool,
             demo_mode: false,
@@ -1046,6 +1047,7 @@ use crate::{
         use std::sync::{Mutex, atomic::AtomicBool};
         crate::state::AppState {
             data_dir: root.to_path_buf(),
+            data_dir_conflict: None,
             policy_path: root.join("mcp_policy.toml"),
             db_pool: rustyfox_storage::StoragePool::for_data_dir(root),
             demo_mode: false,

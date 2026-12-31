@@ -1091,6 +1091,15 @@ export const zhCN = {
   "mcp.skillsConflictConfirmBtn": "确认覆盖",
   "mcp.skillsExportConflictTitle": "目标文件夹已存在改过的 SKILL.md",
   "mcp.skillsExportConflictDesc": "所选文件夹中已有内容不同的 rustyfox/SKILL.md，是否覆盖为当前版本？",
+  "mcp.skillsOverlapClaudeShared": "重复加载说明：VS Code / GitHub Copilot、Cursor、OpenCode 与 Goose 会同时扫描 ~/.agents/skills/ 和 ~/.claude/skills/。其中 OpenCode 与 Goose 按 skill 名去重（~/.agents/skills/ 优先）；VS Code 会在 Skills 页同时显示两处；Cursor 跨目录去重策略未在官方文档明示。若仅用这些客户端而不用 Claude Code，只装 ~/.agents/skills/ 即可；若同时使用 Claude Code，两处保持同步版本即可。",
+  "mcp.skillsOverlapWindsurf": "说明：新版 Windsurf / Devin 也直接读取 ~/.agents/skills/；仅在使用依赖旧路径的 Windsurf Cascade 时才需额外安装 ~/.codeium/windsurf/skills/。",
+  "mcp.dataDirConflictTitle": "检测到两份 RustyFox 数据目录",
+  "mcp.dataDirConflictDesc": "本机同时存在两份包含真实数据的目录。RustyFox 已按首次检测时的最近实际使用记录锁定当前目录，未删除、移动或合并任何文件。",
+  "mcp.dataDirConflictActive": "当前正在使用（已锁定）：{path}（{messages} 封邮件，{accounts} 个账户）",
+  "mcp.dataDirConflictAlternate": "另一份数据目录：{path}（{messages} 封邮件，{accounts} 个账户）",
+  "mcp.dataDirConflictHint": "如需切换为另一份目录，请通过环境变量 RUSTYFOX_DATA_DIR 指定路径后重启应用；桌面版、CLI 与独立 MCP 将共用同一份锁定记录。",
+  "mcp.dataDirBannerText": "检测到两份 RustyFox 数据目录：当前已锁定使用 {active}，另一份位于 {alternate}（未删未合并）。",
+  "mcp.dataDirBannerDetails": "查看详情",
 
   // Settings Tab
   "settings.navGeneral": "通用与外观",

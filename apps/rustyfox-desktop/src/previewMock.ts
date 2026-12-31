@@ -1207,12 +1207,24 @@ function computePreviewMcpMode(): "OFF" | "RO" | "RW" {
 
 export const previewApi = {
   async getShellStatus(): Promise<ShellStatus> {
+    const showConflict = getPreviewQueryParam("dataDirConflict") === "1";
     return {
       app_name: "RustyFox",
-      app_version: "0.1.0",
+      app_version: "0.4.0",
       arch: "aarch64",
       demo_mode: !isPreviewEmptyMode(),
-      data_dir: "%LOCALAPPDATA%\\RustyFox",
+      data_dir: "C:\\Users\\demo\\AppData\\Local\\dev.rustyfox.mail",
+      data_dir_conflict: showConflict
+        ? {
+            active_path: "C:\\Users\\demo\\AppData\\Local\\dev.rustyfox.mail",
+            alternate_path: "C:\\Users\\demo\\AppData\\Local\\RustyFox",
+            persisted: true,
+            active_messages: 42,
+            active_accounts: 2,
+            alternate_messages: 318,
+            alternate_accounts: 1,
+          }
+        : null,
       mica_applied: false,
       mica_status: "Macro neutral solid surfaces",
       decorum_status: "Snap Layouts ready",
@@ -2767,6 +2779,7 @@ export const previewApi = {
 
   async getMcpSettings(): Promise<McpSettingsSnapshot> {
     const modeBadge = computePreviewMcpMode();
+    const showConflict = getPreviewQueryParam("dataDirConflict") === "1";
     return {
       policy: previewPolicy,
       bearer_token: "rfx_9b4f21c8e7a04d1f8c3a9e6b2d4f1a0c9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b",
@@ -2775,6 +2788,17 @@ export const previewApi = {
       running: previewPolicy.server.http_enabled,
       mode_badge: modeBadge,
       policy_path: "%APPDATA%\\RustyFox\\mcp_policy.toml",
+      data_dir_conflict: showConflict
+        ? {
+            active_path: "C:\\Users\\demo\\AppData\\Local\\dev.rustyfox.mail",
+            alternate_path: "C:\\Users\\demo\\AppData\\Local\\RustyFox",
+            persisted: true,
+            active_messages: 42,
+            active_accounts: 2,
+            alternate_messages: 318,
+            alternate_accounts: 1,
+          }
+        : null,
       stdio_config_json: JSON.stringify(
         { mcpServers: { rustyfox: { command: "rustyfox-mcp.exe", args: [] } } },
         null,
@@ -2822,6 +2846,7 @@ export const previewApi = {
   },
 
   async listSkillTargets(): Promise<import("./types").SkillTargetStatus[]> {
+    const allStates = getPreviewQueryParam("skillStates") === "all";
     return [
       {
         target_id: "shared_agents",
@@ -2832,7 +2857,7 @@ export const previewApi = {
         doc_url: "https://developers.openai.com/codex/skills",
         verified_date: "2026-12-31",
         detected: true,
-        detected_agents: ["Codex", "Cursor"],
+        detected_agents: ["Codex", "Cursor", "GitHub Copilot / VS Code"],
         covered_agents: [
           "Codex",
           "Gemini CLI",
@@ -2842,8 +2867,8 @@ export const previewApi = {
           "Goose",
           "Pi",
         ],
-        state: "not_installed",
-        installed_version: null,
+        state: allStates ? "up_to_date" : "not_installed",
+        installed_version: allStates ? "0.4.0" : null,
         bundled_version: "0.4.0",
       },
       {
@@ -2857,8 +2882,38 @@ export const previewApi = {
         detected: true,
         detected_agents: ["Claude Code"],
         covered_agents: ["Claude Code"],
-        state: "up_to_date",
-        installed_version: "0.4.0",
+        state: allStates ? "update_available" : "up_to_date",
+        installed_version: allStates ? "0.3.1" : "0.4.0",
+        bundled_version: "0.4.0",
+      },
+      {
+        target_id: "antigravity",
+        title_en: "Google Antigravity",
+        title_zh: "Google Antigravity",
+        display_dir: "~/.gemini/config/skills/rustyfox/",
+        resolved_path: "C:\\Users\\demo\\.gemini\\config\\skills\\rustyfox",
+        doc_url: "https://antigravity.google/docs/skills",
+        verified_date: "2026-12-31",
+        detected: allStates,
+        detected_agents: allStates ? ["Antigravity"] : [],
+        covered_agents: ["Antigravity"],
+        state: allStates ? "user_modified" : "not_installed",
+        installed_version: allStates ? "0.4.0" : null,
+        bundled_version: "0.4.0",
+      },
+      {
+        target_id: "windsurf",
+        title_en: "Windsurf (Cascade)",
+        title_zh: "Windsurf (Cascade)",
+        display_dir: "~/.codeium/windsurf/skills/rustyfox/",
+        resolved_path: "C:\\Users\\demo\\.codeium\\windsurf\\skills\\rustyfox",
+        doc_url: "https://docs.windsurf.com/windsurf/cascade/skills",
+        verified_date: "2026-12-31",
+        detected: false,
+        detected_agents: [],
+        covered_agents: ["Windsurf"],
+        state: "not_installed",
+        installed_version: null,
         bundled_version: "0.4.0",
       },
     ];

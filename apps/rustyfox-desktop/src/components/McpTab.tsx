@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,7 @@ import {
 import { toast } from "sonner";
 import { api } from "../api";
 import { useI18n } from "../i18n";
+import { getPreviewQueryParam } from "../utils/mail";
 import type {
   AuditLogEntry,
   McpPolicy,
@@ -48,7 +50,9 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
   const [audits, setAudits] = useState<AuditLogEntry[]>([]);
   const [skillTargets, setSkillTargets] = useState<SkillTargetStatus[]>([]);
   const [selectedSkillIds, setSelectedSkillIds] = useState<string[]>([]);
-  const [showOtherSkills, setShowOtherSkills] = useState(false);
+  const [showOtherSkills, setShowOtherSkills] = useState(
+    () => getPreviewQueryParam("expandOtherSkills") === "1",
+  );
   const [skillBusy, setSkillBusy] = useState(false);
   const [pendingOverwriteTarget, setPendingOverwriteTarget] = useState<SkillTargetStatus | null>(null);
   const [pendingExportConflictDir, setPendingExportConflictDir] = useState<string | null>(null);
@@ -82,18 +86,37 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
     setApprovalTimeoutDraft(String(p.limits.approval_timeout_secs ?? 55));
   }, []);
 
+  const defaultSelectedSkillIds = (targets: SkillTargetStatus[]): string[] => {
+    const hasShared = targets.some(
+      (item) => item.target_id === "shared_agents" && (item.detected || item.state !== "not_installed"),
+    );
+    return targets
+      .filter((item) => {
+        if (!item.detected) return false;
+        // Only pre-check `not_installed` and `update_available`; never pre-check `up_to_date`
+        // or `user_modified` (user-modified files require explicit overwrite confirmation).
+        if (item.state !== "not_installed" && item.state !== "update_available") return false;
+        // Newer Windsurf/Devin also reads `~/.agents/skills/`; avoid pre-checking legacy
+        // `~/.codeium/windsurf/skills/` when shared_agents is already detected/installed.
+        if (item.target_id === "windsurf" && hasShared && item.state === "not_installed") {
+          return false;
+        }
+        return true;
+      })
+      .map((item) => item.target_id);
+  };
+
   const refreshSkillTargets = useCallback(async () => {
     try {
       const targets = await api.listSkillTargets();
-      setSkillTargets(targets);
+      const safeTargets = Array.isArray(targets) ? targets : [];
+      setSkillTargets(safeTargets);
       setSelectedSkillIds((prev) => {
         if (prev.length > 0) {
-          const valid = new Set(targets.map((item) => item.target_id));
+          const valid = new Set(safeTargets.map((item) => item.target_id));
           return prev.filter((id) => valid.has(id));
         }
-        return targets
-          .filter((item) => item.detected && item.state !== "up_to_date")
-          .map((item) => item.target_id);
+        return defaultSelectedSkillIds(safeTargets);
       });
     } catch {
       setSkillTargets([]);
@@ -121,9 +144,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
           const valid = new Set(safeTargets.map((item) => item.target_id));
           return prev.filter((id) => valid.has(id));
         }
-        return safeTargets
-          .filter((item) => item.detected && item.state !== "up_to_date")
-          .map((item) => item.target_id);
+        return defaultSelectedSkillIds(safeTargets);
       });
       if (s.mcp_client_configs && s.mcp_client_configs.length > 0) {
         setSelectedClientConfigId((cur) =>
@@ -445,6 +466,29 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
     return list.find((c) => c.id === selectedClientConfigId) ?? list[0] ?? null;
   }, [snapshot, selectedClientConfigId]);
 
+  const showClaudeSharedOverlapNote = useMemo(() => {
+    const shared = skillTargets.find((item) => item.target_id === "shared_agents");
+    const claude = skillTargets.find((item) => item.target_id === "claude_code");
+    const sharedActive =
+      selectedSkillIds.includes("shared_agents") ||
+      (shared != null && shared.state !== "not_installed");
+    const claudeActive =
+      selectedSkillIds.includes("claude_code") ||
+      (claude != null && claude.state !== "not_installed");
+    return sharedActive && claudeActive;
+  }, [skillTargets, selectedSkillIds]);
+
+  const showWindsurfOverlapNote = useMemo(() => {
+    const windsurf = skillTargets.find((item) => item.target_id === "windsurf");
+    return Boolean(
+      windsurf &&
+        (showOtherSkills ||
+          windsurf.detected ||
+          windsurf.state !== "not_installed" ||
+          selectedSkillIds.includes("windsurf")),
+    );
+  }, [skillTargets, selectedSkillIds, showOtherSkills]);
+
   const renderSkillRow = (item: SkillTargetStatus) => {
     const checked = selectedSkillIds.includes(item.target_id);
     const meta = skillStateMeta(item.state);
@@ -456,6 +500,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
           display: "flex",
           alignItems: "flex-start",
           justifyContent: "space-between",
+          flexWrap: "wrap",
           gap: 10,
           padding: "8px 10px",
           border: "1px solid var(--edge)",
@@ -463,13 +508,13 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
           background: "var(--surface-0)",
         }}
       >
-        <label style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: 1, cursor: "pointer" }}>
+        <label style={{ display: "flex", alignItems: "flex-start", gap: 8, flex: "1 1 240px", minWidth: 0, cursor: "pointer" }}>
           <input
             type="checkbox"
             checked={checked}
             disabled={skillBusy}
             onChange={() => toggleSkillSelection(item.target_id)}
-            style={{ marginTop: 2 }}
+            style={{ marginTop: 2, flexShrink: 0 }}
           />
           <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -482,6 +527,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
                   borderRadius: 4,
                   border: "1px solid var(--edge)",
                   color: meta.color,
+                  whiteSpace: "nowrap",
                 }}
               >
                 {meta.text}
@@ -491,18 +537,18 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
               {item.display_dir}
             </div>
             {item.covered_agents.length > 1 && (
-              <div style={{ fontSize: 11.5, color: "var(--ink-secondary)" }}>
+              <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", lineHeight: 1.4 }}>
                 {t("mcp.skillsCoversAgents", { agents: item.covered_agents.join(" · ") })}
               </div>
             )}
             {item.detected_agents.length > 0 && (
-              <div style={{ fontSize: 11, color: "var(--ink-tertiary)" }}>
+              <div style={{ fontSize: 11, color: "var(--ink-tertiary)", lineHeight: 1.35 }}>
                 {t("mcp.skillsDetectedAgents", { agents: item.detected_agents.join(" · ") })}
               </div>
             )}
           </div>
         </label>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
           {item.state === "update_available" && (
             <button
               type="button"
@@ -548,7 +594,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
 
   return (
     <div className="rf-page-tab">
-      <div className="rf-page-header">
+      <div className="rf-page-header" style={{ flexWrap: "wrap", rowGap: 8 }}>
         <div className="rf-page-title">
           <Shield size={15} strokeWidth={1.75} />
           <span>{t("mcp.headerTitle")}</span>
@@ -610,6 +656,47 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
           </div>
         ) : snapshot && policy ? (
           <div className="rf-page-stack">
+            {snapshot.data_dir_conflict && (
+              <div
+                role="alert"
+                data-testid="data-dir-conflict-card"
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  padding: "10px 12px",
+                  border: "1px solid color-mix(in oklch, var(--status-warn) 45%, var(--edge))",
+                  borderRadius: 6,
+                  background: "color-mix(in oklch, var(--status-warn) 8%, var(--surface-canvas))",
+                  color: "var(--ink-primary)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12.5, color: "var(--status-warn)" }}>
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <span>{t("mcp.dataDirConflictTitle")}</span>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
+                  {t("mcp.dataDirConflictDesc")}
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-primary)", wordBreak: "break-all" }}>
+                  {t("mcp.dataDirConflictActive", {
+                    path: snapshot.data_dir_conflict.active_path,
+                    messages: snapshot.data_dir_conflict.active_messages,
+                    accounts: snapshot.data_dir_conflict.active_accounts,
+                  })}
+                </div>
+                <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-secondary)", wordBreak: "break-all" }}>
+                  {t("mcp.dataDirConflictAlternate", {
+                    path: snapshot.data_dir_conflict.alternate_path,
+                    messages: snapshot.data_dir_conflict.alternate_messages,
+                    accounts: snapshot.data_dir_conflict.alternate_accounts,
+                  })}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)", lineHeight: 1.4 }}>
+                  {t("mcp.dataDirConflictHint")}
+                </div>
+              </div>
+            )}
             <div className="rf-page-grid">
               <div className="rf-section-box">
                 <div className="rf-section-heading">
@@ -678,11 +765,12 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
                 </div>
 
                 <div className="rf-field">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <label htmlFor={clientConfigSelectId}>{t("mcp.clientConfigLabel")}</label>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                    <label htmlFor={clientConfigSelectId} style={{ flex: "1 1 200px" }}>{t("mcp.clientConfigLabel")}</label>
                     <button
                       type="button"
                       className="rf-btn-secondary"
+                      style={{ flexShrink: 0 }}
                       onClick={() =>
                         copyText(
                           "stdio",
@@ -927,13 +1015,13 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
             </div>
 
             <div className="rf-section-box">
-              <div className="rf-section-heading">
+              <div className="rf-section-heading" style={{ flexWrap: "wrap", rowGap: 8 }}>
                 <span>
                   {t("mcp.skillsHeading", {
                     version: skillTargets[0]?.bundled_version ?? "0.4.0",
                   })}
                 </span>
-                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <button
                     type="button"
                     className="rf-btn-secondary"
@@ -961,6 +1049,39 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
               <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.45 }}>
                 {t("mcp.skillsSubnote")}
               </div>
+              {showClaudeSharedOverlapNote && (
+                <div
+                  role="note"
+                  data-testid="skills-overlap-note"
+                  style={{
+                    padding: "7px 10px",
+                    border: "1px solid var(--edge)",
+                    borderRadius: 6,
+                    background: "var(--surface-0)",
+                    fontSize: 11.5,
+                    color: "var(--ink-secondary)",
+                    lineHeight: 1.45,
+                  }}
+                >
+                  {t("mcp.skillsOverlapClaudeShared")}
+                </div>
+              )}
+              {showWindsurfOverlapNote && (
+                <div
+                  role="note"
+                  style={{
+                    padding: "6px 10px",
+                    border: "1px solid var(--edge)",
+                    borderRadius: 6,
+                    background: "var(--surface-0)",
+                    fontSize: 11.5,
+                    color: "var(--ink-tertiary)",
+                    lineHeight: 1.4,
+                  }}
+                >
+                  {t("mcp.skillsOverlapWindsurf")}
+                </div>
+              )}
               {detectedSkillTargets.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <div style={{ fontSize: 11.5, fontWeight: 500, color: "var(--ink-secondary)" }}>

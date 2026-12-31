@@ -1093,6 +1093,15 @@ export const enUS: Record<I18nKey, string> = {
   "mcp.skillsConflictConfirmBtn": "Overwrite",
   "mcp.skillsExportConflictTitle": "Modified SKILL.md exists in folder",
   "mcp.skillsExportConflictDesc": "The chosen folder already contains a different rustyfox/SKILL.md. Overwrite it with the current version?",
+  "mcp.skillsOverlapClaudeShared": "Overlap note: VS Code / GitHub Copilot, Cursor, OpenCode, and Goose scan both ~/.agents/skills/ and ~/.claude/skills/. OpenCode and Goose deduplicate by skill name (~/.agents/skills/ wins); VS Code lists both on its Skills page; Cursor cross-directory deduplication is undocumented. If you do not use Claude Code, installing ~/.agents/skills/ alone is sufficient; if you use both, RustyFox keeps both copies synced.",
+  "mcp.skillsOverlapWindsurf": "Note: newer Windsurf / Devin also reads ~/.agents/skills/; only install ~/.codeium/windsurf/skills/ if you use an older Windsurf Cascade build that requires the legacy path.",
+  "mcp.dataDirConflictTitle": "Two RustyFox data directories detected",
+  "mcp.dataDirConflictDesc": "Two directories on this PC contain real RustyFox data. RustyFox locked the active directory using most-recent actual usage and did not delete, move, or merge any files.",
+  "mcp.dataDirConflictActive": "Active (locked): {path} ({messages} messages, {accounts} accounts)",
+  "mcp.dataDirConflictAlternate": "Other directory: {path} ({messages} messages, {accounts} accounts)",
+  "mcp.dataDirConflictHint": "To switch directories, set RUSTYFOX_DATA_DIR and restart. Desktop, CLI, and standalone MCP share the same locked choice.",
+  "mcp.dataDirBannerText": "Two RustyFox data directories found: active is locked to {active}; other copy at {alternate} (untouched).",
+  "mcp.dataDirBannerDetails": "Details",
 
   // Settings Tab
   "settings.navGeneral": "General & Appearance",

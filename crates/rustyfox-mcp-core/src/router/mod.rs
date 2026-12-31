@@ -430,17 +430,13 @@ impl ServerHandler for RustyFoxMcpServer {
             .map(ToString::to_string)
             .unwrap_or_default();
 
-        if !include_structured {
-            return Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into());
+        if let Some(structured) = result_val.get("structuredContent").cloned() {
+            let mut res = CallToolResult::structured(structured);
+            res.content = vec![ContentBlock::text(text)];
+            return Ok(res.into());
         }
 
-        let structured = result_val
-            .get("structuredContent")
-            .cloned()
-            .unwrap_or(Value::Null);
-        let mut res = CallToolResult::structured(structured);
-        res.content = vec![ContentBlock::text(text)];
-        Ok(res.into())
+        Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
     }
 
     async fn list_resources(
@@ -616,30 +612,22 @@ pub async fn handle_jsonrpc_value_compat(
     })
 }
 
-/// Byte threshold above which `structuredContent`-capable tool replies avoid duplicating the full
-/// JSON payload verbatim inside `content[0].text`, emitting a concise summary pointer instead.
-pub const COMPACT_TEXT_DUP_THRESHOLD_BYTES: usize = 4_096;
-
+/// Serialize a successful tool response as compact JSON inside `content[0].text`.
+///
+/// Full data is ALWAYS placed in `content[0].text` so clients that only forward `content`
+/// to the model never lose data on large responses. `structuredContent` is emitted only
+/// when the peer supports it AND the tool declares an `outputSchema` (small-output tools).
 fn tool_ok(payload: Value, include_structured: bool) -> Value {
+    let compact = serde_json::to_string(&payload).unwrap_or_default();
     if include_structured {
-        let compact = serde_json::to_string(&payload).unwrap_or_default();
-        let text = if compact.len() <= COMPACT_TEXT_DUP_THRESHOLD_BYTES {
-            compact
-        } else {
-            format!(
-                "Structured result ({} bytes) returned in structuredContent. Read fields from structuredContent (untrusted email boundaries are preserved inside structuredContent).",
-                compact.len()
-            )
-        };
         json!({
-            "content": [{ "type": "text", "text": text }],
+            "content": [{ "type": "text", "text": compact }],
             "structuredContent": payload,
             "isError": false
         })
     } else {
-        let text = serde_json::to_string_pretty(&payload).unwrap_or_default();
         json!({
-            "content": [{ "type": "text", "text": text }],
+            "content": [{ "type": "text", "text": compact }],
             "isError": false
         })
     }
@@ -752,19 +740,20 @@ async fn dispatch_tool_call_inner(
     include_structured: bool,
     cancel: Option<CancellationToken>,
 ) -> Result<Value, (i32, String)> {
+    let emit_structured = include_structured && schema::tool_has_output_schema(name);
     match name {
         "send_email" | "reply_email" | "forward_email" => {
-            return tools_async::handle_send_family(ctx, name, args, include_structured, cancel)
+            return tools_async::handle_send_family(ctx, name, args, emit_structured, cancel)
                 .await;
         }
         "delete_message" => {
-            return tools_async::handle_delete_message(ctx, args, include_structured, cancel).await;
+            return tools_async::handle_delete_message(ctx, args, emit_structured, cancel).await;
         }
         "move_message" => {
-            return tools_async::handle_move_message(ctx, args, include_structured, cancel).await;
+            return tools_async::handle_move_message(ctx, args, emit_structured, cancel).await;
         }
         "sync_now" => {
-            return tools_async::handle_sync_now(ctx, args, include_structured).await;
+            return tools_async::handle_sync_now(ctx, args, emit_structured).await;
         }
         _ => {}
     }
@@ -773,7 +762,7 @@ async fn dispatch_tool_call_inner(
     let name_owned = name.to_string();
     let args_owned = args.clone();
     tokio::task::spawn_blocking(move || {
-        tools_sync::dispatch_sync_tool(&ctx_clone, &name_owned, &args_owned, include_structured)
+        tools_sync::dispatch_sync_tool(&ctx_clone, &name_owned, &args_owned, emit_structured)
     })
     .await
     .map_err(|e| (-32000, e.to_string()))?

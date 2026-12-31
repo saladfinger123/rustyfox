@@ -705,13 +705,18 @@ use uuid::Uuid;
         let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
         seed_two_accounts(&ctx);
 
-        // 1. All 22 tools carry annotations and outputSchema, and zero policy/update tools exist
+        // 1. All 22 tools carry annotations; small-output tools declare outputSchema while
+        // large-output tools omit outputSchema so full compact JSON stays in content without duplication.
         let tools = schema::tool_definitions();
         assert_eq!(tools.len(), 22);
         for tool in &tools {
             let name = tool.name.as_ref();
             assert!(!name.contains("policy") && !name.contains("update_policy") && !name.contains("check_for_update"));
-            assert!(tool.output_schema.is_some(), "missing outputSchema for {name}");
+            if schema::tool_has_output_schema(name) {
+                assert!(tool.output_schema.is_some(), "missing outputSchema for {name}");
+            } else {
+                assert!(tool.output_schema.is_none(), "large-output tool {name} must omit outputSchema");
+            }
             let ann = tool.annotations.as_ref().expect("annotations present");
             if matches!(
                 name,
@@ -2003,7 +2008,8 @@ use uuid::Uuid;
         assert_eq!(v2["body_truncated"], false);
         assert!(v2.get("next_body_offset").is_none());
 
-        // 3. Large structured response avoids duplicating full payload into content[0].text
+        // 3. Large-output tools ALWAYS put full compact JSON in content[0].text and omit structuredContent
+        // even for structured-capable peers, so content-only clients never lose email/search/draft data.
         let r_struct = handle_jsonrpc_value_compat(
             &ctx,
             json!({
@@ -2016,10 +2022,160 @@ use uuid::Uuid;
         )
         .await
         .unwrap();
+        assert!(
+            r_struct["result"].get("structuredContent").is_none(),
+            "large-output get_message must omit structuredContent"
+        );
         let content_text = r_struct["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(content_text.len() < 300, "large structured payload must not duplicate into content: len={}", content_text.len());
-        assert!(content_text.contains("structuredContent"));
-        assert_eq!(r_struct["result"]["structuredContent"]["body_total_chars"], 12_000);
+        assert!(
+            !content_text.contains("\n  "),
+            "content[0].text must be compact JSON"
+        );
+        let parsed_from_content: Value =
+            serde_json::from_str(content_text).expect("content[0].text must contain full JSON");
+        assert_eq!(parsed_from_content["body_total_chars"], 12_000);
+        assert_eq!(parsed_from_content["body_returned_chars"], 8_000);
+        assert_eq!(parsed_from_content["body_truncated"], true);
+        assert!(
+            parsed_from_content["text_body"]
+                .as_str()
+                .unwrap()
+                .len()
+                > 8_000
+        );
+
+        // Also verify search_messages, get_thread, list_drafts, get_draft, extract_attachment omit
+        // structuredContent while returning complete compact JSON in content[0].text, and small-output
+        // tools (with outputSchema) return BOTH full compact JSON in content AND identical structuredContent.
+        let search_struct = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": { "name": "search_messages", "arguments": { "query": "Long" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(search_struct["result"].get("structuredContent").is_none());
+        let search_content: Value =
+            serde_json::from_str(search_struct["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(search_content["total"].as_u64().unwrap() >= 1);
+
+        let thread_struct = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": { "name": "get_thread", "arguments": { "thread_id": "thr_paged" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(thread_struct["result"].get("structuredContent").is_none());
+        let thread_content: Value =
+            serde_json::from_str(thread_struct["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(thread_content["total"], 4);
+
+        let list_acct_struct = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": { "name": "list_accounts", "arguments": {} }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        let acct_from_content: Value = serde_json::from_str(
+            list_acct_struct["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            acct_from_content,
+            list_acct_struct["result"]["structuredContent"]
+        );
+
+        let mut draft_pol = McpPolicy::default();
+        draft_pol.permissions.allow_draft = true;
+        crate::policy::save_policy(&policy_path, &draft_pol).unwrap();
+        let created_draft = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_draft",
+                    "arguments": {
+                        "account_id": "acc1",
+                        "to": "peer@example.test",
+                        "subject": "Large draft",
+                        "text_body": "D".repeat(6_000)
+                    }
+                }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        let created_content: Value = serde_json::from_str(
+            created_draft["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        // create_draft declares outputSchema -> must include BOTH full content and identical structuredContent even when > 4KB
+        assert_eq!(created_content, created_draft["result"]["structuredContent"]);
+        let draft_id = created_content["draft"]["id"].as_str().unwrap().to_string();
+
+        let listed_drafts = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 34,
+                "method": "tools/call",
+                "params": { "name": "list_drafts", "arguments": {} }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(listed_drafts["result"].get("structuredContent").is_none());
+        let listed_val: Value =
+            serde_json::from_str(listed_drafts["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(listed_val["total"], 1);
+
+        let got_draft = handle_jsonrpc_value_compat(
+            &ctx,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 35,
+                "method": "tools/call",
+                "params": { "name": "get_draft", "arguments": { "draft_id": draft_id } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(got_draft["result"].get("structuredContent").is_none());
+        let got_draft_val: Value =
+            serde_json::from_str(got_draft["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(got_draft_val["draft"]["text_body"].as_str().unwrap().len(), 6_000);
+        // Restore default policy before attachment tests
+        crate::policy::save_policy(&policy_path, &McpPolicy::default()).unwrap();
 
         // 4. Thread pagination
         let tp1 = call_tool(&ctx, 4, "get_thread", json!({ "thread_id": "thr_paged", "limit": 2, "offset": 0 })).await;
@@ -2043,14 +2199,29 @@ use uuid::Uuid;
         let mut pol = McpPolicy::default();
         pol.permissions.allow_attachment_write = true;
         crate::policy::save_policy(&policy_path, &pol).unwrap();
-        let att_ok = call_tool(
+        let att_ok = handle_jsonrpc_value_compat(
             &ctx,
-            7,
-            "extract_attachment",
-            json!({ "message_id": "m_bigatt", "part_index": 0, "output_path": "report.bin" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "extract_attachment",
+                    "arguments": { "message_id": "m_bigatt", "part_index": 0, "output_path": "report.bin" }
+                }
+            }),
+            true,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(att_ok["result"]["isError"], false, "att_ok={att_ok}");
+        assert!(
+            att_ok["result"].get("structuredContent").is_none(),
+            "large-output extract_attachment must omit structuredContent"
+        );
+        let att_val: Value =
+            serde_json::from_str(att_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(att_val["filename"], "report.bin");
         assert!(dir.join("McpExports").join("report.bin").is_file());
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -473,6 +473,7 @@ pub(crate) async fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSe
     let running = state.mcp_running.lock().map(|g| *g).unwrap_or(false);
     let bearer_token = state.mcp_bearer_token.clone();
     let token_warning = state.mcp_token_warning.clone();
+    let data_dir_conflict = state.data_dir_conflict.clone();
 
     tokio::task::spawn_blocking(move || {
         let policy = load_or_default_policy(&policy_path).map_err(|e| e.to_string())?;
@@ -497,6 +498,7 @@ pub(crate) async fn get_mcp_settings(state: State<'_, AppState>) -> Result<McpSe
             policy_path: policy_path.to_string_lossy().to_string(),
             stdio_config_json,
             mcp_client_configs,
+            data_dir_conflict,
         })
     })
     .await
