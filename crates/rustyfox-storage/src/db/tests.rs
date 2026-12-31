@@ -5850,7 +5850,7 @@ use crate::EmlStore;
 
         // 1. PruneToHeaders must skip held-back messages while downgrading m_normal_old
         let pruned_hdr = store
-            .prune_expired_local_messages_in_folders("a_r7", Some(&[f_in.id.clone()]), 1_700_000_000, RetentionPolicy::PruneToHeaders)
+            .prune_expired_local_messages_in_folders("a_r7", Some(std::slice::from_ref(&f_in.id)), 1_700_000_000, RetentionPolicy::PruneToHeaders)
             .unwrap();
         assert_eq!(pruned_hdr.len(), 1);
         assert_eq!(store.get_message_detail("m_held_1").unwrap().unwrap().header.sync_state, MessageSyncState::Full);
@@ -5859,7 +5859,7 @@ use crate::EmlStore;
 
         // 2. PruneLocal must skip held-back messages while deleting m_normal_old
         let _ = store
-            .prune_expired_local_messages_in_folders("a_r7", Some(&[f_in.id.clone()]), 1_700_000_000, RetentionPolicy::PruneLocal)
+            .prune_expired_local_messages_in_folders("a_r7", Some(std::slice::from_ref(&f_in.id)), 1_700_000_000, RetentionPolicy::PruneLocal)
             .unwrap();
         assert!(store.get_message_detail("m_held_1").unwrap().is_some(), "R7: held-back m_held_1 must not be pruned");
         assert!(store.get_message_detail("m_held_2").unwrap().is_some(), "R7: held-back m_held_2 must not be pruned");
