@@ -287,7 +287,7 @@ export type AddImapAccountInput_Serialize = {
 	sync_policy: AccountSyncPolicy_Serialize | null,
 };
 
-export type ApprovalKind = "send_email" | "delete_message" | "delete_message_permanently";
+export type ApprovalKind = "send_email" | "delete_message" | "delete_message_permanently" | "resolve_sync_divergence";
 
 export type ApprovalRequestPayload = ApprovalRequestPayload_Serialize | ApprovalRequestPayload_Deserialize;
 

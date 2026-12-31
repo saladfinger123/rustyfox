@@ -17,8 +17,9 @@ use super::{
         DraftOutput, DraftSummary, EmptyInput, ExtractAttachmentInput, ExtractAttachmentOutput,
         GetDraftInput, GetMessageInput, GetThreadInput, GetThreadOutput, ListAccountsOutput,
         ListDraftsInput, ListDraftsOutput, ListFiltersOutput, ListFoldersInput, ListFoldersOutput,
-        ListLabelsOutput, ManageLabelsInput, ManageLabelsOutput, SearchMessagesInput,
-        SearchMessagesOutput, SetMessageFlagsInput, SetMessageFlagsOutput, UpdateDraftInput,
+        ListLabelsOutput, ListSyncDivergencesInput, ListSyncDivergencesOutput, ManageLabelsInput,
+        ManageLabelsOutput, SearchMessagesInput, SearchMessagesOutput, SetMessageFlagsInput,
+        SetMessageFlagsOutput, SyncDivergenceItem, UpdateDraftInput,
     },
 };
 
@@ -75,6 +76,49 @@ pub(super) fn dispatch_sync_tool(
                 .map_err(|e| (-32000, e.to_string()))?;
             super::audit(&store, ctx, name, Some(account_id), args, true, "ok", "")?;
             Ok(ok(to_tool_payload(ListFoldersOutput { folders })?))
+        }
+        "list_sync_divergences" => {
+            if !policy.permissions.allow_read {
+                super::audit(&store, ctx, name, None, args, false, "denied", "allow_read=false")?;
+                return Ok(super::tool_err("Policy denied: allow_read is disabled"));
+            }
+            const HINT: &str = "Expected `{ \"account_id\": \"<optional>\", \"include_merge_preview\": true }`.";
+            let input: ListSyncDivergencesInput = parse_tool_input(name, args, HINT)?;
+            let account_id_opt = input
+                .account_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(aid) = account_id_opt
+                && let Err(msg) = super::authz::authorize_account(&policy, aid)
+            {
+                super::audit(&store, ctx, name, Some(aid), args, false, "denied", "account not allowed")?;
+                return Ok(super::tool_err(msg));
+            }
+            let list = store
+                .list_folder_sync_divergences(account_id_opt)
+                .map_err(|e| (-32000, e.to_string()))?;
+            let items: Vec<SyncDivergenceItem> = list
+                .into_iter()
+                .filter(|d| policy.is_account_allowed(&d.account_id))
+                .map(|d| {
+                    let merge_preview = if input.include_merge_preview {
+                        store.preview_divergence_merge(&d.folder_id).ok()
+                    } else {
+                        None
+                    };
+                    SyncDivergenceItem {
+                        divergence: d,
+                        merge_preview,
+                    }
+                })
+                .collect();
+            let count = items.len();
+            super::audit(&store, ctx, name, account_id_opt, args, true, "ok", "")?;
+            Ok(ok(to_tool_payload(ListSyncDivergencesOutput {
+                count,
+                divergences: items,
+            })?))
         }
         "search_messages" => {
             if !policy.permissions.allow_read {

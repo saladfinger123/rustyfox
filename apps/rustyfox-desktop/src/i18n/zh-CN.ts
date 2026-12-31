@@ -1041,6 +1041,7 @@ export const zhCN = {
   "mcp.approvalTitleSend": "MCP 请求发送邮件",
   "mcp.approvalTitleDelete": "MCP 请求移入废纸篓",
   "mcp.approvalTitlePermDelete": "MCP 请求永久删除邮件",
+  "mcp.approvalTitleResolveDivergence": "MCP 请求处理文件夹同步差异",
   "mcp.approvalCountdown": "剩余 {secs}s",
   "mcp.approvalExpired": "已超时",
   "mcp.approvalAccount": "账户",

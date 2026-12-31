@@ -755,6 +755,10 @@ async fn dispatch_tool_call_inner(
         "sync_now" => {
             return tools_async::handle_sync_now(ctx, args, emit_structured).await;
         }
+        "resolve_sync_divergence" => {
+            return tools_async::handle_resolve_sync_divergence(ctx, args, emit_structured, cancel)
+                .await;
+        }
         _ => {}
     }
 

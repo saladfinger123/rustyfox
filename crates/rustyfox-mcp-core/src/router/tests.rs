@@ -705,10 +705,10 @@ use uuid::Uuid;
         let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http");
         seed_two_accounts(&ctx);
 
-        // 1. All 22 tools carry annotations; small-output tools declare outputSchema while
+        // 1. All 24 tools carry annotations; small-output tools declare outputSchema while
         // large-output tools omit outputSchema so full compact JSON stays in content without duplication.
         let tools = schema::tool_definitions();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 24);
         for tool in &tools {
             let name = tool.name.as_ref();
             assert!(!name.contains("policy") && !name.contains("update_policy") && !name.contains("check_for_update"));
@@ -720,16 +720,16 @@ use uuid::Uuid;
             let ann = tool.annotations.as_ref().expect("annotations present");
             if matches!(
                 name,
-                "list_accounts" | "list_folders" | "search_messages" | "get_message" | "get_thread" | "list_labels" | "list_filters" | "list_drafts" | "get_draft"
+                "list_accounts" | "list_folders" | "list_sync_divergences" | "search_messages" | "get_message" | "get_thread" | "list_labels" | "list_filters" | "list_drafts" | "get_draft"
             ) {
                 assert_eq!(ann.read_only_hint, Some(true), "{name} readOnlyHint");
                 assert_eq!(ann.destructive_hint, Some(false), "{name} destructiveHint");
             }
-            if matches!(name, "delete_message" | "send_email" | "reply_email" | "forward_email") {
+            if matches!(name, "delete_message" | "resolve_sync_divergence" | "send_email" | "reply_email" | "forward_email") {
                 assert_eq!(ann.read_only_hint, Some(false), "{name} readOnlyHint");
                 assert_eq!(ann.destructive_hint, Some(true), "{name} destructiveHint");
             }
-            if matches!(name, "send_email" | "reply_email" | "forward_email" | "sync_now") {
+            if matches!(name, "send_email" | "reply_email" | "forward_email" | "sync_now" | "resolve_sync_divergence") {
                 assert_eq!(ann.open_world_hint, Some(true), "{name} openWorldHint");
             }
         }
@@ -2402,6 +2402,7 @@ use uuid::Uuid;
             ("tools_async::handle_send_family", fut_size(|| tools_async::handle_send_family(val(), val(), val(), val(), val()))),
             ("tools_async::handle_delete_message", fut_size(|| tools_async::handle_delete_message(val(), val(), val(), val()))),
             ("tools_async::handle_move_message", fut_size(|| tools_async::handle_move_message(val(), val(), val(), val()))),
+            ("tools_async::handle_resolve_sync_divergence", fut_size(|| tools_async::handle_resolve_sync_divergence(val(), val(), val(), val()))),
         ];
         for (name, sz) in &rows {
             println!("{name:38} {:>7} B ({:5.1} KB)", sz, *sz as f64 / 1024.0);
@@ -2410,5 +2411,265 @@ use uuid::Uuid;
                 "MCP async future `{name}` is {sz} B (limit {MAX_MCP_FUTURE_BYTES} B)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn b4_list_and_resolve_sync_divergence_enforce_policy_and_mandatory_desktop_approval() {
+        use rustyfox_core::model::DivergenceKind;
+        use crate::policy::WritePermission;
+
+        let dir = std::env::temp_dir().join(format!("rustyfox_mcp_b4_{}", Uuid::new_v4()));
+        let policy_path = dir.join("mcp_policy.toml");
+        let ctx_no_broker = McpContext::new(dir.clone(), policy_path.clone(), "http");
+        seed_two_accounts(&ctx_no_broker);
+
+        // Seed a divergence on acc1 inbox and acc2 inbox
+        {
+            let (store, _) = ctx_no_broker.open_stores().unwrap();
+            store
+                .upsert_folder_sync_divergence(
+                    "acc1",
+                    "fld_acc1_inbox",
+                    DivergenceKind::ServerEmpty,
+                    1,
+                    0,
+                    &["m_acc1".to_string()],
+                )
+                .unwrap();
+            store
+                .upsert_folder_sync_divergence(
+                    "acc2",
+                    "fld_acc2_inbox",
+                    DivergenceKind::FolderVanished,
+                    1,
+                    0,
+                    &["m_acc2".to_string()],
+                )
+                .unwrap();
+        }
+
+        // 1. list_sync_divergences respects allowed_accounts and returns merge_preview
+        let mut pol = McpPolicy::default();
+        pol.limits.allowed_accounts = vec!["acc1".into()];
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        let listed = handle_jsonrpc_value_compat(
+            &ctx_no_broker,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "list_sync_divergences", "arguments": {} }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["result"]["isError"], false);
+        assert_eq!(listed["result"]["structuredContent"]["count"], 1);
+        assert_eq!(
+            listed["result"]["structuredContent"]["divergences"][0]["divergence"]["folder_id"],
+            "fld_acc1_inbox"
+        );
+        assert_eq!(
+            listed["result"]["structuredContent"]["divergences"][0]["divergence"]["missing_count"],
+            1
+        );
+        assert_eq!(
+            listed["result"]["structuredContent"]["divergences"][0]["merge_preview"]["uploadable_count"],
+            1
+        );
+
+        // Requesting disallowed account_id explicitly must be denied
+        let denied_acc = handle_jsonrpc_value_compat(
+            &ctx_no_broker,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "list_sync_divergences", "arguments": { "account_id": "acc2" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied_acc["result"]["isError"], true);
+
+        // 2. resolve_sync_divergence denied when write policy switches are false
+        let denied_write = handle_jsonrpc_value_compat(
+            &ctx_no_broker,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc1_inbox", "action": "keep_local_archive" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied_write["result"]["isError"], true);
+        assert!(
+            denied_write["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("allow_move_archive_label")
+        );
+
+        let denied_accept = handle_jsonrpc_value_compat(
+            &ctx_no_broker,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc1_inbox", "action": "accept_server" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(denied_accept["result"]["isError"], true);
+        assert!(
+            denied_accept["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("allow_delete")
+        );
+
+        // 3. Even with allow_delete=true AND allow_move_archive_label=true, standalone / no broker MUST return approval_unavailable (AI cannot auto-choose!)
+        pol.permissions.allow_move_archive_label = true;
+        pol.permissions.allow_delete = WritePermission::Allow;
+        pol.limits.allowed_accounts.clear();
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        let no_desktop = handle_jsonrpc_value_compat(
+            &ctx_no_broker,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc1_inbox", "action": "keep_local_archive" } }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(no_desktop["result"]["isError"], true);
+        assert!(
+            no_desktop["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("approval_unavailable")
+        );
+
+        // 4. With desktop broker: user rejection leaves divergence untouched
+        let broker = McpApprovalBroker::new();
+        let ctx = ctx_no_broker.clone().with_approval_broker(broker.clone());
+        let ctx_rej = ctx.clone();
+        let rej_task = tokio::spawn(async move {
+            handle_jsonrpc_value_compat(
+                &ctx_rej,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc1_inbox", "action": "keep_local_archive" } }
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+        });
+        let pending = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, crate::approval::ApprovalKind::ResolveSyncDivergence);
+        broker
+            .resolve(&pending[0].request_id, &pending[0].content_hash, false)
+            .unwrap();
+        let rej_resp = rej_task.await.unwrap();
+        assert_eq!(rej_resp["result"]["isError"], true);
+        assert!(
+            rej_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("rejected")
+        );
+        // Divergence still pending
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            assert!(store.get_folder_sync_divergence("fld_acc1_inbox").unwrap().is_some());
+        }
+
+        // 5. With desktop broker: user approves keep_local_archive on acc1 and accept_server on acc2
+        let ctx_ok1 = ctx.clone();
+        let ok1_task = tokio::spawn(async move {
+            handle_jsonrpc_value_compat(
+                &ctx_ok1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc1_inbox", "action": "keep_local_archive" } }
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+        });
+        let p1 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        broker.resolve(&p1[0].request_id, &p1[0].content_hash, true).unwrap();
+        let ok1_resp = ok1_task.await.unwrap();
+        assert_eq!(ok1_resp["result"]["isError"], false, "resp={ok1_resp}");
+        assert_eq!(ok1_resp["result"]["structuredContent"]["resolved"], true);
+        assert_eq!(ok1_resp["result"]["structuredContent"]["processed_count"], 1);
+        assert_eq!(
+            ok1_resp["result"]["structuredContent"]["archive_account_id"],
+            "local_preserved_archive"
+        );
+
+        let ctx_ok2 = ctx.clone();
+        let ok2_task = tokio::spawn(async move {
+            handle_jsonrpc_value_compat(
+                &ctx_ok2,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": { "name": "resolve_sync_divergence", "arguments": { "folder_id": "fld_acc2_inbox", "action": "accept_server" } }
+                }),
+                true,
+            )
+            .await
+            .unwrap()
+        });
+        let p2 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        broker.resolve(&p2[0].request_id, &p2[0].content_hash, true).unwrap();
+        let ok2_resp = ok2_task.await.unwrap();
+        assert_eq!(ok2_resp["result"]["isError"], false, "resp={ok2_resp}");
+        assert_eq!(ok2_resp["result"]["structuredContent"]["resolved"], true);
+        assert_eq!(ok2_resp["result"]["structuredContent"]["quarantine_retention_days"], 30);
+
+        let (store, _) = ctx.open_stores().unwrap();
+        assert!(store.list_folder_sync_divergences(None).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 

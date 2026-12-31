@@ -31,6 +31,7 @@ pub enum ApprovalKind {
     SendEmail,
     DeleteMessage,
     DeleteMessagePermanently,
+    ResolveSyncDivergence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -362,6 +363,33 @@ pub fn compute_delete_approval_hash(
     update_len_prefixed(&mut h, "content_sha256", content_sha256.as_bytes());
     update_len_prefixed(&mut h, "folder_id", folder_id.as_bytes());
     update_len_prefixed(&mut h, "permanent", if permanent { b"1" } else { b"0" });
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Canonical SHA-256 hash binding a folder sync-divergence resolution approval to folder,
+/// account, chosen action, missing count, and divergence version timestamps.
+pub fn compute_divergence_approval_hash(
+    folder_id: &str,
+    account_id: &str,
+    action: &str,
+    missing_count: u32,
+    detected_at: i64,
+    updated_at: i64,
+) -> String {
+    let mut h = Sha256::new();
+    update_len_prefixed(&mut h, "kind", b"resolve_divergence_v1");
+    update_len_prefixed(&mut h, "folder_id", folder_id.as_bytes());
+    update_len_prefixed(&mut h, "account_id", account_id.as_bytes());
+    update_len_prefixed(&mut h, "action", action.as_bytes());
+    update_len_prefixed(&mut h, "missing_count", missing_count.to_string().as_bytes());
+    update_len_prefixed(&mut h, "detected_at", detected_at.to_string().as_bytes());
+    update_len_prefixed(&mut h, "updated_at", updated_at.to_string().as_bytes());
     let digest = h.finalize();
     let mut hex = String::with_capacity(64);
     for b in digest {

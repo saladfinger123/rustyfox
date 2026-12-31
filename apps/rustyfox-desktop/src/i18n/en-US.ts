@@ -1043,6 +1043,7 @@ export const enUS: Record<I18nKey, string> = {
   "mcp.approvalTitleSend": "MCP Request: Send Email",
   "mcp.approvalTitleDelete": "MCP Request: Move to Trash",
   "mcp.approvalTitlePermDelete": "MCP Request: Permanent Delete",
+  "mcp.approvalTitleResolveDivergence": "MCP Request: Resolve Folder Sync Difference",
   "mcp.approvalCountdown": "{secs}s left",
   "mcp.approvalExpired": "Expired",
   "mcp.approvalAccount": "Account",

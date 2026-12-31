@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use chrono::Utc;
 use rustyfox_core::{
-    model::FolderRole,
+    model::{DivergenceResolutionAction, FolderRole, QUARANTINE_RETENTION_DAYS},
     sender_warnings::evaluate_outgoing_warnings,
 };
 use rustyfox_proto::{
-    imap::imap_append_message_dedup,
+    imap::{imap_append_message_dedup, merge_upload_divergence_cancellable},
     outbox::{
         OutboxError, PreparedOutboxSend, enqueue_outgoing_to_outbox, finalize_outbox_append,
         finalize_outbox_smtp_outcome, prepare_outbox_append, prepare_outbox_send,
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     approval::{
         ApprovalDecision, ApprovalKind, ApprovalRequestPayload, compute_delete_approval_hash,
-        compute_send_approval_hash,
+        compute_divergence_approval_hash, compute_send_approval_hash,
     },
     events::MailboxChangeEvent,
 };
@@ -32,7 +32,8 @@ use super::{
     authz::AuthzError,
     schema::{
         DeleteMessageInput, DeleteMessageOutput, ForwardEmailInput, MoveMessageInput,
-        MoveMessageOutput, ReplyEmailInput, SendEmailInput, SendEmailResultOutput, SyncNowInput,
+        MoveMessageOutput, ReplyEmailInput, ResolveSyncDivergenceInput, SendEmailInput,
+        SendEmailResultOutput, SyncNowInput,
     },
 };
 
@@ -1465,6 +1466,303 @@ where
             Ok(Err(super::tool_err(format!("SMTP send failed: {err_text}"))))
         }
     }
+}
+
+fn divergence_action_str(action: DivergenceResolutionAction) -> &'static str {
+    match action {
+        DivergenceResolutionAction::AcceptServer => "accept_server",
+        DivergenceResolutionAction::KeepLocalArchive => "keep_local_archive",
+        DivergenceResolutionAction::MergeUpload => "merge_upload",
+    }
+}
+
+pub(super) async fn handle_resolve_sync_divergence(
+    ctx: &McpContext,
+    args: &Value,
+    include_structured: bool,
+    cancel: Option<CancellationToken>,
+) -> Result<Value, (i32, String)> {
+    const HINT: &str = "Expected `{ \"folder_id\": \"<id>\", \"action\": \"accept_server\" | \"keep_local_archive\" | \"merge_upload\" }`.";
+    let input: ResolveSyncDivergenceInput = parse_tool_input("resolve_sync_divergence", args, HINT)?;
+    let folder_id = require_non_empty_param("resolve_sync_divergence", "folder_id", &input.folder_id, HINT)?.to_string();
+    let action = input.action;
+    let action_str = divergence_action_str(action);
+
+    struct ResolvePlan {
+        account_id: String,
+        detected_at: i64,
+        updated_at: i64,
+        missing_count: u32,
+        approval_timeout_secs: u32,
+        approval_payload: ApprovalRequestPayload,
+    }
+
+    let ctx_1 = ctx.clone();
+    let args_1 = args.clone();
+    let fid_1 = folder_id.clone();
+    let plan_res = tokio::task::spawn_blocking(move || -> Result<Result<ResolvePlan, Value>, (i32, String)> {
+        let policy = ctx_1.load_policy();
+        let (store, _) = match ctx_1.open_stores_checked() {
+            Ok(pair) => pair,
+            Err(StoreOpenError::MissingDataDir(msg)) => return Ok(Err(super::tool_err(msg))),
+            Err(StoreOpenError::Other(msg)) => return Err((-32000, msg)),
+        };
+
+        // Policy write-permission gate
+        match action {
+            DivergenceResolutionAction::AcceptServer => {
+                if policy.permissions.allow_delete.is_denied() {
+                    super::audit(&store, &ctx_1, "resolve_sync_divergence", None, &args_1, false, "denied", "allow_delete=false")?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: accept_server moves local-only mail to quarantine and requires allow_delete=\"ask\" or true in RustyFox Settings",
+                    )));
+                }
+            }
+            DivergenceResolutionAction::KeepLocalArchive | DivergenceResolutionAction::MergeUpload => {
+                if !policy.permissions.allow_move_archive_label {
+                    super::audit(&store, &ctx_1, "resolve_sync_divergence", None, &args_1, false, "denied", "allow_move_archive_label=false")?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: keep_local_archive and merge_upload require allow_move_archive_label=true in RustyFox Settings",
+                    )));
+                }
+            }
+        }
+
+        let folder = match super::authz::authorize_folder(&store, &policy, &fid_1) {
+            Ok(f) => f,
+            Err(AuthzError::NotFound(msg)) => return Ok(Err(super::tool_err(msg))),
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(&store, &ctx_1, "resolve_sync_divergence", Some(&account_id), &args_1, false, "denied", "account not allowed")?;
+                return Ok(Err(super::tool_err(message)));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+
+        let Some(div) = store
+            .get_folder_sync_divergence(&fid_1)
+            .map_err(|e| (-32000, e.to_string()))?
+        else {
+            return Ok(Err(super::tool_err(format!(
+                "No pending sync divergence found for folder `{fid_1}`."
+            ))));
+        };
+
+        let acct_email = store
+            .get_account(&folder.account_id)
+            .ok()
+            .flatten()
+            .map(|a| a.email)
+            .unwrap_or_default();
+        let preview = store.preview_divergence_merge(&fid_1).ok();
+
+        let content_hash = compute_divergence_approval_hash(
+            &div.folder_id,
+            &div.account_id,
+            action_str,
+            div.missing_count,
+            div.detected_at,
+            div.updated_at,
+        );
+
+        let (subject, detail_body) = match action {
+            DivergenceResolutionAction::AcceptServer => (
+                format!(
+                    "{} ({} messages) -> Use Server (Quarantine)",
+                    div.folder_display_name, div.missing_count
+                ),
+                format!(
+                    "Action: accept_server (Use Server)\n\
+                     Folder: {} ({})\n\
+                     Missing on server: {} message(s) (local synced: {}, server: {})\n\
+                     Effect: Move local-only messages to recoverable Quarantine ({QUARANTINE_RETENTION_DAYS}-day retention). No mail on the server will be deleted.",
+                    div.folder_display_name,
+                    div.folder_imap_name,
+                    div.missing_count,
+                    div.local_synced_count,
+                    div.server_count,
+                ),
+            ),
+            DivergenceResolutionAction::KeepLocalArchive => (
+                format!(
+                    "{} ({} messages) -> Keep Local Archive",
+                    div.folder_display_name, div.missing_count
+                ),
+                format!(
+                    "Action: keep_local_archive (Keep Local)\n\
+                     Folder: {} ({})\n\
+                     Missing on server: {} message(s)\n\
+                     Effect: Move local-only messages into read-only Local Archive (viewable, searchable, exportable; never synced or uploaded). No mail on the server will be deleted.",
+                    div.folder_display_name,
+                    div.folder_imap_name,
+                    div.missing_count,
+                ),
+            ),
+            DivergenceResolutionAction::MergeUpload => {
+                let (up_cnt, up_bytes, hdr_cnt) = preview
+                    .as_ref()
+                    .map(|p| (p.uploadable_count, p.uploadable_bytes, p.headers_only_count))
+                    .unwrap_or((div.missing_count, 0, 0));
+                (
+                    format!(
+                        "{} ({} uploadable / {} missing) -> Merge & Upload",
+                        div.folder_display_name, up_cnt, div.missing_count
+                    ),
+                    format!(
+                        "Action: merge_upload (Merge & Upload)\n\
+                         Folder: {} ({})\n\
+                         Uploadable messages: {} ({} bytes)\n\
+                         Header-only (cannot upload, kept locally): {}\n\
+                         Effect: Deduplicate by Message-ID and upload missing local messages back to the IMAP server preserving date and flags. No mail on the server will be deleted.",
+                        div.folder_display_name,
+                        div.folder_imap_name,
+                        up_cnt,
+                        up_bytes,
+                        hdr_cnt,
+                    ),
+                )
+            }
+        };
+
+        let approval_payload = ApprovalRequestPayload {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            kind: ApprovalKind::ResolveSyncDivergence,
+            tool_name: "resolve_sync_divergence".to_string(),
+            content_hash,
+            account_id: folder.account_id.clone(),
+            account_email: acct_email,
+            created_at_ms: 0,
+            expires_at_ms: 0,
+            timeout_secs: policy.limits.approval_timeout_secs,
+            from_addr: None,
+            to_addrs: vec![],
+            cc_addrs: vec![],
+            bcc_addrs: vec![],
+            subject,
+            text_body: Some(detail_body),
+            html_body: None,
+            attachments: vec![],
+            outgoing_warnings: vec![],
+            message_id: None,
+            folder_name: Some(div.folder_display_name),
+            permanent: false,
+        };
+
+        Ok(Ok(ResolvePlan {
+            account_id: folder.account_id,
+            detected_at: div.detected_at,
+            updated_at: div.updated_at,
+            missing_count: div.missing_count,
+            approval_timeout_secs: policy.limits.approval_timeout_secs,
+            approval_payload,
+        }))
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    let plan = match plan_res {
+        Ok(p) => p,
+        Err(err_val) => return Ok(err_val),
+    };
+
+    // B4 mandatory invariant: AI MUST NEVER auto-choose a sync divergence resolution.
+    // Always enforce interactive desktop confirmation via the existing ApprovalBroker.
+    if let Err(err_val) = await_approval_or_audit(
+        ctx,
+        "resolve_sync_divergence",
+        Some(&plan.account_id),
+        args,
+        plan.approval_payload,
+        plan.approval_timeout_secs,
+        cancel,
+        false,
+    )
+    .await?
+    {
+        return Ok(err_val);
+    }
+
+    let _global_guard = ctx.global_storage_lock.read().await;
+    let _sync_guard = if action == DivergenceResolutionAction::MergeUpload {
+        Some(ctx.account_sync_lock(&plan.account_id).lock_owned().await)
+    } else {
+        None
+    };
+
+    let ctx_2 = ctx.clone();
+    let args_2 = args.clone();
+    let fid_2 = folder_id.clone();
+    let aid_2 = plan.account_id.clone();
+    let exp_detected = plan.detected_at;
+    let exp_updated = plan.updated_at;
+    let exp_missing = plan.missing_count;
+
+    let report_res = tokio::task::spawn_blocking(move || -> Result<Result<rustyfox_core::model::DivergenceResolutionReport, Value>, (i32, String)> {
+        let (store, eml_store) = ctx_2.open_stores().map_err(|e| (-32000, e))?;
+        let Some(cur_div) = store
+            .get_folder_sync_divergence(&fid_2)
+            .map_err(|e| (-32000, e.to_string()))?
+        else {
+            super::audit(&store, &ctx_2, "resolve_sync_divergence", Some(&aid_2), &args_2, false, "stale", "divergence already cleared")?;
+            return Ok(Err(super::tool_err("Divergence was already cleared before execution.")));
+        };
+        if cur_div.detected_at != exp_detected
+            || cur_div.updated_at != exp_updated
+            || cur_div.missing_count != exp_missing
+        {
+            super::audit(&store, &ctx_2, "resolve_sync_divergence", Some(&aid_2), &args_2, false, "stale", "divergence changed during approval")?;
+            return Ok(Err(super::tool_err(
+                "Divergence changed while awaiting approval; call list_sync_divergences again before retrying.",
+            )));
+        }
+
+        let report = match action {
+            DivergenceResolutionAction::AcceptServer => store
+                .resolve_divergence_accept_server(&fid_2)
+                .map_err(|e| (-32000, e.to_string()))?,
+            DivergenceResolutionAction::KeepLocalArchive => store
+                .resolve_divergence_keep_local_archive(&fid_2, "Local Preserved Archive")
+                .map_err(|e| (-32000, e.to_string()))?,
+            DivergenceResolutionAction::MergeUpload => {
+                let Some(acct) = store
+                    .get_account(&aid_2)
+                    .map_err(|e| (-32000, e.to_string()))?
+                else {
+                    return Ok(Err(super::tool_err(format!("Account not found: {aid_2}"))));
+                };
+                let secret = ctx_2.secret_for_account(&aid_2);
+                let mut cancel_rx = ctx_2.sync_cancels.subscribe(&aid_2);
+                let rt = tokio::runtime::Handle::current();
+                rt.block_on(merge_upload_divergence_cancellable(
+                    &store,
+                    &eml_store,
+                    &acct,
+                    &secret,
+                    &fid_2,
+                    &mut cancel_rx,
+                ))
+                .map_err(|e| (-32000, e.to_string()))?
+            }
+        };
+
+        let outcome = if report.resolved { "ok" } else { "partial" };
+        super::audit(&store, &ctx_2, "resolve_sync_divergence", Some(&aid_2), &args_2, true, outcome, action_str)?;
+        Ok(Ok(report))
+    })
+    .await
+    .map_err(|e| (-32000, e.to_string()))??;
+
+    let report = match report_res {
+        Ok(r) => r,
+        Err(err_val) => return Ok(err_val),
+    };
+
+    ctx.event_bus.publish(MailboxChangeEvent {
+        account_id: plan.account_id,
+        newly_fetched_inbox_ids: vec![],
+        messages_fetched: 0,
+    });
+
+    Ok(super::tool_ok(to_tool_payload(report)?, include_structured))
 }
 
 #[cfg(test)]

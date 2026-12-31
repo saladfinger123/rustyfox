@@ -3,7 +3,10 @@ use std::{borrow::Cow, collections::HashMap, sync::Arc};
 use rmcp::model::{JsonObject, Resource, ResourceTemplate, Tool, ToolAnnotations};
 use rustyfox_core::{
     filters::FilterRule,
-    model::{Account, Draft, Folder, LabelWithCounts, MessageHeader},
+    model::{
+        Account, DivergenceMergePreview, DivergenceResolutionAction, DivergenceResolutionReport,
+        Draft, Folder, FolderSyncDivergence, LabelWithCounts, MessageHeader,
+    },
     search::{SearchLocalCoverage, SearchMatchContext, SearchWarning},
 };
 use rustyfox_proto::sync::SyncSummary;
@@ -25,6 +28,10 @@ fn default_drafts_limit() -> u64 {
 
 fn default_max_per_folder() -> u64 {
     200
+}
+
+fn default_include_merge_preview() -> bool {
+    true
 }
 
 /// Split a comma- or semicolon-separated RFC 5322 recipient list without breaking
@@ -475,6 +482,41 @@ pub struct SyncNowInput {
     pub max_per_folder: u64,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListSyncDivergencesInput {
+    /// Optional account ID to filter pending diverged folders (from `list_accounts`).
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Include merge-upload count/size/headers_only preview for each diverged folder (default true).
+    #[serde(default = "default_include_merge_preview")]
+    pub include_merge_preview: bool,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct SyncDivergenceItem {
+    pub divergence: FolderSyncDivergence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_preview: Option<DivergenceMergePreview>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct ListSyncDivergencesOutput {
+    pub count: usize,
+    pub divergences: Vec<SyncDivergenceItem>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolveSyncDivergenceInput {
+    /// Diverged folder ID returned by `list_sync_divergences`.
+    pub folder_id: String,
+    /// User-chosen resolution: `"accept_server"` (move local-only mail to 30-day quarantine),
+    /// `"keep_local_archive"` (move to read-only LocalArchive), or `"merge_upload"` (deduplicated IMAP upload).
+    /// None of these actions deletes mail on the server.
+    pub action: DivergenceResolutionAction,
+}
+
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct ListAccountsOutput {
     pub accounts: Vec<Account>,
@@ -786,6 +828,16 @@ pub fn tool_definitions() -> Vec<Tool> {
             "sync_now",
             "Trigger incremental IMAP sync for an online IMAP account.",
             remote_sync,
+        ),
+        tool_with::<ListSyncDivergencesInput, ListSyncDivergencesOutput>(
+            "list_sync_divergences",
+            "List folders awaiting user choice after large server-side message disappearance or folder removal, including missing counts and optional merge-upload preview (requires allow_read). AI MUST NOT automatically choose a resolution on the user's behalf; report pending folders and counts to the user first.",
+            ann(true, false, true, false),
+        ),
+        tool_with::<ResolveSyncDivergenceInput, DivergenceResolutionReport>(
+            "resolve_sync_divergence",
+            "Execute a user-chosen resolution for a diverged folder (accept_server, keep_local_archive, or merge_upload). Never deletes mail on the server. AI MUST NOT call this without explicit user instruction; requires allow_delete (ask or true) for accept_server or allow_move_archive_label for keep_local_archive/merge_upload, and ALWAYS requires interactive desktop confirmation (returns approval_unavailable when Desktop is not running).",
+            ann(false, true, false, true),
         ),
     ]
 }

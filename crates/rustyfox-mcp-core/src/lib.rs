@@ -11,7 +11,7 @@ pub mod skill_install;
 pub use approval::{
     ApprovalBrokerEvent, ApprovalDecision, ApprovalKind, ApprovalRequestPayload,
     MAX_PENDING_APPROVALS, McpApprovalBroker, compute_delete_approval_hash,
-    compute_send_approval_hash,
+    compute_divergence_approval_hash, compute_send_approval_hash,
 };
 pub use events::{MailboxChangeEvent, McpEventBus};
 pub use http::{

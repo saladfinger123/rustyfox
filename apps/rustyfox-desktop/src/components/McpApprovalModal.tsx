@@ -240,7 +240,9 @@ export function McpApprovalModal({
       ? t("mcp.approvalTitleSend")
       : active.kind === "delete_message_permanently"
         ? t("mcp.approvalTitlePermDelete")
-        : t("mcp.approvalTitleDelete");
+        : active.kind === "resolve_sync_divergence"
+          ? t("mcp.approvalTitleResolveDivergence")
+          : t("mcp.approvalTitleDelete");
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === "Escape" || e.key === "Tab") {
