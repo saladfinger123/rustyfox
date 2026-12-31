@@ -13,6 +13,7 @@ import type {
   MotionPreference,
   PaneLayout,
   PinnedSidebarItem,
+  RemoteImagePolicy,
   ResolvedLanguage,
   ResolvedMotion,
   ResolvedTheme,
@@ -306,6 +307,11 @@ export function useSettings() {
   const [darkSafePaper, setDarkSafePaper] = useState<boolean>(() =>
     readBooleanStored("rf.darkSafePaper", false),
   );
+  const [remoteImagePolicy, setRemoteImagePolicy] = useState<RemoteImagePolicy>(() => {
+    const qp = getPreviewQueryParam("remoteImages");
+    if (qp === "trusted_only" || qp === "always") return qp;
+    return readStored("rf.remoteImagePolicy", ["trusted_only", "always"] as const, "trusted_only");
+  });
   const [markReadDelayMs, setMarkReadDelayMs] = useState<MarkReadDelayMs>(readMarkReadDelayMs);
   const [confirmShortcutSend, setConfirmShortcutSend] = useState<boolean>(() =>
     readBooleanStored("rf.confirmShortcutSend", false),
@@ -412,6 +418,9 @@ export function useSettings() {
       localStorage.setItem("rf.collapseQuotesDefault", String(collapseQuotesDefault));
       localStorage.setItem("rf.headerExpanded", String(headerExpanded));
       localStorage.setItem("rf.darkSafePaper", String(darkSafePaper));
+      if (!getPreviewQueryParam("remoteImages")) {
+        localStorage.setItem("rf.remoteImagePolicy", remoteImagePolicy);
+      }
       localStorage.setItem("rf.markReadDelayMs", String(markReadDelayMs));
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
@@ -460,6 +469,7 @@ export function useSettings() {
     collapseQuotesDefault,
     headerExpanded,
     darkSafePaper,
+    remoteImagePolicy,
     markReadDelayMs,
     confirmShortcutSend,
     composeAutoSaveSecs,
@@ -654,6 +664,7 @@ export function useSettings() {
     setCollapseQuotesDefault(true);
     setHeaderExpanded(false);
     setDarkSafePaper(false);
+    setRemoteImagePolicy("trusted_only");
     setMarkReadDelayMs(2000);
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
@@ -742,6 +753,7 @@ export function useSettings() {
     collapseQuotesDefault,
     headerExpanded,
     darkSafePaper,
+    remoteImagePolicy,
     markReadDelayMs,
     confirmShortcutSend,
     composeAutoSaveSecs,
@@ -780,6 +792,7 @@ export function useSettings() {
     setHeaderExpanded,
     toggleHeaderExpanded,
     setDarkSafePaper,
+    setRemoteImagePolicy,
     setMarkReadDelayMs,
     setConfirmShortcutSend,
     setComposeAutoSaveSecs,

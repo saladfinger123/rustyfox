@@ -1,6 +1,6 @@
 import DOMPurify from "dompurify";
 import { translate } from "../i18n";
-import type { AttachmentMeta, ResolvedLanguage } from "../types";
+import type { AttachmentMeta, RemoteImagePolicy, ResolvedLanguage } from "../types";
 import { buildHighlightPattern, extractHighlightTerms } from "./mail";
 
 export { extractHighlightTerms };
@@ -358,6 +358,59 @@ export function buildSandboxedSrcDoc(
 </head>
 <body>${clean}</body>
 </html>`;
+}
+
+export type RemoteImageBlockReason =
+  | "sender_auth_fail"
+  | "junk_folder"
+  | "trusted_auth_unverifiable"
+  | "untrusted_sender";
+
+export interface RemoteImageDecision {
+  allowed: boolean;
+  reason: RemoteImageBlockReason | null;
+}
+
+/**
+ * Single source of truth for whether a message may load remote images through the local proxy.
+ * Shared across single-message view, stacked conversation cards, and print rendering.
+ */
+export function evaluateRemoteImagePolicy(params: {
+  header: { from_addr?: string; sender_auth?: string; folder_id?: string } | undefined;
+  policy: RemoteImagePolicy;
+  allowForMessage: boolean;
+  trustedSet: ReadonlySet<string>;
+  junkFolderIds: ReadonlySet<string>;
+}): RemoteImageDecision {
+  const { header, policy, allowForMessage, trustedSet, junkFolderIds } = params;
+  if (!header) return { allowed: false, reason: null };
+  if (allowForMessage) return { allowed: true, reason: null };
+
+  const senderAuth = header.sender_auth ?? "unverifiable";
+  const isJunk = Boolean(header.folder_id && junkFolderIds.has(header.folder_id));
+  const isTrusted = Boolean(header.from_addr && trustedSet.has(header.from_addr.trim().toLowerCase()));
+
+  if (policy === "always") {
+    if (senderAuth === "fail") {
+      return { allowed: false, reason: "sender_auth_fail" };
+    }
+    if (isJunk) {
+      return { allowed: false, reason: "junk_folder" };
+    }
+    return { allowed: true, reason: null };
+  }
+
+  // Default "trusted_only" behavior: auto-load ONLY when sender is allowlisted AND auth passed.
+  if (isTrusted) {
+    if (senderAuth === "pass") {
+      return { allowed: true, reason: null };
+    }
+    if (senderAuth === "fail") {
+      return { allowed: false, reason: "sender_auth_fail" };
+    }
+    return { allowed: false, reason: "trusted_auth_unverifiable" };
+  }
+  return { allowed: false, reason: "untrusted_sender" };
 }
 
 export function prepareBodyHtmlWithRemoteImages(

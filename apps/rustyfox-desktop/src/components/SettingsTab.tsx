@@ -38,6 +38,7 @@ import type {
   MarkReadDelayMs,
   MotionPreference,
   PaneLayout,
+  RemoteImagePolicy,
   SettingsSection,
   ShellStatus,
   ShortcutScheme,
@@ -59,6 +60,7 @@ interface SettingsTabProps {
   signatures: Signature[];
   labels: LabelWithCounts[];
   trustedSenders: string[];
+  remoteImagePolicy?: RemoteImagePolicy;
   strokeW: number;
   languagePref?: LanguagePreference;
   themePref: ThemePreference;
@@ -82,6 +84,7 @@ interface SettingsTabProps {
   updateCheckTrigger?: number;
   onChangeSection: (section: SettingsSection) => void;
   onSetLanguagePref?: (v: LanguagePreference) => void;
+  onSetRemoteImagePolicy?: (v: RemoteImagePolicy) => void;
   onSetThemePref: (v: ThemePreference, origin?: PointOrigin) => void;
   onSetMotionPref?: (v: MotionPreference) => void;
   onSetAccent: (v: AccentMode) => void;
@@ -210,6 +213,7 @@ export function SettingsTab({
   signatures,
   labels,
   trustedSenders,
+  remoteImagePolicy = "trusted_only",
   strokeW,
   languagePref = "system",
   themePref,
@@ -233,6 +237,7 @@ export function SettingsTab({
   updateCheckTrigger = 0,
   onChangeSection,
   onSetLanguagePref,
+  onSetRemoteImagePolicy,
   onSetThemePref,
   onSetMotionPref,
   onSetAccent,
@@ -502,6 +507,8 @@ export function SettingsTab({
     (matchesKeyword(t("settings.kwSignatures")) ||
       signatures.some((s) => s.name.toLowerCase().includes(normalizedSearch)));
 
+  const showRemoteImagesRow =
+    (isSearching || section === "privacy") && matchesKeyword(t("settings.kwRemoteImages"));
   const showTrustedSendersRow =
     (isSearching || section === "privacy") &&
     (matchesKeyword(t("settings.kwTrustedSenders")) ||
@@ -533,7 +540,7 @@ export function SettingsTab({
     showHiddenFoldersRow;
   const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
   const anySignaturesVisible = showSignaturesSection;
-  const anyPrivacyVisible = showTrustedSendersRow || showSecurityNotesRow;
+  const anyPrivacyVisible = showRemoteImagesRow || showTrustedSendersRow || showSecurityNotesRow;
   const anyShortcutsVisible = showShortcutSchemeRow || showShortcutTableRow;
   const anyStorageVisible = showPathsRow || showRebuildRow || showQuickJumpsRow || showUpdateRow || showAboutRow || showResetRow;
   const anyMatchAtAll =
@@ -1186,6 +1193,44 @@ export function SettingsTab({
               {anyPrivacyVisible && (
                 <div>
                   <div className="rf-settings-group-title">{t("settings.navPrivacy")}</div>
+
+                  {showRemoteImagesRow && (
+                    <div className="rf-setting-row vertical">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">{t("settings.remoteImagesTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.remoteImagesDesc")}</span>
+                      </div>
+                      <div className="rf-radio-group" role="radiogroup" aria-label={t("settings.remoteImagesTitle")}>
+                        <label className={`rf-radio-option${remoteImagePolicy === "trusted_only" ? " active" : ""}`}>
+                          <input
+                            type="radio"
+                            name="rf-remote-image-policy"
+                            value="trusted_only"
+                            checked={remoteImagePolicy === "trusted_only"}
+                            onChange={() => onSetRemoteImagePolicy?.("trusted_only")}
+                          />
+                          <span className="rf-radio-option-body">
+                            <span className="rf-radio-option-label">{t("settings.remoteImagesTrustedOnly")}</span>
+                            <span className="rf-radio-option-sub">{t("settings.remoteImagesTrustedOnlyDesc")}</span>
+                          </span>
+                        </label>
+                        <label className={`rf-radio-option${remoteImagePolicy === "always" ? " active" : ""}`}>
+                          <input
+                            type="radio"
+                            name="rf-remote-image-policy"
+                            value="always"
+                            checked={remoteImagePolicy === "always"}
+                            onChange={() => onSetRemoteImagePolicy?.("always")}
+                          />
+                          <span className="rf-radio-option-body">
+                            <span className="rf-radio-option-label">{t("settings.remoteImagesAlways")}</span>
+                            <span className="rf-radio-option-sub">{t("settings.remoteImagesAlwaysDesc")}</span>
+                          </span>
+                        </label>
+                      </div>
+                      <div className="rf-setting-hint">{t("settings.remoteImagesImpactNote")}</div>
+                    </div>
+                  )}
 
                   {showTrustedSendersRow && (
                     <div className="rf-setting-row vertical">

@@ -2088,6 +2088,8 @@ export function App() {
             detail={mailbox.tabDetails[activeTab.messageId] ?? null}
             allLabels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
+            remoteImagePolicy={settings.remoteImagePolicy}
+            onSetRemoteImagePolicy={settings.setRemoteImagePolicy}
             accounts={mailbox.accounts}
             folders={mailbox.allFolders}
             resolvedTheme={settings.resolvedTheme}
@@ -2219,6 +2221,7 @@ export function App() {
             signatures={mailbox.signatures}
             labels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
+            remoteImagePolicy={settings.remoteImagePolicy}
             strokeW={settings.strokeW}
             languagePref={settings.languagePref}
             themePref={settings.themePref}
@@ -2246,6 +2249,7 @@ export function App() {
               )
             }
             onSetLanguagePref={settings.setLanguagePref}
+            onSetRemoteImagePolicy={settings.setRemoteImagePolicy}
             onSetThemePref={handleSetThemePref}
             onSetMotionPref={settings.setMotionPref}
             onSetAccent={settings.setAccent}
@@ -2546,6 +2550,8 @@ export function App() {
                   error={mailbox.detailError}
                   allLabels={mailbox.labels}
                   trustedSenders={mailbox.trustedSenders}
+                  remoteImagePolicy={settings.remoteImagePolicy}
+                  onSetRemoteImagePolicy={settings.setRemoteImagePolicy}
                   accounts={mailbox.accounts}
                   folders={mailbox.allFolders}
                   resolvedTheme={settings.resolvedTheme}

@@ -1980,7 +1980,8 @@ export const previewApi = {
     const rawItem = previewDetails[messageId];
     if (!rawItem) return null;
     const attachScenario = getPreviewQueryParam("attachScenario");
-    const item =
+    const remoteScenario = getPreviewQueryParam("remoteScenario");
+    let item =
       attachScenario === "multi"
         ? {
             ...rawItem,
@@ -2038,6 +2039,31 @@ export const previewApi = {
                   attachments: [],
                 }
               : rawItem;
+    if (remoteScenario === "blocked") {
+      item = {
+        ...item,
+        header: { ...item.header, sender_auth: "pass" as const },
+        sanitized_html:
+          `${item.sanitized_html ?? "<p>正文内容</p>"}` +
+          `<p><img src="https://cdn.example.com/q3-banner.png" alt="远程横幅" /><img src="https://cdn.example.com/brand-logo.png" alt="品牌标识" /></p>`,
+      };
+    } else if (remoteScenario === "auth_fail") {
+      item = {
+        ...item,
+        header: { ...item.header, sender_auth: "fail" as const },
+        sanitized_html:
+          `${item.sanitized_html ?? "<p>正文内容</p>"}` +
+          `<p><img src="https://cdn.example.com/unverified-banner.png" alt="远程横幅" /><img src="https://cdn.example.com/pixel.png" alt="追踪像素" /></p>`,
+      };
+    } else if (remoteScenario === "junk") {
+      item = {
+        ...item,
+        header: { ...item.header, folder_id: "demo_junk", sender_auth: "pass" as const },
+        sanitized_html:
+          `${item.sanitized_html ?? "<p>正文内容</p>"}` +
+          `<p><img src="https://cdn.example.com/promo.png" alt="推广图片" /></p>`,
+      };
+    }
     const thread: ThreadItem[] = Object.values(previewDetails)
       .filter((d) => d.header.thread_id === item.header.thread_id)
       .sort((a, b) => a.header.date_ts - b.header.date_ts)

@@ -3399,6 +3399,126 @@ button.rf-label-pill {
   font-size: 11.5px;
 }
 
+.rf-remote-img-bar {
+  padding: 7px 36px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.rf-remote-img-bar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  min-width: 0;
+}
+
+.rf-remote-img-bar-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rf-remote-img-bar-text.is-danger {
+  color: var(--status-danger);
+}
+
+.rf-remote-img-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rf-remote-img-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+.rf-remote-img-secondary-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rf-remote-img-overflow-wrap {
+  position: relative;
+  display: none;
+  align-items: center;
+}
+
+.rf-remote-img-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  min-width: 156px;
+  z-index: 40;
+}
+
+.rf-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rf-radio-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-row);
+  background: var(--surface-canvas);
+  cursor: pointer;
+  transition: background var(--ease-fast), border-color var(--ease-fast);
+}
+
+.rf-radio-option:hover {
+  background: var(--surface-hover);
+}
+
+.rf-radio-option.active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.rf-radio-option input[type="radio"] {
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.rf-radio-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rf-radio-option-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.rf-radio-option-sub {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.rf-setting-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
 .rf-reading-meta-row {
   display: flex;
   align-items: flex-start;
@@ -3456,6 +3576,18 @@ button.rf-label-pill {
 
   .rf-inline-img-bar {
     padding: 7px 20px;
+  }
+
+  .rf-remote-img-bar {
+    padding: 7px 20px;
+  }
+
+  .rf-remote-img-secondary-inline {
+    display: none;
+  }
+
+  .rf-remote-img-overflow-wrap {
+    display: inline-flex;
   }
 }
 
