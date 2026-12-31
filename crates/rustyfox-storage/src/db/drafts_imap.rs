@@ -658,6 +658,16 @@ impl StorageStore {
         ))
     }
 
+    /// Immediately roll back a pending `"move"` op (used on explicit permanent server rejection)
+    /// without waiting for retry exhaustion.
+    pub fn rollback_pending_move_op_now(
+        &self,
+        id: i64,
+        reason: &str,
+    ) -> Result<Option<RolledBackMoveOp>, StorageError> {
+        self.mark_pending_imap_op_failed_or_rollback(id, reason, 1)
+    }
+
     /// Record an explicit server rejection for a pending IMAP op. When a `"move"` op exhausts
     /// `max_attempts`, atomically restores the message to its origin folder with its original UID
     /// and removes the failed op so local and remote state never stay diverged.

@@ -28,6 +28,7 @@ import type {
   DiscoveredMailConfig,
   DiscoverySource,
   Folder,
+  FolderRoleOverride,
   HydrateOnOpen,
   ImapConnectionTestResult,
   ImportProgress,
@@ -37,6 +38,22 @@ import type {
   SyncDownloadScope,
   SyncTimeWindow,
 } from "../types";
+
+type SpecialFolderRoleKey = "sent" | "drafts" | "trash" | "junk" | "archive";
+const SPECIAL_FOLDER_ROLES: SpecialFolderRoleKey[] = [
+  "sent",
+  "drafts",
+  "trash",
+  "junk",
+  "archive",
+];
+const EMPTY_ROLE_OVERRIDES: Record<SpecialFolderRoleKey, string> = {
+  sent: "",
+  drafts: "",
+  trash: "",
+  junk: "",
+  archive: "",
+};
 import { ConfirmDialog } from "./ConfirmDialog";
 import { isValidRecipientEntry } from "./RecipientInput";
 
@@ -165,6 +182,10 @@ export function AccountsAndArchiveTab({
   const [syncPolicyExpanded, setSyncPolicyExpanded] = useState(false);
   const [syncAdvancedOpen, setSyncAdvancedOpen] = useState(false);
   const [savingPolicy, setSavingPolicy] = useState(false);
+  const [roleOverridesDraft, setRoleOverridesDraft] = useState<Record<SpecialFolderRoleKey, string>>({
+    ...EMPTY_ROLE_OVERRIDES,
+  });
+  const [savingRoleOverrides, setSavingRoleOverrides] = useState(false);
   const editPolicySeqRef = useRef(0);
   const localArchiveNameId = useId();
 
@@ -284,6 +305,7 @@ export function AccountsAndArchiveTab({
     editPolicySeqRef.current += 1;
     setSyncPolicyDraft(makeDefaultSyncPolicy(""));
     setSyncAdvancedOpen(false);
+    setRoleOverridesDraft({ ...EMPTY_ROLE_OVERRIDES });
   };
 
   const startEditAccount = (acct: Account) => {
@@ -312,6 +334,7 @@ export function AccountsAndArchiveTab({
     setSyncAdvancedOpen(false);
     if (acct.kind === "imap") {
       setSyncPolicyDraft(syncPolicies?.[acct.id] ?? makeDefaultSyncPolicy(acct.id));
+      setRoleOverridesDraft({ ...EMPTY_ROLE_OVERRIDES });
       const seq = ++editPolicySeqRef.current;
       void api
         .getAccountSyncPolicy(acct.id)
@@ -323,8 +346,25 @@ export function AccountsAndArchiveTab({
         .catch(() => {
           // keep fallback draft on transient fetch error
         });
+      void api
+        .getFolderRoleOverrides(acct.id)
+        .then((rows) => {
+          if (editPolicySeqRef.current === seq) {
+            const next: Record<SpecialFolderRoleKey, string> = { ...EMPTY_ROLE_OVERRIDES };
+            for (const row of rows) {
+              if (SPECIAL_FOLDER_ROLES.includes(row.role as SpecialFolderRoleKey)) {
+                next[row.role as SpecialFolderRoleKey] = row.folder_id;
+              }
+            }
+            setRoleOverridesDraft(next);
+          }
+        })
+        .catch(() => {
+          // keep default Auto-detect on transient fetch error
+        });
     } else {
       setSyncPolicyDraft(makeDefaultSyncPolicy(acct.id));
+      setRoleOverridesDraft({ ...EMPTY_ROLE_OVERRIDES });
     }
   };
 
@@ -647,6 +687,25 @@ export function AccountsAndArchiveTab({
         toast.error(t("acct.invalidPort"));
         return;
       }
+      const buildRoleOverridesPayload = (): FolderRoleOverride[] | null => {
+        const out: FolderRoleOverride[] = [];
+        const seen = new Set<string>();
+        for (const r of SPECIAL_FOLDER_ROLES) {
+          const fid = roleOverridesDraft[r]?.trim();
+          if (!fid) continue;
+          if (seen.has(fid)) {
+            toast.error(t("accounts.specialFoldersDuplicateErr"));
+            return null;
+          }
+          seen.add(fid);
+          out.push({ role: r, folder_id: fid });
+        }
+        return out;
+      };
+      const overridesPayload = isImap ? buildRoleOverridesPayload() : [];
+      if (isImap && overridesPayload === null) {
+        return;
+      }
       setBusy(true);
       try {
         const updated = await api.updateImapAccount({
@@ -663,6 +722,9 @@ export function AccountsAndArchiveTab({
           auto_append_sent: isImap ? autoAppendSent : undefined,
           sync_policy: isImap ? { ...syncPolicyDraft, account_id: editingAccount.id } : undefined,
         });
+        if (isImap && overridesPayload) {
+          await api.setFolderRoleOverrides(editingAccount.id, overridesPayload);
+        }
         toast.success(t("acct.updated", { email: updated.email }));
         resetAccountForm();
         onPolicySaved?.();
@@ -1714,6 +1776,147 @@ export function AccountsAndArchiveTab({
                       </div>
                     )}
                     </>
+                    )}
+                  </div>
+                );
+              })()}
+              {editingAccount && editingAccount.kind === "imap" && (() => {
+                const selectableFolders = folders.filter(
+                  (f) =>
+                    f.account_id === editingAccount.id &&
+                    f.role !== "inbox" &&
+                    f.imap_name.toLowerCase() !== "inbox",
+                );
+                const roleLabelMap: Record<SpecialFolderRoleKey, string> = {
+                  sent: t("accounts.specialRoleSent"),
+                  drafts: t("accounts.specialRoleDrafts"),
+                  trash: t("accounts.specialRoleTrash"),
+                  junk: t("accounts.specialRoleJunk"),
+                  archive: t("accounts.specialRoleArchive"),
+                };
+                const handleSaveRoleOverrides = () => {
+                  const payload: FolderRoleOverride[] = [];
+                  const seen = new Set<string>();
+                  for (const r of SPECIAL_FOLDER_ROLES) {
+                    const fid = roleOverridesDraft[r]?.trim();
+                    if (!fid) continue;
+                    if (seen.has(fid)) {
+                      toast.error(t("accounts.specialFoldersDuplicateErr"));
+                      return;
+                    }
+                    seen.add(fid);
+                    payload.push({ role: r, folder_id: fid });
+                  }
+                  setSavingRoleOverrides(true);
+                  void api
+                    .setFolderRoleOverrides(editingAccount.id, payload)
+                    .then((saved) => {
+                      const next: Record<SpecialFolderRoleKey, string> = { ...EMPTY_ROLE_OVERRIDES };
+                      for (const row of saved) {
+                        if (SPECIAL_FOLDER_ROLES.includes(row.role as SpecialFolderRoleKey)) {
+                          next[row.role as SpecialFolderRoleKey] = row.folder_id;
+                        }
+                      }
+                      setRoleOverridesDraft(next);
+                      toast.success(t("accounts.specialFoldersSaved"));
+                    })
+                    .catch((err) => {
+                      toast.error(t("accounts.specialFoldersSaveFailed", { err: String(err) }));
+                    })
+                    .finally(() => setSavingRoleOverrides(false));
+                };
+                return (
+                  <div
+                    data-testid="special-folder-mapping-section"
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                      padding: "10px 0",
+                      borderBottom: "1px solid var(--edge)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontSize: 12.5 }}>{t("accounts.specialFoldersTitle")}</strong>
+                        <div style={{ fontSize: 11.5, color: "var(--ink-secondary)", marginTop: 2 }}>
+                          {t("accounts.specialFoldersDesc")}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="rf-btn-secondary"
+                        style={{ height: 26, fontSize: 11.5 }}
+                        disabled={savingRoleOverrides || selectableFolders.length === 0}
+                        onClick={handleSaveRoleOverrides}
+                      >
+                        {savingRoleOverrides ? t("common.saving") : t("accounts.specialFoldersSaveBtn")}
+                      </button>
+                    </div>
+                    {selectableFolders.length === 0 ? (
+                      <div style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+                        {t("accounts.specialFoldersEmpty")}
+                      </div>
+                    ) : (
+                      <div
+                        style={{
+                          display: "grid",
+                          gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
+                          gap: 8,
+                        }}
+                      >
+                        {SPECIAL_FOLDER_ROLES.map((roleKey) => {
+                          const currentVal = roleOverridesDraft[roleKey] ?? "";
+                          const usedByOther = new Set<string>(
+                            SPECIAL_FOLDER_ROLES.filter((other) => other !== roleKey)
+                              .map((other) => roleOverridesDraft[other])
+                              .filter((v): v is string => Boolean(v)),
+                          );
+                          const selectId = `rf-special-role-${roleKey}`;
+                          return (
+                            <div className="rf-field" key={roleKey} style={{ minWidth: 0 }}>
+                              <label htmlFor={selectId}>{roleLabelMap[roleKey]}</label>
+                              <select
+                                id={selectId}
+                                className="rf-input"
+                                value={currentVal}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val && usedByOther.has(val)) {
+                                    toast.error(t("accounts.specialFoldersDuplicateErr"));
+                                    return;
+                                  }
+                                  setRoleOverridesDraft((prev) => ({
+                                    ...prev,
+                                    [roleKey]: val,
+                                  }));
+                                }}
+                              >
+                                <option value="">{t("accounts.specialFoldersAuto")}</option>
+                                {selectableFolders.map((f) => {
+                                  const taken = usedByOther.has(f.id);
+                                  const fullPath = f.display_name || f.imap_name;
+                                  return (
+                                    <option key={f.id} value={f.id} disabled={taken}>
+                                      {taken
+                                        ? `${fullPath}${t("accounts.specialFoldersInUseSuffix")}`
+                                        : fullPath}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
                 );

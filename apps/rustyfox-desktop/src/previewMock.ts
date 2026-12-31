@@ -18,6 +18,7 @@ import type {
   FilterRule,
   FilterRunReport,
   Folder,
+  FolderRoleOverride,
   FolderStats,
   ImapConnectionTestResult,
   ImportStats,
@@ -608,6 +609,7 @@ const previewDraftAttachments: Record<string, DraftAttachmentView[]> = {};
 const previewOutbox: OutboxMessage[] = [];
 const previewOutboxTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const previewOutboxListeners = new Set<(evt: OutboxSendEvent) => void>();
+const previewRoleOverridesByAccount = new Map<string, FolderRoleOverride[]>();
 
 function emitPreviewOutboxResult(evt: OutboxSendEvent) {
   for (const fn of previewOutboxListeners) {
@@ -2686,6 +2688,7 @@ export const previewApi = {
       auto_created_folders: [],
       rolled_back_moves: [],
       merged_ghost_folders: 0,
+      reset_role_overrides: [],
     };
   },
 
@@ -2699,7 +2702,27 @@ export const previewApi = {
       auto_created_folders: [],
       rolled_back_moves: [],
       merged_ghost_folders: 0,
+      reset_role_overrides: [],
     };
+  },
+
+  async getFolderRoleOverrides(accountId: string): Promise<Array<{ role: "sent" | "drafts" | "trash" | "junk" | "archive" | "inbox" | "custom"; folder_id: string }>> {
+    return previewRoleOverridesByAccount.get(accountId) ?? [];
+  },
+
+  async setFolderRoleOverrides(
+    accountId: string,
+    overrides: Array<{ role: "sent" | "drafts" | "trash" | "junk" | "archive" | "inbox" | "custom"; folder_id: string }>,
+  ): Promise<Array<{ role: "sent" | "drafts" | "trash" | "junk" | "archive" | "inbox" | "custom"; folder_id: string }>> {
+    const seenFolders = new Set<string>();
+    for (const ov of overrides) {
+      if (seenFolders.has(ov.folder_id)) {
+        throw new Error("cannot assign the same folder to multiple special roles");
+      }
+      seenFolders.add(ov.folder_id);
+    }
+    previewRoleOverridesByAccount.set(accountId, overrides.map((o) => ({ ...o })));
+    return overrides.map((o) => ({ ...o }));
   },
 
   async listAccountStatuses(): Promise<AccountConnectionStatus[]> {
@@ -3366,6 +3389,7 @@ export const previewApi = {
       auto_created_folders: [],
       rolled_back_moves: [],
       merged_ghost_folders: 0,
+      reset_role_overrides: [],
     };
   },
 

@@ -739,12 +739,12 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_with::<MoveMessageInput, MoveMessageOutput>(
             "move_message",
-            "Move a message to another folder in the same account (requires allow_move_archive_label). On IMAP accounts, queues remote MOVE (ensuring CREATE first for unconfirmed local folders) and automatically rolls the message back to its origin folder if the server permanently rejects the move after retries.",
+            "Move a message to another folder in the same account (requires allow_move_archive_label; also requires allow_delete when moving into the account's effective Trash folder, including manual Trash mappings). On IMAP accounts, queues remote MOVE (ensuring CREATE first for unconfirmed local folders) and automatically rolls back to the origin folder immediately on explicit permanent server rejection (CANNOT/OVERQUOTA/READ-ONLY/NOPERM/folder limit) or after retry exhaustion—after confirming the source message still exists on the server.",
             local_mut_idemp.clone(),
         ),
         tool_with::<ArchiveMessageInput, ArchiveMessageOutput>(
             "archive_message",
-            "Move a message to the account's Archive folder (requires allow_move_archive_label). If the IMAP server does not yet have an Archive folder, creates it using the server's namespace prefix/delimiter before moving (or queues create-then-move for next sync).",
+            "Move a message to the account's Archive folder (honoring any user manual Archive mapping before auto-detection; requires allow_move_archive_label). If the IMAP server does not yet have an Archive folder, creates it using the server's IMAP NAMESPACE prefix/delimiter before moving (or queues create-then-move for next sync).",
             local_mut_idemp.clone(),
         ),
         empty_in_tool::<ListLabelsOutput>(
@@ -764,7 +764,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_with::<DeleteMessageInput, DeleteMessageOutput>(
             "delete_message",
-            "Move message to Trash (creating the Trash folder on IMAP first if missing, using server namespace prefix/delimiter), or permanently delete only when permanent=true and allow_permanent_delete is enabled (ask or true).",
+            "Move message to the account's Trash folder (honoring any manual Trash mapping before auto-detection, and creating Trash on IMAP first if missing using server IMAP NAMESPACE prefix/delimiter), or permanently delete only when permanent=true and allow_permanent_delete is enabled (ask or true).",
             delete_ann,
         ),
         tool_with::<SendEmailInput, SendEmailResultOutput>(

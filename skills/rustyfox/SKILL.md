@@ -73,10 +73,10 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 | `create_reply_draft` | `allow_draft` + `allow_read` | Prefills `Reply-To`/`From`, `Re:` subject, `In-Reply-To`; supports `reply_all` & `cc` |
 | `update_draft` | `allow_draft` + `allow_read` | Updates an existing local draft |
 | `set_message_flags` | `allow_mark_read_flag` | Marks read/unread or starred/unstarred + queues IMAP writeback |
-| `move_message` | `allow_move_archive_label` (+ `allow_delete` if target is Trash) | Same-account folder move + `.eml` SSOT move; creates unconfirmed IMAP target before MOVE and rolls back on exhausted server rejection |
-| `archive_message` | `allow_move_archive_label` | Moves message to account Archive folder (creates Archive on IMAP using server namespace/delimiter first if absent) |
+| `move_message` | `allow_move_archive_label` (+ `allow_delete` if target is effective Trash) | Same-account folder move + `.eml` SSOT move; creates unconfirmed IMAP target before MOVE and rolls back immediately on permanent server rejection (or after retries) once source presence is confirmed |
+| `archive_message` | `allow_move_archive_label` | Moves message to account Archive folder (honors manual Archive mapping; creates Archive on IMAP using server `NAMESPACE` prefix/delimiter first if absent) |
 | `manage_labels` | `allow_move_archive_label` | Add/remove a label on `message_id` or `message_ids` |
-| `delete_message` | `allow_delete` (`"ask"` or `true`; + `allow_permanent_delete` if `permanent=true`) | Moves to Trash by default (creating Trash on IMAP first if absent); permanent delete is irreversible |
+| `delete_message` | `allow_delete` (`"ask"` or `true`; + `allow_permanent_delete` if `permanent=true`) | Moves to Trash by default (honors manual Trash mapping; creates Trash on IMAP first if absent); permanent delete is irreversible |
 | `send_email` | `allow_send` (`"ask"` or `true`) | Enforces recipient count, domain allowlist, hourly quota, and approval hash |
 | `reply_email` | `allow_send` (`"ask"` or `true`) + `allow_read` | Honors `Reply-To`; supports `reply_all` (default `false`) and extra `cc` |
 | `forward_email` | `allow_send` (`"ask"` or `true`) + `allow_read` | Same send policy, domain check, and quota |

@@ -27,6 +27,8 @@ export const commands = {
 	deleteAccount: (accountId: string, deleteLocalEmls: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_account", { accountId, deleteLocalEmls }, options),
 	listFolders: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize[]>("list_folders", { accountId }, options),
 	listFolderIdRedirects: (options?: InvokeOptions) => __TAURI_INVOKE<FolderIdRedirect[]>("list_folder_id_redirects", undefined, options),
+	getFolderRoleOverrides: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<FolderRoleOverride[]>("get_folder_role_overrides", { accountId }, options),
+	setFolderRoleOverrides: (accountId: string, overrides: FolderRoleOverride[], options?: InvokeOptions) => __TAURI_INVOKE<FolderRoleOverride[]>("set_folder_role_overrides", { accountId, overrides }, options),
 	createFolder: (accountId: string, name: string, parentFolderId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("create_folder", { accountId, name, parentFolderId }, options),
 	renameFolder: (folderId: string, newName: string, options?: InvokeOptions) => __TAURI_INVOKE<Folder_Serialize>("rename_folder", { folderId, newName }, options),
 	deleteFolder: (folderId: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("delete_folder", { folderId }, options),
@@ -787,6 +789,11 @@ export type FolderIdRedirect = {
 
 export type FolderRole = "inbox" | "sent" | "drafts" | "trash" | "junk" | "archive" | "custom";
 
+export type FolderRoleOverride = {
+	role: FolderRole,
+	folder_id: string,
+};
+
 export type FolderStats = {
 	folder_id: string,
 	account_id: string,
@@ -1305,6 +1312,13 @@ export type RenderedMessage_Serialize = {
 	warnings: MessageWarning_Serialize[],
 };
 
+export type ResetRoleOverride = {
+	account_id: string,
+	role: FolderRole,
+	old_folder_id: string,
+	old_display_name: string,
+};
+
 export type RestoreFolderItem = {
 	message_id: string,
 	folder_id: string,
@@ -1690,6 +1704,7 @@ export type SyncSummary_Deserialize = {
 	auto_created_folders?: string[],
 	rolled_back_moves?: RolledBackMoveOp[],
 	merged_ghost_folders?: number,
+	reset_role_overrides?: ResetRoleOverride[],
 };
 
 export type SyncSummary_Serialize = {
@@ -1701,6 +1716,7 @@ export type SyncSummary_Serialize = {
 	auto_created_folders: string[],
 	rolled_back_moves: RolledBackMoveOp[],
 	merged_ghost_folders: number,
+	reset_role_overrides: ResetRoleOverride[],
 };
 
 export type SyncTimeWindow = "all" | "days7" | "days30" | "days90" | "days180" | "days365" | "since_date" | "new_only";

@@ -702,6 +702,12 @@ pub(crate) fn trigger_background_account_sync(
                             &summary.rolled_back_moves,
                         );
                     }
+                    if !summary.reset_role_overrides.is_empty() {
+                        crate::commands::messages::emit_folder_role_override_reset(
+                            Some(&app2),
+                            &summary.reset_role_overrides,
+                        );
+                    }
                     if mode == SyncMode::Full
                         || summary.messages_fetched > 0
                         || !summary.newly_fetched_inbox_ids.is_empty()

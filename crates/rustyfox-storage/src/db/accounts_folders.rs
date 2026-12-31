@@ -4,7 +4,10 @@ use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
 use rustyfox_core::{
     filters::FilterAction,
-    model::{Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, SyncTimeWindow},
+    model::{
+        Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, FolderRoleOverride,
+        ResetRoleOverride, SyncTimeWindow,
+    },
 };
 
 use super::{
@@ -686,7 +689,7 @@ impl StorageStore {
                 format!("folder not found: {folder_id}"),
             ))
         })?;
-        if folder.role != FolderRole::Trash {
+        if self.effective_folder_role(&folder)? != FolderRole::Trash {
             return Err(StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "only Trash folders can be emptied",
@@ -828,16 +831,238 @@ impl StorageStore {
         .map_err(Into::into)
     }
 
+    pub fn set_folder_special_use(
+        &self,
+        folder_id: &str,
+        is_special_use: bool,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE folders SET is_special_use = ?1 WHERE id = ?2",
+            params![i32::from(is_special_use), folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_folder_role_overrides(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<FolderRoleOverride>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT o.role, o.folder_id
+             FROM folder_role_overrides o
+             JOIN folders f ON f.id = o.folder_id AND f.account_id = o.account_id
+             WHERE o.account_id = ?1
+             ORDER BY o.role ASC",
+        )?;
+        let rows = stmt.query_map(params![account_id], |r| {
+            Ok(FolderRoleOverride {
+                role: str_to_role(&r.get::<_, String>(0)?),
+                folder_id: r.get(1)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Persist user-selected special-folder role overrides (`Sent`, `Drafts`, `Trash`, `Junk`,
+    /// `Archive`) for `account_id`. Does NOT move any existing messages or alter `folders.role`.
+    /// Rejects duplicate roles, duplicate folder assignments across roles, non-account folders,
+    /// `INBOX`, and non-configurable roles (`Inbox`, `Custom`).
+    pub fn set_folder_role_overrides(
+        &self,
+        account_id: &str,
+        overrides: &[FolderRoleOverride],
+    ) -> Result<Vec<FolderRoleOverride>, StorageError> {
+        let mut seen_roles: HashSet<FolderRole> = HashSet::new();
+        let mut seen_folders: HashSet<String> = HashSet::new();
+
+        for ov in overrides {
+            if !matches!(
+                ov.role,
+                FolderRole::Sent
+                    | FolderRole::Drafts
+                    | FolderRole::Trash
+                    | FolderRole::Junk
+                    | FolderRole::Archive
+            ) {
+                return Err(StorageError::InvalidInput(format!(
+                    "role '{}' cannot be manually assigned",
+                    role_to_str(ov.role)
+                )));
+            }
+            if !seen_roles.insert(ov.role) {
+                return Err(StorageError::InvalidInput(format!(
+                    "duplicate role override '{}'",
+                    role_to_str(ov.role)
+                )));
+            }
+            let fid = ov.folder_id.trim();
+            if fid.is_empty() {
+                return Err(StorageError::InvalidInput(
+                    "override folder_id cannot be empty".into(),
+                ));
+            }
+            if !seen_folders.insert(fid.to_string()) {
+                return Err(StorageError::InvalidInput(
+                    "cannot assign the same folder to multiple special roles".into(),
+                ));
+            }
+            let folder = self.get_folder(fid)?.ok_or_else(|| {
+                StorageError::InvalidInput(format!("folder not found: {fid}"))
+            })?;
+            if folder.account_id != account_id {
+                return Err(StorageError::InvalidInput(format!(
+                    "folder '{fid}' does not belong to account '{account_id}'"
+                )));
+            }
+            if folder.role == FolderRole::Inbox || folder.imap_name.eq_ignore_ascii_case("INBOX") {
+                return Err(StorageError::InvalidInput(
+                    "INBOX cannot be assigned to another special role".into(),
+                ));
+            }
+        }
+
+        let now = Utc::now().timestamp();
+        let own_tx = self.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let tx_res = (|| -> Result<(), StorageError> {
+            self.conn.execute(
+                "DELETE FROM folder_role_overrides WHERE account_id = ?1",
+                params![account_id],
+            )?;
+            for ov in overrides {
+                self.conn.execute(
+                    "INSERT INTO folder_role_overrides (account_id, role, folder_id, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![account_id, role_to_str(ov.role), ov.folder_id.trim(), now],
+                )?;
+            }
+            Ok(())
+        })();
+        match tx_res {
+            Ok(()) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                self.list_folder_role_overrides(account_id)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Clear any manual special-folder override whose target folder no longer appears in a full
+    /// server `LIST`, reverting that role back to automatic detection.
+    pub fn clear_missing_folder_role_overrides(
+        &self,
+        account_id: &str,
+        listed_imap_names: &[String],
+    ) -> Result<Vec<ResetRoleOverride>, StorageError> {
+        if listed_imap_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let listed_set: HashSet<&str> = listed_imap_names.iter().map(String::as_str).collect();
+        let rows: Vec<(String, String, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT o.role, o.folder_id, f.imap_name, f.display_name
+                 FROM folder_role_overrides o
+                 JOIN folders f ON f.id = o.folder_id
+                 WHERE o.account_id = ?1
+                 ORDER BY o.role ASC",
+            )?;
+            let mapped = stmt.query_map(params![account_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut reset = Vec::new();
+        for (role_str, folder_id, imap_name, display_name) in rows {
+            if !listed_set.contains(imap_name.as_str()) {
+                self.conn.execute(
+                    "DELETE FROM folder_role_overrides WHERE account_id = ?1 AND role = ?2",
+                    params![account_id, role_str],
+                )?;
+                reset.push(ResetRoleOverride {
+                    account_id: account_id.to_string(),
+                    role: str_to_role(&role_str),
+                    old_folder_id: folder_id,
+                    old_display_name: if display_name.trim().is_empty() {
+                        imap_name
+                    } else {
+                        display_name
+                    },
+                });
+            }
+        }
+        Ok(reset)
+    }
+
+    /// Return the effective role of `folder`, honoring any manual special-folder override first.
+    pub fn effective_folder_role(&self, folder: &Folder) -> Result<FolderRole, StorageError> {
+        let override_role: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT role FROM folder_role_overrides WHERE account_id = ?1 AND folder_id = ?2 LIMIT 1",
+                params![folder.account_id, folder.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(r) = override_role {
+            return Ok(str_to_role(&r));
+        }
+        Ok(folder.role)
+    }
+
     pub fn find_folder_by_role(
         &self,
         account_id: &str,
         role: FolderRole,
     ) -> Result<Option<Folder>, StorageError> {
+        if matches!(
+            role,
+            FolderRole::Sent
+                | FolderRole::Drafts
+                | FolderRole::Trash
+                | FolderRole::Junk
+                | FolderRole::Archive
+        ) {
+            let overridden: Option<Folder> = self
+                .conn
+                .prepare(
+                    "SELECT f.id, f.account_id, f.imap_name, f.display_name, f.role, f.uid_validity, f.last_uid, f.unread_count
+                     FROM folder_role_overrides o
+                     JOIN folders f ON f.id = o.folder_id
+                     WHERE o.account_id = ?1 AND o.role = ?2 AND f.account_id = ?1
+                     LIMIT 1",
+                )?
+                .query_row(params![account_id, role_to_str(role)], |r| {
+                    Ok(Folder {
+                        id: r.get(0)?,
+                        account_id: r.get(1)?,
+                        imap_name: r.get(2)?,
+                        display_name: r.get(3)?,
+                        role: str_to_role(&r.get::<_, String>(4)?),
+                        uid_validity: r.get(5)?,
+                        last_uid: r.get(6)?,
+                        unread_count: r.get(7)?,
+                    })
+                })
+                .optional()?;
+            if overridden.is_some() {
+                return Ok(overridden);
+            }
+        }
         let mut stmt = self.conn.prepare(
             "SELECT id, account_id, imap_name, display_name, role, uid_validity, last_uid, unread_count
              FROM folders
              WHERE account_id = ?1 AND role = ?2
-             ORDER BY (uid_validity IS NOT NULL) DESC, last_uid DESC, id ASC
+             ORDER BY is_special_use DESC, (uid_validity IS NOT NULL) DESC, last_uid DESC, LOWER(imap_name) ASC, imap_name ASC, id ASC
              LIMIT 1",
         )?;
         stmt.query_row(params![account_id, role_to_str(role)], |r| {
@@ -1791,6 +2016,14 @@ impl StorageStore {
         if saved_count > 0 {
             return Ok(true);
         }
+        let override_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM folder_role_overrides WHERE account_id = ?1 AND folder_id = ?2",
+            params![account_id, folder.id],
+            |r| r.get(0),
+        )?;
+        if override_count > 0 {
+            return Ok(true);
+        }
         {
             let mut stmt = self.conn.prepare("SELECT actions_json FROM filters")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -2287,6 +2520,30 @@ impl StorageStore {
                             params![next_json, now, account_id],
                         )?;
                     }
+                }
+
+                // 6b. Repoint folder_role_overrides referencing ghost to target (unless target
+                // already has an override, in which case remove the ghost override to satisfy UNIQUE).
+                let target_has_override: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM folder_role_overrides WHERE account_id = ?1 AND folder_id = ?2 LIMIT 1",
+                        params![account_id, target.id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if target_has_override {
+                    self.conn.execute(
+                        "DELETE FROM folder_role_overrides WHERE account_id = ?1 AND folder_id = ?2",
+                        params![account_id, ghost.id],
+                    )?;
+                } else {
+                    self.conn.execute(
+                        "UPDATE folder_role_overrides SET folder_id = ?1, updated_at = ?2
+                         WHERE account_id = ?3 AND folder_id = ?4",
+                        params![target.id, now, account_id, ghost.id],
+                    )?;
                 }
 
                 // 7. Persist old->new folder ID redirect (flattening prior chains).

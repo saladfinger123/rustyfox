@@ -25,6 +25,7 @@ import type {
   FilterRule,
   FilterRunReport,
   Folder,
+  FolderRoleOverride,
   FolderStats,
   ImapConnectionTestResult,
   ImportStats,
@@ -195,6 +196,23 @@ export const api = {
       return commands.listFolderIdRedirects();
     }
     return [];
+  },
+
+  async getFolderRoleOverrides(accountId: string): Promise<FolderRoleOverride[]> {
+    if (isTauriRuntime()) {
+      return commands.getFolderRoleOverrides(accountId);
+    }
+    return (await getPreviewApi()).getFolderRoleOverrides(accountId);
+  },
+
+  async setFolderRoleOverrides(
+    accountId: string,
+    overrides: FolderRoleOverride[],
+  ): Promise<FolderRoleOverride[]> {
+    if (isTauriRuntime()) {
+      return commands.setFolderRoleOverrides(accountId, overrides);
+    }
+    return (await getPreviewApi()).setFolderRoleOverrides(accountId, overrides);
   },
 
   async createFolder(accountId: string, name: string, parentFolderId?: string | null): Promise<Folder> {

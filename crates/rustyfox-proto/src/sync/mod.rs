@@ -12,7 +12,8 @@ use rustyfox_core::{
     mime::decode_bytes_with_charset,
     model::{
         Account, AccountKind, AccountSyncPolicy, AttachmentMeta, Folder, FolderRole,
-        MessageDetail, MessageSyncState, RetentionPolicy, SyncDownloadScope, SyncTimeWindow,
+        MessageDetail, MessageSyncState, ResetRoleOverride, RetentionPolicy, SyncDownloadScope,
+        SyncTimeWindow,
     },
 };
 use rustyfox_storage::{
@@ -30,8 +31,9 @@ use crate::{
     imap::{
         IMAP_BODY_IDLE_TIMEOUT, IMAP_STREAM_IDLE_TIMEOUT, IMAP_STREAM_MAX_TOTAL, ImapError,
         collect_stream_with_idle_timeout_cancellable, connect_imap_tls,
-        flush_pending_imap_ops_on_session_cancellable, format_uid_set, login_and_prepare_session,
-        logout_with_timeout, map_imap_err, parse_imap_list_names, with_imap_timeout,
+        flush_pending_imap_ops_on_session_cancellable, format_uid_set, has_cap,
+        login_and_prepare_session, logout_with_timeout, map_imap_err, parse_imap_list_names,
+        query_personal_namespace_on_session, with_imap_timeout,
     },
 };
 
@@ -107,6 +109,8 @@ pub struct SyncSummary {
     pub rolled_back_moves: Vec<RolledBackMoveOp>,
     #[serde(default)]
     pub merged_ghost_folders: usize,
+    #[serde(default)]
+    pub reset_role_overrides: Vec<ResetRoleOverride>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
@@ -862,7 +866,25 @@ where
         !explicit_targets && matches!(mode, SyncMode::Full | SyncMode::ManualFull);
 
     let mut merged_ghost_folders = 0usize;
+    let mut reset_role_overrides: Vec<ResetRoleOverride> = Vec::new();
     let mut folders_to_sync: Vec<Folder> = if is_full_list_sync {
+        let queried_ns = if has_cap(caps, "NAMESPACE") {
+            match cancel.run(query_personal_namespace_on_session(session)).await {
+                Ok(ns) => ns,
+                Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
+                Err(e) if e.is_transient_network() => return Err(e),
+                Err(e) => {
+                    eprintln!(
+                        "[sync] NAMESPACE query failed for {}, falling back to LIST inference: {e}",
+                        account.id
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         emit_progress(
             on_progress,
             SyncProgressEvent {
@@ -894,10 +916,15 @@ where
             return Err(ImapError::Cancelled);
         }
 
-        let (discovered_folders, detected_delimiter, detected_ns_prefix) =
+        let (discovered_folders, list_delimiter, inferred_ns_prefix) =
             parse_imap_list_names(raw_folders);
+        let (detected_delimiter, detected_ns_prefix) = match queried_ns {
+            Some(ns) => (ns.delimiter.or(list_delimiter), Some(ns.prefix)),
+            None => (list_delimiter, inferred_ns_prefix),
+        };
         let mut resolved = Vec::with_capacity(discovered_folders.len());
         let mut listed_for_reconcile = Vec::with_capacity(discovered_folders.len());
+        let mut listed_imap_names = Vec::with_capacity(discovered_folders.len());
         for item in &discovered_folders {
             let folder = store
                 .get_or_create_folder_with_display(
@@ -907,7 +934,9 @@ where
                     item.role,
                 )
                 .map_err(|e| ImapError::Protocol(e.to_string()))?;
+            let _ = store.set_folder_special_use(&folder.id, item.from_special_use);
             resolved.push(folder);
+            listed_imap_names.push(item.imap_name.clone());
             listed_for_reconcile.push(ListedServerFolder {
                 imap_name: item.imap_name.clone(),
                 display_name: item.display_name.clone(),
@@ -932,6 +961,18 @@ where
             Err(err) => {
                 eprintln!(
                     "[sync] legacy ghost folder reconciliation warning for {}: {err}",
+                    account.id
+                );
+            }
+        }
+        // A4.1: Revert any manual special-folder override whose folder vanished from the server.
+        match store.clear_missing_folder_role_overrides(&account.id, &listed_imap_names) {
+            Ok(reset) => {
+                reset_role_overrides = reset;
+            }
+            Err(err) => {
+                eprintln!(
+                    "[sync] role override reconciliation warning for {}: {err}",
                     account.id
                 );
             }
@@ -1042,6 +1083,7 @@ where
         auto_created_folders: pre_created_folders,
         rolled_back_moves: pre_rolled_back,
         merged_ghost_folders,
+        reset_role_overrides,
     };
     let mut synced_folder_ids: Vec<String> = Vec::new();
     let mut first_err: Option<ImapError> = None;

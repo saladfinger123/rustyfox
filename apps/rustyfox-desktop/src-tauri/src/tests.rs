@@ -1303,6 +1303,8 @@ use crate::{
             ("accounts_folders::delete_account", fut_size(|| crate::commands::accounts_folders::delete_account(val(), val(), val(), val()))),
             ("accounts_folders::list_folders", fut_size(|| crate::commands::accounts_folders::list_folders(val(), val()))),
             ("accounts_folders::list_folder_id_redirects", fut_size(|| crate::commands::accounts_folders::list_folder_id_redirects(val()))),
+            ("accounts_folders::get_folder_role_overrides", fut_size(|| crate::commands::accounts_folders::get_folder_role_overrides(val(), val()))),
+            ("accounts_folders::set_folder_role_overrides", fut_size(|| crate::commands::accounts_folders::set_folder_role_overrides(val(), val(), val()))),
             ("accounts_folders::create_folder", fut_size(|| crate::commands::accounts_folders::create_folder(val(), val(), val(), val()))),
             ("accounts_folders::rename_folder", fut_size(|| crate::commands::accounts_folders::rename_folder(val(), val(), val()))),
             ("accounts_folders::delete_folder", fut_size(|| crate::commands::accounts_folders::delete_folder(val(), val()))),

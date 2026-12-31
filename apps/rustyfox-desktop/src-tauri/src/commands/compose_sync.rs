@@ -1251,6 +1251,12 @@ pub(crate) async fn sync_account_ui(
     if !summary.rolled_back_moves.is_empty() {
         crate::commands::messages::emit_imap_moves_rolled_back(Some(&app), &summary.rolled_back_moves);
     }
+    if !summary.reset_role_overrides.is_empty() {
+        crate::commands::messages::emit_folder_role_override_reset(
+            Some(&app),
+            &summary.reset_role_overrides,
+        );
+    }
     if !summary.newly_fetched_inbox_ids.is_empty() {
         crate::tray_idle::notify_new_inbox_messages(&app, &dir_after, &summary.newly_fetched_inbox_ids);
     }

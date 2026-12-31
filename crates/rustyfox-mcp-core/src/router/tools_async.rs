@@ -1171,7 +1171,10 @@ pub(super) async fn handle_move_message(
             super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, false, "denied", "cross-account move denied")?;
             return Ok(Err(super::tool_err("Policy denied: target folder belongs to a different account")));
         }
-        let target_is_trash = target_folder.role == FolderRole::Trash;
+        let target_is_trash = store
+            .effective_folder_role(&target_folder)
+            .map_err(|e| (-32000, e.to_string()))?
+            == FolderRole::Trash;
         if target_is_trash && policy.permissions.allow_delete.is_denied() {
             super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, false, "denied", "allow_delete=false for trash move")?;
             return Ok(Err(super::tool_err("Policy denied: moving to Trash requires allow_delete=\"ask\" or true in RustyFox Settings")));

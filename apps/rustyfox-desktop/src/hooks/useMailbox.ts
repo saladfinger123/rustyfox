@@ -1202,14 +1202,59 @@ export function useMailbox({
       }>("imap-move-rolled-back", (evt) => {
         const p = evt.payload;
         if (!p) return;
+        const folder = p.src_folder_display || p.src_folder_imap;
+        const reason = (p.reason || "").trim();
         toast.warning(
-          t("folder.moveRolledBackToast", {
-            count: p.count,
-            folder: p.src_folder_display || p.src_folder_imap,
-          }),
+          reason
+            ? t("folder.moveRolledBackWithReasonToast", {
+                count: p.count,
+                folder,
+                reason: reason.length > 96 ? `${reason.slice(0, 93)}...` : reason,
+              })
+            : t("folder.moveRolledBackToast", {
+                count: p.count,
+                folder,
+              }),
         );
         void refreshFoldersAndLabelsRef.current();
         void refreshMessagesRef.current({ background: true });
+      }),
+      listen<{
+        account_id: string;
+        items: Array<{
+          account_id: string;
+          role: string;
+          old_folder_id: string;
+          old_display_name: string;
+        }>;
+      }>("folder-role-override-reset", (evt) => {
+        const items = evt.payload?.items;
+        if (!items || items.length === 0) return;
+        const roleLabel = (r: string) => {
+          switch (r) {
+            case "sent":
+              return t("accounts.specialRoleSent");
+            case "drafts":
+              return t("accounts.specialRoleDrafts");
+            case "trash":
+              return t("accounts.specialRoleTrash");
+            case "junk":
+              return t("accounts.specialRoleJunk");
+            case "archive":
+              return t("accounts.specialRoleArchive");
+            default:
+              return r;
+          }
+        };
+        for (const item of items) {
+          toast.warning(
+            t("folder.roleOverrideResetToast", {
+              role: roleLabel(item.role),
+              folder: item.old_display_name,
+            }),
+          );
+        }
+        void refreshFoldersAndLabelsRef.current();
       }),
     ])
       .then((fns) => {

@@ -3495,3 +3495,138 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn a4_manual_role_override_survives_full_sync_and_resets_when_folder_vanishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let include_custom_sent = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let flag_srv = include_custom_sent.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else { break };
+                let flag = flag_srv.clone();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = sock.into_split();
+                    let mut reader = BufReader::new(rd);
+                    let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 SPECIAL-USE] ready\r\n").await;
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                        let mut parts = line.trim().splitn(3, ' ');
+                        let tag = parts.next().unwrap_or("");
+                        let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                        match cmd.as_str() {
+                            "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                            "CAPABILITY" => {
+                                let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 SPECIAL-USE\r\n{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "LIST" => {
+                                let mut resp = String::from(
+                                    "* LIST () \"/\" \"INBOX\"\r\n* LIST (\\Sent) \"/\" \"Sent\"\r\n",
+                                );
+                                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                    resp.push_str("* LIST () \"/\" \"Work/MySent\"\r\n");
+                                }
+                                resp.push_str(&format!("{tag} OK LIST\r\n"));
+                                let _ = wr.write_all(resp.as_bytes()).await;
+                            }
+                            "SELECT" | "EXAMINE" => {
+                                let _ = wr.write_all(format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n* OK [UIDNEXT 1] ok\r\n{tag} OK SELECT\r\n").as_bytes()).await;
+                            }
+                            "STATUS" => {
+                                let _ = wr.write_all(format!("* STATUS \"Sent\" (MESSAGES 0 UIDNEXT 1 UIDVALIDITY 1 UNSEEN 0)\r\n{tag} OK STATUS\r\n").as_bytes()).await;
+                            }
+                            "UID" => {
+                                let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                            }
+                            "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                            _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                        }
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("rf_a4_ov_sync_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = Account {
+            id: "acc_a4_ov".into(),
+            kind: AccountKind::Imap,
+            email: "ov@example.com".into(),
+            display_name: "OV".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "ov@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let pol = AccountSyncPolicy::default_for_account(&acct.id);
+        let mut never = SyncCancelReceiver::never();
+
+        // Sync 1: discover INBOX, Sent (\Sent), Work/MySent.
+        {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, mut caps) = login_and_prepare_session(c, "ov@example.com", "pw", false).await.unwrap();
+            sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 50, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+        }
+        let folders = store.list_folders(&acct.id).unwrap();
+        let auto_sent = folders.iter().find(|f| f.imap_name == "Sent").unwrap().clone();
+        let custom_sent = folders.iter().find(|f| f.imap_name == "Work/MySent").unwrap().clone();
+
+        // User manually assigns Work/MySent as Sent.
+        store
+            .set_folder_role_overrides(
+                &acct.id,
+                &[rustyfox_core::model::FolderRoleOverride {
+                    role: FolderRole::Sent,
+                    folder_id: custom_sent.id.clone(),
+                }],
+            )
+            .unwrap();
+
+        // Sync 2: full sync while Work/MySent still exists -> override MUST survive!
+        {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, mut caps) = login_and_prepare_session(c, "ov@example.com", "pw", false).await.unwrap();
+            let sum = sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 50, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+            assert!(sum.reset_role_overrides.is_empty());
+        }
+        assert_eq!(store.find_folder_by_role(&acct.id, FolderRole::Sent).unwrap().unwrap().id, custom_sent.id);
+
+        // Sync 3: Work/MySent vanishes on server -> override resets to auto-detect and reports reset!
+        include_custom_sent.store(false, std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+            let _ = c.read_response().await.unwrap();
+            let (mut s, mut caps) = login_and_prepare_session(c, "ov@example.com", "pw", false).await.unwrap();
+            let sum = sync_session_imap_with_target(&store, &eml_store, &acct, &mut s, &mut caps, 50, SyncMode::ManualFull, &pol, None, None::<&mut NoReconnect>, None, &mut never)
+                .await
+                .unwrap();
+            let _ = s.logout().await;
+            assert_eq!(sum.reset_role_overrides.len(), 1);
+            assert_eq!(sum.reset_role_overrides[0].role, FolderRole::Sent);
+            assert_eq!(sum.reset_role_overrides[0].old_folder_id, custom_sent.id);
+        }
+        assert_eq!(store.find_folder_by_role(&acct.id, FolderRole::Sent).unwrap().unwrap().id, auto_sent.id);
+
+        srv.abort();
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

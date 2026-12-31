@@ -149,7 +149,13 @@ pub(crate) fn name_attributes_to_rfc_strings(attrs: &[NameAttribute<'_>]) -> Vec
             NameAttribute::Junk => "\\Junk".to_string(),
             NameAttribute::Sent => "\\Sent".to_string(),
             NameAttribute::Trash => "\\Trash".to_string(),
-            NameAttribute::Extension(c) => c.to_string(),
+            NameAttribute::Extension(c) => {
+                if c.starts_with('\\') {
+                    c.to_string()
+                } else {
+                    format!("\\{c}")
+                }
+            }
             other => format!("\\{other:?}"),
         })
         .collect()
@@ -190,12 +196,249 @@ impl ImapError {
     pub fn is_cancelled(&self) -> bool {
         matches!(self, ImapError::Cancelled)
     }
+
+    /// Returns true when the server returned an explicit permanent rejection (RFC 5530
+    /// `[CANNOT]`, `[OVERQUOTA]`, `[READ-ONLY]`, `[NOPERM]`, or mailbox/folder limit reached)
+    /// that must roll back immediately without waiting for retry exhaustion.
+    pub fn is_permanent_rejection(&self) -> bool {
+        let ImapError::Protocol(msg) = self else {
+            return false;
+        };
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("cannot")
+            || lower.contains("overquota")
+            || lower.contains("over quota")
+            || lower.contains("quota exceeded")
+            || lower.contains("mailbox full")
+            || lower.contains("exceeded storage")
+            || lower.contains("read-only")
+            || lower.contains("readonly")
+            || lower.contains("read only")
+            || lower.contains("noperm")
+            || lower.contains("permission denied")
+            || lower.contains("access denied")
+            || lower.contains("not allowed")
+            || lower.contains("not permitted")
+            || lower.contains("too many mailboxes")
+            || lower.contains("too many folders")
+            || lower.contains("max mailbox")
+            || lower.contains("max folder")
+            || lower.contains("mailbox limit")
+            || lower.contains("folder limit")
+            || lower.contains("maximum number of")
+            || msg.contains("容量已满")
+            || msg.contains("超过配额")
+            || msg.contains("超出配额")
+            || msg.contains("无权限")
+            || msg.contains("只读")
+            || msg.contains("文件夹数量已达上限")
+            || msg.contains("目录数已达上限")
+            || msg.contains("文件夹数达到上限")
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct MoveAndResolveOutcome {
-    pub resolved_uids: HashMap<String, u32>,
-    pub target_created: bool,
+#[derive(Debug, Clone)]
+pub enum MoveAndResolveOutcome {
+    Moved {
+        resolved_uids: HashMap<String, u32>,
+        target_created: bool,
+    },
+    /// Explicit permanent server rejection (`CANNOT`, `OVERQUOTA`, `READ-ONLY`, `NOPERM`, etc.).
+    /// `existing_source_uids` records which source UIDs were confirmed still present in the
+    /// source folder on the server (`Some(set)` -> roll back only UIDs still in `set`;
+    /// `None` -> source folder could not be verified non-transitionally, skip local rollback).
+    PermanentRejection {
+        reason: String,
+        existing_source_uids: Option<std::collections::HashSet<u32>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonalNamespace {
+    pub prefix: String,
+    pub delimiter: Option<String>,
+}
+
+fn parse_imap_quoted_or_nil(input: &str) -> Option<(Option<String>, &str)> {
+    let s = input.trim_start();
+    if let Some(after_q) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = after_q.char_indices();
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let (_, esc) = chars.next()?;
+                    out.push(esc);
+                }
+                '"' => {
+                    return Some((Some(out), &after_q[idx + 1..]));
+                }
+                _ => out.push(ch),
+            }
+        }
+        None
+    } else if s.len() >= 3
+        && s[..3].eq_ignore_ascii_case("NIL")
+        && s[3..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_whitespace() || c == ')')
+    {
+        Some((None, &s[3..]))
+    } else {
+        None
+    }
+}
+
+/// Parse an untagged RFC 2342 `* NAMESPACE <personal> <other> <shared>` line and extract
+/// the first personal namespace `(prefix, delimiter)`.
+pub fn parse_imap_namespace_response(line: &str) -> Option<PersonalNamespace> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix('*')?.trim_start();
+    if rest.len() < 9 || !rest[..9].eq_ignore_ascii_case("NAMESPACE") {
+        return None;
+    }
+    let after_kw = rest[9..].trim_start();
+    if after_kw.len() >= 3
+        && after_kw[..3].eq_ignore_ascii_case("NIL")
+        && after_kw[3..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_ascii_whitespace() || c == ')')
+    {
+        return None;
+    }
+    let after_outer = after_kw.strip_prefix('(')?.trim_start();
+    let after_inner = after_outer.strip_prefix('(')?.trim_start();
+    let (prefix_opt, after_prefix) = parse_imap_quoted_or_nil(after_inner)?;
+    let prefix = prefix_opt?;
+    let (delim_opt, _) = parse_imap_quoted_or_nil(after_prefix)?;
+    let delimiter = delim_opt.filter(|d| !d.is_empty());
+    Some(PersonalNamespace { prefix, delimiter })
+}
+
+/// Issue an RFC 2342 `NAMESPACE` command over the live IMAP stream when the server
+/// advertises `NAMESPACE`. Reads line-by-line without a read-ahead buffer so `async-imap`'s
+/// internal stream buffer stays aligned for subsequent commands.
+pub async fn query_personal_namespace_on_session<T>(
+    session: &mut Session<T>,
+) -> Result<Option<PersonalNamespace>, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    Box::pin(async move {
+        const TAG: &str = "RFNS1";
+        const MAX_LINES: usize = 32;
+        const MAX_LINE_BYTES: usize = 16 * 1024;
+
+        let stream = session.get_mut();
+        with_imap_timeout("IMAP NAMESPACE write", async {
+            stream.write_all(b"RFNS1 NAMESPACE\r\n").await?;
+            stream.flush().await?;
+            Ok(())
+        })
+        .await?;
+
+        let mut parsed: Option<PersonalNamespace> = None;
+        for _ in 0..MAX_LINES {
+            let line_bytes = with_imap_timeout("IMAP NAMESPACE read", async {
+                let mut buf = Vec::with_capacity(128);
+                loop {
+                    let b = stream.read_u8().await?;
+                    buf.push(b);
+                    if b == b'\n' {
+                        break;
+                    }
+                    if buf.len() > MAX_LINE_BYTES {
+                        return Err(ImapError::Protocol(
+                            "NAMESPACE response line exceeds 16 KB limit".into(),
+                        ));
+                    }
+                }
+                Ok(buf)
+            })
+            .await?;
+
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            if trimmed.len() > TAG.len()
+                && trimmed[..TAG.len()].eq_ignore_ascii_case(TAG)
+                && trimmed.as_bytes()[TAG.len()] == b' '
+            {
+                let status = trimmed[TAG.len() + 1..].trim_start();
+                if status
+                    .get(..2)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("OK"))
+                {
+                    return Ok(parsed);
+                }
+                return Ok(None);
+            }
+            if parsed.is_none()
+                && let Some(ns) = parse_imap_namespace_response(trimmed)
+            {
+                parsed = Some(ns);
+            }
+        }
+        Ok(parsed)
+    })
+    .await
+}
+
+/// Check which UIDs from `uids` still exist in `folder_imap_name` on the live IMAP session
+/// (`SELECT` + `UID FETCH <uids> (UID)`). Used before rolling back a rejected move so messages
+/// already gone on the server are never locally resurrected as duplicates.
+pub async fn imap_existing_uids_in_folder_on_session<T>(
+    session: &mut Session<T>,
+    folder_imap_name: &str,
+    uids: &[u32],
+) -> Result<std::collections::HashSet<u32>, ImapError>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + std::fmt::Debug,
+{
+    Box::pin(async move {
+        if uids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        with_imap_timeout("IMAP SELECT source existence check", async {
+            session
+                .select(folder_imap_name)
+                .await
+                .map_err(|e| map_imap_err(&format!("SELECT '{folder_imap_name}' failed"), e))?;
+            Ok(())
+        })
+        .await?;
+        let uid_set = format_uid_set(uids);
+        let fetches = {
+            let stream = with_imap_timeout("IMAP UID FETCH source existence check", async {
+                session
+                    .uid_fetch(&uid_set, "UID")
+                    .await
+                    .map_err(|e| {
+                        map_imap_err(
+                            &format!("UID FETCH {uid_set} (UID) in '{folder_imap_name}' failed"),
+                            e,
+                        )
+                    })
+            })
+            .await?;
+            collect_stream_with_idle_timeout(
+                "IMAP UID FETCH source existence check",
+                stream,
+                IMAP_STREAM_IDLE_TIMEOUT,
+                IMAP_STREAM_MAX_TOTAL,
+            )
+            .await?
+        };
+        let mut found = std::collections::HashSet::with_capacity(fetches.len());
+        for fetch in fetches {
+            if let Some(u) = fetch.uid {
+                found.insert(u);
+            }
+        }
+        Ok(found)
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Default)]
@@ -613,6 +856,19 @@ where
     let idle_supported = has_cap(&capabilities, "IDLE");
     let id_handshake_sent = send_imap_id || has_cap(&capabilities, "ID");
 
+    let queried_ns = if has_cap(&capabilities, "NAMESPACE") {
+        match query_personal_namespace_on_session(&mut session).await {
+            Ok(ns) => ns,
+            Err(e) if e.is_transient_network() => return Err(e),
+            Err(e) => {
+                eprintln!("[imap] NAMESPACE probe failed, falling back to LIST inference: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let raw_folders: Vec<_> = {
         let stream = with_imap_timeout("IMAP LIST probe", async {
             session
@@ -630,7 +886,11 @@ where
         .await?
     };
 
-    let (folders, delimiter, namespace_prefix) = parse_imap_list_names(raw_folders);
+    let (folders, list_delimiter, inferred_ns_prefix) = parse_imap_list_names(raw_folders);
+    let (delimiter, namespace_prefix) = match queried_ns {
+        Some(ns) => (ns.delimiter.or(list_delimiter), Some(ns.prefix)),
+        None => (list_delimiter, inferred_ns_prefix),
+    };
 
     logout_with_timeout(&mut session).await;
 
@@ -980,7 +1240,7 @@ pub async fn imap_move_messages_and_resolve_uids(
     uids: &[u32],
     msg_rfc_ids: &[(String, String)],
 ) -> Result<std::collections::HashMap<String, u32>, ImapError> {
-    imap_move_messages_and_resolve_uids_with_ensure(
+    match imap_move_messages_and_resolve_uids_with_ensure(
         account,
         password,
         src_folder,
@@ -989,12 +1249,17 @@ pub async fn imap_move_messages_and_resolve_uids(
         msg_rfc_ids,
         false,
     )
-    .await
-    .map(|o| o.resolved_uids)
+    .await?
+    {
+        MoveAndResolveOutcome::Moved { resolved_uids, .. } => Ok(resolved_uids),
+        MoveAndResolveOutcome::PermanentRejection { reason, .. } => Err(ImapError::Protocol(reason)),
+    }
 }
 
 /// Move `uids` from `src_folder` to `target_folder`, optionally ensuring `target_folder` exists
 /// via `CREATE` (treating ALREADYEXISTS as success) strictly BEFORE issuing `MOVE`.
+/// On explicit permanent server rejection, probes `src_folder` on the same session to verify
+/// which source UIDs still exist before returning `MoveAndResolveOutcome::PermanentRejection`.
 pub async fn imap_move_messages_and_resolve_uids_with_ensure(
     account: &Account,
     password: &str,
@@ -1007,23 +1272,50 @@ pub async fn imap_move_messages_and_resolve_uids_with_ensure(
     Box::pin(async move {
         let client = connect_imap_tls(account).await?;
         let (mut session, caps) =
-            login_and_prepare_session(client, &account.username, password, account.send_imap_id).await?;
+            login_and_prepare_session(client, &account.username, password, account.send_imap_id)
+                .await?;
         let mut target_created = false;
-        if ensure_target_folder && src_folder != target_folder {
+        let op_err: Option<ImapError> = if ensure_target_folder && src_folder != target_folder {
             match imap_ensure_folder_on_session(&mut session, target_folder).await {
                 Ok(created) => {
                     target_created = created;
+                    None
                 }
-                Err(e) => {
-                    logout_with_timeout(&mut session).await;
-                    return Err(e);
-                }
+                Err(e) => Some(e),
             }
+        } else {
+            None
+        };
+        let move_res = match op_err {
+            Some(e) => Err(e),
+            None => {
+                imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids)
+                    .await
+            }
+        };
+        if let Err(err) = move_res {
+            if err.is_permanent_rejection() {
+                let reason = err.to_string();
+                let check =
+                    imap_existing_uids_in_folder_on_session(&mut session, src_folder, uids).await;
+                logout_with_timeout(&mut session).await;
+                return match check {
+                    Ok(existing) => Ok(MoveAndResolveOutcome::PermanentRejection {
+                        reason,
+                        existing_source_uids: Some(existing),
+                    }),
+                    Err(check_err) if check_err.is_transient_network() => Err(check_err),
+                    Err(_) => Ok(MoveAndResolveOutcome::PermanentRejection {
+                        reason,
+                        existing_source_uids: None,
+                    }),
+                };
+            }
+            logout_with_timeout(&mut session).await;
+            return Err(err);
         }
-        let move_res =
-            imap_move_messages_on_session(&mut session, &caps, src_folder, target_folder, uids).await;
         let mut resolved = std::collections::HashMap::new();
-        if move_res.is_ok() && !msg_rfc_ids.is_empty() && src_folder != target_folder {
+        if !msg_rfc_ids.is_empty() && src_folder != target_folder {
             let examined = with_imap_timeout("IMAP EXAMINE after MOVE", async {
                 session
                     .examine(target_folder)
@@ -1058,7 +1350,7 @@ pub async fn imap_move_messages_and_resolve_uids_with_ensure(
             }
         }
         logout_with_timeout(&mut session).await;
-        move_res.map(|()| MoveAndResolveOutcome {
+        Ok(MoveAndResolveOutcome::Moved {
             resolved_uids: resolved,
             target_created,
         })
@@ -1479,6 +1771,61 @@ where
                 if e.is_transient_network() {
                     let _ = store.record_pending_imap_op_transient_error(op.id, &err_msg);
                     return Err(e);
+                }
+                if op.op_kind == "move" {
+                    let permanent = e.is_permanent_rejection();
+                    let exhausted = op.attempts.saturating_add(1) >= MAX_PENDING_IMAP_OP_ATTEMPTS;
+                    if permanent || exhausted {
+                        match cancel
+                            .run(imap_existing_uids_in_folder_on_session(
+                                session,
+                                &op.src_folder_imap,
+                                &[op.uid],
+                            ))
+                            .await
+                        {
+                            Ok(existing) if existing.contains(&op.uid) => {
+                                match store.rollback_pending_move_op_now(op.id, &err_msg) {
+                                    Ok(Some(rb)) => {
+                                        eprintln!(
+                                            "[imap] rolled back pending move op {} (msg={}, {} -> {}, uid={}, permanent={}): {}",
+                                            op.id, rb.message_id, rb.src_folder_imap, rb.target_folder_imap, rb.uid, permanent, err_msg
+                                        );
+                                        report.rolled_back_moves.push(rb);
+                                    }
+                                    Ok(None) => {}
+                                    Err(db_err) => {
+                                        eprintln!("[imap] failed to roll back pending move op {}: {db_err}", op.id);
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                eprintln!(
+                                    "[imap] move op {} rejected ({}) but source uid {} no longer exists in '{}'; dropping pending op without local rollback",
+                                    op.id, err_msg, op.uid, op.src_folder_imap
+                                );
+                                let _ = store.delete_pending_imap_op(op.id);
+                            }
+                            Err(ImapError::Cancelled) => return Err(ImapError::Cancelled),
+                            Err(check_err) if check_err.is_transient_network() => {
+                                let _ = store.record_pending_imap_op_transient_error(
+                                    op.id,
+                                    &check_err.to_string(),
+                                );
+                                return Err(check_err);
+                            }
+                            Err(check_err) => {
+                                eprintln!(
+                                    "[imap] move op {} rejected ({}) and source folder '{}' check failed ({}); dropping pending op without local rollback",
+                                    op.id, err_msg, op.src_folder_imap, check_err
+                                );
+                                let _ = store.delete_pending_imap_op(op.id);
+                            }
+                        }
+                    } else {
+                        let _ = store.mark_pending_imap_op_failed(op.id, &err_msg);
+                    }
+                    continue;
                 }
                 match store.mark_pending_imap_op_failed_or_rollback(
                     op.id,
@@ -2421,6 +2768,283 @@ mod tests {
         .expect_err("network drop during EXAMINE must abort immediately");
         assert!(err.is_transient_network(), "expected transient network error, got: {err:?}");
         assert!(!append_seen.load(std::sync::atomic::Ordering::SeqCst));
+        srv.abort();
+    }
+
+    #[test]
+    fn a4_parse_imap_namespace_and_permanent_rejection_classification() {
+        assert_eq!(
+            parse_imap_namespace_response(r#"* NAMESPACE (("INBOX." ".")) NIL NIL"#),
+            Some(PersonalNamespace {
+                prefix: "INBOX.".into(),
+                delimiter: Some(".".into()),
+            })
+        );
+        assert_eq!(
+            parse_imap_namespace_response(r#"* NAMESPACE (("" "/")) (("Other Users/" "/")) NIL"#),
+            Some(PersonalNamespace {
+                prefix: String::new(),
+                delimiter: Some("/".into()),
+            })
+        );
+        assert_eq!(
+            parse_imap_namespace_response(r#"* NAMESPACE (("" "\\")) NIL NIL"#),
+            Some(PersonalNamespace {
+                prefix: String::new(),
+                delimiter: Some("\\".into()),
+            })
+        );
+        assert_eq!(
+            parse_imap_namespace_response(r#"* NAMESPACE (("INBOX." NIL)) NIL NIL"#),
+            Some(PersonalNamespace {
+                prefix: "INBOX.".into(),
+                delimiter: None,
+            })
+        );
+        assert_eq!(parse_imap_namespace_response("* NAMESPACE NIL NIL NIL"), None);
+
+        // Permanent rejections vs transient/retryable errors.
+        for msg in [
+            "CREATE 'Archive' failed: no response: [CANNOT] cannot create",
+            "MOVE failed: [OVERQUOTA] Quota exceeded",
+            "SELECT failed: [READ-ONLY] Mailbox is read-only",
+            "CREATE failed: [NOPERM] Permission denied",
+            "CREATE failed: Too many mailboxes (folder limit reached)",
+        ] {
+            assert!(
+                ImapError::Protocol(msg.into()).is_permanent_rejection(),
+                "expected permanent rejection for: {msg}"
+            );
+        }
+        assert!(!ImapError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset")).is_permanent_rejection());
+        assert!(!ImapError::Protocol("MOVE failed: [TRYCREATE] try again".into()).is_permanent_rejection());
+        assert!(!ImapError::Protocol("MOVE failed: temporary server busy".into()).is_permanent_rejection());
+    }
+
+    #[tokio::test]
+    async fn a4_probe_uses_rfc2342_namespace_and_falls_back_when_unsupported() {
+        // Server A: advertises NAMESPACE and returns INBOX. prefix even when LIST only has INBOX.
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let srv_a = tokio::spawn(async move {
+            let Ok((sock, _)) = listener_a.accept().await else { return };
+            let (rd, mut wr) = sock.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 NAMESPACE] ready\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                let mut parts = line.trim().splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                    "CAPABILITY" => {
+                        let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 NAMESPACE\r\n{tag} OK\r\n").as_bytes()).await;
+                    }
+                    "NAMESPACE" => {
+                        let _ = wr.write_all(format!("* NAMESPACE ((\"INBOX.\" \".\")) NIL NIL\r\n{tag} OK NAMESPACE\r\n").as_bytes()).await;
+                    }
+                    "LIST" => {
+                        let _ = wr.write_all(format!("* LIST () \".\" \"INBOX\"\r\n{tag} OK LIST\r\n").as_bytes()).await;
+                    }
+                    "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                    _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                }
+            }
+        });
+        let client_a = Client::new(TcpStream::connect(addr_a).await.unwrap());
+        let rep_a = run_probe_on_client(client_a, "u", "p", false).await.unwrap();
+        assert_eq!(rep_a.namespace_prefix.as_deref(), Some("INBOX."));
+        assert_eq!(rep_a.delimiter.as_deref(), Some("."));
+        srv_a.abort();
+
+        // Server B: NO NAMESPACE capability -> falls back cleanly to infer_namespace_prefix_from_folders.
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        let srv_b = tokio::spawn(async move {
+            let Ok((sock, _)) = listener_b.accept().await else { return };
+            let (rd, mut wr) = sock.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1] ready\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                let mut parts = line.trim().splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                match cmd.as_str() {
+                    "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                    "CAPABILITY" => {
+                        let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1\r\n{tag} OK\r\n").as_bytes()).await;
+                    }
+                    "LIST" => {
+                        let _ = wr.write_all(
+                            format!(
+                                "* LIST () \".\" \"INBOX\"\r\n* LIST (\\Sent) \".\" \"INBOX.Sent\"\r\n{tag} OK LIST\r\n"
+                            ).as_bytes(),
+                        ).await;
+                    }
+                    "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                    _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                }
+            }
+        });
+        let client_b = Client::new(TcpStream::connect(addr_b).await.unwrap());
+        let rep_b = run_probe_on_client(client_b, "u", "p", false).await.unwrap();
+        assert_eq!(rep_b.namespace_prefix.as_deref(), Some("INBOX."));
+        assert_eq!(rep_b.delimiter.as_deref(), Some("."));
+        srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn a4_permanent_rejection_rolls_back_immediately_when_source_exists_and_skips_when_gone() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Server rejects MOVE with [OVERQUOTA]; UID 10 STILL exists in INBOX, UID 20 is ALREADY GONE!
+        let srv = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else { return };
+            let (rd, mut wr) = sock.into_split();
+            let mut reader = BufReader::new(rd);
+            let _ = wr.write_all(b"* OK [CAPABILITY IMAP4rev1 MOVE] ready\r\n").await;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 { break; }
+                let mut parts = line.trim().splitn(3, ' ');
+                let tag = parts.next().unwrap_or("");
+                let cmd = parts.next().unwrap_or("").to_ascii_uppercase();
+                let rest = parts.next().unwrap_or("");
+                match cmd.as_str() {
+                    "LOGIN" => { let _ = wr.write_all(format!("{tag} OK LOGIN\r\n").as_bytes()).await; }
+                    "CAPABILITY" => {
+                        let _ = wr.write_all(format!("* CAPABILITY IMAP4rev1 MOVE\r\n{tag} OK\r\n").as_bytes()).await;
+                    }
+                    "SELECT" => {
+                        let _ = wr.write_all(format!("* 1 EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK SELECT\r\n").as_bytes()).await;
+                    }
+                    "UID" => {
+                        let upper = rest.to_ascii_uppercase();
+                        if upper.starts_with("MOVE") {
+                            let _ = wr.write_all(format!("{tag} NO [OVERQUOTA] Mailbox quota exceeded\r\n").as_bytes()).await;
+                        } else if upper.starts_with("FETCH 10") {
+                            let _ = wr.write_all(format!("* 1 FETCH (UID 10)\r\n{tag} OK FETCH\r\n").as_bytes()).await;
+                        } else if upper.starts_with("FETCH 20") {
+                            // UID 20 no longer exists on server!
+                            let _ = wr.write_all(format!("{tag} OK FETCH\r\n").as_bytes()).await;
+                        } else {
+                            let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await;
+                        }
+                    }
+                    "LOGOUT" => { let _ = wr.write_all(format!("* BYE\r\n{tag} OK\r\n").as_bytes()).await; break; }
+                    _ => { let _ = wr.write_all(format!("{tag} OK\r\n").as_bytes()).await; }
+                }
+            }
+        });
+
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account {
+            id: "acc_perm".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "p@example.com".into(),
+            display_name: "P".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "p@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&rustyfox_core::model::Folder {
+                id: "fld_in".into(),
+                account_id: acct.id.clone(),
+                imap_name: "INBOX".into(),
+                display_name: "INBOX".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(7),
+                last_uid: 20,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&rustyfox_core::model::Folder {
+                id: "fld_ar".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Archive".into(),
+                display_name: "Archive".into(),
+                role: FolderRole::Archive,
+                uid_validity: Some(8),
+                last_uid: 1,
+                unread_count: 0,
+            })
+            .unwrap();
+        for (mid, uid) in [("m_still_there", 10u32), ("m_already_gone", 20u32)] {
+            store
+                .insert_message(&rustyfox_core::model::MessageDetail {
+                    header: rustyfox_core::model::MessageHeader {
+                        id: mid.into(),
+                        account_id: acct.id.clone(),
+                        folder_id: "fld_ar".into(),
+                        imap_uid: None,
+                        rfc_message_id: Some(format!("<{mid}@example.com>")),
+                        in_reply_to: None,
+                        references: vec![],
+                        thread_id: format!("t_{mid}"),
+                        subject: mid.into(),
+                        from_name: None,
+                        from_addr: "a@example.com".into(),
+                        to_addrs: "p@example.com".into(),
+                        cc_addrs: String::new(),
+                        date_ts: 1_700_000_000,
+                        snippet: "hi".into(),
+                        is_read: true,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: 50,
+                        eml_rel_path: String::new(),
+                        content_sha256: mid.into(),
+                        sync_state: rustyfox_core::model::MessageSyncState::Full,
+                        sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: "hi".into(),
+                    html_body: None,
+                    attachments: vec![],
+                })
+                .unwrap();
+            store
+                .enqueue_imap_op_for_message(&acct.id, "move", "INBOX", Some("Archive"), uid, "{}", "", Some(mid))
+                .unwrap();
+        }
+
+        let mut c = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c.read_response().await.unwrap();
+        let (mut s, caps) = login_and_prepare_session(c, "p@example.com", "pw", false).await.unwrap();
+        let mut never = crate::sync::SyncCancelReceiver::never();
+        let rep = flush_pending_imap_ops_on_session_cancellable(&store, &mut s, &caps, &acct.id, &mut never)
+            .await
+            .unwrap();
+        let _ = s.logout().await;
+
+        // First attempt immediately rolled back ONLY m_still_there (UID 10); m_already_gone (UID 20)
+        // was dropped without rolling back into INBOX so it won't resurrect as a duplicate.
+        assert_eq!(rep.rolled_back_moves.len(), 1);
+        assert_eq!(rep.rolled_back_moves[0].message_id, "m_still_there");
+        assert!(rep.rolled_back_moves[0].reason.contains("OVERQUOTA"));
+
+        let d_still = store.get_message_detail("m_still_there").unwrap().unwrap();
+        assert_eq!(d_still.header.folder_id, "fld_in");
+        assert_eq!(d_still.header.imap_uid, Some(10));
+
+        let d_gone = store.get_message_detail("m_already_gone").unwrap().unwrap();
+        assert_eq!(d_gone.header.folder_id, "fld_ar", "must not roll back when source UID is gone");
+        assert!(store.list_pending_imap_ops(&acct.id).unwrap().is_empty());
         srv.abort();
     }
 }

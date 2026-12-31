@@ -1902,7 +1902,23 @@ export const zhCN = {
   "search.collapseChips": "收起",
   "folder.autoCreatedToast": "已在服务器创建文件夹“{name}”",
   "folder.moveRolledBackToast": "服务器拒绝移动，已将 {count} 封邮件恢复到原文件夹“{folder}”",
+  "folder.moveRolledBackWithReasonToast": "服务器拒绝移动（{reason}），已将 {count} 封邮件恢复到原文件夹“{folder}”",
   "folder.mergedToast": "已自动对齐并合并 {count} 个重复文件夹",
+  "folder.roleOverrideResetToast": "手动指定的“{role}”文件夹“{folder}”在服务器上已不存在，已自动恢复为自动识别",
+  "accounts.specialFoldersTitle": "特殊文件夹指定",
+  "accounts.specialFoldersDesc": "手动指定优先于自动识别，同步后不会被覆盖；更改不会移动已有邮件，仅影响后续操作。同一文件夹不能同时指定给多个角色。",
+  "accounts.specialFoldersAuto": "自动识别",
+  "accounts.specialFoldersSaveBtn": "保存指定",
+  "accounts.specialFoldersSaved": "特殊文件夹指定已保存",
+  "accounts.specialFoldersSaveFailed": "保存特殊文件夹指定失败：{err}",
+  "accounts.specialFoldersDuplicateErr": "同一文件夹不能同时指定给两个角色",
+  "accounts.specialFoldersInUseSuffix": "（已指定给其他角色）",
+  "accounts.specialFoldersEmpty": "请先同步该账户以获取服务器文件夹列表。",
+  "accounts.specialRoleSent": "已发送",
+  "accounts.specialRoleDrafts": "草稿",
+  "accounts.specialRoleTrash": "已删除",
+  "accounts.specialRoleJunk": "垃圾邮件",
+  "accounts.specialRoleArchive": "归档",
 } as const;
 
 export type I18nKey = keyof typeof zhCN;

@@ -517,7 +517,7 @@ pub fn infer_folder_role_detailed(
                     is_all_mail: false,
                 };
             }
-            "\\junk" => {
+            "\\junk" | "\\spam" => {
                 return InferredFolderRole {
                     role: FolderRole::Junk,
                     from_special_use: true,
@@ -549,41 +549,48 @@ pub fn infer_folder_role_detailed(
         };
     }
 
-    let leaf = display_name.rsplit(['/', '.']).next().unwrap_or(display_name);
+    let leaf = display_name
+        .rsplit(['/', '.', '\\'])
+        .next()
+        .unwrap_or(display_name)
+        .trim();
     match leaf.to_ascii_lowercase().as_str() {
         "inbox" | "收件箱" => InferredFolderRole {
             role: FolderRole::Inbox,
             from_special_use: false,
             is_all_mail: false,
         },
-        "sent" | "sent messages" | "sent mail" | "已发送" | "已发邮件" => InferredFolderRole {
+        "sent" | "sent items" | "sent messages" | "sent mail" | "sentbox" | "已发送"
+        | "已发邮件" => InferredFolderRole {
             role: FolderRole::Sent,
             from_special_use: false,
             is_all_mail: false,
         },
-        "drafts" | "draft" | "草稿箱" | "草稿" => InferredFolderRole {
+        "drafts" | "draft" | "draft messages" | "草稿箱" | "草稿" => InferredFolderRole {
             role: FolderRole::Drafts,
             from_special_use: false,
             is_all_mail: false,
         },
-        "trash" | "deleted" | "deleted messages" | "deleted items" | "已删除" | "废纸篓" => {
+        "trash" | "deleted" | "deleted messages" | "deleted items" | "bin" | "rubbish"
+        | "wastebasket" | "已删除" | "已删除邮件" | "废纸篓" | "回收站" => {
             InferredFolderRole {
                 role: FolderRole::Trash,
                 from_special_use: false,
                 is_all_mail: false,
             }
         }
-        "junk" | "spam" | "junk e-mail" | "垃圾邮件" => InferredFolderRole {
+        "junk" | "junk email" | "junk e-mail" | "junk mail" | "spam" | "bulk" | "bulk mail"
+        | "unsolicited" | "垃圾邮件" | "垃圾箱" => InferredFolderRole {
             role: FolderRole::Junk,
             from_special_use: false,
             is_all_mail: false,
         },
-        "archive" | "归档" => InferredFolderRole {
+        "archive" | "archives" | "archived" | "归档" | "归档邮件" => InferredFolderRole {
             role: FolderRole::Archive,
             from_special_use: false,
             is_all_mail: false,
         },
-        "all mail" | "所有邮件" => InferredFolderRole {
+        "all mail" | "所有邮件" | "全部邮件" => InferredFolderRole {
             role: if allow_all_as_archive {
                 FolderRole::Archive
             } else {
@@ -634,6 +641,31 @@ mod tests {
         assert_eq!(explicit_archive.role, FolderRole::Archive);
         assert!(explicit_archive.from_special_use);
         assert!(!explicit_archive.is_all_mail);
+    }
+
+    #[test]
+    fn a4_expanded_folder_names_spam_attr_and_special_use_priority() {
+        // SPECIAL-USE \Spam maps to Junk with from_special_use=true.
+        let spam_attr = infer_folder_role_detailed("UnrelatedName", &["\\Spam"], true);
+        assert_eq!(spam_attr.role, FolderRole::Junk);
+        assert!(spam_attr.from_special_use);
+
+        // SPECIAL-USE strictly overrides misleading display names.
+        let override_sent = infer_folder_role_detailed("Trash", &["\\Sent"], true);
+        assert_eq!(override_sent.role, FolderRole::Sent);
+        assert!(override_sent.from_special_use);
+
+        // Common English & Chinese display-name aliases (including nested paths).
+        assert_eq!(infer_folder_role("Sent Items", &[]), FolderRole::Sent);
+        assert_eq!(infer_folder_role("INBOX.Sent Items", &[]), FolderRole::Sent);
+        assert_eq!(infer_folder_role("Junk Email", &[]), FolderRole::Junk);
+        assert_eq!(infer_folder_role("Bulk Mail", &[]), FolderRole::Junk);
+        assert_eq!(infer_folder_role("垃圾箱", &[]), FolderRole::Junk);
+        assert_eq!(infer_folder_role("Deleted Items", &[]), FolderRole::Trash);
+        assert_eq!(infer_folder_role("Bin", &[]), FolderRole::Trash);
+        assert_eq!(infer_folder_role("Rubbish", &[]), FolderRole::Trash);
+        assert_eq!(infer_folder_role("回收站", &[]), FolderRole::Trash);
+        assert_eq!(infer_folder_role("Archives", &[]), FolderRole::Archive);
     }
 
     #[test]

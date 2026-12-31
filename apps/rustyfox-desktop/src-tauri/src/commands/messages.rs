@@ -9,7 +9,7 @@ use rustyfox_core::{
     html::{build_reply_quote, percent_decode_cid, resolve_cid_images, sanitize_email_html},
     model::{
         Account, AccountKind, AttachmentCenterPage, AttachmentMeta, FolderRole, MessageDetail,
-        MessageHeader, MessageSortBy, MessageSyncState,
+        MessageHeader, MessageSortBy, MessageSyncState, ResetRoleOverride,
     },
     otp::detect_auth_info,
     search::{
@@ -20,7 +20,7 @@ use rustyfox_core::{
 };
 use rustyfox_proto::{
     imap::{
-        MAX_PENDING_IMAP_OP_ATTEMPTS, imap_delete_permanently,
+        MAX_PENDING_IMAP_OP_ATTEMPTS, MoveAndResolveOutcome, imap_delete_permanently,
         imap_move_messages_and_resolve_uids_with_ensure, imap_set_flags,
     },
     remote_img::fetch_remote_images_data_uris,
@@ -1266,6 +1266,96 @@ pub(crate) fn emit_imap_moves_rolled_back(
     let _ = app.emit("mailbox-updated", ());
 }
 
+pub(crate) fn emit_folder_role_override_reset(
+    app: Option<&tauri::AppHandle>,
+    resets: &[ResetRoleOverride],
+) {
+    let Some(app) = app else { return };
+    if resets.is_empty() {
+        return;
+    }
+    let _ = app.emit(
+        "folder-role-override-reset",
+        serde_json::json!({
+            "account_id": resets[0].account_id,
+            "items": resets,
+        }),
+    );
+    let _ = app.emit("mailbox-updated", ());
+}
+
+pub(crate) enum MoveWritebackResult {
+    Ok,
+    Transient(String),
+    RetryableProtocol(String),
+    PermanentRejection {
+        reason: String,
+        existing_source_uids: Option<std::collections::HashSet<u32>>,
+    },
+}
+
+pub(crate) async fn finalize_imap_move_writeback(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+    op_ids: &[i64],
+    outcome: MoveWritebackResult,
+) {
+    let pool = state.db_pool.clone();
+    let ids = op_ids.to_vec();
+    let rolled_back: Vec<RolledBackMoveOp> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        if let Ok(store) = pool.get() {
+            match outcome {
+                MoveWritebackResult::Ok => {
+                    for id in ids {
+                        let _ = store.delete_pending_imap_op(id);
+                    }
+                }
+                MoveWritebackResult::Transient(err_str) => {
+                    for id in ids {
+                        let _ = store.record_pending_imap_op_transient_error(id, &err_str);
+                    }
+                }
+                MoveWritebackResult::RetryableProtocol(err_str) => {
+                    for id in ids {
+                        let _ = store.mark_pending_imap_op_failed(id, &err_str);
+                    }
+                }
+                MoveWritebackResult::PermanentRejection {
+                    reason,
+                    existing_source_uids,
+                } => {
+                    for id in ids {
+                        let Ok(Some(op)) = store.get_pending_imap_op(id) else {
+                            continue;
+                        };
+                        if existing_source_uids
+                            .as_ref()
+                            .is_some_and(|set| set.contains(&op.uid))
+                        {
+                            if let Ok(Some(rb)) = store.rollback_pending_move_op_now(id, &reason) {
+                                out.push(rb);
+                            }
+                        } else {
+                            eprintln!(
+                                "[imap] move op {} permanently rejected ({}) but source uid {} no longer confirmed in '{}'; dropping pending op without local rollback",
+                                id, reason, op.uid, op.src_folder_imap
+                            );
+                            let _ = store.delete_pending_imap_op(id);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+    .await
+    .unwrap_or_default();
+    if !rolled_back.is_empty() {
+        emit_imap_moves_rolled_back(app, &rolled_back);
+    }
+}
+
 pub(crate) async fn finalize_imap_writeback(
     state: &AppState,
     app: Option<&tauri::AppHandle>,
@@ -1592,7 +1682,9 @@ pub(crate) async fn move_messages_to_role_inner(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Some(Err((true, "Missing account credential for IMAP move".to_string())))
+                Some(MoveWritebackResult::Transient(
+                    "Missing account credential for IMAP move".to_string(),
+                ))
             } else {
                 match cancel_rx
                     .run(imap_move_messages_and_resolve_uids_with_ensure(
@@ -1606,19 +1698,35 @@ pub(crate) async fn move_messages_to_role_inner(
                     ))
                     .await
                 {
-                    Ok(res) => {
-                        if res.target_created {
+                    Ok(MoveAndResolveOutcome::Moved {
+                        resolved_uids,
+                        target_created,
+                    }) => {
+                        if target_created {
                             emit_folder_auto_created(app, &acct.id, &dst_imap);
                         }
-                        backfill_moved_uids(state, &target_fid, res.resolved_uids).await;
-                        Some(Ok(()))
+                        backfill_moved_uids(state, &target_fid, resolved_uids).await;
+                        Some(MoveWritebackResult::Ok)
                     }
+                    Ok(MoveAndResolveOutcome::PermanentRejection {
+                        reason,
+                        existing_source_uids,
+                    }) => Some(MoveWritebackResult::PermanentRejection {
+                        reason,
+                        existing_source_uids,
+                    }),
                     Err(e) if e.is_cancelled() => None,
-                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                    Err(e) => {
+                        if e.is_transient_network() {
+                            Some(MoveWritebackResult::Transient(e.to_string()))
+                        } else {
+                            Some(MoveWritebackResult::RetryableProtocol(e.to_string()))
+                        }
+                    }
                 }
             };
             if let Some(outcome) = outcome {
-                finalize_imap_writeback(state, app, &active_op_ids, outcome).await;
+                finalize_imap_move_writeback(state, app, &active_op_ids, outcome).await;
             }
         }
     }
@@ -1774,7 +1882,9 @@ pub(crate) async fn restore_messages_to_folders(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Some(Err((true, "Missing account credential for IMAP restore".to_string())))
+                Some(MoveWritebackResult::Transient(
+                    "Missing account credential for IMAP restore".to_string(),
+                ))
             } else {
                 match cancel_rx
                     .run(imap_move_messages_and_resolve_uids_with_ensure(
@@ -1788,19 +1898,35 @@ pub(crate) async fn restore_messages_to_folders(
                     ))
                     .await
                 {
-                    Ok(res) => {
-                        if res.target_created {
+                    Ok(MoveAndResolveOutcome::Moved {
+                        resolved_uids,
+                        target_created,
+                    }) => {
+                        if target_created {
                             emit_folder_auto_created(Some(&app), &acct.id, &dst_imap);
                         }
-                        backfill_moved_uids(&state, &target_fid, res.resolved_uids).await;
-                        Some(Ok(()))
+                        backfill_moved_uids(&state, &target_fid, resolved_uids).await;
+                        Some(MoveWritebackResult::Ok)
                     }
+                    Ok(MoveAndResolveOutcome::PermanentRejection {
+                        reason,
+                        existing_source_uids,
+                    }) => Some(MoveWritebackResult::PermanentRejection {
+                        reason,
+                        existing_source_uids,
+                    }),
                     Err(e) if e.is_cancelled() => None,
-                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                    Err(e) => {
+                        if e.is_transient_network() {
+                            Some(MoveWritebackResult::Transient(e.to_string()))
+                        } else {
+                            Some(MoveWritebackResult::RetryableProtocol(e.to_string()))
+                        }
+                    }
                 }
             };
             if let Some(outcome) = outcome {
-                finalize_imap_writeback(&state, Some(&app), &active_op_ids, outcome).await;
+                finalize_imap_move_writeback(&state, Some(&app), &active_op_ids, outcome).await;
             }
         }
     }

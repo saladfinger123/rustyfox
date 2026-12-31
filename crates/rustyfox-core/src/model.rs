@@ -180,7 +180,7 @@ impl AccountSyncPolicy {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FolderRole {
     Inbox,
@@ -201,6 +201,20 @@ pub struct RolledBackMoveOp {
     pub target_folder_imap: String,
     pub uid: u32,
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct FolderRoleOverride {
+    pub role: FolderRole,
+    pub folder_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]
+pub struct ResetRoleOverride {
+    pub account_id: String,
+    pub role: FolderRole,
+    pub old_folder_id: String,
+    pub old_display_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type, schemars::JsonSchema)]

@@ -62,6 +62,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::accounts_folders::delete_account,
             commands::accounts_folders::list_folders,
             commands::accounts_folders::list_folder_id_redirects,
+            commands::accounts_folders::get_folder_role_overrides,
+            commands::accounts_folders::set_folder_role_overrides,
             commands::accounts_folders::create_folder,
             commands::accounts_folders::rename_folder,
             commands::accounts_folders::delete_folder,

@@ -5211,3 +5211,209 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a4_manual_role_overrides_precedence_validation_no_move_and_vanish_reset() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account {
+            id: "acc_ov".into(),
+            kind: AccountKind::Imap,
+            email: "ov@example.com".into(),
+            display_name: "OV".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "ov@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let inbox = store.get_or_create_folder_with_display(&acct.id, "INBOX", "INBOX", FolderRole::Inbox).unwrap();
+        let auto_sent = store.get_or_create_folder_with_display(&acct.id, "Sent", "Sent", FolderRole::Sent).unwrap();
+        let custom_sent = store.get_or_create_folder_with_display(&acct.id, "Work/OutSent", "Work/OutSent", FolderRole::Custom).unwrap();
+        let custom_trash = store.get_or_create_folder_with_display(&acct.id, "Work/Bin", "Work/Bin", FolderRole::Custom).unwrap();
+        store.set_folder_special_use(&auto_sent.id, true).unwrap();
+
+        // Insert a message in auto_sent to prove changing overrides NEVER moves existing messages.
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "msg_existing_sent".into(),
+                    account_id: acct.id.clone(),
+                    folder_id: auto_sent.id.clone(),
+                    imap_uid: Some(5),
+                    rfc_message_id: Some("<ex@example.com>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_ex".into(),
+                    subject: "Existing Sent".into(),
+                    from_name: None,
+                    from_addr: "ov@example.com".into(),
+                    to_addrs: "p@example.com".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_700_000_000,
+                    snippet: "hi".into(),
+                    is_read: true,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 128,
+                    eml_rel_path: "Mail/acc_ov/Sent/2023-11/1700000000_msg_existing_sent.eml".into(),
+                    content_sha256: "abc".into(),
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: SenderAuthStatus::Unverifiable,
+                },
+                text_body: "hi".into(),
+                html_body: None,
+                attachments: vec![],
+            })
+            .unwrap();
+
+        // Reject assigning the same folder to two roles.
+        let dup_err = store.set_folder_role_overrides(
+            &acct.id,
+            &[
+                rustyfox_core::model::FolderRoleOverride { role: FolderRole::Sent, folder_id: custom_sent.id.clone() },
+                rustyfox_core::model::FolderRoleOverride { role: FolderRole::Archive, folder_id: custom_sent.id.clone() },
+            ],
+        );
+        assert!(dup_err.is_err(), "duplicate folder across roles must be rejected");
+
+        // Reject INBOX or non-configurable roles.
+        assert!(store.set_folder_role_overrides(
+            &acct.id,
+            &[rustyfox_core::model::FolderRoleOverride { role: FolderRole::Sent, folder_id: inbox.id.clone() }],
+        ).is_err());
+        assert!(store.set_folder_role_overrides(
+            &acct.id,
+            &[rustyfox_core::model::FolderRoleOverride { role: FolderRole::Inbox, folder_id: custom_sent.id.clone() }],
+        ).is_err());
+
+        // Apply valid overrides: custom_sent -> Sent, custom_trash -> Trash.
+        let saved = store
+            .set_folder_role_overrides(
+                &acct.id,
+                &[
+                    rustyfox_core::model::FolderRoleOverride { role: FolderRole::Sent, folder_id: custom_sent.id.clone() },
+                    rustyfox_core::model::FolderRoleOverride { role: FolderRole::Trash, folder_id: custom_trash.id.clone() },
+                ],
+            )
+            .unwrap();
+        assert_eq!(saved.len(), 2);
+
+        // Existing message in auto_sent MUST NOT be moved!
+        assert_eq!(
+            store.get_message_detail("msg_existing_sent").unwrap().unwrap().header.folder_id,
+            auto_sent.id
+        );
+
+        // Manual override takes precedence over auto-detected SPECIAL-USE folder!
+        assert_eq!(store.find_folder_by_role(&acct.id, FolderRole::Sent).unwrap().unwrap().id, custom_sent.id);
+        assert_eq!(store.resolve_or_create_role_folder(&acct.id, FolderRole::Sent).unwrap().folder.id, custom_sent.id);
+        assert_eq!(store.effective_folder_role(&custom_trash).unwrap(), FolderRole::Trash);
+        assert!(store.empty_trash_folder_db_only(&custom_trash.id).is_ok());
+
+        // When folder still appears in server LIST, override is preserved.
+        let resets_none = store
+            .clear_missing_folder_role_overrides(
+                &acct.id,
+                &["INBOX".into(), "Sent".into(), "Work/OutSent".into(), "Work/Bin".into()],
+            )
+            .unwrap();
+        assert!(resets_none.is_empty());
+        assert_eq!(store.find_folder_by_role(&acct.id, FolderRole::Sent).unwrap().unwrap().id, custom_sent.id);
+
+        // When Work/OutSent disappears from server LIST, override reverts to auto-detect and reports reset.
+        let resets = store
+            .clear_missing_folder_role_overrides(
+                &acct.id,
+                &["INBOX".into(), "Sent".into(), "Work/Bin".into()],
+            )
+            .unwrap();
+        assert_eq!(resets.len(), 1);
+        assert_eq!(resets[0].role, FolderRole::Sent);
+        assert_eq!(resets[0].old_folder_id, custom_sent.id);
+        assert_eq!(store.find_folder_by_role(&acct.id, FolderRole::Sent).unwrap().unwrap().id, auto_sent.id);
+    }
+
+    #[test]
+    fn a4_find_folder_by_role_prefers_special_use_deterministically_and_never_merges_two_real_server_folders() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account {
+            id: "acc_det".into(),
+            kind: AccountKind::Imap,
+            email: "det@example.com".into(),
+            display_name: "Det".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "det@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        // Two genuine server Sent folders (both present in LIST):
+        // 1) "Sent Items" (synced, NOT SPECIAL-USE)
+        // 2) "Sent" (not yet synced, IS SPECIAL-USE \Sent — even though its name is a legacy name!)
+        store
+            .upsert_folder(&Folder {
+                id: "fld_real_sent_items".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent Items".into(),
+                display_name: "Sent Items".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(42),
+                last_uid: 500,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_real_sent_su".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Sent,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        store.set_folder_special_use("fld_real_sent_su", true).unwrap();
+
+        // SPECIAL-USE strictly beats non-SPECIAL-USE in find_folder_by_role.
+        assert_eq!(
+            store.find_folder_by_role(&acct.id, FolderRole::Sent).unwrap().unwrap().id,
+            "fld_real_sent_su"
+        );
+
+        // A4.5 Redline proof: two real server folders of the same role MUST NEVER be merged!
+        let listed = vec![
+            crate::ListedServerFolder {
+                imap_name: "Sent Items".into(),
+                display_name: "Sent Items".into(),
+                role: FolderRole::Sent,
+                from_special_use: false,
+                is_all_mail: false,
+            },
+            crate::ListedServerFolder {
+                imap_name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Sent,
+                from_special_use: true,
+                is_all_mail: false,
+            },
+        ];
+        let rep = store.reconcile_legacy_ghost_folders_db_only(&acct.id, &listed).unwrap();
+        assert!(rep.merged.is_empty(), "two real server folders must never be merged");
+        assert!(store.get_folder("fld_real_sent_items").unwrap().is_some());
+        assert!(store.get_folder("fld_real_sent_su").unwrap().is_some());
+        assert!(store.list_folder_id_redirects().unwrap().is_empty());
+    }

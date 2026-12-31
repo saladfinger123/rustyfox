@@ -3,7 +3,9 @@ use std::{collections::HashMap, time::Duration};
 use futures_util::StreamExt;
 use rustyfox_core::{
     mime::encode_mutf7_folder,
-    model::{Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, TlsMode},
+    model::{
+        Account, AccountKind, AccountSyncPolicy, Folder, FolderRole, FolderRoleOverride, TlsMode,
+    },
     presets::{PROVIDER_PRESETS, ProviderPreset, lookup_preset_by_email},
 };
 use rustyfox_proto::{
@@ -13,7 +15,7 @@ use rustyfox_proto::{
     },
     idle::is_auth_error_msg,
     imap::{
-        imap_create_folder, imap_delete_folder, imap_delete_permanently,
+        MoveAndResolveOutcome, imap_create_folder, imap_delete_folder, imap_delete_permanently,
         imap_move_messages_and_resolve_uids_with_ensure,
         imap_rename_folder, imap_set_flags, probe_imap_tls,
     },
@@ -528,6 +530,16 @@ pub(crate) async fn add_imap_account(
             .map(|f| (f.imap_name.clone(), f.display_name.clone(), f.role))
             .collect()
     });
+    let initial_special_use: std::collections::HashSet<String> = probe_report
+        .as_ref()
+        .map(|r| {
+            r.folders
+                .iter()
+                .filter(|f| f.from_special_use)
+                .map(|f| f.imap_name.clone())
+                .collect()
+        })
+        .unwrap_or_default();
     let initial_delimiter = probe_report.as_ref().and_then(|r| r.delimiter.clone());
     let initial_ns_prefix = probe_report.as_ref().and_then(|r| r.namespace_prefix.clone());
 
@@ -546,7 +558,7 @@ pub(crate) async fn add_imap_account(
         } else {
             AccountSyncPolicy::default_for_account(&acct_for_blocking.id)
         };
-        store
+        let created_folders = store
             .populate_initial_imap_folders(
                 &acct_for_blocking.id,
                 initial_folders.as_deref(),
@@ -554,6 +566,11 @@ pub(crate) async fn add_imap_account(
                 initial_ns_prefix.as_deref(),
             )
             .map_err(|e| e.to_string())?;
+        for f in &created_folders {
+            if initial_special_use.contains(&f.imap_name) {
+                let _ = store.set_folder_special_use(&f.id, true);
+            }
+        }
         if has_password {
             WindowsCredentialStore
                 .set(&format!("account:{}", acct_for_blocking.id), &password)
@@ -911,6 +928,39 @@ pub(crate) async fn list_folder_id_redirects(
         let store = pool.get().map_err(|e| e.to_string())?;
         store
             .list_folder_id_redirects()
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn get_folder_role_overrides(
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<Vec<FolderRoleOverride>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .list_folder_role_overrides(&account_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn set_folder_role_overrides(
+    state: State<'_, AppState>,
+    account_id: String,
+    overrides: Vec<FolderRoleOverride>,
+) -> Result<Vec<FolderRoleOverride>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .set_folder_role_overrides(&account_id, &overrides)
             .map_err(|e| e.to_string())
     })
     .await
@@ -1579,7 +1629,9 @@ pub(crate) async fn move_messages_to_folder_inner(
                 .get(&format!("account:{}", acct.id))
                 .unwrap_or_default();
             let outcome = if pw.is_empty() {
-                Some(Err((true, "Missing account credential for IMAP move_folder".to_string())))
+                Some(crate::commands::messages::MoveWritebackResult::Transient(
+                    "Missing account credential for IMAP move_folder".to_string(),
+                ))
             } else {
                 match cancel_rx
                     .run(imap_move_messages_and_resolve_uids_with_ensure(
@@ -1593,19 +1645,49 @@ pub(crate) async fn move_messages_to_folder_inner(
                     ))
                     .await
                 {
-                    Ok(res) => {
-                        if res.target_created {
+                    Ok(MoveAndResolveOutcome::Moved {
+                        resolved_uids,
+                        target_created,
+                    }) => {
+                        if target_created {
                             crate::commands::messages::emit_folder_auto_created(app, &acct.id, &dst_imap);
                         }
-                        crate::commands::messages::backfill_moved_uids(state, &target_fid, res.resolved_uids).await;
-                        Some(Ok(()))
+                        crate::commands::messages::backfill_moved_uids(state, &target_fid, resolved_uids).await;
+                        Some(crate::commands::messages::MoveWritebackResult::Ok)
                     }
+                    Ok(MoveAndResolveOutcome::PermanentRejection {
+                        reason,
+                        existing_source_uids,
+                    }) => Some(
+                        crate::commands::messages::MoveWritebackResult::PermanentRejection {
+                            reason,
+                            existing_source_uids,
+                        },
+                    ),
                     Err(e) if e.is_cancelled() => None,
-                    Err(e) => Some(Err((e.is_transient_network(), e.to_string()))),
+                    Err(e) => {
+                        if e.is_transient_network() {
+                            Some(crate::commands::messages::MoveWritebackResult::Transient(
+                                e.to_string(),
+                            ))
+                        } else {
+                            Some(
+                                crate::commands::messages::MoveWritebackResult::RetryableProtocol(
+                                    e.to_string(),
+                                ),
+                            )
+                        }
+                    }
                 }
             };
             if let Some(outcome) = outcome {
-                crate::commands::messages::finalize_imap_writeback(state, app, &active_op_ids, outcome).await;
+                crate::commands::messages::finalize_imap_move_writeback(
+                    state,
+                    app,
+                    &active_op_ids,
+                    outcome,
+                )
+                .await;
             }
         }
     }
