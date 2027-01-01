@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use rustyfox_storage::{
     ClientImportProgress, ClientImportResult, ClientImportSelection, DiscoveredProfileSummary,
     DiscoveryEnvironment, DiskSpaceCheck, EmlStore, check_disk_space_for_selection,
@@ -6,15 +8,19 @@ use rustyfox_storage::{
 };
 use tauri::{Emitter, State};
 
-use crate::state::AppState;
+use crate::state::{AppState, ClientImportStateSnapshot};
 
 struct ImportCancelCleanup<'a> {
     state: &'a AppState,
+    finished: bool,
 }
 
 impl Drop for ImportCancelCleanup<'_> {
     fn drop(&mut self) {
         self.state.clear_client_import_cancel_token();
+        if !self.finished {
+            self.state.mark_client_import_idle_if_running();
+        }
     }
 }
 
@@ -122,6 +128,16 @@ pub(crate) async fn inspect_manual_client_profile_with_env(
     Ok(state.store_client_import_profiles(discovered, false))
 }
 
+pub(crate) async fn authorize_external_account_storage_inner(
+    state: &AppState,
+    profile_id: String,
+    account_id: String,
+    source_dir: String,
+) -> Result<DiscoveredProfileSummary, String> {
+    let approved = state.take_approved_read_path(&source_dir)?;
+    state.authorize_client_import_external_dir(&profile_id, &account_id, &approved)
+}
+
 pub(crate) async fn check_client_import_disk_space_with_env(
     state: &AppState,
     profile_id: String,
@@ -191,7 +207,11 @@ where
     }
 
     let cancel_token = state.begin_client_import_cancel_token()?;
-    let _cleanup = ImportCancelCleanup { state };
+    state.mark_client_import_running(&selection.profile_id);
+    let mut cleanup = ImportCancelCleanup {
+        state,
+        finished: false,
+    };
 
     // Read lock on global_storage_lock allows concurrent mailbox reads and IMAP syncs while
     // preventing full rebuild-index from colliding with the import.
@@ -199,6 +219,9 @@ where
 
     let pool = state.db_pool.clone();
     let data_dir = state.data_dir.clone();
+    let runtime_arc = Arc::clone(&state.client_import_runtime);
+    let profile_id_for_state = selection.profile_id.clone();
+    let finished_profile_id = selection.profile_id.clone();
     let res = tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
@@ -208,13 +231,24 @@ where
             &profile,
             &selection,
             &env,
+            is_zh,
             Some(&cancel_token),
-            |p| on_progress(p),
+            |p| {
+                if let Ok(mut rt) = runtime_arc.lock() {
+                    rt.phase = "running".to_string();
+                    rt.profile_id = Some(profile_id_for_state.clone());
+                    rt.progress = Some(p.clone());
+                }
+                on_progress(p);
+            },
         )
         .map_err(|e| localize_client_import_error(&e.to_string(), is_zh))
     })
     .await
     .map_err(|e| e.to_string())??;
+
+    state.mark_client_import_finished(&finished_profile_id, res.clone());
+    cleanup.finished = true;
 
     Ok(res)
 }
@@ -236,6 +270,26 @@ pub(crate) async fn inspect_manual_client_profile(
 ) -> Result<Vec<DiscoveredProfileSummary>, String> {
     inspect_manual_client_profile_with_env(&state, source_dir, DiscoveryEnvironment::from_system())
         .await
+}
+
+#[tauri::command]
+pub(crate) async fn authorize_external_account_storage(
+    state: State<'_, AppState>,
+    profile_id: String,
+    account_id: String,
+    source_dir: String,
+) -> Result<DiscoveredProfileSummary, String> {
+    authorize_external_account_storage_inner(&state, profile_id, account_id, source_dir).await
+}
+
+#[tauri::command]
+pub(crate) fn get_client_import_state(state: State<'_, AppState>) -> ClientImportStateSnapshot {
+    state.get_client_import_state()
+}
+
+#[tauri::command]
+pub(crate) fn clear_client_import_result(state: State<'_, AppState>) -> bool {
+    state.clear_client_import_result()
 }
 
 #[tauri::command]

@@ -95,6 +95,9 @@ export const commands = {
 	rebuildIndexUi: (options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("rebuild_index_ui", undefined, options),
 	scanEmailClients: (options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredProfileSummary_Serialize[]>("scan_email_clients", undefined, options),
 	inspectManualClientProfile: (sourceDir: string, options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredProfileSummary_Serialize[]>("inspect_manual_client_profile", { sourceDir }, options),
+	authorizeExternalAccountStorage: (profileId: string, accountId: string, sourceDir: string, options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredProfileSummary_Serialize>("authorize_external_account_storage", { profileId, accountId, sourceDir }, options),
+	getClientImportState: (options?: InvokeOptions) => __TAURI_INVOKE<ClientImportStateSnapshot_Serialize>("get_client_import_state", undefined, options),
+	clearClientImportResult: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("clear_client_import_result", undefined, options),
 	checkClientImportDiskSpace: (profileId: string, importMailAccountIds: string[], options?: InvokeOptions) => __TAURI_INVOKE<DiskSpaceCheck>("check_client_import_disk_space", { profileId, importMailAccountIds }, options),
 	startClientImport: (selection: ClientImportSelection, options?: InvokeOptions) => __TAURI_INVOKE<ClientImportResult_Serialize>("start_client_import", { selection }, options),
 	cancelClientImport: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_client_import", undefined, options),
@@ -488,36 +491,60 @@ export type BulkQueryActionResult = {
 	moved_items: RestoreFolderItem[],
 };
 
+export type ClientImportProgress = {
+	phase: string,
+	current_account: string,
+	current_folder: string,
+	folders_touched: number,
+	imported_messages: number,
+	skipped_duplicates: number,
+	skipped_expunged: number,
+	failed_folders: number,
+	failed_messages: number,
+	contacts_added: number,
+	contacts_merged: number,
+	done: boolean,
+	cancelled: boolean,
+};
+
 export type ClientImportResult = ClientImportResult_Serialize | ClientImportResult_Deserialize;
 
 export type ClientImportResult_Deserialize = {
 	cancelled: boolean,
+	fatal_error?: string | null,
 	imported_messages: number,
 	skipped_duplicates: number,
 	skipped_expunged: number,
 	folders_touched: number,
 	failed_folders: FailedFolderImport[],
+	failed_messages: FailedMessageItem[],
+	failed_messages_count: number,
 	archives: ImportedArchiveResult[],
 	contacts_added: number,
 	contacts_merged: number,
 	contacts_skipped: number,
 	pending_accounts: PendingAccountSetup_Deserialize[],
 	already_added_emails: string[],
+	unsupported_oauth_emails: string[],
 };
 
 export type ClientImportResult_Serialize = {
 	cancelled: boolean,
+	fatal_error: string | null,
 	imported_messages: number,
 	skipped_duplicates: number,
 	skipped_expunged: number,
 	folders_touched: number,
 	failed_folders: FailedFolderImport[],
+	failed_messages: FailedMessageItem[],
+	failed_messages_count: number,
 	archives: ImportedArchiveResult[],
 	contacts_added: number,
 	contacts_merged: number,
 	contacts_skipped: number,
 	pending_accounts: PendingAccountSetup_Serialize[],
 	already_added_emails: string[],
+	unsupported_oauth_emails: string[],
 };
 
 export type ClientImportSelection = {
@@ -525,6 +552,24 @@ export type ClientImportSelection = {
 	import_mail_account_ids: string[],
 	import_contacts: boolean,
 	extract_imap_account_ids: string[],
+};
+
+export type ClientImportStateSnapshot = ClientImportStateSnapshot_Serialize | ClientImportStateSnapshot_Deserialize;
+
+export type ClientImportStateSnapshot_Deserialize = {
+	/**  `"idle"` | `"running"` | `"finished"` */
+	phase: string,
+	profile_id?: string | null,
+	progress?: ClientImportProgress | null,
+	result?: ClientImportResult_Deserialize | null,
+};
+
+export type ClientImportStateSnapshot_Serialize = {
+	/**  `"idle"` | `"running"` | `"finished"` */
+	phase: string,
+	profile_id: string | null,
+	progress: ClientImportProgress | null,
+	result: ClientImportResult_Serialize | null,
 };
 
 export type ClientKind = "thunderbird" | "betterbird" | "sea_monkey";
@@ -607,6 +652,8 @@ export type DiscoveredAccountSummary_Deserialize = {
 	estimated_bytes: number,
 	has_local_mail: boolean,
 	default_import_mail: boolean,
+	external_storage_required: boolean,
+	external_storage_authorized: boolean,
 	imap_settings?: DiscoveredImapSettings_Deserialize | null,
 };
 
@@ -621,6 +668,8 @@ export type DiscoveredAccountSummary_Serialize = {
 	estimated_bytes: number,
 	has_local_mail: boolean,
 	default_import_mail: boolean,
+	external_storage_required: boolean,
+	external_storage_authorized: boolean,
 	imap_settings: DiscoveredImapSettings_Serialize | null,
 };
 
@@ -630,6 +679,7 @@ export type DiscoveredImapSettings_Deserialize = {
 	email: string,
 	display_name: string,
 	username: string,
+	smtp_username?: string | null,
 	imap_host: string,
 	imap_port: number,
 	imap_security: DiscoveredSecurityMode,
@@ -642,6 +692,7 @@ export type DiscoveredImapSettings_Deserialize = {
 	needs_tls_choice: boolean,
 	signature_text: string,
 	signature_html?: string | null,
+	external_signature_skipped: boolean,
 	already_in_rustyfox: boolean,
 };
 
@@ -649,6 +700,7 @@ export type DiscoveredImapSettings_Serialize = {
 	email: string,
 	display_name: string,
 	username: string,
+	smtp_username: string | null,
 	imap_host: string,
 	imap_port: number,
 	imap_security: DiscoveredSecurityMode,
@@ -661,6 +713,7 @@ export type DiscoveredImapSettings_Serialize = {
 	needs_tls_choice: boolean,
 	signature_text: string,
 	signature_html: string | null,
+	external_signature_skipped: boolean,
 	already_in_rustyfox: boolean,
 };
 
@@ -895,6 +948,12 @@ export type FailedFolderImport = {
 	reason: string,
 };
 
+export type FailedMessageItem = {
+	folder_name: string,
+	reason: string,
+	count: number,
+};
+
 export type FilterAction = { type: "mark_read" } | { type: "mark_unread" } | { type: "star" } | { type: "add_label"; label_name: string } | { type: "move_to_folder"; folder_id: string } | { type: "archive" } | { type: "move_to_trash" } | { type: "move_to_junk" };
 
 export type FilterCondition = FilterCondition_Serialize | FilterCondition_Deserialize;
@@ -1119,7 +1178,8 @@ export type ImportedArchiveResult = {
 	imported: number,
 	skipped_duplicates: number,
 	skipped_expunged: number,
-	errors: number,
+	failed_messages_count: number,
+	failed_messages: FailedMessageItem[],
 	failed_folders: FailedFolderImport[],
 };
 
@@ -1496,6 +1556,7 @@ export type PendingAccountSetup_Deserialize = {
 	email: string,
 	display_name: string,
 	username: string,
+	smtp_username?: string | null,
 	imap_host: string,
 	imap_port: number,
 	imap_security: DiscoveredSecurityMode,
@@ -1508,6 +1569,7 @@ export type PendingAccountSetup_Deserialize = {
 	needs_tls_choice: boolean,
 	signature_text: string,
 	signature_html?: string | null,
+	external_signature_skipped: boolean,
 	already_in_rustyfox: boolean,
 };
 
@@ -1516,6 +1578,7 @@ export type PendingAccountSetup_Serialize = {
 	email: string,
 	display_name: string,
 	username: string,
+	smtp_username: string | null,
 	imap_host: string,
 	imap_port: number,
 	imap_security: DiscoveredSecurityMode,
@@ -1528,6 +1591,7 @@ export type PendingAccountSetup_Serialize = {
 	needs_tls_choice: boolean,
 	signature_text: string,
 	signature_html: string | null,
+	external_signature_skipped: boolean,
 	already_in_rustyfox: boolean,
 };
 
@@ -1906,6 +1970,7 @@ export type SignatureInput_Deserialize = {
 	text_body: string,
 	is_default_new?: boolean | null,
 	is_default_reply?: boolean | null,
+	sanitize_strict?: boolean | null,
 };
 
 export type SignatureInput_Serialize = {
@@ -1916,6 +1981,7 @@ export type SignatureInput_Serialize = {
 	text_body: string,
 	is_default_new: boolean | null,
 	is_default_reply: boolean | null,
+	sanitize_strict: boolean | null,
 };
 
 export type Signature_Deserialize = {

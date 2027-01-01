@@ -436,6 +436,9 @@ pub(crate) fn send_test_notification(app: tauri::AppHandle, state: State<'_, App
 
 #[tauri::command]
 pub(crate) fn quit_app(app: tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.wait_for_client_import_shutdown(std::time::Duration::from_millis(1500));
+    }
     app.exit(0);
 }
 

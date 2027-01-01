@@ -130,6 +130,9 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::rebuild_index_ui,
             commands::client_import::scan_email_clients,
             commands::client_import::inspect_manual_client_profile,
+            commands::client_import::authorize_external_account_storage,
+            commands::client_import::get_client_import_state,
+            commands::client_import::clear_client_import_result,
             commands::client_import::check_client_import_disk_space,
             commands::client_import::start_client_import,
             commands::client_import::cancel_client_import,
@@ -398,6 +401,9 @@ pub fn run() {
                 probe_cache: Mutex::new(HashMap::new()),
                 client_import_profiles: Mutex::new(HashMap::new()),
                 client_import_cancel: Mutex::new(None),
+                client_import_runtime: std::sync::Arc::new(Mutex::new(
+                    state::ClientImportStateSnapshot::idle(),
+                )),
             });
 
             let deep_link_handle = app.handle().clone();

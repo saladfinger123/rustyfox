@@ -245,10 +245,12 @@ pub(crate) async fn test_imap_connection(
         preset.map(|p| p.imap_tls).unwrap_or(TlsMode::ImplicitTls),
         is_zh,
     )?;
+    let (host_send_imap_id, _host_auto_append_sent) = apply_provider_heuristics(&imap_host);
     let send_imap_id = input
         .send_imap_id
         .or_else(|| preset.map(|p| p.send_imap_id))
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || host_send_imap_id;
     let smtp_host = input
         .smtp_host
         .map(|s| s.trim().to_string())
@@ -469,6 +471,7 @@ pub(crate) async fn add_imap_account(
         .map(str::to_string)
         .unwrap_or_else(|| email.clone());
 
+    let (host_send_imap_id, host_auto_append_sent) = apply_provider_heuristics(&imap_host);
     let account = Account {
         id: format!("acc_{}", Uuid::new_v4().simple()),
         kind: AccountKind::Imap,
@@ -488,11 +491,12 @@ pub(crate) async fn add_imap_account(
         send_imap_id: input
             .send_imap_id
             .or_else(|| preset.map(|p| p.send_imap_id))
-            .unwrap_or(false),
+            .unwrap_or(false)
+            || host_send_imap_id,
         auto_append_sent: input
             .auto_append_sent
             .or_else(|| preset.map(|p| p.auto_append_sent))
-            .unwrap_or(true),
+            .unwrap_or(host_auto_append_sent),
     };
 
     let pool = state.db_pool.clone();

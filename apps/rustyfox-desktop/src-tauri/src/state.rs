@@ -168,6 +168,27 @@ pub(crate) struct AppState {
     pub(crate) client_import_profiles:
         Mutex<HashMap<String, rustyfox_storage::DiscoveredProfileInternal>>,
     pub(crate) client_import_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub(crate) client_import_runtime: Arc<Mutex<ClientImportStateSnapshot>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, specta::Type)]
+pub(crate) struct ClientImportStateSnapshot {
+    /// `"idle"` | `"running"` | `"finished"`
+    pub(crate) phase: String,
+    pub(crate) profile_id: Option<String>,
+    pub(crate) progress: Option<rustyfox_storage::ClientImportProgress>,
+    pub(crate) result: Option<rustyfox_storage::ClientImportResult>,
+}
+
+impl ClientImportStateSnapshot {
+    pub(crate) fn idle() -> Self {
+        Self {
+            phase: "idle".to_string(),
+            profile_id: None,
+            progress: None,
+            result: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -258,6 +279,112 @@ impl AppState {
         guard.get(profile_id.trim()).cloned()
     }
 
+    pub(crate) fn authorize_client_import_external_dir(
+        &self,
+        profile_id: &str,
+        account_id: &str,
+        approved_dir: &std::path::Path,
+    ) -> Result<rustyfox_storage::DiscoveredProfileSummary, String> {
+        let mut guard = self
+            .client_import_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(profile) = guard.get_mut(profile_id.trim()) else {
+            return Err(self
+                .tr(
+                    "导入项目编号无效或已过期，请重新扫描后再试。",
+                    "Invalid or expired import profile. Please rescan and try again.",
+                )
+                .to_string());
+        };
+        rustyfox_storage::authorize_external_account_dir(profile, account_id.trim(), approved_dir)
+            .map_err(|e| {
+                let raw = e.to_string();
+                if raw.contains("unsafe_external_dir:") {
+                    self.tr(
+                        "所选文件夹包含符号链接或无效路径，已出于安全原因拒绝。",
+                        "The selected folder contains a symlink or unsafe path and was rejected.",
+                    )
+                    .to_string()
+                } else if raw.contains("unknown account id") {
+                    self.tr(
+                        "导入账户编号无效或已过期，请重新扫描后再试。",
+                        "Invalid or expired import account ID. Please rescan and try again.",
+                    )
+                    .to_string()
+                } else {
+                    raw
+                }
+            })
+    }
+
+    pub(crate) fn get_client_import_state(&self) -> ClientImportStateSnapshot {
+        let guard = self
+            .client_import_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.phase.is_empty() {
+            ClientImportStateSnapshot::idle()
+        } else {
+            guard.clone()
+        }
+    }
+
+    pub(crate) fn mark_client_import_running(&self, profile_id: &str) {
+        let mut guard = self
+            .client_import_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = ClientImportStateSnapshot {
+            phase: "running".to_string(),
+            profile_id: Some(profile_id.to_string()),
+            progress: Some(rustyfox_storage::ClientImportProgress {
+                phase: "preparing".to_string(),
+                ..rustyfox_storage::ClientImportProgress::default()
+            }),
+            result: None,
+        };
+    }
+
+    pub(crate) fn mark_client_import_finished(
+        &self,
+        profile_id: &str,
+        result: rustyfox_storage::ClientImportResult,
+    ) {
+        let mut guard = self
+            .client_import_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = ClientImportStateSnapshot {
+            phase: "finished".to_string(),
+            profile_id: Some(profile_id.to_string()),
+            progress: None,
+            result: Some(result),
+        };
+    }
+
+    pub(crate) fn mark_client_import_idle_if_running(&self) {
+        let mut guard = self
+            .client_import_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.phase == "running" {
+            *guard = ClientImportStateSnapshot::idle();
+        }
+    }
+
+    pub(crate) fn clear_client_import_result(&self) -> bool {
+        let mut guard = self
+            .client_import_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.phase == "running" {
+            return false;
+        }
+        *guard = ClientImportStateSnapshot::idle();
+        true
+    }
+
     pub(crate) fn begin_client_import_cancel_token(&self) -> Result<Arc<AtomicBool>, String> {
         let mut guard = self
             .client_import_cancel
@@ -294,6 +421,26 @@ impl AppState {
             true
         } else {
             false
+        }
+    }
+
+    /// Signal any active client import to cancel and wait briefly so the current SQLite batch
+    /// commits or rolls back cleanly (deleting uncommitted `.eml` files) before process exit.
+    pub(crate) fn wait_for_client_import_shutdown(&self, max_wait: Duration) {
+        if !self.cancel_active_client_import() {
+            return;
+        }
+        let started = Instant::now();
+        while started.elapsed() < max_wait {
+            let active = self
+                .client_import_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some();
+            if !active {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
@@ -988,6 +1135,8 @@ pub(crate) struct SignatureInput {
     pub(crate) text_body: String,
     pub(crate) is_default_new: Option<bool>,
     pub(crate) is_default_reply: Option<bool>,
+    #[serde(default)]
+    pub(crate) sanitize_strict: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]

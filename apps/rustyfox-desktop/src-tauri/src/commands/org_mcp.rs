@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use chrono::Utc;
 use rustyfox_core::{
     filters::FilterRule,
-    html::sanitize_email_html,
+    html::{sanitize_email_html, sanitize_imported_signature_html},
     model::{Contact, ContactSuggestion, Label, LabelWithCounts, Signature},
     vcard::{export_vcard, parse_vcard},
 };
@@ -265,7 +265,11 @@ pub(crate) async fn upsert_signature(
             id: input.id.unwrap_or_default(),
             name: input.name,
             account_id: input.account_id.filter(|s| !s.trim().is_empty()),
-            html_body: sanitize_email_html(&input.html_body),
+            html_body: if input.sanitize_strict.unwrap_or(false) {
+                sanitize_imported_signature_html(&input.html_body)
+            } else {
+                sanitize_email_html(&input.html_body)
+            },
             text_body: input.text_body,
             is_default_new: input.is_default_new.unwrap_or(false),
             is_default_reply: input.is_default_reply.unwrap_or(false),

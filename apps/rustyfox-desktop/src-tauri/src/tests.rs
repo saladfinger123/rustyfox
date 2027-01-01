@@ -445,6 +445,9 @@ use crate::{
             probe_cache: Mutex::new(HashMap::new()),
             client_import_profiles: Mutex::new(HashMap::new()),
             client_import_cancel: Mutex::new(None),
+            client_import_runtime: std::sync::Arc::new(Mutex::new(
+                crate::state::ClientImportStateSnapshot::idle(),
+            )),
         };
 
         // In-memory recent OTP cache: dedup, newest-first, capped at 3.
@@ -1083,6 +1086,9 @@ use crate::{
             probe_cache: Mutex::new(HashMap::new()),
             client_import_profiles: Mutex::new(HashMap::new()),
             client_import_cancel: Mutex::new(None),
+            client_import_runtime: std::sync::Arc::new(Mutex::new(
+                crate::state::ClientImportStateSnapshot::idle(),
+            )),
         }
     }
 
@@ -1724,7 +1730,7 @@ use crate::{
         let result = crate::commands::client_import::start_client_import_with_env(
             &state,
             ClientImportSelection {
-                profile_id: prof_id,
+                profile_id: prof_id.clone(),
                 import_mail_account_ids: vec![acct_id],
                 import_contacts: false,
                 extract_imap_account_ids: vec![],
@@ -1735,6 +1741,104 @@ use crate::{
         .await
         .expect("valid opaque ids should succeed");
         assert_eq!(result.imported_messages, 1);
+
+        // 4. Backend preserves finished state for tab re-entry until explicitly cleared
+        let snap = state.get_client_import_state();
+        assert_eq!(snap.phase, "finished");
+        assert_eq!(snap.profile_id.as_deref(), Some(prof_id.as_str()));
+        assert_eq!(snap.result.as_ref().map(|r| r.imported_messages), Some(1));
+        assert!(state.clear_client_import_result());
+        assert_eq!(state.get_client_import_state().phase, "idle");
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn item2_authorize_external_account_storage_enforces_pick_path_and_opaque_ids() {
+        use rustyfox_storage::DiscoveryEnvironment;
+
+        let dir = std::env::temp_dir().join(format!("rf_ext_auth_{}", Uuid::new_v4().simple()));
+        let data_dir = dir.join("data");
+        let prof_dir = dir.join("prof");
+        let ext_dir = dir.join("external_mail");
+        std::fs::create_dir_all(&prof_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("Inbox"),
+            "From a@example.com Fri Dec 20 08:00:00 2026\n\
+             From: a@example.com\r\n\
+             To: b@example.com\r\n\
+             Subject: External IPC Test\r\n\
+             Message-ID: <ext-ipc-1@example.com>\r\n\
+             \r\n\
+             hello\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prof_dir.join("prefs.js"),
+            format!(
+                "user_pref(\"mail.accountmanager.accounts\", \"account1\");\n\
+                 user_pref(\"mail.account.account1.server\", \"server1\");\n\
+                 user_pref(\"mail.server.server1.type\", \"none\");\n\
+                 user_pref(\"mail.server.server1.name\", \"Moved Local\");\n\
+                 user_pref(\"mail.server.server1.directory\", \"{}\");\n",
+                ext_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let state = make_test_app_state(&data_dir);
+        let env = DiscoveryEnvironment::with_roots(dir.join("unused"))
+            .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+        let approved_prof = state.approve_read_path(&prof_dir).unwrap();
+        let summaries = crate::commands::client_import::inspect_manual_client_profile_with_env(
+            &state,
+            approved_prof.to_string_lossy().to_string(),
+            env,
+        )
+        .await
+        .unwrap();
+        let prof_id = summaries[0].id.clone();
+        let acct_id = summaries[0].accounts[0].id.clone();
+        assert!(summaries[0].accounts[0].external_storage_required);
+        assert!(!summaries[0].accounts[0].external_storage_authorized);
+
+        // Unapproved external path must be rejected
+        let unapproved = crate::commands::client_import::authorize_external_account_storage_inner(
+            &state,
+            prof_id.clone(),
+            acct_id.clone(),
+            ext_dir.to_string_lossy().to_string(),
+        )
+        .await;
+        assert!(unapproved.is_err());
+
+        // Approved external path with forged account ID must be rejected
+        let approved_ext_for_forged = state.approve_read_path(&ext_dir).unwrap();
+        let forged = crate::commands::client_import::authorize_external_account_storage_inner(
+            &state,
+            prof_id.clone(),
+            "imp_acc_forged".to_string(),
+            approved_ext_for_forged.to_string_lossy().to_string(),
+        )
+        .await;
+        assert!(forged.is_err());
+
+        // Approved external path with valid opaque IDs updates that account
+        let approved_ext = state.approve_read_path(&ext_dir).unwrap();
+        let updated = crate::commands::client_import::authorize_external_account_storage_inner(
+            &state,
+            prof_id,
+            acct_id.clone(),
+            approved_ext.to_string_lossy().to_string(),
+        )
+        .await
+        .expect("approved external dir should authorize");
+        let updated_acct = updated.accounts.iter().find(|a| a.id == acct_id).unwrap();
+        assert!(updated_acct.external_storage_authorized);
+        assert!(updated_acct.has_local_mail);
+        assert_eq!(updated_acct.folder_count, 1);
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
