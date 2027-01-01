@@ -70,6 +70,21 @@ const OFFICIAL_PNG_SRC: Partial<Record<ProviderLogoKind, string>> = {
 };
 
 /**
+ * Transparent-background official marks (dark/saturated strokes or dark elements)
+ * that sit inside a uniform crisp white rounded tile so they remain immediately
+ * legible in dark mode without altering official artwork or colors.
+ * 139 and 189 already carry solid brand backgrounds and stay unboxed.
+ */
+const LIGHT_TILE_LOGO_KINDS = new Set<ProviderLogoKind>([
+  "netease_163",
+  "netease_126",
+  "netease_vip163",
+  "netease_yeah",
+  "sina",
+  "sohu",
+]);
+
+/**
  * Resolves the bundled local logo variant strictly by exact IMAP host match.
  * Unknown or MX-discovered hosts always resolve to the neutral "custom" icon.
  */
@@ -129,18 +144,26 @@ export function ProviderLogo({
 
   const pngSrc = OFFICIAL_PNG_SRC[logoKind];
   if (pngSrc) {
+    const usesLightTile = LIGHT_TILE_LOGO_KINDS.has(logoKind);
+    const tileRadius = Math.max(3, Math.round(size * 0.22));
+    const tilePad = size <= 18 ? 1 : size <= 28 ? 2 : 3;
+    const pngWrapperClass = usesLightTile
+      ? `${wrapperClass} rf-plogo-light-tile`
+      : wrapperClass;
+    const pngWrapperStyle = usesLightTile
+      ? { width: size, height: size, borderRadius: tileRadius, padding: tilePad }
+      : boxStyle;
     return (
       <span
-        className={wrapperClass}
-        style={boxStyle}
+        className={pngWrapperClass}
+        style={pngWrapperStyle}
         data-provider-logo={logoKind}
+        data-logo-tile={usesLightTile ? "light" : undefined}
         {...a11yProps}
       >
         <img
           src={pngSrc}
           alt=""
-          width={size}
-          height={size}
           draggable={false}
           decoding="async"
           className="rf-provider-logo-img"

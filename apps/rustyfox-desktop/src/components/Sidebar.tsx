@@ -1019,7 +1019,7 @@ export function Sidebar({
                       <ProviderLogo
                         imapHost={acct.imap_host}
                         kind={acct.kind}
-                        size={14}
+                        size={16}
                         decorative
                         className="rf-rail-acct-logo"
                       />

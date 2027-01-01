@@ -241,12 +241,14 @@ export function AccountFormPanel({
 
   // Kept strictly separate:
   // - moreOptionsOpen: UI visibility of the "More options" / server settings area
-  // - manualServerTouched: true ONLY when the user explicitly edited any server field or checkbox
+  // - manualHostTouched: true ONLY when the user explicitly edited IMAP/SMTP host, port, or TLS
+  // - manualSendImapIdTouchedRef / manualAutoAppendSentTouchedRef: true when user toggled those
+  //   checkboxes, so auto-discovery can still detect hosts while preserving user checkbox choices
   // - canSaveAnyway: true after a failed verification in Add mode so secondary "Save anyway" is offered
   const [moreOptionsOpen, setMoreOptionsOpen] = useState(() =>
     Boolean(editingAccount) || getPreviewQueryParam("acctMore") === "1",
   );
-  const [manualServerTouched, setManualServerTouched] = useState(() => Boolean(editingAccount));
+  const [manualHostTouched, setManualHostTouched] = useState(() => Boolean(editingAccount));
   const [canSaveAnyway, setCanSaveAnyway] = useState(false);
 
   const [autoStage, setAutoStage] = useState<null | "discovering" | "verifying" | "saving">(null);
@@ -274,21 +276,26 @@ export function AccountFormPanel({
   const [savingRoleOverrides, setSavingRoleOverrides] = useState(false);
 
   const presetSeqRef = useRef(0);
-  const manualTouchedRef = useRef(Boolean(editingAccount));
+  const detectSeqRef = useRef(0);
+  const latestEmailRef = useRef(editingAccount?.email ?? "");
+  const manualHostTouchedRef = useRef(Boolean(editingAccount));
+  const manualSendImapIdTouchedRef = useRef(Boolean(editingAccount));
+  const manualAutoAppendSentTouchedRef = useRef(Boolean(editingAccount));
   const editPolicySeqRef = useRef(0);
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const serverSectionRef = useRef<HTMLDivElement | null>(null);
   const quickProviderBtnsRef = useRef<Array<HTMLButtonElement | null>>([]);
 
-  const markManualServerTouched = () => {
-    manualTouchedRef.current = true;
-    setManualServerTouched(true);
+  const markManualHostTouched = () => {
+    manualHostTouchedRef.current = true;
+    setManualHostTouched(true);
   };
 
   // Sync edit mode fields when editingAccount changes.
   useEffect(() => {
     if (!editingAccount) return;
+    latestEmailRef.current = editingAccount.email;
     setEmail(editingAccount.email);
     setDisplayName(editingAccount.display_name);
     setPassword("");
@@ -307,8 +314,10 @@ export function AccountFormPanel({
     setOtherSelected(false);
     setChangingProvider(false);
     setMoreOptionsOpen(true);
-    setManualServerTouched(true);
-    manualTouchedRef.current = true;
+    setManualHostTouched(true);
+    manualHostTouchedRef.current = true;
+    manualSendImapIdTouchedRef.current = true;
+    manualAutoAppendSentTouchedRef.current = true;
     setCanSaveAnyway(false);
     setTestResult(null);
     setErrorState(null);
@@ -425,7 +434,11 @@ export function AccountFormPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const applyDiscoveredConfig = (cfg: DiscoveredMailConfig) => {
+  const applyDiscoveredConfig = (
+    cfg: DiscoveredMailConfig,
+    opts?: { preserveTouchedFlags?: boolean },
+  ) => {
+    const preserve = Boolean(opts?.preserveTouchedFlags);
     setDiscoveredConfig(cfg);
     setImapHost(cfg.imap_host);
     setImapPortDraft(String(cfg.imap_port));
@@ -433,8 +446,12 @@ export function AccountFormPanel({
     setSmtpHost(cfg.smtp_host);
     setSmtpPortDraft(String(cfg.smtp_port));
     setSmtpTls(cfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
-    setSendImapId(cfg.send_imap_id);
-    setAutoAppendSent(cfg.auto_append_sent);
+    if (!preserve || !manualSendImapIdTouchedRef.current) {
+      setSendImapId(cfg.send_imap_id);
+    }
+    if (!preserve || !manualAutoAppendSentTouchedRef.current) {
+      setAutoAppendSent(cfg.auto_append_sent);
+    }
   };
 
   const sourceLabel = (src: DiscoverySource): string => {
@@ -455,10 +472,11 @@ export function AccountFormPanel({
   };
 
   const handleEmailChange = async (val: string) => {
-    const prevDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
+    const prevDomain = latestEmailRef.current.trim().split("@")[1]?.toLowerCase() ?? "";
     const nextDomain = val.trim().split("@")[1]?.toLowerCase() ?? "";
     const domainChanged = !editingAccount && prevDomain !== nextDomain;
 
+    latestEmailRef.current = val;
     setEmail(val);
     setTestResult(null);
     setErrorState(null);
@@ -468,13 +486,17 @@ export function AccountFormPanel({
 
     const seq = ++presetSeqRef.current;
 
-    // In Add mode, ANY domain change unconditionally clears stale server settings,
-    // manual flag, discovered config, and matched preset so credentials can never
-    // be sent to a previous provider's host. Editing only the local part before "@"
-    // preserves manual server settings.
+    // In Add mode, ANY domain change unconditionally invalidates in-flight discovery
+    // and clears stale server settings, manual flags, discovered config, and matched preset
+    // so credentials can never be sent to a previous provider's host. Editing only the local
+    // part before "@" preserves manual server settings and checkbox selections.
     if (domainChanged) {
-      manualTouchedRef.current = false;
-      setManualServerTouched(false);
+      detectSeqRef.current += 1;
+      setDetecting(false);
+      manualHostTouchedRef.current = false;
+      setManualHostTouched(false);
+      manualSendImapIdTouchedRef.current = false;
+      manualAutoAppendSentTouchedRef.current = false;
       setCanSaveAnyway(false);
       setMatchedPreset(null);
       setDiscoveredConfig(null);
@@ -501,30 +523,33 @@ export function AccountFormPanel({
       if (preset) {
         setChangingProvider(false);
         setOtherSelected(false);
-        if (!manualTouchedRef.current) {
-          applyDiscoveredConfig({
-            email: val.trim(),
-            domain: nextDomain,
-            source: "preset",
-            provider_label: preset.label,
-            imap_host: preset.imap_host,
-            imap_port: preset.imap_port,
-            imap_tls: preset.imap_tls,
-            smtp_host: preset.smtp_host,
-            smtp_port: preset.smtp_port,
-            smtp_tls: preset.smtp_tls,
-            send_imap_id: preset.send_imap_id,
-            auto_append_sent: preset.auto_append_sent,
-            requires_oauth: preset.requires_oauth,
-            auth_hint: preset.auth_hint,
-          });
+        if (!manualHostTouchedRef.current) {
+          applyDiscoveredConfig(
+            {
+              email: val.trim(),
+              domain: nextDomain,
+              source: "preset",
+              provider_label: preset.label,
+              imap_host: preset.imap_host,
+              imap_port: preset.imap_port,
+              imap_tls: preset.imap_tls,
+              smtp_host: preset.smtp_host,
+              smtp_port: preset.smtp_port,
+              smtp_tls: preset.smtp_tls,
+              send_imap_id: preset.send_imap_id,
+              auto_append_sent: preset.auto_append_sent,
+              requires_oauth: preset.requires_oauth,
+              auth_hint: preset.auth_hint,
+            },
+            { preserveTouchedFlags: true },
+          );
         }
       } else if (hasCompleteEmailDomain(val)) {
         setChangingProvider(false);
       }
     } else {
       setMatchedPreset(null);
-      if (!manualTouchedRef.current) {
+      if (!manualHostTouchedRef.current) {
         setDiscoveredConfig(null);
       }
     }
@@ -591,17 +616,27 @@ export function AccountFormPanel({
       if (!silentOnSuccess) toast.error(t("acct.invalidEmail"));
       return;
     }
+    const seq = ++detectSeqRef.current;
+    const reqDomain = cleanEmail.split("@")[1]?.toLowerCase() ?? "";
     setDetecting(true);
     setErrorState(null);
     try {
       const cfg = await api.discoverMailConfig(cleanEmail);
-      manualTouchedRef.current = false;
-      setManualServerTouched(false);
-      applyDiscoveredConfig(cfg);
+      const currentDomain = latestEmailRef.current.trim().split("@")[1]?.toLowerCase() ?? "";
+      if (detectSeqRef.current !== seq || currentDomain !== reqDomain) {
+        return;
+      }
+      manualHostTouchedRef.current = false;
+      setManualHostTouched(false);
+      applyDiscoveredConfig(cfg, { preserveTouchedFlags: true });
       if (!silentOnSuccess) {
         toast.success(t("acct.detectSuccess", { source: sourceLabel(cfg.source) }));
       }
     } catch (err) {
+      const currentDomain = latestEmailRef.current.trim().split("@")[1]?.toLowerCase() ?? "";
+      if (detectSeqRef.current !== seq || currentDomain !== reqDomain) {
+        return;
+      }
       if (!silentOnSuccess) {
         const raw = String(err) || t("acct.detectFailedFallback");
         setErrorState(classifyAccountError(raw, { stage: "discovering", isPreset: false }));
@@ -609,7 +644,9 @@ export function AccountFormPanel({
         toast.error(raw);
       }
     } finally {
-      setDetecting(false);
+      if (detectSeqRef.current === seq) {
+        setDetecting(false);
+      }
     }
   };
 
@@ -719,7 +756,7 @@ export function AccountFormPanel({
     }
 
     const cleanDomain = cleanEmail.split("@")[1]?.toLowerCase() ?? "";
-    const useManualServers = manualTouchedRef.current || manualServerTouched;
+    const useManualHost = manualHostTouchedRef.current || manualHostTouched;
 
     let curImapHost = imapHost.trim();
     let curImapPort = parseStrictPort(imapPortDraft);
@@ -730,7 +767,7 @@ export function AccountFormPanel({
     let curSendImapId = sendImapId;
     let curAutoAppendSent = autoAppendSent;
 
-    if (useManualServers) {
+    if (useManualHost) {
       if (!curImapHost) {
         setMoreOptionsOpen(true);
         setErrorState({
@@ -760,21 +797,25 @@ export function AccountFormPanel({
           : null;
 
       const needsDiscover =
-        !useManualServers && (!activeCfg || !curImapHost || !curSmtpHost);
+        !useManualHost && (!activeCfg || !curImapHost || !curSmtpHost);
 
       if (needsDiscover) {
         setAutoStage("discovering");
         try {
           activeCfg = await api.discoverMailConfig(cleanEmail);
-          applyDiscoveredConfig(activeCfg);
+          applyDiscoveredConfig(activeCfg, { preserveTouchedFlags: true });
           curImapHost = activeCfg.imap_host;
           curImapPort = activeCfg.imap_port;
           curImapTls = activeCfg.imap_tls === "start_tls" ? "start_tls" : "implicit_tls";
           curSmtpHost = activeCfg.smtp_host;
           curSmtpPort = activeCfg.smtp_port;
           curSmtpTls = activeCfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
-          curSendImapId = activeCfg.send_imap_id;
-          curAutoAppendSent = activeCfg.auto_append_sent;
+          curSendImapId = manualSendImapIdTouchedRef.current
+            ? sendImapId
+            : activeCfg.send_imap_id;
+          curAutoAppendSent = manualAutoAppendSentTouchedRef.current
+            ? autoAppendSent
+            : activeCfg.auto_append_sent;
           if (activeCfg.requires_oauth && activeCfg.source === "preset") {
             toast.error(t("acct.oauthPersonalNotice"));
             return;
@@ -808,7 +849,7 @@ export function AccountFormPanel({
           smtp_host: curSmtpHost || undefined,
           smtp_port: finalSmtpPort,
           smtp_tls: curSmtpTls,
-          try_smtp_fallback: !useManualServers,
+          try_smtp_fallback: !useManualHost,
         });
       } catch (err) {
         const rawErr = String(err);
@@ -840,7 +881,7 @@ export function AccountFormPanel({
       }
 
       let resolvedSmtpPort = finalSmtpPort;
-      if (!useManualServers && verifyRes.resolved_smtp_port && verifyRes.resolved_smtp_tls) {
+      if (!useManualHost && verifyRes.resolved_smtp_port && verifyRes.resolved_smtp_tls) {
         const nextSmtpTls =
           verifyRes.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
         if (verifyRes.resolved_smtp_port !== resolvedSmtpPort || nextSmtpTls !== curSmtpTls) {
@@ -1102,7 +1143,7 @@ export function AccountFormPanel({
               className="rf-input mono"
               value={imapHost}
               onChange={(e) => {
-                markManualServerTouched();
+                markManualHostTouched();
                 setImapHost(e.target.value);
               }}
               placeholder="imap.qq.com"
@@ -1117,7 +1158,7 @@ export function AccountFormPanel({
               className="rf-input mono tabular"
               value={imapPortDraft}
               onChange={(e) => {
-                markManualServerTouched();
+                markManualHostTouched();
                 setImapPortDraft(e.target.value);
               }}
             />
@@ -1128,7 +1169,7 @@ export function AccountFormPanel({
               className="rf-input"
               value={imapTls}
               onChange={(e) => {
-                markManualServerTouched();
+                markManualHostTouched();
                 setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
               }}
             >
@@ -1145,7 +1186,7 @@ export function AccountFormPanel({
               className="rf-input mono"
               value={smtpHost}
               onChange={(e) => {
-                markManualServerTouched();
+                markManualHostTouched();
                 setSmtpHost(e.target.value);
               }}
               placeholder="smtp.qq.com"
@@ -1160,7 +1201,7 @@ export function AccountFormPanel({
               className="rf-input mono tabular"
               value={smtpPortDraft}
               onChange={(e) => {
-                markManualServerTouched();
+                markManualHostTouched();
                 setSmtpPortDraft(e.target.value);
               }}
             />
@@ -1171,7 +1212,7 @@ export function AccountFormPanel({
               className="rf-input"
               value={smtpTls}
               onChange={(e) => {
-                markManualServerTouched();
+                markManualHostTouched();
                 setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
               }}
             >
@@ -1187,7 +1228,7 @@ export function AccountFormPanel({
             type="checkbox"
             checked={sendImapId}
             onChange={(e) => {
-              markManualServerTouched();
+              manualSendImapIdTouchedRef.current = true;
               setSendImapId(e.target.checked);
             }}
           />
@@ -1198,7 +1239,7 @@ export function AccountFormPanel({
             type="checkbox"
             checked={autoAppendSent}
             onChange={(e) => {
-              markManualServerTouched();
+              manualAutoAppendSentTouchedRef.current = true;
               setAutoAppendSent(e.target.checked);
             }}
           />
@@ -1206,10 +1247,10 @@ export function AccountFormPanel({
 
         {errorState?.category === "server" && <InlineErrorBox error={errorState} t={t} />}
 
-        {testResult && (
-          <div role="status" className={`rf-acct-test-ok${smtpFailed ? " is-partial" : ""}`}>
+        {testResult && !smtpFailed && (
+          <div role="status" className="rf-acct-test-ok">
             <div>
-              <strong>{smtpFailed ? t("acct.imapOkSmtpFailed") : t("acct.testOk")}</strong> ·{" "}
+              <strong>{t("acct.testOk")}</strong> ·{" "}
               {t("acct.testSummary", {
                 folders: testResult.folder_count,
                 idle: testResult.idle_supported ? t("acct.supported") : t("acct.unsupported"),

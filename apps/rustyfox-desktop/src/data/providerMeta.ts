@@ -245,17 +245,19 @@ export interface ClassifiedAccountError {
   shouldExpandServer: boolean;
 }
 
+const AUTH_ERROR_RE =
+  /imap protocol error:\s*login failed:\s*no\b|login failed:\s*no\s*\(|authenticationfailed|authentication\s*(failed|rejected|error)|auth\s*(failed|rejected|error)|invalid\s*(credentials|password|login|username)|bad\s*credentials|\b535\b|unsafe\s*login|application-specific\s*password|app\s*password|授权码|密码错误|认证失败|用户名或密码|身份验证失败/i;
+
 const SERVER_TRANSPORT_RE =
   /\bio error:|tls error:|invalid server name|connection\s*lost|connection\s*refused|connection\s*reset|timed?\s*out|timeout|dns|resolve|lookup|nodename|getaddrinfo|tls|ssl|certificate|handshake|unreachable|broken\s*pipe|unexpected\s*eof|connect\s*failed|could\s*not\s*connect|smtp server host is empty|未能自动识别|无法自动识别|连接超时|无法连接|证书|端口/i;
 
-const AUTH_ERROR_RE =
-  /authenticationfailed|authentication\s*(failed|rejected|error)|auth\s*(failed|rejected|error)|invalid\s*(credentials|password|login|username)|bad\s*credentials|\b535\b|unsafe\s*login|application-specific\s*password|app\s*password|imap protocol error:\s*login failed:\s*no\b|授权码|密码错误|认证失败|用户名或密码|身份验证失败/i;
-
 /**
  * Conservative error classifier aligned with real backend `ImapError` / `SmtpError` strings.
- * Checks transport/network/TLS/IO failures BEFORE auth patterns so messages such as
- * `"io error: login failed: connection lost"` or `"io error: IMAP LOGIN timed out"`
- * never misclassify as wrong credentials. Falls back to "general" when uncertain.
+ * Checks explicit server authentication rejections (`login failed: No(`, `AUTHENTICATIONFAILED`,
+ * `535`, etc.) BEFORE broad transport keywords (`tls`/`ssl`/`dns`) so rejection messages that
+ * mention TLS/SSL/DNS are still treated as credential/auth-code issues, while transport failures
+ * like `"io error: login failed: connection lost"` or `"io error: IMAP LOGIN timed out"` never
+ * match `AUTH_ERROR_RE` and remain classified as `"server"`. Falls back to `"general"` when uncertain.
  */
 export function classifyAccountError(
   rawError: string,
@@ -276,6 +278,19 @@ export function classifyAccountError(
     };
   }
 
+  if (AUTH_ERROR_RE.test(raw)) {
+    return {
+      category: "auth",
+      summaryKey: context.isSmtpFailure
+        ? "acct.errSmtpAuthFriendly"
+        : context.isPreset
+          ? "acct.errAuthPresetFriendly"
+          : "acct.errAuthGenericFriendly",
+      rawError: raw,
+      shouldExpandServer: Boolean(context.isSmtpFailure || !context.isPreset),
+    };
+  }
+
   if (SERVER_TRANSPORT_RE.test(raw)) {
     return {
       category: "server",
@@ -285,12 +300,12 @@ export function classifyAccountError(
     };
   }
 
-  if (AUTH_ERROR_RE.test(raw)) {
+  if (context.isSmtpFailure) {
     return {
-      category: "auth",
-      summaryKey: context.isPreset ? "acct.errAuthPresetFriendly" : "acct.errAuthGenericFriendly",
+      category: "server",
+      summaryKey: "acct.errSmtpGeneralFriendly",
       rawError: raw,
-      shouldExpandServer: Boolean(context.isSmtpFailure || !context.isPreset),
+      shouldExpandServer: true,
     };
   }
 
@@ -298,6 +313,6 @@ export function classifyAccountError(
     category: "general",
     summaryKey: "acct.errGeneralFriendly",
     rawError: raw,
-    shouldExpandServer: Boolean(context.isSmtpFailure),
+    shouldExpandServer: false,
   };
 }
