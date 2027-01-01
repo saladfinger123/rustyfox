@@ -17,7 +17,7 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 
 - **MCP (`rustyfox-mcp.exe`)**: Connects automatically to the running RustyFox Desktop (`http://127.0.0.1:47291/mcp`) and auto-reconnects if Desktop starts later or restarts. If Desktop closes mid-session, read-only tools fall back to local SQLite reads; send tools never fall back or retry automatically.
 - **Agents without skill support**: Receive core usage, permission, and untrusted-content rules directly via MCP server `instructions`. Clients supporting SEP-2640 (`io.modelcontextprotocol/skills`) can also read `skill://rustyfox/SKILL.md`.
-- **Policy (`mcp_policy.toml`)**: Read-only by default (`allow_read=true`; all write flags default to `false`). RustyFox exposes **zero** MCP tools to change policy or approve requests.
+- **Policy (`mcp_policy.toml`)**: Read-only by default (`allow_read=true`; all write flags default to `false`). RustyFox exposes **zero** MCP tools to change policy, approve requests, or import data from other desktop email clients (Thunderbird / Betterbird / SeaMonkey migration must be initiated by the user in RustyFox Desktop UI).
   - Boolean switches: `allow_read`, `allow_draft`, `allow_attachment_write`, `allow_mark_read_flag`, `allow_move_archive_label`.
   - Tri-state switches (`false` 不允许 / `"ask"` 每次询问 / `true` 允许): `allow_delete`, `allow_permanent_delete`, `allow_send`.
   - **When confirmation cannot pop up (`approval_unavailable`)**: Desktop is closed or running in standalone mode. Do **not** retry sending; fall back to `create_reply_draft` / `create_draft` and tell the user to open RustyFox Desktop to review and send.

@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- **Import from Other Email Clients (Mozilla Family: Thunderbird, Betterbird, SeaMonkey)**:
+  - Added a source-abstracted read-only client discovery and migration engine (`rustyfox-storage::client_import`) supporting Windows `profiles.ini` / `installs.ini` (relative & absolute profile paths, multi-profile, Betterbird/Thunderbird/SeaMonkey detection) and manual folder selection for portable or copied profiles.
+  - Added a safe non-executing `prefs.js` data parser, folder display-name restoration (`folderCache.json`, `.msf` Mork hex UTF-8, IMAP Modified UTF-7, and disk-name fallback), streaming `mbox` + Maildir (`cur/`) support with explicit unsupported-format notices, running-client detection (`parent.lock` exclusive-lock probe + process check), and read-only SQLite address book merging (`abook.sqlite`, `history.sqlite`, `abook-*.sqlite` via temporary WAL-safe copy without overwriting user edits in RustyFox). Never reads or decrypts saved credential files (`logins.json`, `key4.db`, etc.).
+  - Hardened the streaming importer with per-folder deduplication (`DedupScope::Folder`), deterministic collision-free archive account IDs across profiles/sources, per-folder source error isolation (fatal DB/disk errors still abort), pre-import destination disk-space checks, and clean cancellation with zero orphan `.eml` files.
+  - Added a 3-step Desktop UI flow (`ClientImportPanel`) reachable from the zero-account Welcome state, the Add Account first screen, and the top of the Archive tab (with existing manual mbox/eml import preserved below). Local Folders and POP3 mail import into isolated `LocalArchive` accounts by default; IMAP offline caches stay unchecked by default and import only into separate `LocalArchive` accounts when opted in; discovered IMAP settings open in `AccountFormPanel` prefilled (including custom `username` and signatures) with verify-first password entry, Microsoft OAuth blocking, and explicit TLS selection required for unencrypted plaintext server settings.
+  - Kept client import strictly desktop-UI-only (opaque backend session IDs, no frontend filesystem paths, intentionally not exposed to MCP).
+
 ## [0.4.3] - 2027-01-01
 
 ### Added
