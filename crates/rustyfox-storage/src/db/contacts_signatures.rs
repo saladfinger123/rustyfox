@@ -9,6 +9,13 @@ use rustyfox_core::{
 
 use super::{StorageError, StorageStore, extract_email_pairs, like_contains};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
+pub struct ContactMergeStats {
+    pub added: usize,
+    pub merged: usize,
+    pub skipped: usize,
+}
+
 impl StorageStore {
     pub fn get_account_signature(&self, account_id: &str) -> Result<String, StorageError> {
         let sig: Option<String> = self
@@ -433,6 +440,122 @@ impl StorageStore {
             Ok(()) => {
                 self.commit_tx()?;
                 Ok((imported, updated))
+            }
+            Err(e) => {
+                let _ = self.rollback_tx();
+                Err(e)
+            }
+        }
+    }
+
+    /// Merge imported contacts from external email clients without overwriting any field that
+    /// the user has already populated or edited in RustyFox.
+    pub fn merge_imported_contacts(
+        &self,
+        entries: &[ParsedVcardContact],
+    ) -> Result<ContactMergeStats, StorageError> {
+        // First deduplicate and merge incoming entries by normalized email so multiple source
+        // address books (e.g. abook.sqlite + history.sqlite) combine cleanly.
+        let mut deduped: Vec<(String, String, String, String)> = Vec::new();
+        let mut idx_by_email: HashMap<String, usize> = HashMap::new();
+        for entry in entries {
+            let clean_email = entry.email.trim().to_lowercase();
+            if !clean_email.contains('@') || clean_email.contains(char::is_whitespace) {
+                continue;
+            }
+            let local_part = clean_email.split('@').next().unwrap_or(&clean_email);
+            let inc_name = entry.display_name.trim().to_string();
+            let inc_group = entry.group_name.trim().to_string();
+            let inc_notes = entry.notes.trim().to_string();
+            if let Some(&idx) = idx_by_email.get(&clean_email) {
+                let (_, cur_name, cur_group, cur_notes) = &mut deduped[idx];
+                if (cur_name.is_empty() || cur_name.eq_ignore_ascii_case(local_part))
+                    && !inc_name.is_empty()
+                    && !inc_name.eq_ignore_ascii_case(local_part)
+                {
+                    *cur_name = inc_name;
+                }
+                if cur_group.is_empty() && !inc_group.is_empty() {
+                    *cur_group = inc_group;
+                }
+                if cur_notes.is_empty() && !inc_notes.is_empty() {
+                    *cur_notes = inc_notes;
+                }
+            } else {
+                idx_by_email.insert(clean_email.clone(), deduped.len());
+                deduped.push((clean_email, inc_name, inc_group, inc_notes));
+            }
+        }
+
+        let now = Utc::now().timestamp();
+        let mut stats = ContactMergeStats::default();
+        self.begin_tx()?;
+        let op = (|| -> Result<(), StorageError> {
+            for (clean_email, inc_name, inc_group, inc_notes) in deduped {
+                let local_part = clean_email.split('@').next().unwrap_or(&clean_email);
+                let existing: Option<(String, String, String, String)> = self
+                    .conn
+                    .query_row(
+                        "SELECT id, display_name, group_name, notes FROM contacts WHERE LOWER(email) = LOWER(?1) LIMIT 1",
+                        params![clean_email],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((id, cur_name, cur_group, cur_notes)) = existing {
+                    let cur_name_t = cur_name.trim();
+                    let cur_group_t = cur_group.trim();
+                    let cur_notes_t = cur_notes.trim();
+
+                    let next_name = if (cur_name_t.is_empty()
+                        || cur_name_t.eq_ignore_ascii_case(local_part))
+                        && !inc_name.is_empty()
+                        && !inc_name.eq_ignore_ascii_case(local_part)
+                    {
+                        inc_name
+                    } else {
+                        cur_name.clone()
+                    };
+                    let next_group = if cur_group_t.is_empty() && !inc_group.is_empty() {
+                        inc_group
+                    } else {
+                        cur_group.clone()
+                    };
+                    let next_notes = if cur_notes_t.is_empty() && !inc_notes.is_empty() {
+                        inc_notes
+                    } else {
+                        cur_notes.clone()
+                    };
+
+                    if next_name != cur_name || next_group != cur_group || next_notes != cur_notes {
+                        self.conn.execute(
+                            "UPDATE contacts SET display_name = ?1, group_name = ?2, notes = ?3 WHERE id = ?4",
+                            params![next_name, next_group, next_notes, id],
+                        )?;
+                        stats.merged += 1;
+                    } else {
+                        stats.skipped += 1;
+                    }
+                } else {
+                    let display = if inc_name.is_empty() {
+                        local_part.to_string()
+                    } else {
+                        inc_name
+                    };
+                    let id = format!("cnt_{}", uuid::Uuid::new_v4().simple());
+                    self.conn.execute(
+                        "INSERT INTO contacts (id, display_name, email, group_name, notes, frequency, last_used_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6)",
+                        params![id, display, clean_email, inc_group, inc_notes, now],
+                    )?;
+                    stats.added += 1;
+                }
+            }
+            Ok(())
+        })();
+        match op {
+            Ok(()) => {
+                self.commit_tx()?;
+                Ok(stats)
             }
             Err(e) => {
                 let _ = self.rollback_tx();

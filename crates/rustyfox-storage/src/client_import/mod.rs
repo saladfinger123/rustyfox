@@ -1,0 +1,905 @@
+use std::{
+    collections::HashSet,
+    path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use rustyfox_core::{
+    model::AccountKind,
+    presets::lookup_preset_by_email,
+    vcard::ParsedVcardContact,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    EmlStore, StorageError, StorageStore,
+    eml_store::{hex_sha256, sanitize_path_segment},
+    mbox::{
+        DedupScope, FailedFolderImport, FolderImportTarget, ImportOptions,
+        import_folder_targets_controlled, is_symlink_or_reparse,
+    },
+};
+
+pub mod mozilla;
+
+#[cfg(test)]
+mod tests;
+
+/// Maximum bytes allowed when reading non-mbox config/metadata files from external client profiles.
+pub(crate) const MAX_INI_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_PREFS_JS_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_FOLDER_CACHE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_MSF_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_SIGNATURE_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_ADDRESS_BOOK_SQLITE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Safety margin added on top of estimated source bytes when verifying destination disk space:
+/// 1.0x for `.eml` copies + 0.25x for SQLite WAL & FTS5 trigram index + 32 MiB floor cushion.
+pub const DISK_INDEX_OVERHEAD_NUMERATOR: u64 = 125;
+pub const DISK_INDEX_OVERHEAD_DENOMINATOR: u64 = 100;
+pub const DISK_MIN_CUSHION_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    Thunderbird,
+    Betterbird,
+    SeaMonkey,
+}
+
+impl ClientKind {
+    pub fn stable_key(self) -> &'static str {
+        match self {
+            Self::Thunderbird => "thunderbird",
+            Self::Betterbird => "betterbird",
+            Self::SeaMonkey => "seamonkey",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Thunderbird => "Thunderbird",
+            Self::Betterbird => "Betterbird",
+            Self::SeaMonkey => "SeaMonkey",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceAccountKind {
+    LocalFolders,
+    Pop3,
+    Imap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageFormatKind {
+    Mbox,
+    Maildir,
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveredSecurityMode {
+    ImplicitTls,
+    StartTls,
+    Plaintext,
+    TryStartTls,
+}
+
+impl DiscoveredSecurityMode {
+    pub fn needs_tls_choice(self) -> bool {
+        matches!(self, Self::Plaintext | Self::TryStartTls)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct DiscoveredImapSettings {
+    pub email: String,
+    pub display_name: String,
+    pub username: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_security: DiscoveredSecurityMode,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: DiscoveredSecurityMode,
+    pub imap_auth_oauth: bool,
+    pub smtp_auth_oauth: bool,
+    pub requires_oauth_unsupported: bool,
+    pub needs_tls_choice: bool,
+    pub signature_text: String,
+    pub signature_html: Option<String>,
+    pub already_in_rustyfox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct DiscoveredAccountSummary {
+    pub id: String,
+    pub source_kind: SourceAccountKind,
+    pub display_name: String,
+    pub email: Option<String>,
+    pub storage_format: StorageFormatKind,
+    pub unsupported_format_label: Option<String>,
+    pub folder_count: usize,
+    pub estimated_bytes: u64,
+    pub has_local_mail: bool,
+    pub default_import_mail: bool,
+    pub imap_settings: Option<DiscoveredImapSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct DiscoveredProfileSummary {
+    pub id: String,
+    pub client_kind: ClientKind,
+    pub profile_name: String,
+    pub is_default: bool,
+    pub is_manual: bool,
+    pub client_running: bool,
+    pub running_reason: Option<String>,
+    pub accounts: Vec<DiscoveredAccountSummary>,
+    pub contacts_count: usize,
+    pub has_unsupported_legacy_contacts: bool,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct DiskSpaceCheck {
+    pub estimated_source_bytes: u64,
+    pub required_bytes: u64,
+    pub available_bytes: u64,
+    pub sufficient: bool,
+    pub shortfall_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct ClientImportSelection {
+    pub profile_id: String,
+    pub import_mail_account_ids: Vec<String>,
+    pub import_contacts: bool,
+    pub extract_imap_account_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct ClientImportProgress {
+    pub phase: String,
+    pub current_account: String,
+    pub current_folder: String,
+    pub folders_touched: usize,
+    pub imported_messages: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_expunged: usize,
+    pub failed_folders: usize,
+    pub contacts_added: usize,
+    pub contacts_merged: usize,
+    pub done: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct PendingAccountSetup {
+    pub source_client: ClientKind,
+    pub email: String,
+    pub display_name: String,
+    pub username: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_security: DiscoveredSecurityMode,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub smtp_security: DiscoveredSecurityMode,
+    pub imap_auth_oauth: bool,
+    pub smtp_auth_oauth: bool,
+    pub requires_oauth_unsupported: bool,
+    pub needs_tls_choice: bool,
+    pub signature_text: String,
+    pub signature_html: Option<String>,
+    pub already_in_rustyfox: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct ImportedArchiveResult {
+    pub archive_account_id: String,
+    pub archive_name: String,
+    pub folders_touched: usize,
+    pub imported: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_expunged: usize,
+    pub errors: usize,
+    pub failed_folders: Vec<FailedFolderImport>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct ClientImportResult {
+    pub cancelled: bool,
+    pub imported_messages: usize,
+    pub skipped_duplicates: usize,
+    pub skipped_expunged: usize,
+    pub folders_touched: usize,
+    pub failed_folders: Vec<FailedFolderImport>,
+    pub archives: Vec<ImportedArchiveResult>,
+    pub contacts_added: usize,
+    pub contacts_merged: usize,
+    pub contacts_skipped: usize,
+    pub pending_accounts: Vec<PendingAccountSetup>,
+    pub already_added_emails: Vec<String>,
+}
+
+/// Internal representation holding backend-only filesystem paths. Never serialized to frontend.
+#[derive(Debug, Clone)]
+pub struct DiscoveredAccountInternal {
+    pub summary: DiscoveredAccountSummary,
+    pub stable_key: String,
+    pub folder_targets: Vec<FolderImportTarget>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredAddressBookInternal {
+    pub path: PathBuf,
+    pub group_name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredProfileInternal {
+    pub summary: DiscoveredProfileSummary,
+    pub profile_dir: PathBuf,
+    pub profile_identity: String,
+    pub accounts: Vec<DiscoveredAccountInternal>,
+    pub address_books: Vec<DiscoveredAddressBookInternal>,
+    pub parsed_contacts: Vec<ParsedVcardContact>,
+}
+
+/// Injectable environment for client discovery and disk-space probing.
+///
+/// Production code calls [`DiscoveryEnvironment::from_system`], which respects the local process
+/// environment variable `RUSTYFOX_IMPORT_SCAN_ROOT` (never controllable by web content or IPC
+/// arguments) so manual QA and automated tests stay strictly isolated from real user profiles.
+#[derive(Debug, Clone, Default)]
+pub struct DiscoveryEnvironment {
+    pub appdata_roaming: Option<PathBuf>,
+    pub running_processes_override: Option<Vec<String>>,
+    pub available_disk_bytes_override: Option<u64>,
+}
+
+impl DiscoveryEnvironment {
+    pub fn from_system() -> Self {
+        let appdata_roaming = match std::env::var("RUSTYFOX_IMPORT_SCAN_ROOT") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("none")
+                    || trimmed == "0"
+                {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            Err(_) => std::env::var_os("APPDATA").map(PathBuf::from),
+        };
+
+        let running_processes_override =
+            std::env::var("RUSTYFOX_IMPORT_PROCESS_OVERRIDE").ok().map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                    Vec::new()
+                } else {
+                    trimmed
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                }
+            });
+
+        Self {
+            appdata_roaming,
+            running_processes_override,
+            available_disk_bytes_override: None,
+        }
+    }
+
+    pub fn with_roots(appdata_roaming: PathBuf) -> Self {
+        Self {
+            appdata_roaming: Some(appdata_roaming),
+            running_processes_override: Some(Vec::new()),
+            available_disk_bytes_override: None,
+        }
+    }
+
+    pub fn with_running_processes(mut self, procs: Vec<String>) -> Self {
+        self.running_processes_override =
+            Some(procs.into_iter().map(|p| p.to_ascii_lowercase()).collect());
+        self
+    }
+
+    pub fn with_available_disk_bytes(mut self, bytes: u64) -> Self {
+        self.available_disk_bytes_override = Some(bytes);
+        self
+    }
+
+    pub fn query_running_processes(&self) -> Vec<String> {
+        if let Some(ref injected) = self.running_processes_override {
+            return injected.clone();
+        }
+        detect_running_windows_processes()
+    }
+
+    pub fn query_available_disk_bytes(&self, target_dir: &Path) -> Result<u64, StorageError> {
+        if let Some(injected) = self.available_disk_bytes_override {
+            return Ok(injected);
+        }
+        available_space_for_path(target_dir)
+    }
+}
+
+/// Source-family abstraction so additional open-source clients (e.g. Claws Mail, Sylpheed) can be
+/// added cleanly alongside Mozilla-family clients without changing orchestration or UI contracts.
+pub trait ClientImportSource: Send + Sync {
+    fn source_id(&self) -> &'static str;
+
+    fn discover_profiles(
+        &self,
+        env: &DiscoveryEnvironment,
+        existing_imap_emails: &HashSet<String>,
+    ) -> Vec<DiscoveredProfileInternal>;
+
+    fn inspect_directory(
+        &self,
+        dir: &Path,
+        env: &DiscoveryEnvironment,
+        existing_imap_emails: &HashSet<String>,
+    ) -> Vec<DiscoveredProfileInternal>;
+}
+
+pub fn builtin_sources() -> Vec<Box<dyn ClientImportSource>> {
+    vec![Box::new(mozilla::MozillaImportSource)]
+}
+
+pub fn discover_clients(
+    env: &DiscoveryEnvironment,
+    existing_imap_emails: &HashSet<String>,
+) -> Vec<DiscoveredProfileInternal> {
+    let mut out = Vec::new();
+    let mut seen_identities = HashSet::new();
+    for source in builtin_sources() {
+        for prof in source.discover_profiles(env, existing_imap_emails) {
+            if seen_identities.insert(prof.profile_identity.clone()) {
+                out.push(prof);
+            }
+        }
+    }
+    out
+}
+
+pub fn inspect_manual_profile_dir(
+    dir: &Path,
+    env: &DiscoveryEnvironment,
+    existing_imap_emails: &HashSet<String>,
+) -> Vec<DiscoveredProfileInternal> {
+    let mut out = Vec::new();
+    let mut seen_identities = HashSet::new();
+    for source in builtin_sources() {
+        for prof in source.inspect_directory(dir, env, existing_imap_emails) {
+            if seen_identities.insert(prof.profile_identity.clone()) {
+                out.push(prof);
+            }
+        }
+    }
+    out
+}
+
+pub fn collect_existing_imap_emails(store: &StorageStore) -> Result<HashSet<String>, StorageError> {
+    let accounts = store.list_accounts()?;
+    Ok(accounts
+        .into_iter()
+        .filter(|a| a.kind == AccountKind::Imap)
+        .map(|a| a.email.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect())
+}
+
+pub fn estimate_required_disk_bytes(estimated_source_bytes: u64) -> u64 {
+    if estimated_source_bytes == 0 {
+        return 0;
+    }
+    let scaled = estimated_source_bytes
+        .saturating_mul(DISK_INDEX_OVERHEAD_NUMERATOR)
+        / DISK_INDEX_OVERHEAD_DENOMINATOR;
+    scaled.saturating_add(DISK_MIN_CUSHION_BYTES)
+}
+
+pub fn check_disk_space_for_selection(
+    profile: &DiscoveredProfileInternal,
+    selected_mail_account_ids: &[String],
+    data_dir: &Path,
+    env: &DiscoveryEnvironment,
+) -> Result<DiskSpaceCheck, StorageError> {
+    let selected_set: HashSet<&str> = selected_mail_account_ids.iter().map(String::as_str).collect();
+    let mut estimated_source_bytes = 0u64;
+    for acct in &profile.accounts {
+        if selected_set.contains(acct.summary.id.as_str())
+            && acct.summary.storage_format != StorageFormatKind::Unsupported
+        {
+            estimated_source_bytes =
+                estimated_source_bytes.saturating_add(acct.summary.estimated_bytes);
+        }
+    }
+    let required_bytes = estimate_required_disk_bytes(estimated_source_bytes);
+    let available_bytes = env.query_available_disk_bytes(data_dir)?;
+    let sufficient = available_bytes >= required_bytes;
+    let shortfall_bytes = required_bytes.saturating_sub(available_bytes);
+    Ok(DiskSpaceCheck {
+        estimated_source_bytes,
+        required_bytes,
+        available_bytes,
+        sufficient,
+        shortfall_bytes,
+    })
+}
+
+pub fn stable_archive_account_id(
+    client_kind: ClientKind,
+    profile_identity: &str,
+    account_stable_key: &str,
+    display_name: &str,
+) -> String {
+    let material = format!(
+        "{}\0{}\0{}",
+        client_kind.stable_key(),
+        profile_identity,
+        account_stable_key
+    );
+    let hash = hex_sha256(material.as_bytes());
+    let mut slug = sanitize_path_segment(display_name);
+    if slug.chars().count() > 24 {
+        slug = slug.chars().take(24).collect();
+    }
+    format!("archive_imp_{slug}_{}", &hash[..12])
+}
+
+pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    profile: &DiscoveredProfileInternal,
+    selection: &ClientImportSelection,
+    env: &DiscoveryEnvironment,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<ClientImportResult, StorageError> {
+    if profile.summary.client_running {
+        return Err(StorageError::InvalidInput(format!(
+            "source_client_running:{}",
+            profile.summary.client_kind.display_label()
+        )));
+    }
+
+    // Validate all requested opaque account IDs belong to this discovered profile.
+    let valid_ids: HashSet<&str> = profile
+        .accounts
+        .iter()
+        .map(|a| a.summary.id.as_str())
+        .collect();
+    for id in &selection.import_mail_account_ids {
+        if !valid_ids.contains(id.as_str()) {
+            return Err(StorageError::InvalidInput(format!(
+                "unknown import mail account id: {id}"
+            )));
+        }
+    }
+    for id in &selection.extract_imap_account_ids {
+        if !valid_ids.contains(id.as_str()) {
+            return Err(StorageError::InvalidInput(format!(
+                "unknown import imap account id: {id}"
+            )));
+        }
+    }
+
+    let disk = check_disk_space_for_selection(
+        profile,
+        &selection.import_mail_account_ids,
+        eml_store.data_root(),
+        env,
+    )?;
+    if !disk.sufficient {
+        return Err(StorageError::InvalidInput(format!(
+            "insufficient_disk_space:{}:{}:{}",
+            disk.available_bytes, disk.required_bytes, disk.shortfall_bytes
+        )));
+    }
+
+    let mut progress = ClientImportProgress {
+        phase: "preparing".to_string(),
+        ..ClientImportProgress::default()
+    };
+    on_progress(&progress);
+
+    let mut result = ClientImportResult::default();
+    let import_mail_set: HashSet<&str> = selection
+        .import_mail_account_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    for acct in &profile.accounts {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            result.cancelled = true;
+            break;
+        }
+        if !import_mail_set.contains(acct.summary.id.as_str()) {
+            continue;
+        }
+        if acct.summary.storage_format == StorageFormatKind::Unsupported
+            || acct.folder_targets.is_empty()
+        {
+            continue;
+        }
+
+        let archive_id = stable_archive_account_id(
+            profile.summary.client_kind,
+            &profile.profile_identity,
+            &acct.stable_key,
+            &acct.summary.display_name,
+        );
+        let archive_name = format_archive_display_name(
+            profile.summary.client_kind,
+            &profile.summary.profile_name,
+            &acct.summary.display_name,
+            acct.summary.source_kind == SourceAccountKind::Imap,
+        );
+
+        let opts = ImportOptions {
+            merge_account_id: None,
+            archive_account_id: Some(archive_id.clone()),
+            archive_name: archive_name.clone(),
+            dedup_scope: DedupScope::Folder,
+            continue_on_folder_error: true,
+            batch_size: 500,
+            ..ImportOptions::default()
+        };
+
+        let base_imported = result.imported_messages;
+        let base_dups = result.skipped_duplicates;
+        let base_expunged = result.skipped_expunged;
+        let base_folders = result.folders_touched;
+        let base_failed = result.failed_folders.len();
+        let acct_label = acct.summary.display_name.clone();
+
+        let outcome = import_folder_targets_controlled(
+            store,
+            eml_store,
+            &acct.folder_targets,
+            &opts,
+            cancel,
+            |sub| {
+                progress.phase = "mail".to_string();
+                progress.current_account = acct_label.clone();
+                progress.current_folder = sub.current_folder.clone();
+                progress.folders_touched = base_folders + sub.folders_touched;
+                progress.imported_messages = base_imported + sub.imported;
+                progress.skipped_duplicates = base_dups + sub.skipped_duplicates;
+                progress.skipped_expunged = base_expunged + sub.skipped_expunged;
+                progress.failed_folders = base_failed + sub.errors;
+                on_progress(&progress);
+            },
+        )?;
+
+        result.imported_messages += outcome.stats.imported;
+        result.skipped_duplicates += outcome.stats.skipped_duplicates;
+        result.skipped_expunged += outcome.stats.skipped_expunged;
+        result.folders_touched += outcome.stats.folders_touched;
+        for f in &outcome.failed_folders {
+            result.failed_folders.push(f.clone());
+        }
+        result.archives.push(ImportedArchiveResult {
+            archive_account_id: outcome.stats.account_id,
+            archive_name,
+            folders_touched: outcome.stats.folders_touched,
+            imported: outcome.stats.imported,
+            skipped_duplicates: outcome.stats.skipped_duplicates,
+            skipped_expunged: outcome.stats.skipped_expunged,
+            errors: outcome.stats.errors,
+            failed_folders: outcome.failed_folders,
+        });
+
+        if outcome.cancelled {
+            result.cancelled = true;
+            break;
+        }
+    }
+
+    if !result.cancelled && selection.import_contacts && !profile.parsed_contacts.is_empty() {
+        progress.phase = "contacts".to_string();
+        progress.current_account.clear();
+        progress.current_folder.clear();
+        on_progress(&progress);
+
+        let cstats = store.merge_imported_contacts(&profile.parsed_contacts)?;
+        result.contacts_added = cstats.added;
+        result.contacts_merged = cstats.merged;
+        result.contacts_skipped = cstats.skipped;
+        progress.contacts_added = cstats.added;
+        progress.contacts_merged = cstats.merged;
+    }
+
+    // Extract IMAP settings into pending accounts (in-memory only; never written to `accounts` DB
+    // until the user verifies and saves each account in AccountFormPanel).
+    let existing_emails = collect_existing_imap_emails(store)?;
+    let extract_set: HashSet<&str> = selection
+        .extract_imap_account_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let mut seen_pending_emails = HashSet::new();
+    for acct in &profile.accounts {
+        if !extract_set.contains(acct.summary.id.as_str()) {
+            continue;
+        }
+        let Some(ref imap) = acct.summary.imap_settings else {
+            continue;
+        };
+        let norm_email = imap.email.trim().to_ascii_lowercase();
+        if norm_email.is_empty() {
+            continue;
+        }
+        if existing_emails.contains(&norm_email) {
+            if !result
+                .already_added_emails
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&norm_email))
+            {
+                result.already_added_emails.push(imap.email.clone());
+            }
+            continue;
+        }
+        if !seen_pending_emails.insert(norm_email) {
+            continue;
+        }
+        result.pending_accounts.push(PendingAccountSetup {
+            source_client: profile.summary.client_kind,
+            email: imap.email.clone(),
+            display_name: imap.display_name.clone(),
+            username: imap.username.clone(),
+            imap_host: imap.imap_host.clone(),
+            imap_port: imap.imap_port,
+            imap_security: imap.imap_security,
+            smtp_host: imap.smtp_host.clone(),
+            smtp_port: imap.smtp_port,
+            smtp_security: imap.smtp_security,
+            imap_auth_oauth: imap.imap_auth_oauth,
+            smtp_auth_oauth: imap.smtp_auth_oauth,
+            requires_oauth_unsupported: imap.requires_oauth_unsupported,
+            needs_tls_choice: imap.needs_tls_choice,
+            signature_text: imap.signature_text.clone(),
+            signature_html: imap.signature_html.clone(),
+            already_in_rustyfox: false,
+        });
+    }
+
+    progress.phase = "done".to_string();
+    progress.done = true;
+    progress.cancelled = result.cancelled;
+    progress.failed_folders = result.failed_folders.len();
+    on_progress(&progress);
+
+    Ok(result)
+}
+
+fn format_archive_display_name(
+    client_kind: ClientKind,
+    profile_name: &str,
+    account_name: &str,
+    is_imap_offline_copy: bool,
+) -> String {
+    let client = client_kind.display_label();
+    let acct = account_name.trim();
+    let prof = profile_name.trim();
+    let suffix = if is_imap_offline_copy { " (离线归档)" } else { "" };
+    if prof.is_empty() || prof.eq_ignore_ascii_case("default") || prof.eq_ignore_ascii_case("default-release") {
+        format!("{client} · {acct}{suffix}")
+    } else {
+        format!("{client} ({prof}) · {acct}{suffix}")
+    }
+}
+
+pub(crate) fn is_microsoft_oauth_account(email: &str, imap_host: &str, smtp_host: &str) -> bool {
+    if let Some(preset) = lookup_preset_by_email(email)
+        && preset.requires_oauth
+    {
+        return true;
+    }
+    let hosts = [
+        imap_host.trim().to_ascii_lowercase(),
+        smtp_host.trim().to_ascii_lowercase(),
+    ];
+    hosts.iter().any(|h| {
+        h == "outlook.office365.com"
+            || h == "imap-mail.outlook.com"
+            || h == "smtp.office365.com"
+            || h == "smtp-mail.outlook.com"
+            || h.ends_with(".outlook.com")
+            || h.ends_with(".office365.com")
+    })
+}
+
+pub(crate) fn is_forbidden_credential_file(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "logins.json"
+            | "logins-backup.json"
+            | "key4.db"
+            | "key3.db"
+            | "signons.sqlite"
+            | "cert9.db"
+            | "cert8.db"
+            | "pkcs11.txt"
+            | "secmod.db"
+    )
+}
+
+/// Verify that `target` does not traverse symlinks/NTFS junctions and remains strictly within
+/// `jail_root`.
+pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<PathBuf, String> {
+    let root_meta =
+        std::fs::symlink_metadata(jail_root).map_err(|_| "jail root unavailable".to_string())?;
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
+        return Err("jail root is symlink or not a directory".to_string());
+    }
+    let canon_root =
+        std::fs::canonicalize(jail_root).map_err(|_| "cannot canonicalize jail root".to_string())?;
+
+    // Build an absolute candidate without following symlinks on any component.
+    let candidate = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        jail_root.join(target)
+    };
+
+    // Reject explicit `..` components in relative segments or traversal escaping root.
+    let mut normalized = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    return Err("path escapes root".to_string());
+                }
+            }
+            Component::Normal(seg) => normalized.push(seg),
+        }
+    }
+
+    // Check every existing path segment from `jail_root` down to `normalized` for symlinks/junctions.
+    let rel = normalized
+        .strip_prefix(jail_root)
+        .or_else(|_| normalized.strip_prefix(&canon_root))
+        .map_err(|_| "path outside profile boundary".to_string())?;
+
+    let mut cur = jail_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let meta =
+                    std::fs::symlink_metadata(&cur).map_err(|_| "path component missing".to_string())?;
+                if is_symlink_or_reparse(&meta) {
+                    return Err("refusing symlink or junction".to_string());
+                }
+            }
+            Component::CurDir => {}
+            _ => return Err("disallowed path component".to_string()),
+        }
+    }
+
+    let canon_target =
+        std::fs::canonicalize(&cur).map_err(|_| "cannot canonicalize target path".to_string())?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("canonical path outside profile boundary".to_string());
+    }
+    Ok(canon_target)
+}
+
+/// Check that a profile directory itself (which may be an absolute path from `profiles.ini` or
+/// manually chosen via system dialog) has no symlink/junction components on its leaf or ancestors
+/// within its root, and is a regular directory.
+pub(crate) fn verify_profile_dir_not_symlink(dir: &Path) -> Result<PathBuf, String> {
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("profile path contains parent traversal".to_string());
+    }
+    let meta =
+        std::fs::symlink_metadata(dir).map_err(|_| "profile directory unavailable".to_string())?;
+    if is_symlink_or_reparse(&meta) || !meta.is_dir() {
+        return Err("refusing symlink or non-directory profile".to_string());
+    }
+    // Also inspect immediate ancestors up to drive root for reparse points where readable.
+    let mut cur = dir.parent();
+    while let Some(parent) = cur {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        // Stop at drive root (e.g. `C:\`)
+        if parent.parent().is_none() {
+            break;
+        }
+        if let Ok(pmeta) = std::fs::symlink_metadata(parent)
+            && is_symlink_or_reparse(&pmeta)
+        {
+            return Err("profile ancestor is symlink or junction".to_string());
+        }
+        cur = parent.parent();
+    }
+    std::fs::canonicalize(dir).map_err(|_| "cannot canonicalize profile directory".to_string())
+}
+
+pub(crate) fn read_bounded_jailed_file(
+    jail_root: &Path,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && is_forbidden_credential_file(name)
+    {
+        return Err("credential files are never read".to_string());
+    }
+    let safe_path = resolve_jailed_path(jail_root, path)?;
+    let meta =
+        std::fs::symlink_metadata(&safe_path).map_err(|_| "file unavailable".to_string())?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err("file exceeds safety size limit".to_string());
+    }
+    std::fs::read(&safe_path).map_err(|_| "failed to read file".to_string())
+}
+
+fn available_space_for_path(target_dir: &Path) -> Result<u64, StorageError> {
+    let mut probe = target_dir.to_path_buf();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
+            _ => break,
+        }
+    }
+    fs4::available_space(&probe).map_err(StorageError::Io)
+}
+
+#[cfg(windows)]
+fn detect_running_windows_processes() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(output) = std::process::Command::new("tasklist.exe")
+        .args(["/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix('"')
+            && let Some(end) = rest.find('"')
+        {
+            let name = rest[..end].trim().to_ascii_lowercase();
+            if !name.is_empty() {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn detect_running_windows_processes() -> Vec<String> {
+    Vec::new()
+}

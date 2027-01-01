@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use chrono::{DateTime, Utc};
@@ -21,13 +22,33 @@ use crate::{
 pub const DEFAULT_MAX_MBOX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EML_FILE_BYTES: u64 = 128 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DedupScope {
+    /// Deduplicate by `Message-ID` across the entire target account (default for manual import
+    /// and merging into an existing IMAP account).
+    #[default]
+    Account,
+    /// Deduplicate only within the target folder so the same message kept in two folders is
+    /// preserved in both, while re-importing the same folder still adds zero duplicates.
+    Folder,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImportOptions {
     /// Optional target existing IMAP account ID to merge into (deduplicating by Message-ID).
     /// When `None`, creates/uses an isolated `LocalArchive` account.
     pub merge_account_id: Option<String>,
+    /// Optional explicit, deterministic `LocalArchive` account ID (ignored when
+    /// `merge_account_id` is set). Prevents collisions across different profiles/sources that
+    /// share the same display name.
+    pub archive_account_id: Option<String>,
     /// Display name for the created `LocalArchive` account (ignored when `merge_account_id` is set).
     pub archive_name: String,
+    /// Deduplication scope (`Account` by default; `Folder` for client migration).
+    pub dedup_scope: DedupScope,
+    /// When `true`, source folder open/read I/O errors are recorded in `failed_folders` and
+    /// remaining folders continue; fatal target DB / disk-full / `.eml` write errors still abort.
+    pub continue_on_folder_error: bool,
     /// Number of messages committed per SQLite transaction (recommended 500-1000).
     pub batch_size: usize,
     /// Maximum single message byte length before rejecting as malformed/oversized to prevent OOM.
@@ -38,11 +59,34 @@ impl Default for ImportOptions {
     fn default() -> Self {
         Self {
             merge_account_id: None,
+            archive_account_id: None,
             archive_name: "本地归档".to_string(),
+            dedup_scope: DedupScope::Account,
+            continue_on_folder_error: false,
             batch_size: 500,
             max_message_bytes: DEFAULT_MAX_MBOX_MESSAGE_BYTES,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct FailedFolderImport {
+    pub folder_name: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderImportTarget {
+    pub path: PathBuf,
+    pub folder_path: String,
+    pub is_maildir: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlledImportOutcome {
+    pub stats: ImportStats,
+    pub failed_folders: Vec<FailedFolderImport>,
+    pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -98,13 +142,56 @@ fn ensure_target_account(store: &StorageStore, opts: &ImportOptions) -> Result<S
             format!("merge target account not found: {existing_id}"),
         )));
     }
-    let slug = sanitize_path_segment(&opts.archive_name);
-    let acct_id = format!("archive_{slug}");
+    let acct_id = if let Some(ref explicit) = opts.archive_account_id
+        && !explicit.trim().is_empty()
+    {
+        explicit.trim().to_string()
+    } else {
+        let slug = sanitize_path_segment(&opts.archive_name);
+        format!("archive_{slug}")
+    };
     if store.get_account(&acct_id)?.is_none() {
         let acct = Account::new_local_archive(&acct_id, &opts.archive_name);
         store.upsert_account(&acct)?;
     }
     Ok(acct_id)
+}
+
+#[cfg(windows)]
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+fn sanitize_source_io_reason(err: &std::io::Error) -> String {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "file not found".to_string(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
+        std::io::ErrorKind::InvalidData => "invalid or corrupted file data".to_string(),
+        _ => format!("read error ({:?})", err.kind()),
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+enum FolderStreamError {
+    /// Non-fatal source read/open failure: isolate to this folder when `continue_on_folder_error`.
+    SourceIo(std::io::Error),
+    /// Fatal target DB, `.eml` write, or disk-full error: abort the entire import immediately.
+    Fatal(StorageError),
+}
+
+enum FolderStreamOutcome {
+    Completed,
+    Cancelled,
 }
 
 /// Stream-import a single Thunderbird `mbox` file or an entire Thunderbird Mail directory tree
@@ -130,10 +217,6 @@ pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
     mut on_progress: F,
 ) -> Result<ImportStats, StorageError> {
     let account_id = ensure_target_account(store, opts)?;
-    let mut stats = ImportStats {
-        account_id: account_id.clone(),
-        ..ImportStats::default()
-    };
 
     let mut targets: Vec<(PathBuf, String)> = Vec::new();
     if source_path.is_file() {
@@ -158,27 +241,146 @@ pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
     } else {
         opts.max_message_bytes.max(1024)
     };
+    let folder_targets: Vec<FolderImportTarget> = targets
+        .into_iter()
+        .map(|(path, folder_path)| FolderImportTarget {
+            path,
+            folder_path,
+            is_maildir: false,
+        })
+        .collect();
+    let outcome = import_folder_targets_inner(
+        store,
+        eml_store,
+        &account_id,
+        &folder_targets,
+        opts.dedup_scope,
+        opts.continue_on_folder_error,
+        batch_size,
+        max_msg_bytes,
+        None,
+        &mut on_progress,
+    )?;
+    Ok(outcome.stats)
+}
+
+/// Stream-import an explicit list of mbox or Maildir folder targets with cancellation,
+/// per-folder deduplication, deterministic archive IDs, and per-folder source error isolation.
+pub fn import_folder_targets_controlled<F: FnMut(&ImportProgress)>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    targets: &[FolderImportTarget],
+    opts: &ImportOptions,
+    cancel: Option<&AtomicBool>,
+    mut on_progress: F,
+) -> Result<ControlledImportOutcome, StorageError> {
+    let account_id = ensure_target_account(store, opts)?;
+    let batch_size = opts.batch_size.clamp(1, 5_000);
+    let max_msg_bytes = if opts.max_message_bytes == 0 {
+        DEFAULT_MAX_MBOX_MESSAGE_BYTES
+    } else {
+        opts.max_message_bytes.max(1024)
+    };
+    import_folder_targets_inner(
+        store,
+        eml_store,
+        &account_id,
+        targets,
+        opts.dedup_scope,
+        opts.continue_on_folder_error,
+        batch_size,
+        max_msg_bytes,
+        cancel,
+        &mut on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_folder_targets_inner(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account_id: &str,
+    targets: &[FolderImportTarget],
+    dedup_scope: DedupScope,
+    continue_on_folder_error: bool,
+    batch_size: usize,
+    max_msg_bytes: usize,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(&ImportProgress),
+) -> Result<ControlledImportOutcome, StorageError> {
+    let mut stats = ImportStats {
+        account_id: account_id.to_string(),
+        ..ImportStats::default()
+    };
+    let mut failed_folders = Vec::new();
+    let mut cancelled = false;
     let mut last_folder = String::new();
-    for (mbox_file, folder_path) in targets {
+
+    for target in targets {
+        if is_cancelled(cancel) {
+            cancelled = true;
+            break;
+        }
         stats.folders_touched += 1;
-        last_folder = folder_path.clone();
-        on_progress(&ImportProgress::from_stats("mbox", &folder_path, &stats, false));
-        import_single_mbox_streaming(
-            store,
-            eml_store,
-            &account_id,
-            &folder_path,
-            &mbox_file,
-            batch_size,
-            max_msg_bytes,
-            &mut stats,
-            &mut on_progress,
-        )?;
+        last_folder = target.folder_path.clone();
+        let phase = if target.is_maildir { "maildir" } else { "mbox" };
+        on_progress(&ImportProgress::from_stats(phase, &target.folder_path, &stats, false));
+
+        let res = if target.is_maildir {
+            import_single_maildir_streaming(
+                store,
+                eml_store,
+                account_id,
+                &target.folder_path,
+                &target.path,
+                dedup_scope,
+                batch_size,
+                max_msg_bytes,
+                cancel,
+                &mut stats,
+                on_progress,
+            )
+        } else {
+            import_single_mbox_streaming(
+                store,
+                eml_store,
+                account_id,
+                &target.folder_path,
+                &target.path,
+                dedup_scope,
+                batch_size,
+                max_msg_bytes,
+                cancel,
+                &mut stats,
+                on_progress,
+            )
+        };
+
+        match res {
+            Ok(FolderStreamOutcome::Completed) => {}
+            Ok(FolderStreamOutcome::Cancelled) => {
+                cancelled = true;
+                break;
+            }
+            Err(FolderStreamError::SourceIo(io_err)) if continue_on_folder_error => {
+                stats.errors += 1;
+                failed_folders.push(FailedFolderImport {
+                    folder_name: target.folder_path.clone(),
+                    reason: sanitize_source_io_reason(&io_err),
+                });
+            }
+            Err(FolderStreamError::SourceIo(io_err)) => return Err(StorageError::Io(io_err)),
+            Err(FolderStreamError::Fatal(err)) => return Err(err),
+        }
     }
 
     store.refresh_folder_unread_counts()?;
     on_progress(&ImportProgress::from_stats("mbox", &last_folder, &stats, true));
-    Ok(stats)
+    Ok(ControlledImportOutcome {
+        stats,
+        failed_folders,
+        cancelled,
+    })
 }
 
 fn collect_thunderbird_mbox_files(
@@ -354,21 +556,117 @@ fn is_mbox_separator(line: &[u8]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn flush_imported_message(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account_id: &str,
+    folder_id: &str,
+    folder_path: &str,
+    dedup_scope: DedupScope,
+    batch_size: usize,
+    raw_eml: &[u8],
+    tx_guard: &mut BatchTxGuard<'_>,
+    stats: &mut ImportStats,
+) -> Result<(), StorageError> {
+    if raw_eml.is_empty() {
+        return Ok(());
+    }
+    // Check Thunderbird X-Mozilla-Status before writing .eml or touching DB
+    let moz = parse_x_mozilla_status(raw_eml);
+    if let Some(st) = moz
+        && st.is_expunged
+    {
+        stats.skipped_expunged += 1;
+        return Ok(());
+    }
+    let is_read = moz.map(|m| m.is_read).unwrap_or(true);
+    let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
+
+    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
+    // Parse metadata first to obtain date_ts & dedup keys before committing to disk
+    let mut detail = parse_eml_bytes(
+        raw_eml,
+        ParseEmlParams {
+            id: msg_id.clone(),
+            account_id,
+            folder_id,
+            imap_uid: None,
+            eml_rel_path: String::new(),
+            content_sha256: String::new(),
+            is_read,
+            is_starred,
+        },
+    );
+
+    let is_dup = match dedup_scope {
+        DedupScope::Account => store.is_duplicate_message(
+            account_id,
+            folder_id,
+            detail.header.rfc_message_id.as_deref(),
+            &detail.header.subject,
+            detail.header.date_ts,
+        )?,
+        DedupScope::Folder => store.is_duplicate_message_in_folder(
+            folder_id,
+            detail.header.rfc_message_id.as_deref(),
+            &detail.header.subject,
+            detail.header.date_ts,
+        )?,
+    };
+    if is_dup {
+        stats.skipped_duplicates += 1;
+        return Ok(());
+    }
+
+    let (eml_rel_path, content_sha256) = eml_store.write_eml(
+        account_id,
+        folder_path,
+        detail.header.date_ts,
+        &msg_id,
+        raw_eml,
+    )?;
+    tx_guard.track_eml(eml_rel_path.clone());
+    detail.header.eml_rel_path = eml_rel_path;
+    detail.header.content_sha256 = content_sha256;
+
+    tx_guard.ensure_tx()?;
+    store.insert_message(&detail)?;
+    stats.imported += 1;
+    tx_guard.pending += 1;
+    if tx_guard.pending >= batch_size {
+        tx_guard.commit()?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn import_single_mbox_streaming(
     store: &StorageStore,
     eml_store: &EmlStore,
     account_id: &str,
     folder_path: &str,
     mbox_path: &Path,
+    dedup_scope: DedupScope,
     batch_size: usize,
     max_message_bytes: usize,
+    cancel: Option<&AtomicBool>,
     stats: &mut ImportStats,
     on_progress: &mut dyn FnMut(&ImportProgress),
-) -> Result<(), StorageError> {
-    let role = infer_folder_role(folder_path, &[]);
-    let folder = store.get_or_create_folder(account_id, folder_path, role)?;
+) -> Result<FolderStreamOutcome, FolderStreamError> {
+    let meta = std::fs::symlink_metadata(mbox_path).map_err(FolderStreamError::SourceIo)?;
+    if is_symlink_or_reparse(&meta) || !meta.is_file() {
+        return Err(FolderStreamError::SourceIo(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlink or non-regular mbox file",
+        )));
+    }
+    let file = File::open(mbox_path).map_err(FolderStreamError::SourceIo)?;
 
-    let file = File::open(mbox_path)?;
+    let role = infer_folder_role(folder_path, &[]);
+    let folder = store
+        .get_or_create_folder(account_id, folder_path, role)
+        .map_err(FolderStreamError::Fatal)?;
+
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut msg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
@@ -378,79 +676,21 @@ fn import_single_mbox_streaming(
     let mut tx_guard = BatchTxGuard::new(store, Some(eml_store));
     let mut processed = 0usize;
 
-    let flush_msg = |raw_eml: &[u8],
-                     tx_guard: &mut BatchTxGuard<'_>,
-                     stats: &mut ImportStats|
-     -> Result<(), StorageError> {
-        if raw_eml.is_empty() {
-            return Ok(());
-        }
-        // Check Thunderbird X-Mozilla-Status before writing .eml or touching DB
-        let moz = parse_x_mozilla_status(raw_eml);
-        if let Some(st) = moz
-            && st.is_expunged
-        {
-            stats.skipped_expunged += 1;
-            return Ok(());
-        }
-        let is_read = moz.map(|m| m.is_read).unwrap_or(true);
-        let is_starred = moz.map(|m| m.is_starred).unwrap_or(false);
-
-        let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-        // Parse metadata first to obtain date_ts & dedup keys before committing to disk
-        let mut detail = parse_eml_bytes(
-            raw_eml,
-            ParseEmlParams {
-                id: msg_id.clone(),
-                account_id,
-                folder_id: &folder.id,
-                imap_uid: None,
-                eml_rel_path: String::new(),
-                content_sha256: String::new(),
-                is_read,
-                is_starred,
-            },
-        );
-
-        if store.is_duplicate_message(
-            account_id,
-            &folder.id,
-            detail.header.rfc_message_id.as_deref(),
-            &detail.header.subject,
-            detail.header.date_ts,
-        )? {
-            stats.skipped_duplicates += 1;
-            return Ok(());
-        }
-
-        let (eml_rel_path, content_sha256) = eml_store.write_eml(
-            account_id,
-            folder_path,
-            detail.header.date_ts,
-            &msg_id,
-            raw_eml,
-        )?;
-        tx_guard.track_eml(eml_rel_path.clone());
-        detail.header.eml_rel_path = eml_rel_path;
-        detail.header.content_sha256 = content_sha256;
-
-        tx_guard.ensure_tx()?;
-        store.insert_message(&detail)?;
-        stats.imported += 1;
-        tx_guard.pending += 1;
-        if tx_guard.pending >= batch_size {
-            tx_guard.commit()?;
-        }
-        Ok(())
-    };
-
     let line_cap = max_message_bytes.saturating_add(1) as u64;
     loop {
+        if is_cancelled(cancel) {
+            tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+            return Ok(FolderStreamOutcome::Cancelled);
+        }
         line_buf.clear();
         if line_buf.capacity() > 1024 * 1024 {
             line_buf.shrink_to(64 * 1024);
         }
-        let n = reader.by_ref().take(line_cap).read_until(b'\n', &mut line_buf)?;
+        let n = reader
+            .by_ref()
+            .take(line_cap)
+            .read_until(b'\n', &mut line_buf)
+            .map_err(FolderStreamError::SourceIo)?;
         if n == 0 {
             break;
         }
@@ -478,7 +718,19 @@ fn import_single_mbox_streaming(
             } else if in_message {
                 // Trim optional trailing blank line that mbox places before next "From " separator
                 trim_trailing_mbox_separator_newline(&mut msg_buf);
-                flush_msg(&msg_buf, &mut tx_guard, stats)?;
+                flush_imported_message(
+                    store,
+                    eml_store,
+                    account_id,
+                    &folder.id,
+                    folder_path,
+                    dedup_scope,
+                    batch_size,
+                    &msg_buf,
+                    &mut tx_guard,
+                    stats,
+                )
+                .map_err(FolderStreamError::Fatal)?;
                 processed += 1;
                 if processed.is_multiple_of(50) || tx_guard.pending == 0 {
                     on_progress(&ImportProgress::from_stats("mbox", folder_path, stats, false));
@@ -504,13 +756,134 @@ fn import_single_mbox_streaming(
         }
     }
 
-    if in_message && !skipping_oversized && !msg_buf.is_empty() {
+    if !is_cancelled(cancel) && in_message && !skipping_oversized && !msg_buf.is_empty() {
         trim_trailing_mbox_separator_newline(&mut msg_buf);
-        flush_msg(&msg_buf, &mut tx_guard, stats)?;
+        flush_imported_message(
+            store,
+            eml_store,
+            account_id,
+            &folder.id,
+            folder_path,
+            dedup_scope,
+            batch_size,
+            &msg_buf,
+            &mut tx_guard,
+            stats,
+        )
+        .map_err(FolderStreamError::Fatal)?;
     }
 
-    tx_guard.commit()?;
-    Ok(())
+    tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+    if is_cancelled(cancel) {
+        Ok(FolderStreamOutcome::Cancelled)
+    } else {
+        Ok(FolderStreamOutcome::Completed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_single_maildir_streaming(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account_id: &str,
+    folder_path: &str,
+    maildir_path: &Path,
+    dedup_scope: DedupScope,
+    batch_size: usize,
+    max_message_bytes: usize,
+    cancel: Option<&AtomicBool>,
+    stats: &mut ImportStats,
+    on_progress: &mut dyn FnMut(&ImportProgress),
+) -> Result<FolderStreamOutcome, FolderStreamError> {
+    let dir_meta = std::fs::symlink_metadata(maildir_path).map_err(FolderStreamError::SourceIo)?;
+    if is_symlink_or_reparse(&dir_meta) || !dir_meta.is_dir() {
+        return Err(FolderStreamError::SourceIo(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlink or non-directory maildir folder",
+        )));
+    }
+
+    let mut msg_files: Vec<PathBuf> = Vec::new();
+    for sub in ["cur", "new"] {
+        let sub_dir = maildir_path.join(sub);
+        let Ok(sub_meta) = std::fs::symlink_metadata(&sub_dir) else {
+            continue;
+        };
+        if is_symlink_or_reparse(&sub_meta) || !sub_meta.is_dir() {
+            continue;
+        }
+        let entries = std::fs::read_dir(&sub_dir).map_err(FolderStreamError::SourceIo)?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(FolderStreamError::SourceIo)?;
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                stats.errors += 1;
+                continue;
+            };
+            if is_symlink_or_reparse(&meta) || !meta.is_file() {
+                continue;
+            }
+            msg_files.push(path);
+        }
+    }
+    msg_files.sort();
+
+    let role = infer_folder_role(folder_path, &[]);
+    let folder = store
+        .get_or_create_folder(account_id, folder_path, role)
+        .map_err(FolderStreamError::Fatal)?;
+
+    let mut tx_guard = BatchTxGuard::new(store, Some(eml_store));
+    let mut processed = 0usize;
+    let max_u64 = max_message_bytes as u64;
+
+    for msg_path in msg_files {
+        if is_cancelled(cancel) {
+            tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+            return Ok(FolderStreamOutcome::Cancelled);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&msg_path) else {
+            stats.errors += 1;
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 || meta.len() > max_u64 {
+            if meta.len() > max_u64 {
+                stats.errors += 1;
+            }
+            continue;
+        }
+        let raw_eml = match std::fs::read(&msg_path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                stats.errors += 1;
+                continue;
+            }
+        };
+        flush_imported_message(
+            store,
+            eml_store,
+            account_id,
+            &folder.id,
+            folder_path,
+            dedup_scope,
+            batch_size,
+            &raw_eml,
+            &mut tx_guard,
+            stats,
+        )
+        .map_err(FolderStreamError::Fatal)?;
+        processed += 1;
+        if processed.is_multiple_of(50) || tx_guard.pending == 0 {
+            on_progress(&ImportProgress::from_stats("maildir", folder_path, stats, false));
+        }
+    }
+
+    tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+    if is_cancelled(cancel) {
+        Ok(FolderStreamOutcome::Cancelled)
+    } else {
+        Ok(FolderStreamOutcome::Completed)
+    }
 }
 
 fn trim_trailing_mbox_separator_newline(buf: &mut Vec<u8>) {

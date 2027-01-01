@@ -173,6 +173,38 @@ impl StorageStore {
         Ok(fallback.is_some())
     }
 
+    /// Check whether a message already exists in the given folder only, preserving copies of
+    /// the same `Message-ID` that intentionally live in different folders while still
+    /// preventing duplicates on repeated imports.
+    pub fn is_duplicate_message_in_folder(
+        &self,
+        folder_id: &str,
+        rfc_message_id: Option<&str>,
+        subject: &str,
+        date_ts: i64,
+    ) -> Result<bool, StorageError> {
+        if let Some(mid) = rfc_message_id
+            && !mid.trim().is_empty()
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT 1 FROM messages WHERE folder_id = ?1 AND rfc_message_id = ?2 LIMIT 1",
+            )?;
+            let found: Option<i64> = stmt
+                .query_row(params![folder_id, mid], |r| r.get(0))
+                .optional()?;
+            if found.is_some() {
+                return Ok(true);
+            }
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT 1 FROM messages WHERE folder_id = ?1 AND subject = ?2 AND date_ts = ?3 LIMIT 1",
+        )?;
+        let fallback: Option<i64> = stmt
+            .query_row(params![folder_id, subject, date_ts], |r| r.get(0))
+            .optional()?;
+        Ok(fallback.is_some())
+    }
+
     pub fn find_visible_participants_by_rfc_message_id(
         &self,
         account_id: &str,

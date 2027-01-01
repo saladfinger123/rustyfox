@@ -25,6 +25,7 @@ pub use accounts_folders::{
     FolderIdRedirect, FolderStats, FolderSyncSnapshot, GhostFolderMergeItem,
     GhostFolderReconcileReport, ListedServerFolder, RebuildMessageRow, ResolvedRoleFolder,
 };
+pub use contacts_signatures::ContactMergeStats;
 pub use divergence::{
     DIVERGENCE_MASS_MISSING_MIN_COUNT, DIVERGENCE_MASS_MISSING_MIN_PERCENT,
     DIVERGENCE_SERVER_EMPTY_MIN_LOCAL, DivergenceUploadCandidate, ExpungedClassification,
