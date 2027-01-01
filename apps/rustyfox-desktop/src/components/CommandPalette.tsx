@@ -294,8 +294,8 @@ export function CommandPalette({
   const [previewDetail, setPreviewDetail] = useState<RenderedMessage | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
-  const [actionMenuOpen, setActionMenuOpen] = useState(false);
-  const [labelSubmenuOpen, setLabelSubmenuOpen] = useState(false);
+  const [actionMenuForKey, setActionMenuForKey] = useState<string | null>(null);
+  const [labelSubmenuForKey, setLabelSubmenuForKey] = useState<string | null>(null);
   const [previewAttachTarget, setPreviewAttachTarget] = useState<{
     messageId: string;
     partIndex: number;
@@ -311,8 +311,8 @@ export function CommandPalette({
     setActiveIndex(0);
     setSlashMode("root");
     setSlashIndex(0);
-    setActionMenuOpen(false);
-    setLabelSubmenuOpen(false);
+    setActionMenuForKey(null);
+    setLabelSubmenuForKey(null);
     setRecentItems(readRecentPaletteItems());
     previewCacheRef.current = {};
     setPreviewDetail(null);
@@ -841,12 +841,9 @@ export function CommandPalette({
   }, [rows.length]);
 
   const activeRow = rows[activeIndex] ?? null;
-
-  // Close inline action menu if active row changes
-  useEffect(() => {
-    setActionMenuOpen(false);
-    setLabelSubmenuOpen(false);
-  }, [activeRow?.key]);
+  const activeRowKey = activeRow?.key ?? null;
+  const actionMenuOpen = Boolean(activeRowKey && actionMenuForKey === activeRowKey);
+  const labelSubmenuOpen = Boolean(actionMenuOpen && labelSubmenuForKey === activeRowKey);
 
   // Live preview card for focused mail rows (strictly plain text, zero remote images)
   const focusedMailId =
@@ -984,11 +981,11 @@ export function CommandPalette({
         if (lk === "u") {
           void onToggleReadMessage?.(msgId, !isRead);
           setMailResults((prev) => prev.map((m) => (m.id === msgId ? { ...m, is_read: !isRead } : m)));
-          setActionMenuOpen(false);
+          setActionMenuForKey(null);
           return true;
         }
         if (lk === "l") {
-          setLabelSubmenuOpen((v) => !v);
+          setLabelSubmenuForKey((cur) => (cur === activeRow.key ? null : activeRow.key));
           return true;
         }
       } else if (activeRow.kind === "contact") {
@@ -1008,7 +1005,7 @@ export function CommandPalette({
             ?.writeText(email)
             .then(() => toast.success(t("cmdk.emailCopied", { email })))
             .catch((err) => toast.error(t("modal.opFailed", { err: String(err) })));
-          setActionMenuOpen(false);
+          setActionMenuForKey(null);
           return true;
         }
       } else if (activeRow.kind === "attachment" || activeRow.kind === "recent_attach") {
@@ -1023,7 +1020,7 @@ export function CommandPalette({
         const folderId =
           activeRow.kind === "attachment" ? activeRow.att.folder_id : activeRow.item.folderId;
         if (lk === "p") {
-          setActionMenuOpen(false);
+          setActionMenuForKey(null);
           setPreviewAttachTarget({ messageId, partIndex, filename });
           return true;
         }
@@ -1090,9 +1087,9 @@ export function CommandPalette({
         e.preventDefault();
         e.stopImmediatePropagation();
         if (ks.labelSubmenuOpen) {
-          setLabelSubmenuOpen(false);
+          setLabelSubmenuForKey(null);
         } else if (ks.actionMenuOpen) {
-          setActionMenuOpen(false);
+          setActionMenuForKey(null);
         } else if (ks.slashActive && ks.slashMode !== "root") {
           setSlashMode("root");
           setSlashIndex(0);
@@ -1274,9 +1271,9 @@ export function CommandPalette({
               }
               if (e.key === "Enter" && e.altKey && !e.ctrlKey && !e.metaKey) {
                 e.preventDefault();
-                if (canOpenActions) {
-                  setActionMenuOpen((v) => !v);
-                  setLabelSubmenuOpen(false);
+                if (canOpenActions && activeRowKey) {
+                  setActionMenuForKey((cur) => (cur === activeRowKey ? null : activeRowKey));
+                  setLabelSubmenuForKey(null);
                 }
                 return;
               }
@@ -1548,8 +1545,8 @@ export function CommandPalette({
                               className="rf-popover-item"
                               onClick={() => {
                                 void onToggleLabelMessage?.(msgId, lbl.name, true);
-                                setLabelSubmenuOpen(false);
-                                setActionMenuOpen(false);
+                                setLabelSubmenuForKey(null);
+                                setActionMenuForKey(null);
                               }}
                             >
                               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
