@@ -2711,13 +2711,13 @@ mod tests {
         let lf_mbox = format!(
             "From \n\
              From: lf1@example.com\n\
-             Subject: LF Bare One\n\
+             Subject: UnixNewline UniqueFirst\n\
              Message-ID: <lf-bare-1@example.com>\n\n\
              From body-before-long-line\n\
              {big_body_line}\n\n\
              From \n\
              From: lf2@example.com\n\
-             Subject: LF Bare Two\n\
+             Subject: UnixNewline UniqueSecond\n\
              Message-ID: <lf-bare-2@example.com>\n\n\
              Body two.\n\
              From eof-only-line"
@@ -2735,12 +2735,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stats_lf.imported, 2);
-        let lf1 = store.search_messages("LF Bare One", 5).unwrap();
+        let lf1 = store.search_messages("UnixNewline UniqueFirst", 5).unwrap();
+        assert_eq!(lf1.len(), 1);
         let d_lf1 = store.get_message_detail(&lf1[0].id).unwrap().unwrap();
         assert!(d_lf1.text_body.contains("From body-before-long-line"));
         assert!(d_lf1.text_body.contains("BIGLINE_START_"));
         assert!(d_lf1.text_body.contains("_BIGLINE_END"));
-        let lf2 = store.search_messages("LF Bare Two", 5).unwrap();
+        let lf2 = store.search_messages("UnixNewline UniqueSecond", 5).unwrap();
+        assert_eq!(lf2.len(), 1);
         let d_lf2 = store.get_message_detail(&lf2[0].id).unwrap().unwrap();
         assert!(d_lf2.text_body.contains("From eof-only-line"));
 
