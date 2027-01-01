@@ -15,6 +15,7 @@
 
 ### Security
 - **HTML Sanitizer (`RUSTSEC-2026-0756`)**: Updated `ammonia` from `4.2.7` to `4.2.9` in both root and `apps/rustyfox-desktop/src-tauri` lockfiles to mitigate crashes from deeply nested `<style>` CSS in incoming email HTML, with a regression test in `rustyfox-core`.
+- **Linux-Only Lockfile Update (`RUSTSEC-2026-0752`)**: Updated `zbus` (`5.19.2 → 5.19.3`, `6.11.1 → 6.12.0`) and companion `zbus_macros` / `zbus_utils` entries in `apps/rustyfox-desktop/src-tauri/Cargo.lock` to clear the advisory; `zbus` is only compiled on Linux targets and does not affect Windows binaries.
 
 ### Changed
 - **Documentation & Consistency**: Corrected `AGENTS.md` MCP tool and resource counts (`24` tools, `4` resources + `2` templates). No changes to MCP tools (remains `24` tools; adding accounts involves credentials and stays excluded from MCP; `skills/rustyfox/SKILL.md` bumped to `0.4.3` with no functional changes) or SQLite database schema (remains **v19**).
