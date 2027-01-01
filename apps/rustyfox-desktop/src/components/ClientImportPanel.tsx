@@ -152,16 +152,83 @@ export function ClientImportPanel({
   const initialPersistedResultRef = useRef(persistedResult);
   const onResultChangeRef = useRef(onResultChange);
   onResultChangeRef.current = onResultChange;
+  const onDataChangedRef = useRef(onDataChanged);
+  onDataChangedRef.current = onDataChanged;
   const runScanRef = useRef(runScan);
   runScanRef.current = runScan;
+  const inFlightStartRef = useRef(false);
 
   useEffect(() => {
     let cancelled = false;
-    void (async () => {
+    let unlisten: (() => void) | null = null;
+    let receivedTerminalDone = false;
+
+    const settleAfterTerminalDone = async () => {
+      if (inFlightStartRef.current) return;
       try {
         const snap = await api.getClientImportState();
         if (cancelled) return;
+        if (snap && snap.phase === "finished" && snap.result) {
+          setResult(snap.result);
+          onResultChangeRef.current?.(snap.result);
+          setStep("result");
+          setScanning(false);
+          onDataChangedRef.current();
+          return;
+        }
+        if (snap && snap.phase === "idle") {
+          setProgress(null);
+          setStep("discover");
+          await runScanRef.current();
+        }
+      } catch {
+        // ignore transient query errors
+      }
+    };
+
+    void (async () => {
+      // 1. Subscribe BEFORE querying initial state so a `done=true` event emitted between
+      //    subscribe and the first `getClientImportState()` response can never be missed.
+      if (isTauriRuntime()) {
+        try {
+          const fn = await listen<ClientImportProgress>("client-import-progress", (ev) => {
+            if (cancelled) return;
+            setProgress(ev.payload);
+            if (ev.payload.done) {
+              receivedTerminalDone = true;
+              void settleAfterTerminalDone();
+            }
+          });
+          if (cancelled) {
+            fn();
+            return;
+          }
+          unlisten = fn;
+        } catch {
+          // Non-Tauri or mocked environment without event listener plugin
+        }
+      }
+
+      if (cancelled) return;
+
+      // 2. Query backend runtime state AFTER the event listener is active.
+      try {
+        const snap = await api.getClientImportState();
+        if (cancelled) return;
+        if (snap && snap.phase === "finished" && snap.result) {
+          setResult(snap.result);
+          onResultChangeRef.current?.(snap.result);
+          setStep("result");
+          setScanning(false);
+          return;
+        }
         if (snap && snap.phase === "running") {
+          // If a terminal `done=true` arrived while the initial query was in flight, do not
+          // clobber with stale `running` state — re-read the committed final state instead.
+          if (receivedTerminalDone) {
+            void settleAfterTerminalDone();
+            return;
+          }
           setProgress(
             snap.progress ?? {
               phase: "preparing",
@@ -183,17 +250,11 @@ export function ClientImportPanel({
           setScanning(false);
           return;
         }
-        if (snap && snap.phase === "finished" && snap.result) {
-          setResult(snap.result);
-          onResultChangeRef.current?.(snap.result);
-          setStep("result");
-          setScanning(false);
-          return;
-        }
       } catch {
         // Fallback to local persisted result or fresh scan if state query is unavailable.
       }
-      if (cancelled) return;
+
+      if (cancelled || receivedTerminalDone) return;
       if (initialPersistedResultRef.current) {
         setResult(initialPersistedResultRef.current);
         setStep("result");
@@ -202,43 +263,12 @@ export function ClientImportPanel({
       }
       await runScanRef.current();
     })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
 
-  useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let cancelled = false;
-    let unlisten: (() => void) | null = null;
-    void listen<ClientImportProgress>("client-import-progress", (ev) => {
-      if (cancelled) return;
-      setProgress(ev.payload);
-      if (ev.payload.done) {
-        void api
-          .getClientImportState()
-          .then((snap) => {
-            if (cancelled) return;
-            if (snap && snap.phase === "finished" && snap.result) {
-              setResult(snap.result);
-              onResultChange?.(snap.result);
-              setStep("result");
-              onDataChanged();
-            }
-          })
-          .catch(() => {});
-      }
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [onDataChanged, onResultChange]);
+  }, []);
 
   const mailIdsKey = useMemo(
     () => Array.from(selectedMailIds).sort().join(","),
@@ -371,6 +401,7 @@ export function ClientImportPanel({
       done: false,
       cancelled: false,
     });
+    inFlightStartRef.current = true;
     try {
       const res = await api.startClientImport({
         profile_id: activeProfile.id,
@@ -386,6 +417,7 @@ export function ClientImportPanel({
       setStep("discover");
       toast.error(t("cimp.importFailed", { err: String(err) }));
     } finally {
+      inFlightStartRef.current = false;
       setCancelling(false);
     }
   };

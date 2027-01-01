@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { emit } from "@tauri-apps/api/event";
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { AccountFormPanel } from "../components/AccountFormPanel";
@@ -924,5 +925,175 @@ describe("Import from other email clients UI & prefill flow", () => {
     // SMTP mismatch notice for old prefill domain must also disappear
     expect(screen.queryByTestId("acct-smtp-username-notice")).toBeNull();
     warnSpy.mockRestore();
+  });
+
+  it("race1: remounting while running and later receiving done event transitions smoothly to result", async () => {
+    mockWindows("main");
+    let backendPhase: ClientImportStateSnapshot = {
+      phase: "running",
+      profile_id: "imp_prof_1",
+      progress: {
+        phase: "mail",
+        current_account: "Thunderbird · 本地文件夹",
+        current_folder: "收件箱",
+        folders_touched: 1,
+        imported_messages: 10,
+        skipped_duplicates: 0,
+        skipped_expunged: 0,
+        failed_folders: 0,
+        failed_messages: 0,
+        contacts_added: 0,
+        contacts_merged: 0,
+        done: false,
+        cancelled: false,
+      },
+      result: null,
+    };
+
+    mockIPC(
+      (cmd) => {
+        if (cmd === "get_client_import_state") return backendPhase;
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    const onDataChanged = vi.fn();
+    render(
+      <I18nProvider locale="zh-CN">
+        <ClientImportPanel
+          accounts={[]}
+          completedPendingEmails={[]}
+          onDataChanged={onDataChanged}
+          onSetupPendingAccount={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByTestId("client-import-progress")).toBeTruthy();
+
+    // Backend commits `finished` state FIRST, then emits `done=true`
+    backendPhase = {
+      phase: "finished",
+      profile_id: "imp_prof_1",
+      progress: null,
+      result: MOCK_IMPORT_RESULT,
+    };
+
+    await act(async () => {
+      await emit("client-import-progress", {
+        phase: "done",
+        current_account: "",
+        current_folder: "",
+        folders_touched: 4,
+        imported_messages: 42,
+        skipped_duplicates: 3,
+        skipped_expunged: 1,
+        failed_folders: 1,
+        failed_messages: 0,
+        contacts_added: 12,
+        contacts_merged: 3,
+        done: true,
+        cancelled: false,
+      });
+    });
+
+    const resultEl = await screen.findByTestId("client-import-result");
+    expect(resultEl.textContent).toContain("42");
+    expect(onDataChanged).toHaveBeenCalled();
+  });
+
+  it("race2: completing between subscribe and initial getClientImportState response still reaches result", async () => {
+    mockWindows("main");
+    let queryCount = 0;
+    let resolveFirstQuery!: (snap: ClientImportStateSnapshot) => void;
+    const firstQueryPromise = new Promise<ClientImportStateSnapshot>((resolve) => {
+      resolveFirstQuery = resolve;
+    });
+
+    const staleRunning: ClientImportStateSnapshot = {
+      phase: "running",
+      profile_id: "imp_prof_1",
+      progress: {
+        phase: "mail",
+        current_account: "Thunderbird · 本地文件夹",
+        current_folder: "收件箱",
+        folders_touched: 1,
+        imported_messages: 25,
+        skipped_duplicates: 0,
+        skipped_expunged: 0,
+        failed_folders: 0,
+        failed_messages: 0,
+        contacts_added: 0,
+        contacts_merged: 0,
+        done: false,
+        cancelled: false,
+      },
+      result: null,
+    };
+    const committedFinished: ClientImportStateSnapshot = {
+      phase: "finished",
+      profile_id: "imp_prof_1",
+      progress: null,
+      result: MOCK_IMPORT_RESULT,
+    };
+
+    mockIPC(
+      (cmd) => {
+        if (cmd === "get_client_import_state") {
+          queryCount += 1;
+          if (queryCount === 1) return firstQueryPromise;
+          return committedFinished;
+        }
+        return null;
+      },
+      { shouldMockEvents: true },
+    );
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <ClientImportPanel
+          accounts={[]}
+          completedPendingEmails={[]}
+          onDataChanged={vi.fn()}
+          onSetupPendingAccount={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    // Wait until subscription succeeded and the initial `get_client_import_state` is in flight
+    await waitFor(() => {
+      expect(queryCount).toBe(1);
+    });
+
+    // `done=true` arrives AFTER subscribe, BEFORE the first query resolves!
+    await act(async () => {
+      await emit("client-import-progress", {
+        phase: "done",
+        current_account: "",
+        current_folder: "",
+        folders_touched: 4,
+        imported_messages: 42,
+        skipped_duplicates: 3,
+        skipped_expunged: 1,
+        failed_folders: 1,
+        failed_messages: 0,
+        contacts_added: 12,
+        contacts_merged: 3,
+        done: true,
+        cancelled: false,
+      });
+    });
+
+    // Even if the in-flight first query now resolves with a stale `running` snapshot,
+    // the component MUST NOT revert to Step 2 and must stay on Step 3 Result!
+    await act(async () => {
+      resolveFirstQuery(staleRunning);
+      await Promise.resolve();
+    });
+
+    const resultEl = await screen.findByTestId("client-import-result");
+    expect(resultEl.textContent).toContain("42");
+    expect(screen.queryByTestId("client-import-progress")).toBeNull();
   });
 });

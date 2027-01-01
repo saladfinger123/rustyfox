@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustyfox_storage::{
     ClientImportProgress, ClientImportResult, ClientImportSelection, DiscoveredProfileSummary,
@@ -166,7 +166,7 @@ pub(crate) async fn start_client_import_with_env<F>(
     state: &AppState,
     selection: ClientImportSelection,
     env: DiscoveryEnvironment,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<ClientImportResult, String>
 where
     F: FnMut(&ClientImportProgress) + Send + 'static,
@@ -222,35 +222,103 @@ where
     let runtime_arc = Arc::clone(&state.client_import_runtime);
     let profile_id_for_state = selection.profile_id.clone();
     let finished_profile_id = selection.profile_id.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let store = pool.get().map_err(|e| e.to_string())?;
-        let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-        execute_client_import(
-            &store,
-            &eml_store,
-            &profile,
-            &selection,
-            &env,
-            is_zh,
-            Some(&cancel_token),
-            |p| {
-                if let Ok(mut rt) = runtime_arc.lock() {
-                    rt.phase = "running".to_string();
-                    rt.profile_id = Some(profile_id_for_state.clone());
-                    rt.progress = Some(p.clone());
-                }
-                on_progress(p);
-            },
-        )
-        .map_err(|e| localize_client_import_error(&e.to_string(), is_zh))
+    let emit_cb = Arc::new(Mutex::new(on_progress));
+    let emit_cb_bg = Arc::clone(&emit_cb);
+
+    let bg_outcome = tokio::task::spawn_blocking(move || {
+        let mut held_done: Option<ClientImportProgress> = None;
+        let exec_res = (|| -> Result<ClientImportResult, String> {
+            let store = pool.get().map_err(|e| e.to_string())?;
+            let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+            execute_client_import(
+                &store,
+                &eml_store,
+                &profile,
+                &selection,
+                &env,
+                is_zh,
+                Some(&cancel_token),
+                |p| {
+                    if p.done {
+                        // Hold `done=true` until AppState commits `finished` + result so
+                        // listeners querying `get_client_import_state` never observe stale `running`.
+                        held_done = Some(p.clone());
+                        return;
+                    }
+                    if let Ok(mut rt) = runtime_arc.lock() {
+                        rt.phase = "running".to_string();
+                        rt.profile_id = Some(profile_id_for_state.clone());
+                        rt.progress = Some(p.clone());
+                    }
+                    if let Ok(mut cb) = emit_cb_bg.lock() {
+                        cb(p);
+                    }
+                },
+            )
+            .map_err(|e| localize_client_import_error(&e.to_string(), is_zh))
+        })();
+        (exec_res, held_done)
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await;
 
-    state.mark_client_import_finished(&finished_profile_id, res.clone());
-    cleanup.finished = true;
+    match bg_outcome {
+        Ok((Ok(res), held_done)) => {
+            // Commit terminal state and release cancel slot BEFORE emitting `done=true`.
+            state.mark_client_import_finished(&finished_profile_id, res.clone());
+            state.clear_client_import_cancel_token();
+            cleanup.finished = true;
 
-    Ok(res)
+            let done_prog = held_done.unwrap_or_else(|| ClientImportProgress {
+                phase: "done".to_string(),
+                current_account: String::new(),
+                current_folder: String::new(),
+                folders_touched: res.folders_touched,
+                imported_messages: res.imported_messages,
+                skipped_duplicates: res.skipped_duplicates,
+                skipped_expunged: res.skipped_expunged,
+                failed_folders: res.failed_folders.len(),
+                failed_messages: res.failed_messages_count,
+                contacts_added: res.contacts_added,
+                contacts_merged: res.contacts_merged,
+                done: true,
+                cancelled: res.cancelled,
+            });
+            if let Ok(mut cb) = emit_cb.lock() {
+                cb(&done_prog);
+            }
+            Ok(res)
+        }
+        Ok((Err(err), _)) => {
+            state.clear_client_import_cancel_token();
+            state.mark_client_import_idle_if_running();
+            cleanup.finished = true;
+
+            let err_done = ClientImportProgress {
+                phase: "error".to_string(),
+                done: true,
+                ..ClientImportProgress::default()
+            };
+            if let Ok(mut cb) = emit_cb.lock() {
+                cb(&err_done);
+            }
+            Err(err)
+        }
+        Err(join_err) => {
+            state.clear_client_import_cancel_token();
+            state.mark_client_import_idle_if_running();
+            cleanup.finished = true;
+
+            let err_done = ClientImportProgress {
+                phase: "error".to_string(),
+                done: true,
+                ..ClientImportProgress::default()
+            };
+            if let Ok(mut cb) = emit_cb.lock() {
+                cb(&err_done);
+            }
+            Err(join_err.to_string())
+        }
+    }
 }
 
 #[tauri::command]

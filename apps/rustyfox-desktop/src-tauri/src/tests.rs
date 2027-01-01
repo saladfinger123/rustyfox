@@ -1843,3 +1843,112 @@ use crate::{
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn done_event_fires_only_after_finished_or_idle_state_is_committed() {
+        use rustyfox_storage::{ClientImportSelection, DiscoveryEnvironment};
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!("rf_done_race_{}", Uuid::new_v4().simple()));
+        let data_dir = dir.join("data");
+        let prof_dir = dir.join("prof");
+        let lf = prof_dir.join("Mail").join("Local Folders");
+        std::fs::create_dir_all(&lf).unwrap();
+        std::fs::write(
+            lf.join("Inbox"),
+            "From a@example.com Fri Dec 20 08:00:00 2026\n\
+             From: a@example.com\r\n\
+             To: b@example.com\r\n\
+             Subject: Race Guard Test\r\n\
+             Message-ID: <race-1@example.com>\r\n\
+             \r\n\
+             hello\r\n",
+        )
+        .unwrap();
+
+        let state = Arc::new(make_test_app_state(&data_dir));
+        let env_ok = DiscoveryEnvironment::with_roots(dir.join("unused"))
+            .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+
+        let approved = state.approve_read_path(&prof_dir).unwrap();
+        let summaries = crate::commands::client_import::inspect_manual_client_profile_with_env(
+            &state,
+            approved.to_string_lossy().to_string(),
+            env_ok.clone(),
+        )
+        .await
+        .unwrap();
+        let prof_id = summaries[0].id.clone();
+        let acct_id = summaries[0].accounts[0].id.clone();
+
+        // 1. Success path: inside `on_progress` when `p.done == true`, state MUST ALREADY be
+        //    `finished` with the final result readable!
+        type DoneSnapshot = (String, Option<usize>);
+        let observed_on_done: Arc<Mutex<Vec<DoneSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let state_cb = Arc::clone(&state);
+        let obs_cb = Arc::clone(&observed_on_done);
+        let res = crate::commands::client_import::start_client_import_with_env(
+            &state,
+            ClientImportSelection {
+                profile_id: prof_id.clone(),
+                import_mail_account_ids: vec![acct_id.clone()],
+                import_contacts: false,
+                extract_imap_account_ids: vec![],
+            },
+            env_ok,
+            move |p| {
+                if p.done {
+                    let snap = state_cb.get_client_import_state();
+                    obs_cb.lock().unwrap().push((
+                        snap.phase,
+                        snap.result.map(|r| r.imported_messages),
+                    ));
+                }
+            },
+        )
+        .await
+        .expect("import succeeds");
+        assert_eq!(res.imported_messages, 1);
+        assert_eq!(
+            observed_on_done.lock().unwrap().as_slice(),
+            &[("finished".to_string(), Some(1))]
+        );
+
+        // 2. Error path (insufficient disk space): state MUST ALREADY be `idle` when terminal
+        //    `done == true` event is emitted!
+        assert!(state.clear_client_import_result());
+        let env_short = DiscoveryEnvironment::with_roots(dir.join("unused"))
+            .with_available_disk_bytes(1024);
+        let observed_on_err: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let state_err_cb = Arc::clone(&state);
+        let obs_err_cb = Arc::clone(&observed_on_err);
+        let err = crate::commands::client_import::start_client_import_with_env(
+            &state,
+            ClientImportSelection {
+                profile_id: prof_id,
+                import_mail_account_ids: vec![acct_id],
+                import_contacts: false,
+                extract_imap_account_ids: vec![],
+            },
+            env_short,
+            move |p| {
+                if p.done {
+                    let snap = state_err_cb.get_client_import_state();
+                    obs_err_cb
+                        .lock()
+                        .unwrap()
+                        .push((p.phase.clone(), snap.phase));
+                }
+            },
+        )
+        .await
+        .expect_err("short disk space fails");
+        assert!(!err.is_empty());
+        assert_eq!(
+            observed_on_err.lock().unwrap().as_slice(),
+            &[("error".to_string(), "idle".to_string())]
+        );
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
