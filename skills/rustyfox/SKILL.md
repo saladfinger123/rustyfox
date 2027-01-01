@@ -2,7 +2,7 @@
 name: rustyfox
 description: >-
   Operate RustyFox email on Windows (x64 & ARM64) via MCP or rustyfox-cli: search mail, find attachments, read long threads, write reply drafts, triage inbox, or send mail when permitted. Trigger on 查邮件、搜邮件、找附件、读邮件、看邮件链、写回复草稿、起草回复、整理收件箱、标已读、加星、归档、贴标签、发邮件, or search/read/draft/reply/organize/send email requests.
-version: "0.4.2"
+version: "0.4.3"
 ---
 
 # RustyFox Agent Skill

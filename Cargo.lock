@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "clap",
  "rustyfox-core",
@@ -1883,7 +1883,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "ammonia",
  "divan",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-mcp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "rmcp",
  "rustyfox-core",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-mcp-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-proto"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-imap",
  "base64 0.22.1",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "rustyfox-storage"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "chrono",
  "divan",

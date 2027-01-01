@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.4.3] - 2027-01-01
+
+### Added
+- **Redesigned Add / Edit Account Flow**:
+  - Adding or editing an account now replaces the account list with a left-aligned single-column flow (`max-width: 560px`) and a top back link, keeping the account list focused on scannable account rows while moving plaintext signature editing and server details into Edit view.
+  - Progressive email-first entry: starts with an auto-focused email field and keyboard-navigable common-provider shortcuts, then transitions to a provider identity row with provider-specific authorization-code / app-password instructions and verified official HTTPS help links positioned directly above the password field.
+  - Immediately blocks unsupported `requires_oauth` presets (Outlook/Hotmail) with no password input and a disabled primary button; unknown domains show a neutral icon and never probe the network while typing.
+  - Always verifies IMAP/SMTP before saving on primary submission (`Add account` / `添加账户`) and Enter, offering a secondary `Save anyway` action only after failed verification. Changing the email domain clears stale server settings, manual flags, and in-flight discovery responses (while preserving manual settings on local-part edits), and toggling only `send_imap_id` / `auto_append_sent` on a custom domain still auto-discovers hosts while preserving checkbox selections.
+  - Collapsed secondary fields (display name, manual IMAP/SMTP servers, sync policy with single-line collapsed summary) into a single "More options" disclosure; unified SMTP failure reporting into a single alert box ("IMAP connected, SMTP verification failed") with expandable technical details, and prioritized explicit authentication rejections ahead of broad transport keywords.
+- **Bundled Local Email Provider Logos**:
+  - Added a shared `ProviderLogo` component mapped strictly by `imap_host` across quick-picks, provider identity rows, account list rows (`24px`), and expanded sidebar account headers (`16px`) with zero runtime network requests.
+  - Bundles open-source SVGs (QQ, Gmail, iCloud, Yahoo, Fastmail, Zoho / Zoho CN, Aliyun, Outlook), tightly cropped official website PNGs (NetEase 163 / 126 / VIP 163 / Yeah, 139, 189, Sina, Sohu; transparent-background marks rendered in a uniform `#FFFFFF` rounded tile for dark-mode legibility while solid-background 139/189 stay unboxed; trademarks belong to their respective owners, non-open-source; documented in `docs/PROVIDER_LOGOS.md`), and neutral `Globe` / `Archive` fallbacks.
+
+### Security
+- **HTML Sanitizer (`RUSTSEC-2026-0756`)**: Updated `ammonia` from `4.2.7` to `4.2.9` in both root and `apps/rustyfox-desktop/src-tauri` lockfiles to mitigate crashes from deeply nested `<style>` CSS in incoming email HTML, with a regression test in `rustyfox-core`.
+
+### Changed
+- **Documentation & Consistency**: Corrected `AGENTS.md` MCP tool and resource counts (`24` tools, `4` resources + `2` templates). No changes to MCP tools (remains `24` tools; adding accounts involves credentials and stays excluded from MCP; `skills/rustyfox/SKILL.md` bumped to `0.4.3` with no functional changes) or SQLite database schema (remains **v19**).
+
+### Upgrade & Rollback Notes
+- **Upgrading from `v0.4.2`**: No database schema changes (remains **v19**).
+- **Upgrading from `v0.4.1` or earlier**: Launching `v0.4.3` still automatically migrates `rustyfox.db` to schema **v19**, which **cannot be rolled back directly** to `v0.4.1` or earlier. Back up `rustyfox.db` (`%LOCALAPPDATA%\dev.rustyfox.mail\rustyfox.db` or legacy `%LOCALAPPDATA%\RustyFox\rustyfox.db`) and `mcp_policy.toml` (`%APPDATA%\RustyFox\mcp_policy.toml`) manually beforehand.
+
 ## [0.4.2] - 2026-12-31
 
 ### Fixed
