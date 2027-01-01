@@ -577,6 +577,41 @@ mod tests {
         assert!(clean_media.contains("color:#222") || clean_media.contains("color: #222"));
     }
 
+    #[test]
+    fn deeply_nested_css_style_does_not_panic_rustsec_2026_0756() {
+        // Regression guard for RUSTSEC-2026-0756 (ammonia < 4.2.9 panic on >75 nested CSS blocks
+        // when filter_style_properties is enabled).
+        let open_parens = "(".repeat(120);
+        let close_parens = ")".repeat(120);
+        let open_braces = "{".repeat(120);
+        let close_braces = "}".repeat(120);
+        let open_is = ":is(".repeat(120);
+
+        let html = format!(
+            concat!(
+                r#"<p style="color: #112233; width: calc{op}1px{cp};">A</p>"#,
+                r#"<div style="{ob}color: red{cb}">B</div>"#,
+                r#"<span style="{ois}a{cp}; position: fixed; color: #445566;">C</span>"#,
+                r#"<p style="color: #223344; padding: 6px;">Keep</p><script>evil()</script>"#,
+            ),
+            op = open_parens,
+            cp = close_parens,
+            ob = open_braces,
+            cb = close_braces,
+            ois = open_is,
+        );
+
+        let clean = sanitize_email_html(&html);
+        assert!(clean.contains(">A</p>"));
+        assert!(clean.contains(">B</div>"));
+        assert!(clean.contains(">C</span>"));
+        assert!(clean.contains(">Keep</p>"));
+        assert!(clean.contains("color:#223344") || clean.contains("color: #223344"));
+        assert!(clean.contains("padding:6px") || clean.contains("padding: 6px"));
+        assert!(!clean.contains("position"));
+        assert!(!clean.contains("<script"));
+    }
+
     proptest::proptest! {
         #[test]
         fn prop_sanitize_email_html_blocks_active_content(
