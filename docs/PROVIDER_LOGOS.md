@@ -1,10 +1,10 @@
 # Email Provider Logos — Sources, Licenses & Trademark Notice
 
-All email provider icons used in RustyFox Desktop (`apps/rustyfox-desktop/src/components/ProviderLogo.tsx`) are bundled locally as static, flat, script-free inline SVGs with zero runtime network requests and zero external asset references.
+All email provider icons used in RustyFox Desktop (`apps/rustyfox-desktop/src/components/ProviderLogo.tsx`) are bundled locally (either as static, flat, script-free inline SVGs or compact local RGBA PNGs under `apps/rustyfox-desktop/src/assets/provider-logos/`) with zero runtime network requests and zero external asset references.
 
 Mapping is keyed strictly by exact `imap_host` match. Unknown or MX-discovered hosts always render a neutral domain icon (`Globe` from `lucide-react`), and local archives render a neutral `Archive` icon.
 
-## 1. Open-Source Brand Vector Sources
+## 1. Open-Source Brand Vector Sources (SVG)
 
 | `imap_host` | Provider | Source Library & Identifier | License |
 | :--- | :--- | :--- | :--- |
@@ -17,20 +17,20 @@ Mapping is keyed strictly by exact `imap_host` match. Unknown or MX-discovered h
 | `imap.aliyun.com` | Aliyun Mail | [Simple Icons](https://github.com/simple-icons/simple-icons) v16.42.0 (`simple-icons:alibabacloud`) | CC0 1.0 Universal |
 | `outlook.office365.com` | Outlook / Hotmail | [Material Design Icons](https://github.com/Templarian/MaterialDesign) (`mdi:microsoft-outlook`) | Apache-2.0 |
 
-## 2. Unified-Style Monogram Fallbacks
+## 2. 官方网站取得、商标归原公司、非开源许可（Official Website Assets, Non-Open-Source）
 
-The following built-in presets do not have a verified, license-clean flat mail mark in the open-source libraries above. Rather than drawing unofficial brand marks from memory, RustyFox renders unified rounded-square typographic monograms calibrated for Light and Dark surfaces:
+The following 8 Chinese email providers do not publish open-source vector marks in the icon libraries above. Their official mail marks were extracted directly from each provider's own official webmail website/CDN (no redrawing or tracing from memory, and no parent-company or unrelated-product marks) and bundled locally as high-DPI PNGs (`72×72` / `96×96` for crisp rendering at `24px` × 200% scaling). **These assets are NOT open-source licensed; copyright and trademark rights remain exclusively with each respective owner.**
 
-| `imap_host` | Provider | Monogram |
-| :--- | :--- | :--- |
-| `imap.163.com` | NetEase 163 | `163` |
-| `imap.126.com` | NetEase 126 | `126` |
-| `imap.vip.163.com` | NetEase VIP 163 | `VIP` |
-| `imap.yeah.net` | NetEase Yeah | `Y` |
-| `imap.139.com` | China Mobile 139 | `139` |
-| `imap.189.cn` | China Telecom 189 | `189` |
-| `imap.sina.com` | Sina Mail | `S` |
-| `imap.sohu.com` | Sohu Mail | `SH` |
+| `imap_host` | Provider | Local Asset | Official Source URL | Resolution / Size |
+| :--- | :--- | :--- | :--- | :--- |
+| `imap.163.com` | NetEase 163 | `src/assets/provider-logos/netease-163.png` | Official `mail.163.com` login stylesheet (`https://mimg.127.net/p/freemail/index/unified/static/2026/css/style.52d41eed807f372e4154.css`, official red `163` mark) | `96×96` PNG (5.1 KB) |
+| `imap.126.com` | NetEase 126 | `src/assets/provider-logos/netease-126.png` | Official `mail.126.com` login stylesheet (`https://mimg.127.net/p/freemail/index/unified/static/2026/css/style.f725ce8b2ece3e1a366f.css`, official green `126` mark) | `96×96` PNG (5.3 KB) |
+| `imap.vip.163.com` | NetEase VIP 163 | `src/assets/provider-logos/netease-vip163.png` | Official `vip.163.com` logo (`https://mimg.127.net/vip/newindex/img/vip_logo.png`, official red envelope `VIP` mark) | `96×96` PNG (4.6 KB) |
+| `imap.yeah.net` | NetEase Yeah | `src/assets/provider-logos/netease-yeah.png` | Official `www.yeah.net` login stylesheet (`https://mimg.127.net/p/freemail/index/unified/static/2026/css/style.374db7155d792da4f36f.css`, official red `yeah` mark) | `96×96` PNG (5.0 KB) |
+| `imap.139.com` | China Mobile 139 | `src/assets/provider-logos/cmcc-139.png` | Official `mail.10086.cn` touch icon (`https://mail.10086.cn/apple-touch-icon.png`) | `72×72` PNG (9.2 KB) |
+| `imap.189.cn` | China Telecom 189 | `src/assets/provider-logos/telecom-189.png` | Official `mail.189.cn` / `webmail30.189.cn` favicon (`https://189mail.dlife.cn/web/189mail/source/img/fav.ico`, 256×256 frame) | `72×72` PNG (4.3 KB) |
+| `imap.sina.com` | Sina Mail | `src/assets/provider-logos/sina-mail.png` | Official `mail.sina.com.cn` retina logo (`https://mail.sina.com.cn/images/logoRetina.png`, official eye emblem) | `96×96` PNG (9.0 KB) |
+| `imap.sohu.com` | Sohu Mail | `src/assets/provider-logos/sohu-mail.png` | Official `mail.sohu.com/fe/` logo (`https://1cbbb2d148753.cdn.sohucs.com/e0de4a/img/logo.d0358043.png`, official lightning-envelope emblem) | `96×96` PNG (11.0 KB) |
 
 ## 3. Neutral Fallbacks
 

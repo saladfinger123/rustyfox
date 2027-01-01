@@ -195,7 +195,7 @@ describe("Phase 5 secondary tabs", () => {
       target: { value: "bob@example.com" },
     });
     // Blank password -> blocked before IPC in quick auto mode
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
     expect(added.length).toBe(0);
 
     rerender(
@@ -289,7 +289,7 @@ describe("Phase 5 secondary tabs", () => {
     fireEvent.change(screen.getByPlaceholderText("邮箱密码、16 位授权码或 App Password"), {
       target: { value: "app-secret-123" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
 
     await waitFor(() => expect(addedCalls.length).toBe(1));
     expect(onDataChanged).toHaveBeenCalledTimes(1);
@@ -379,12 +379,12 @@ describe("Phase 5 secondary tabs", () => {
     fireEvent.change(screen.getByPlaceholderText("邮箱密码、16 位授权码或 App Password"), {
       target: { value: "pw123" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
     expect(screen.getByPlaceholderText("imap.qq.com")).toBeTruthy();
 
-    // Re-mount fresh to test SMTP failure path: keeps discovered hosts and lets user click 保存账户
+    // Re-mount fresh to test SMTP failure path: keeps discovered hosts and lets user click 仍然保存
     cleanup();
     failDiscovery = false;
     render(
@@ -405,12 +405,12 @@ describe("Phase 5 secondary tabs", () => {
     fireEvent.change(screen.getByPlaceholderText("邮箱密码、16 位授权码或 App Password"), {
       target: { value: "pw123" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
     const imapInput = screen.getByPlaceholderText("imap.qq.com") as HTMLInputElement;
     expect(imapInput.value).toBe("imap.custom.io");
-    fireEvent.click(screen.getByRole("button", { name: "保存账户" }));
+    fireEvent.click(screen.getByRole("button", { name: "仍然保存" }));
     await waitFor(() => expect(addedCalls.length).toBe(1));
 
     // Clicking Edit on an existing account reveals server settings immediately
@@ -536,7 +536,7 @@ describe("Phase 5 secondary tabs", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
     fireEvent.click(screen.getByRole("button", { name: "暂不拉取（已有本地邮件）" }));
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
 
     await waitFor(() => expect(addedInputs.length).toBe(1));
     expect(addedInputs[0].sync_policy).toMatchObject({

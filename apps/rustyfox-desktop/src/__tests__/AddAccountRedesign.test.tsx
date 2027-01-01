@@ -121,6 +121,20 @@ const SAMPLE_FOLDERS: Folder[] = [
   },
 ];
 
+const OK_VERIFY_RESULT = {
+  ok: true,
+  idle_supported: true,
+  id_handshake_sent: false,
+  folder_count: 5,
+  capabilities: ["IMAP4rev1", "IDLE"],
+  sample_folders: ["INBOX"],
+  smtp_tested: true,
+  smtp_ok: true,
+  smtp_error: null,
+  resolved_smtp_port: 465,
+  resolved_smtp_tls: "implicit_tls",
+};
+
 describe("Add Account Redesign & ProviderLogo", () => {
   afterEach(() => {
     cleanup();
@@ -153,19 +167,16 @@ describe("Add Account Redesign & ProviderLogo", () => {
     const emailInput = screen.getByLabelText("邮箱地址") as HTMLInputElement;
     const btn163 = screen.getByRole("button", { name: "网易 163" });
 
-    // Empty input -> remembers pending domain and shows suffix hint
     fireEvent.click(btn163);
     expect(btn163.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: "@163.com" })).toBeTruthy();
 
-    // Type local prefix and press Enter -> completes alice@163.com and matches preset
     fireEvent.change(emailInput, { target: { value: "alice" } });
     fireEvent.keyDown(emailInput, { key: "Enter" });
 
     await waitFor(() => expect(emailInput.value).toBe("alice@163.com"));
     expect(await screen.findByTestId("provider-identity-row")).toBeTruthy();
 
-    // Click Change -> quick-picks reopen, click Gmail -> replaces domain cleanly
     fireEvent.click(screen.getByRole("button", { name: "更换" }));
     fireEvent.click(screen.getByRole("button", { name: "Gmail" }));
 
@@ -173,7 +184,318 @@ describe("Add Account Redesign & ProviderLogo", () => {
     expect(await screen.findByLabelText("Google 应用专用密码")).toBeTruthy();
   });
 
-  it("switches password label and guidance above password input and opens verified official help URL only when verified", async () => {
+  it("clears stale server settings and manual flag when domain changes, preserves them on local-part edit, and never sends credentials to old host while lookup fails/pends", async () => {
+    const testInputs: Array<Record<string, unknown>> = [];
+    const addedInputs: Array<Record<string, unknown>> = [];
+    const discoverEmails: string[] = [];
+    let failGmailLookup = false;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "lookup_preset") {
+        const em = String((args as { email: string }).email);
+        if (failGmailLookup && em.endsWith("@gmail.com")) {
+          throw new Error("transient lookup error");
+        }
+        return lookupMockPreset(em);
+      }
+      if (cmd === "discover_mail_config") {
+        const em = String((args as { email: string }).email);
+        discoverEmails.push(em);
+        return {
+          email: em,
+          domain: "gmail.com",
+          source: "preset",
+          provider_label: "Gmail",
+          imap_host: "imap.gmail.com",
+          imap_port: 993,
+          imap_tls: "implicit_tls",
+          smtp_host: "smtp.gmail.com",
+          smtp_port: 465,
+          smtp_tls: "implicit_tls",
+          send_imap_id: false,
+          auto_append_sent: false,
+          requires_oauth: false,
+          auth_hint: null,
+        };
+      }
+      if (cmd === "test_imap_connection") {
+        testInputs.push((args as { input: Record<string, unknown> }).input);
+        return OK_VERIFY_RESULT;
+      }
+      if (cmd === "add_imap_account") {
+        const inp = (args as { input: Record<string, unknown> }).input;
+        addedInputs.push(inp);
+        return { ...SAMPLE_ACCOUNTS[0], id: "acc_saved", email: String(inp.email) };
+      }
+      return null;
+    });
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    // 1. Start with alice@163.com and manually edit IMAP port in More options
+    const emailInput = screen.getByLabelText("邮箱地址") as HTMLInputElement;
+    fireEvent.change(emailInput, { target: { value: "alice@163.com" } });
+    await screen.findByLabelText("163 客户端授权码");
+
+    fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
+    const imapInput = screen.getByPlaceholderText("imap.qq.com") as HTMLInputElement;
+    expect(imapInput.value).toBe("imap.163.com");
+    const portInputs = screen.getAllByDisplayValue("993");
+    fireEvent.change(portInputs[0], { target: { value: "1993" } });
+
+    // 2. Editing ONLY local part (alice@163.com -> bob@163.com) MUST preserve manual port 1993
+    fireEvent.change(emailInput, { target: { value: "bob@163.com" } });
+    await waitFor(() => expect(emailInput.value).toBe("bob@163.com"));
+    expect((screen.getByPlaceholderText("imap.qq.com") as HTMLInputElement).value).toBe("imap.163.com");
+    expect((screen.getByDisplayValue("1993") as HTMLInputElement).value).toBe("1993");
+
+    // 3. Switch provider to Gmail via Change button -> MUST clear imap.163.com & port 1993
+    fireEvent.click(screen.getByRole("button", { name: "更换" }));
+    fireEvent.click(screen.getByRole("button", { name: "Gmail" }));
+    await screen.findByLabelText("Google 应用专用密码");
+
+    expect((screen.getByPlaceholderText("imap.qq.com") as HTMLInputElement).value).toBe("imap.gmail.com");
+    expect((screen.getByPlaceholderText("smtp.qq.com") as HTMLInputElement).value).toBe("smtp.gmail.com");
+
+    fireEvent.change(screen.getByLabelText("Google 应用专用密码"), {
+      target: { value: "gmail-app-pw" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+
+    await waitFor(() => expect(addedInputs.length).toBe(1));
+    expect(testInputs[0]).toMatchObject({
+      email: "bob@gmail.com",
+      imap_host: "imap.gmail.com",
+      imap_port: 993,
+      smtp_host: "smtp.gmail.com",
+      send_imap_id: false,
+    });
+    expect(addedInputs[0]).toMatchObject({
+      email: "bob@gmail.com",
+      imap_host: "imap.gmail.com",
+      imap_port: 993,
+      smtp_host: "smtp.gmail.com",
+      auto_append_sent: false,
+    });
+
+    // 4. Even if lookup_preset fails on domain change, old 163 host is cleared and discover runs for new domain
+    cleanup();
+    testInputs.length = 0;
+    addedInputs.length = 0;
+    discoverEmails.length = 0;
+    failGmailLookup = true;
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    const em2 = screen.getByLabelText("邮箱地址");
+    fireEvent.change(em2, { target: { value: "alice@163.com" } });
+    await screen.findByLabelText("163 客户端授权码");
+
+    fireEvent.change(em2, { target: { value: "alice@gmail.com" } });
+    const pw2 = await screen.findByLabelText("密码 / 客户端授权码");
+    fireEvent.change(pw2, { target: { value: "gmail-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+
+    await waitFor(() => expect(addedInputs.length).toBe(1));
+    expect(discoverEmails).toEqual(["alice@gmail.com"]);
+    expect(testInputs[0].imap_host).toBe("imap.gmail.com");
+    expect(addedInputs[0].imap_host).toBe("imap.gmail.com");
+  });
+
+  it("always verifies before saving on primary button and Enter, preserves manual checkbox edits, and only bypasses verify via secondary Save anyway", async () => {
+    const testInputs: Array<Record<string, unknown>> = [];
+    const addedInputs: Array<Record<string, unknown>> = [];
+    let discoverCount = 0;
+    let shouldFailVerify = true;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "lookup_preset") return null;
+      if (cmd === "discover_mail_config") {
+        discoverCount += 1;
+        return {
+          email: "carol@custom.io",
+          domain: "custom.io",
+          source: "host_probe",
+          provider_label: null,
+          imap_host: "imap.custom.io",
+          imap_port: 993,
+          imap_tls: "implicit_tls",
+          smtp_host: "smtp.custom.io",
+          smtp_port: 465,
+          smtp_tls: "implicit_tls",
+          send_imap_id: false,
+          auto_append_sent: true,
+          requires_oauth: false,
+          auth_hint: null,
+        };
+      }
+      if (cmd === "test_imap_connection") {
+        testInputs.push((args as { input: Record<string, unknown> }).input);
+        if (shouldFailVerify) {
+          throw new Error(
+            'IMAP 连接测试失败: imap protocol error: login failed: No(Response { code: Some(AuthenticationFailed), information: "Invalid credentials" })',
+          );
+        }
+        return OK_VERIFY_RESULT;
+      }
+      if (cmd === "add_imap_account") {
+        const inp = (args as { input: Record<string, unknown> }).input;
+        addedInputs.push(inp);
+        return { ...SAMPLE_ACCOUNTS[0], id: "acc_custom", email: String(inp.email) };
+      }
+      return null;
+    });
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("邮箱地址"), {
+      target: { value: "carol@custom.io" },
+    });
+    const pwInput = await screen.findByLabelText("密码 / 客户端授权码");
+    fireEvent.change(pwInput, { target: { value: "wrong-pw" } });
+
+    // First submit fails verification -> add_imap_account MUST NOT be called
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+    await screen.findByRole("alert");
+    expect(testInputs.length).toBe(1);
+    expect(addedInputs.length).toBe(0);
+    expect(screen.getByRole("button", { name: "仍然保存" })).toBeTruthy();
+
+    // Clicking primary "添加账户" again MUST still verify and NOT save on failure
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+    await waitFor(() => expect(testInputs.length).toBe(2));
+    expect(addedInputs.length).toBe(0);
+
+    // Pressing Enter in password field MUST also verify and NOT save on failure
+    fireEvent.keyDown(pwInput, { key: "Enter" });
+    await waitFor(() => expect(testInputs.length).toBe(3));
+    expect(addedInputs.length).toBe(0);
+
+    // Toggling send_imap_id checkbox counts as manual edit; discover must NOT overwrite it
+    const discoverBeforeCheckbox = discoverCount;
+    const imapIdCheckbox = screen.getByLabelText(/发送 RFC 2971 IMAP ID 握手/) as HTMLInputElement;
+    fireEvent.click(imapIdCheckbox);
+    expect(imapIdCheckbox.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+    await waitFor(() => expect(testInputs.length).toBe(4));
+    expect(discoverCount).toBe(discoverBeforeCheckbox);
+    expect(testInputs[3]).toMatchObject({
+      imap_host: "imap.custom.io",
+      send_imap_id: true,
+      try_smtp_fallback: false,
+    });
+    expect(addedInputs.length).toBe(0);
+
+    // Clicking secondary "仍然保存" explicitly saves without blocking on verification
+    fireEvent.click(screen.getByRole("button", { name: "仍然保存" }));
+    await waitFor(() => expect(addedInputs.length).toBe(1));
+    expect(addedInputs[0]).toMatchObject({
+      email: "carol@custom.io",
+      imap_host: "imap.custom.io",
+      send_imap_id: true,
+    });
+  });
+
+  it("shows IMAP connected / SMTP failed (not Connected) on SMTP failure and keeps server error visible when More options collapses", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "lookup_preset") return null;
+      if (cmd === "discover_mail_config") {
+        return {
+          email: "dan@custom.io",
+          domain: "custom.io",
+          source: "host_probe",
+          provider_label: null,
+          imap_host: "imap.custom.io",
+          imap_port: 993,
+          imap_tls: "implicit_tls",
+          smtp_host: "smtp.custom.io",
+          smtp_port: 465,
+          smtp_tls: "implicit_tls",
+          send_imap_id: false,
+          auto_append_sent: true,
+          requires_oauth: false,
+          auth_hint: null,
+        };
+      }
+      if (cmd === "test_imap_connection") {
+        return {
+          ...OK_VERIFY_RESULT,
+          smtp_tested: true,
+          smtp_ok: false,
+          smtp_error: "SMTP connection timed out on smtp.custom.io:465",
+        };
+      }
+      return null;
+    });
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("邮箱地址"), { target: { value: "dan@custom.io" } });
+    fireEvent.change(await screen.findByLabelText("密码 / 客户端授权码"), {
+      target: { value: "pw123" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+
+    const alertBox = await screen.findByRole("alert");
+    expect(alertBox.textContent).toContain("SMTP 发信服务器验证失败");
+    const statusBox = screen.getByRole("status");
+    expect(statusBox.textContent).toContain("IMAP 已连通，SMTP 验证失败");
+    expect(statusBox.textContent).not.toContain("连接正常");
+
+    // Collapsing More options must keep the server error visible
+    fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
+    expect(screen.getByRole("alert").textContent).toContain("SMTP 发信服务器验证失败");
+  });
+
+  it("switches password label and plain guidance above password input and opens verified official help URL only when verified", async () => {
     const openedUrls: string[] = [];
     mockIPC((cmd, args) => {
       if (cmd === "lookup_preset") {
@@ -206,8 +528,8 @@ describe("Add Account Redesign & ProviderLogo", () => {
     const pwInput = await screen.findByLabelText("163 客户端授权码");
     const guidance = screen.getByTestId("provider-auth-guidance");
     expect(guidance.textContent).toContain("不是网页登录密码");
+    expect(guidance.textContent).not.toContain("RFC 2971");
 
-    // Verify guidance appears ABOVE password input in document order
     expect(
       guidance.compareDocumentPosition(pwInput) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
@@ -219,7 +541,6 @@ describe("Add Account Redesign & ProviderLogo", () => {
       ]),
     );
 
-    // Switch to 139 (unverified help URL -> no help button rendered)
     fireEvent.change(emailInput, { target: { value: "bob@139.com" } });
     expect(await screen.findByLabelText("139 邮箱授权码")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "打开官方设置 / 帮助页" })).toBeNull();
@@ -253,7 +574,7 @@ describe("Add Account Redesign & ProviderLogo", () => {
 
     expect(await screen.findByText("当前版本不支持添加此邮箱")).toBeTruthy();
     expect(screen.queryByLabelText(/密码|授权码/)).toBeNull();
-    const submitBtn = screen.getByRole("button", { name: "自动配置并添加" }) as HTMLButtonElement;
+    const submitBtn = screen.getByRole("button", { name: "添加账户" }) as HTMLButtonElement;
     expect(submitBtn.disabled).toBe(true);
   });
 
@@ -292,13 +613,57 @@ describe("Add Account Redesign & ProviderLogo", () => {
     expect(discoverCalls.length).toBe(0);
   });
 
-  it("retains inputs on login failure, places auth error below password with raw details toggle, and falls back conservatively", async () => {
+  it("classifies real backend map_imap_err strings accurately and retains inputs on auth failure", async () => {
+    // Real backend error strings from crates/rustyfox-proto/src/imap.rs:
+    expect(
+      classifyAccountError("IMAP 连接测试失败: io error: login failed: connection lost", {
+        stage: "verifying",
+        isPreset: true,
+      }).category,
+    ).toBe("server");
+    expect(
+      classifyAccountError("IMAP 连接测试失败: io error: IMAP LOGIN timed out after 20s", {
+        stage: "verifying",
+        isPreset: true,
+      }).category,
+    ).toBe("server");
+    expect(
+      classifyAccountError("IMAP 连接测试失败: tls error: invalid peer certificate", {
+        stage: "verifying",
+        isPreset: true,
+      }).category,
+    ).toBe("server");
+    expect(
+      classifyAccountError(
+        'IMAP 连接测试失败: imap protocol error: login failed: No(Response { code: Some(AuthenticationFailed), information: "Invalid credentials" })',
+        { stage: "verifying", isPreset: true },
+      ).category,
+    ).toBe("auth");
+    expect(
+      classifyAccountError(
+        'IMAP 连接测试失败: imap protocol error: login failed: No(Response { information: "Unsafe Login" })',
+        { stage: "verifying", isPreset: true },
+      ).category,
+    ).toBe("auth");
+    expect(
+      classifyAccountError(
+        "IMAP 连接测试失败: imap protocol error: login failed: Parse(unexpected token)",
+        { stage: "verifying", isPreset: true },
+      ).category,
+    ).toBe("general");
+    expect(
+      classifyAccountError("unexpected sqlite busy state", { stage: "verifying", isPreset: true })
+        .category,
+    ).toBe("general");
+
     mockIPC((cmd, args) => {
       if (cmd === "lookup_preset") {
         return lookupMockPreset(String((args as { email: string }).email));
       }
       if (cmd === "test_imap_connection") {
-        throw new Error("IMAP LOGIN failed: NO [AUTHENTICATIONFAILED] Invalid credentials");
+        throw new Error(
+          'IMAP 连接测试失败: imap protocol error: login failed: No(Response { code: Some(AuthenticationFailed), information: "Invalid credentials" })',
+        );
       }
       return null;
     });
@@ -322,28 +687,19 @@ describe("Add Account Redesign & ProviderLogo", () => {
 
     const pwInput = (await screen.findByLabelText("163 客户端授权码")) as HTMLInputElement;
     fireEvent.change(pwInput, { target: { value: "wrong-code-123" } });
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
 
     const alertBox = await screen.findByRole("alert");
     expect(alertBox.textContent).toContain("登录验证失败");
-    // Inputs must not be cleared
     expect(emailInput.value).toBe("alice@163.com");
     expect(pwInput.value).toBe("wrong-code-123");
 
-    // Auth error sits after password input and before More Options button
     const moreBtn = screen.getByRole("button", { name: /更多选项/ });
     expect(pwInput.compareDocumentPosition(alertBox) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(alertBox.compareDocumentPosition(moreBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Expandable raw error details
     fireEvent.click(screen.getByRole("button", { name: "查看原始错误信息" }));
-    expect(alertBox.textContent).toContain("AUTHENTICATIONFAILED");
-
-    // Conservative classifier falls back to "general" on unknown error messages
-    expect(
-      classifyAccountError("unexpected sqlite busy state", { stage: "verifying", isPreset: true })
-        .category,
-    ).toBe("general");
+    expect(alertBox.textContent).toContain("AuthenticationFailed");
   });
 
   it("keeps More Options defaults unchanged and highlights newly added account on return to list", async () => {
@@ -353,19 +709,7 @@ describe("Add Account Redesign & ProviderLogo", () => {
         return lookupMockPreset(String((args as { email: string }).email));
       }
       if (cmd === "test_imap_connection") {
-        return {
-          ok: true,
-          idle_supported: true,
-          id_handshake_sent: true,
-          folder_count: 5,
-          capabilities: ["IMAP4rev1", "IDLE"],
-          sample_folders: ["INBOX"],
-          smtp_tested: true,
-          smtp_ok: true,
-          smtp_error: null,
-          resolved_smtp_port: 465,
-          resolved_smtp_tls: "implicit_tls",
-        };
+        return { ...OK_VERIFY_RESULT, id_handshake_sent: true };
       }
       if (cmd === "add_imap_account") {
         const inp = (args as { input: Record<string, unknown> }).input;
@@ -396,18 +740,16 @@ describe("Add Account Redesign & ProviderLogo", () => {
       </I18nProvider>,
     );
 
-    // Clicking Add replaces the account list with the focused form + back button
     fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     expect(screen.queryByText("已配置账户（共 1 个）")).toBeNull();
     expect(screen.getByRole("button", { name: "返回账户列表" })).toBeTruthy();
 
     fireEvent.change(screen.getByLabelText("邮箱地址"), { target: { value: "bob@163.com" } });
     const pwInput = await screen.findByLabelText("163 客户端授权码");
-    // Collapsed More options summarizes default sync scope
     expect(screen.getByRole("button", { name: /更多选项/ }).textContent).toContain("全部历史邮件");
 
     fireEvent.change(pwInput, { target: { value: "auth-secret-16" } });
-    fireEvent.click(screen.getByRole("button", { name: "自动配置并添加" }));
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
 
     await waitFor(() => expect(addedPayloads.length).toBe(1));
     expect(addedPayloads[0]).toMatchObject({
@@ -421,7 +763,6 @@ describe("Add Account Redesign & ProviderLogo", () => {
       },
     });
 
-    // Parent updates accounts list -> newly added account is highlighted
     const newAcct: Account = {
       ...SAMPLE_ACCOUNTS[0],
       id: "acc_new_163",
@@ -488,11 +829,9 @@ describe("Add Account Redesign & ProviderLogo", () => {
       </I18nProvider>,
     );
 
-    // Account list row should NOT show permanent signature textarea or server host line
     expect(screen.queryByLabelText("发件签名")).toBeNull();
     expect(screen.queryByText(/IMAP imap\.qq\.com/)).toBeNull();
 
-    // Open Edit view -> signature textarea loads existing text and saves cleanly
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     const sigArea = (await screen.findByLabelText("发件签名")) as HTMLTextAreaElement;
     expect(sigArea.value).toBe("Best regards,\nAlice");
@@ -506,24 +845,24 @@ describe("Add Account Redesign & ProviderLogo", () => {
     expect(onSignatureSaved).toHaveBeenCalledTimes(1);
   });
 
-  it("maps all 17 built-in presets, neutral fallbacks, decorative a11y, and Sidebar integration", () => {
+  it("maps all 17 built-in presets to official/open-source logos, neutral fallbacks, decorative a11y, and Sidebar integration", () => {
     const expected: Array<[string, string]> = [
       ["imap.qq.com", "qq"],
-      ["imap.163.com", "monogram_163"],
-      ["imap.126.com", "monogram_126"],
-      ["imap.vip.163.com", "monogram_vip163"],
-      ["imap.yeah.net", "monogram_yeah"],
-      ["imap.139.com", "monogram_139"],
-      ["imap.189.cn", "monogram_189"],
+      ["imap.163.com", "netease_163"],
+      ["imap.126.com", "netease_126"],
+      ["imap.vip.163.com", "netease_vip163"],
+      ["imap.yeah.net", "netease_yeah"],
+      ["imap.139.com", "cmcc_139"],
+      ["imap.189.cn", "telecom_189"],
       ["imap.aliyun.com", "aliyun"],
-      ["imap.sina.com", "monogram_sina"],
+      ["imap.sina.com", "sina"],
       ["imap.gmail.com", "gmail"],
       ["imap.mail.me.com", "icloud"],
       ["imap.mail.yahoo.com", "yahoo"],
       ["imap.fastmail.com", "fastmail"],
       ["imap.zoho.com", "zoho"],
       ["imap.zoho.com.cn", "zoho"],
-      ["imap.sohu.com", "monogram_sohu"],
+      ["imap.sohu.com", "sohu"],
       ["outlook.office365.com", "outlook"],
     ];
 
@@ -534,6 +873,13 @@ describe("Add Account Redesign & ProviderLogo", () => {
     expect(getProviderLogoKind("imap.unknown-mx.example")).toBe("custom");
     expect(getProviderLogoKind(null)).toBe("custom");
     expect(getProviderLogoKind("", "local_archive")).toBe("local_archive");
+
+    // Official PNG asset renders decorative local <img>
+    const { container: c163 } = render(<ProviderLogo imapHost="imap.163.com" size={24} decorative />);
+    const el163 = c163.querySelector('[data-provider-logo="netease_163"]');
+    expect(el163?.getAttribute("aria-hidden")).toBe("true");
+    expect(el163?.querySelector("img")?.getAttribute("src")).toBeTruthy();
+    cleanup();
 
     const { container } = render(<ProviderLogo imapHost="imap.gmail.com" size={18} decorative />);
     const el = container.querySelector('[data-provider-logo="gmail"]');
@@ -567,7 +913,6 @@ describe("Add Account Redesign & ProviderLogo", () => {
     );
     expect(sidebarContainer.querySelector('.rf-rail-acct-toggle [data-provider-logo="qq"]')).toBeTruthy();
 
-    // Collapsed rail keeps clean icon-only layout without rendering expanded account header
     rerenderSidebar(
       <I18nProvider locale="zh-CN">
         <Sidebar {...sidebarProps} railCollapsed={true} />

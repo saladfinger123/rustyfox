@@ -284,6 +284,29 @@ export function AccountsAndArchiveTab({
   };
 
   const imapAccounts = accounts.filter((a) => a.kind === "imap");
+  const showLogoShowcase = getPreviewQueryParam("acctShowcase") === "logos";
+
+  const ALL_SHOWCASE_PROVIDERS: Array<{ host: string | null; kind?: "imap" | "local_archive"; name: string }> = [
+    { host: "imap.qq.com", name: "QQ 邮箱" },
+    { host: "imap.163.com", name: "网易 163" },
+    { host: "imap.126.com", name: "网易 126" },
+    { host: "imap.vip.163.com", name: "网易 VIP 163" },
+    { host: "imap.yeah.net", name: "网易 Yeah" },
+    { host: "imap.139.com", name: "中国移动 139" },
+    { host: "imap.189.cn", name: "中国电信 189" },
+    { host: "imap.aliyun.com", name: "阿里云邮箱" },
+    { host: "imap.sina.com", name: "新浪邮箱" },
+    { host: "imap.sohu.com", name: "搜狐邮箱" },
+    { host: "imap.gmail.com", name: "Gmail" },
+    { host: "imap.mail.me.com", name: "iCloud Mail" },
+    { host: "imap.mail.yahoo.com", name: "Yahoo Mail" },
+    { host: "imap.fastmail.com", name: "Fastmail" },
+    { host: "imap.zoho.com", name: "Zoho Mail" },
+    { host: "imap.zoho.com.cn", name: "Zoho Mail CN" },
+    { host: "outlook.office365.com", name: "Outlook" },
+    { host: "imap.unknown.example", name: "未知/自定义域名" },
+    { host: null, kind: "local_archive", name: "本地归档" },
+  ];
 
   return (
     <div className="rf-page-tab">
@@ -313,7 +336,33 @@ export function AccountsAndArchiveTab({
       </div>
 
       <div className="rf-page-scroll">
-        {section === "accounts" ? (
+        {section === "accounts" && showLogoShowcase ? (
+          <div className="rf-logo-showcase-wrap">
+            {(["light", "dark"] as const).map((themeMode) => (
+              <div
+                key={themeMode}
+                className="rf-logo-showcase-panel"
+                data-theme-preview={themeMode}
+              >
+                <div className="rf-logo-showcase-heading">
+                  {themeMode === "light" ? "Light Surface (#FFFFFF)" : "Dark Surface (#1D1D20)"}
+                </div>
+                <div className="rf-logo-showcase-grid">
+                  {ALL_SHOWCASE_PROVIDERS.map((p) => (
+                    <div key={`${themeMode}-${p.name}`} className="rf-logo-showcase-cell">
+                      <div className="rf-logo-showcase-icons">
+                        <ProviderLogo imapHost={p.host} kind={p.kind ?? "imap"} size={40} decorative />
+                        <ProviderLogo imapHost={p.host} kind={p.kind ?? "imap"} size={24} decorative />
+                        <ProviderLogo imapHost={p.host} kind={p.kind ?? "imap"} size={14} decorative />
+                      </div>
+                      <span className="rf-logo-showcase-name">{p.name}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : section === "accounts" ? (
           showAccountForm ? (
             <AccountFormPanel
               key={editingAccount ? `edit:${editingAccount.id}` : "add"}

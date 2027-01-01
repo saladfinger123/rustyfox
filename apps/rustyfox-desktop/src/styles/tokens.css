@@ -107,14 +107,6 @@
   --logo-outlook: #0078d4;
   --logo-fastmail-ink: #333e48;
   --logo-zoho-blue: #226db4;
-  --logo-mono-163: #cc2214;
-  --logo-mono-126: #137a3d;
-  --logo-mono-vip: #9a6507;
-  --logo-mono-yeah: #0b7a74;
-  --logo-mono-139: #0077be;
-  --logo-mono-189: #1b56b3;
-  --logo-mono-sina: #c92525;
-  --logo-mono-sohu: #b86e00;
 
   /* Desktop geometry (soft refined radii, MeeTube/Linear inspired without oversized 2xl/3xl) */
   --sidebar-row-height: 30px;
@@ -253,14 +245,6 @@
   --logo-outlook: #3aa0f3;
   --logo-fastmail-ink: #cbd5e1;
   --logo-zoho-blue: #4c9be8;
-  --logo-mono-163: #d93b2e;
-  --logo-mono-126: #1a8f49;
-  --logo-mono-vip: #ad720b;
-  --logo-mono-yeah: #118c85;
-  --logo-mono-139: #1489cf;
-  --logo-mono-189: #2e6fd1;
-  --logo-mono-sina: #d63838;
-  --logo-mono-sohu: #c47a08;
 }
 
 :root[data-theme="dark"][data-mica="true"] {
@@ -7346,10 +7330,12 @@ select option,
   vertical-align: middle;
 }
 
-.rf-provider-logo svg {
+.rf-provider-logo svg,
+.rf-provider-logo-img {
   display: block;
   width: 100%;
   height: 100%;
+  object-fit: contain;
 }
 
 .rf-plogo-neutral {
@@ -7357,15 +7343,6 @@ select option,
   background: var(--surface-3);
   color: var(--ink-secondary);
 }
-
-.rf-plogo-mono-163 { color: var(--logo-mono-163); }
-.rf-plogo-mono-126 { color: var(--logo-mono-126); }
-.rf-plogo-mono-vip { color: var(--logo-mono-vip); }
-.rf-plogo-mono-yeah { color: var(--logo-mono-yeah); }
-.rf-plogo-mono-139 { color: var(--logo-mono-139); }
-.rf-plogo-mono-189 { color: var(--logo-mono-189); }
-.rf-plogo-mono-sina { color: var(--logo-mono-sina); }
-.rf-plogo-mono-sohu { color: var(--logo-mono-sohu); }
 
 /* Account List View (scannable, clean rows without permanent signature boxes) */
 .rf-acct-list-shell {
@@ -7996,6 +7973,85 @@ select option,
   border-radius: var(--radius-row);
   background: var(--surface-1);
   color: var(--ink-primary);
+}
+
+.rf-acct-test-ok.is-partial {
+  border-color: color-mix(in oklch, var(--status-warn, #c27803) 45%, var(--edge));
+  background: color-mix(in oklch, var(--status-warn, #c27803) 8%, var(--surface-canvas));
+}
+
+.rf-logo-showcase-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 1120px;
+}
+
+.rf-logo-showcase-panel {
+  border: 1px solid var(--edge);
+  border-radius: var(--radius-drawer);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rf-logo-showcase-panel[data-theme-preview="light"] {
+  background: #ffffff;
+  color: #171719;
+  --surface-3: #e5e5e1;
+  --ink-secondary: #4b4b52;
+  --logo-qq: #0ea5e9;
+  --logo-icloud: #1f80e0;
+  --logo-yahoo: #6001d2;
+  --logo-outlook: #0078d4;
+  --logo-fastmail-ink: #333e48;
+  --logo-zoho-blue: #226db4;
+}
+
+.rf-logo-showcase-panel[data-theme-preview="dark"] {
+  background: #1d1d20;
+  color: #ececee;
+  border-color: #2f2f35;
+  --surface-3: #26262b;
+  --ink-secondary: #acabb3;
+  --logo-qq: #38bdf8;
+  --logo-icloud: #4da6ff;
+  --logo-yahoo: #a076ff;
+  --logo-outlook: #3aa0f3;
+  --logo-fastmail-ink: #cbd5e1;
+  --logo-zoho-blue: #4c9be8;
+}
+
+.rf-logo-showcase-heading {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rf-logo-showcase-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 10px;
+}
+
+.rf-logo-showcase-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(128, 128, 128, 0.22);
+}
+
+.rf-logo-showcase-icons {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.rf-logo-showcase-name {
+  font-size: 11.5px;
+  font-weight: 500;
 }
 
 .rf-acct-test-ok-sub {

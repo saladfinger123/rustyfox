@@ -239,10 +239,15 @@ export function AccountFormPanel({
   const [otherSelected, setOtherSelected] = useState(false);
   const [changingProvider, setChangingProvider] = useState(false);
 
+  // Kept strictly separate:
+  // - moreOptionsOpen: UI visibility of the "More options" / server settings area
+  // - manualServerTouched: true ONLY when the user explicitly edited any server field or checkbox
+  // - canSaveAnyway: true after a failed verification in Add mode so secondary "Save anyway" is offered
   const [moreOptionsOpen, setMoreOptionsOpen] = useState(() =>
     Boolean(editingAccount) || getPreviewQueryParam("acctMore") === "1",
   );
-  const [manualServerOverride, setManualServerOverride] = useState(() => Boolean(editingAccount));
+  const [manualServerTouched, setManualServerTouched] = useState(() => Boolean(editingAccount));
+  const [canSaveAnyway, setCanSaveAnyway] = useState(false);
 
   const [autoStage, setAutoStage] = useState<null | "discovering" | "verifying" | "saving">(null);
   const [detecting, setDetecting] = useState(false);
@@ -276,6 +281,11 @@ export function AccountFormPanel({
   const serverSectionRef = useRef<HTMLDivElement | null>(null);
   const quickProviderBtnsRef = useRef<Array<HTMLButtonElement | null>>([]);
 
+  const markManualServerTouched = () => {
+    manualTouchedRef.current = true;
+    setManualServerTouched(true);
+  };
+
   // Sync edit mode fields when editingAccount changes.
   useEffect(() => {
     if (!editingAccount) return;
@@ -297,8 +307,9 @@ export function AccountFormPanel({
     setOtherSelected(false);
     setChangingProvider(false);
     setMoreOptionsOpen(true);
-    setManualServerOverride(true);
+    setManualServerTouched(true);
     manualTouchedRef.current = true;
+    setCanSaveAnyway(false);
     setTestResult(null);
     setErrorState(null);
     setSyncAdvancedOpen(false);
@@ -334,7 +345,6 @@ export function AccountFormPanel({
       setSyncPolicyDraft(makeDefaultSyncPolicy(editingAccount.id));
       setRoleOverridesDraft({ ...EMPTY_ROLE_OVERRIDES });
     }
-    // Intentionally keyed on editingAccount id/reference changes so user edits aren't overwritten.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingAccount]);
 
@@ -358,16 +368,55 @@ export function AccountFormPanel({
     if (previewErr === "auth") {
       setPassword("demo-wrong-code-1234");
       setErrorState(
-        classifyAccountError("IMAP LOGIN failed: NO [AUTHENTICATIONFAILED] Invalid credentials", {
+        classifyAccountError(
+          'IMAP 连接测试失败: imap protocol error: login failed: No(Response { code: Some(AuthenticationFailed), information: "Invalid credentials" })',
+          { stage: "verifying", isPreset: true },
+        ),
+      );
+      setCanSaveAnyway(true);
+    } else if (previewErr === "custom_auth") {
+      setPassword("demo-wrong-pw");
+      setImapHost("imap.acme-corp.example");
+      setSmtpHost("smtp.acme-corp.example");
+      setMoreOptionsOpen(true);
+      setCanSaveAnyway(true);
+      setErrorState(
+        classifyAccountError(
+          'IMAP 连接测试失败: imap protocol error: login failed: No(Response { code: Some(AuthenticationFailed), information: "Invalid credentials" })',
+          { stage: "verifying", isPreset: false },
+        ),
+      );
+    } else if (previewErr === "smtp") {
+      setPassword("demo-secret-1234");
+      setImapHost("imap.acme-corp.example");
+      setSmtpHost("smtp.acme-corp.example");
+      setMoreOptionsOpen(true);
+      setCanSaveAnyway(true);
+      setTestResult({
+        ok: true,
+        idle_supported: true,
+        id_handshake_sent: false,
+        folder_count: 6,
+        capabilities: ["IMAP4rev1", "IDLE"],
+        sample_folders: ["INBOX", "Sent", "Archive"],
+        smtp_tested: true,
+        smtp_ok: false,
+        smtp_error: "SMTP connection timed out on smtp.acme-corp.example:465",
+        resolved_smtp_port: null,
+        resolved_smtp_tls: null,
+      });
+      setErrorState(
+        classifyAccountError("SMTP connection timed out on smtp.acme-corp.example:465", {
           stage: "verifying",
-          isPreset: true,
+          isSmtpFailure: true,
+          isPreset: false,
         }),
       );
     } else if (previewErr === "server") {
       setMoreOptionsOpen(true);
-      setManualServerOverride(true);
+      setCanSaveAnyway(true);
       setErrorState(
-        classifyAccountError("TCP connection timed out connecting to imap.acme-corp.example:993", {
+        classifyAccountError("IMAP 连接测试失败: io error: login failed: connection lost", {
           stage: "verifying",
           isPreset: false,
         }),
@@ -408,14 +457,26 @@ export function AccountFormPanel({
   const handleEmailChange = async (val: string) => {
     const prevDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
     const nextDomain = val.trim().split("@")[1]?.toLowerCase() ?? "";
+    const domainChanged = !editingAccount && prevDomain !== nextDomain;
+
     setEmail(val);
     setTestResult(null);
     setErrorState(null);
     if (val.includes("@")) {
       setPendingQuickDomain(null);
     }
+
     const seq = ++presetSeqRef.current;
-    if (!manualTouchedRef.current && prevDomain !== nextDomain) {
+
+    // In Add mode, ANY domain change unconditionally clears stale server settings,
+    // manual flag, discovered config, and matched preset so credentials can never
+    // be sent to a previous provider's host. Editing only the local part before "@"
+    // preserves manual server settings.
+    if (domainChanged) {
+      manualTouchedRef.current = false;
+      setManualServerTouched(false);
+      setCanSaveAnyway(false);
+      setMatchedPreset(null);
       setDiscoveredConfig(null);
       setImapHost("");
       setImapPortDraft("993");
@@ -425,13 +486,14 @@ export function AccountFormPanel({
       setSmtpTls("implicit_tls");
       setSendImapId(false);
       setAutoAppendSent(true);
-      setManualServerOverride(false);
     }
+
     if (val.includes("@")) {
       let preset: ProviderPreset | null = null;
       try {
         preset = await api.lookupPreset(val);
       } catch {
+        // Leave stale server/preset cleared; submission will discover for the new domain.
         return;
       }
       if (presetSeqRef.current !== seq) return;
@@ -534,6 +596,7 @@ export function AccountFormPanel({
     try {
       const cfg = await api.discoverMailConfig(cleanEmail);
       manualTouchedRef.current = false;
+      setManualServerTouched(false);
       applyDiscoveredConfig(cfg);
       if (!silentOnSuccess) {
         toast.success(t("acct.detectSuccess", { source: sourceLabel(cfg.source) }));
@@ -543,7 +606,6 @@ export function AccountFormPanel({
         const raw = String(err) || t("acct.detectFailedFallback");
         setErrorState(classifyAccountError(raw, { stage: "discovering", isPreset: false }));
         setMoreOptionsOpen(true);
-        setManualServerOverride(true);
         toast.error(raw);
       }
     } finally {
@@ -609,9 +671,9 @@ export function AccountFormPanel({
           isPreset: Boolean(matchedPreset),
         });
         setErrorState(classified);
+        if (!editingAccount && imapHost.trim()) setCanSaveAnyway(true);
         if (classified.shouldExpandServer) {
           setMoreOptionsOpen(true);
-          setManualServerOverride(true);
         }
         toast.error(raw);
       } else {
@@ -624,9 +686,9 @@ export function AccountFormPanel({
         isPreset: Boolean(matchedPreset),
       });
       setErrorState(classified);
+      if (!editingAccount && !requiresOauth && imapHost.trim()) setCanSaveAnyway(true);
       if (!requiresOauth && classified.shouldExpandServer) {
         setMoreOptionsOpen(true);
-        setManualServerOverride(true);
       }
       toast.error(raw);
     } finally {
@@ -634,7 +696,13 @@ export function AccountFormPanel({
     }
   };
 
-  const handleAutoSetupAndAdd = async () => {
+  /**
+   * Primary Add flow (both primary CTA click and Enter key):
+   * Always verifies IMAP/SMTP before calling addImapAccount.
+   * When the user manually edited server settings, uses those exact form values without
+   * overwriting them via auto-discovery.
+   */
+  const handleVerifyAndAdd = async () => {
     const cleanEmail = email.trim();
     if (!isValidRecipientEntry(cleanEmail)) {
       toast.error(t("acct.invalidEmail"));
@@ -650,32 +718,54 @@ export function AccountFormPanel({
       return;
     }
 
+    const cleanDomain = cleanEmail.split("@")[1]?.toLowerCase() ?? "";
+    const useManualServers = manualTouchedRef.current || manualServerTouched;
+
+    let curImapHost = imapHost.trim();
+    let curImapPort = parseStrictPort(imapPortDraft);
+    let curImapTls: "implicit_tls" | "start_tls" = imapTls;
+    let curSmtpHost = smtpHost.trim();
+    let curSmtpPort = parseStrictPort(smtpPortDraft);
+    let curSmtpTls: "implicit_tls" | "start_tls" = smtpTls;
+    let curSendImapId = sendImapId;
+    let curAutoAppendSent = autoAppendSent;
+
+    if (useManualServers) {
+      if (!curImapHost) {
+        setMoreOptionsOpen(true);
+        setErrorState({
+          category: "server",
+          summaryKey: "acct.needImapHost",
+          rawError: "",
+          shouldExpandServer: true,
+        });
+        toast.error(t("acct.needImapHost"));
+        return;
+      }
+      if (curImapPort === null || curSmtpPort === null) {
+        setMoreOptionsOpen(true);
+        toast.error(t("acct.invalidPort"));
+        return;
+      }
+    }
+
     setBusy(true);
     setTestResult(null);
     setErrorState(null);
 
     try {
-      let activeCfg = discoveredConfig;
-      const needsDiscover =
-        !activeCfg ||
-        activeCfg.email.toLowerCase() !== cleanEmail.toLowerCase() ||
-        !imapHost.trim() ||
-        !smtpHost.trim();
+      let activeCfg =
+        discoveredConfig && discoveredConfig.domain.toLowerCase() === cleanDomain
+          ? discoveredConfig
+          : null;
 
-      let curImapHost = imapHost.trim();
-      let curImapPort = parseStrictPort(imapPortDraft) ?? 993;
-      let curImapTls: "implicit_tls" | "start_tls" = imapTls;
-      let curSmtpHost = smtpHost.trim();
-      let curSmtpPort = parseStrictPort(smtpPortDraft) ?? 465;
-      let curSmtpTls: "implicit_tls" | "start_tls" = smtpTls;
-      let curSendImapId = sendImapId;
-      let curAutoAppendSent = autoAppendSent;
+      const needsDiscover =
+        !useManualServers && (!activeCfg || !curImapHost || !curSmtpHost);
 
       if (needsDiscover) {
         setAutoStage("discovering");
         try {
           activeCfg = await api.discoverMailConfig(cleanEmail);
-          manualTouchedRef.current = false;
           applyDiscoveredConfig(activeCfg);
           curImapHost = activeCfg.imap_host;
           curImapPort = activeCfg.imap_port;
@@ -693,7 +783,6 @@ export function AccountFormPanel({
           const raw = String(err);
           setErrorState(classifyAccountError(raw, { stage: "discovering", isPreset: false }));
           setMoreOptionsOpen(true);
-          setManualServerOverride(true);
           toast.error(raw);
           window.requestAnimationFrame(() => {
             serverSectionRef.current?.scrollIntoView?.({ block: "nearest" });
@@ -701,6 +790,9 @@ export function AccountFormPanel({
           return;
         }
       }
+
+      const finalImapPort = curImapPort ?? 993;
+      const finalSmtpPort = curSmtpPort ?? 465;
 
       setAutoStage("verifying");
       let verifyRes: ImapConnectionTestResult;
@@ -710,13 +802,13 @@ export function AccountFormPanel({
           email: cleanEmail,
           password,
           imap_host: curImapHost,
-          imap_port: curImapPort,
+          imap_port: finalImapPort,
           imap_tls: curImapTls,
           send_imap_id: curSendImapId,
-          smtp_host: curSmtpHost,
-          smtp_port: curSmtpPort,
+          smtp_host: curSmtpHost || undefined,
+          smtp_port: finalSmtpPort,
           smtp_tls: curSmtpTls,
-          try_smtp_fallback: true,
+          try_smtp_fallback: !useManualServers,
         });
       } catch (err) {
         const rawErr = String(err);
@@ -736,9 +828,9 @@ export function AccountFormPanel({
           isPreset: Boolean(matchedPreset || activeCfg?.source === "preset"),
         });
         setErrorState(classified);
+        if (curImapHost) setCanSaveAnyway(true);
         if (classified.shouldExpandServer) {
           setMoreOptionsOpen(true);
-          setManualServerOverride(true);
           window.requestAnimationFrame(() => {
             serverSectionRef.current?.scrollIntoView?.({ block: "nearest" });
           });
@@ -747,16 +839,20 @@ export function AccountFormPanel({
         return;
       }
 
-      if (verifyRes.resolved_smtp_port && verifyRes.resolved_smtp_tls) {
+      let resolvedSmtpPort = finalSmtpPort;
+      if (!useManualServers && verifyRes.resolved_smtp_port && verifyRes.resolved_smtp_tls) {
         const nextSmtpTls =
           verifyRes.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
-        if (verifyRes.resolved_smtp_port !== curSmtpPort || nextSmtpTls !== curSmtpTls) {
-          curSmtpPort = verifyRes.resolved_smtp_port;
+        if (verifyRes.resolved_smtp_port !== resolvedSmtpPort || nextSmtpTls !== curSmtpTls) {
+          resolvedSmtpPort = verifyRes.resolved_smtp_port;
           curSmtpTls = nextSmtpTls;
-          setSmtpPortDraft(String(curSmtpPort));
+          setSmtpPortDraft(String(resolvedSmtpPort));
           setSmtpTls(curSmtpTls);
           toast.info(
-            t("acct.smtpFallbackSwitched", { port: curSmtpPort, tls: tlsDisplay(curSmtpTls) }),
+            t("acct.smtpFallbackSwitched", {
+              port: resolvedSmtpPort,
+              tls: tlsDisplay(curSmtpTls),
+            }),
           );
         }
       }
@@ -782,8 +878,8 @@ export function AccountFormPanel({
           isPreset: Boolean(matchedPreset || activeCfg?.source === "preset"),
         });
         setErrorState(classified);
+        if (curImapHost) setCanSaveAnyway(true);
         setMoreOptionsOpen(true);
-        setManualServerOverride(true);
         toast.error(rawErr);
         return;
       }
@@ -794,10 +890,10 @@ export function AccountFormPanel({
         display_name: displayName.trim() || cleanEmail.split("@")[0],
         password,
         imap_host: curImapHost,
-        imap_port: curImapPort,
+        imap_port: finalImapPort,
         imap_tls: curImapTls,
-        smtp_host: curSmtpHost,
-        smtp_port: curSmtpPort,
+        smtp_host: curSmtpHost || undefined,
+        smtp_port: resolvedSmtpPort,
         smtp_tls: curSmtpTls,
         send_imap_id: curSendImapId,
         auto_append_sent: curAutoAppendSent,
@@ -821,7 +917,10 @@ export function AccountFormPanel({
     }
   };
 
-  const handleSaveAccount = async () => {
+  /**
+   * Secondary explicit bypass for offline/special servers (Add mode) OR normal Edit mode save.
+   */
+  const handleSaveWithoutVerify = async () => {
     if (editingAccount) {
       const isImap = editingAccount.kind === "imap";
       const parsedImapPort = isImap ? parseStrictPort(imapPortDraft) : undefined;
@@ -974,171 +1073,174 @@ export function AccountFormPanel({
 
   const syncSummary = formatSyncPolicySummary(syncPolicyDraft, t);
 
-  const renderServerFields = () => (
-    <div ref={serverSectionRef} className="rf-acct-subsection">
-      <div className="rf-acct-subsection-head">
-        <span className="rf-acct-subsection-title">{t("acct.serverSectionTitle")}</span>
-        <div className="rf-acct-subsection-actions">
-          {!editingAccount && (
-            <button
-              type="button"
-              className="rf-btn-secondary"
-              style={{ height: 26, fontSize: 11.5 }}
-              disabled={detecting || busy}
-              onClick={() => void handleDetectServers(false)}
-            >
-              <RefreshCw size={12} className={detecting ? "spin" : undefined} aria-hidden="true" />
-              <span>{detecting ? t("acct.detectingServers") : t("acct.detectServersBtn")}</span>
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="rf-acct-server-grid">
-        <div className="rf-field" style={{ minWidth: 0 }}>
-          <label>{t("acct.imapHost")}</label>
-          <input
-            className="rf-input mono"
-            value={imapHost}
-            onChange={(e) => {
-              manualTouchedRef.current = true;
-              setManualServerOverride(true);
-              setImapHost(e.target.value);
-            }}
-            placeholder="imap.qq.com"
-          />
-        </div>
-        <div className="rf-field">
-          <label>{t("acct.port")}</label>
-          <input
-            type="number"
-            min={1}
-            max={65535}
-            className="rf-input mono tabular"
-            value={imapPortDraft}
-            onChange={(e) => {
-              manualTouchedRef.current = true;
-              setManualServerOverride(true);
-              setImapPortDraft(e.target.value);
-            }}
-          />
-        </div>
-        <div className="rf-field">
-          <label>{t("acct.tlsMode")}</label>
-          <select
-            className="rf-input"
-            value={imapTls}
-            onChange={(e) => {
-              manualTouchedRef.current = true;
-              setManualServerOverride(true);
-              setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
-            }}
-          >
-            <option value="implicit_tls">SSL/TLS</option>
-            <option value="start_tls">STARTTLS</option>
-          </select>
-        </div>
-      </div>
-
-      <div className="rf-acct-server-grid">
-        <div className="rf-field" style={{ minWidth: 0 }}>
-          <label>{t("acct.smtpHost")}</label>
-          <input
-            className="rf-input mono"
-            value={smtpHost}
-            onChange={(e) => {
-              manualTouchedRef.current = true;
-              setManualServerOverride(true);
-              setSmtpHost(e.target.value);
-            }}
-            placeholder="smtp.qq.com"
-          />
-        </div>
-        <div className="rf-field">
-          <label>{t("acct.port")}</label>
-          <input
-            type="number"
-            min={1}
-            max={65535}
-            className="rf-input mono tabular"
-            value={smtpPortDraft}
-            onChange={(e) => {
-              manualTouchedRef.current = true;
-              setManualServerOverride(true);
-              setSmtpPortDraft(e.target.value);
-            }}
-          />
-        </div>
-        <div className="rf-field">
-          <label>{t("acct.tlsMode")}</label>
-          <select
-            className="rf-input"
-            value={smtpTls}
-            onChange={(e) => {
-              manualTouchedRef.current = true;
-              setManualServerOverride(true);
-              setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
-            }}
-          >
-            <option value="implicit_tls">SSL/TLS</option>
-            <option value="start_tls">STARTTLS</option>
-          </select>
-        </div>
-      </div>
-
-      <label className="rf-toggle-row">
-        <span>{t("acct.sendImapId")}</span>
-        <input
-          type="checkbox"
-          checked={sendImapId}
-          onChange={(e) => setSendImapId(e.target.checked)}
-        />
-      </label>
-      <label className="rf-toggle-row">
-        <span>{t("acct.autoAppendSent")}</span>
-        <input
-          type="checkbox"
-          checked={autoAppendSent}
-          onChange={(e) => setAutoAppendSent(e.target.checked)}
-        />
-      </label>
-
-      {errorState?.category === "server" && <InlineErrorBox error={errorState} t={t} />}
-
-      {testResult && (
-        <div role="status" className="rf-acct-test-ok">
-          <div>
-            <strong>{t("acct.testOk")}</strong> ·{" "}
-            {t("acct.testSummary", {
-              folders: testResult.folder_count,
-              idle: testResult.idle_supported ? t("acct.supported") : t("acct.unsupported"),
-              rfcId: testResult.id_handshake_sent ? t("acct.idSent") : t("acct.idNotTriggered"),
-            })}
+  const renderServerFields = () => {
+    const smtpFailed = Boolean(testResult && testResult.smtp_tested && !testResult.smtp_ok);
+    return (
+      <div ref={serverSectionRef} className="rf-acct-subsection">
+        <div className="rf-acct-subsection-head">
+          <span className="rf-acct-subsection-title">{t("acct.serverSectionTitle")}</span>
+          <div className="rf-acct-subsection-actions">
+            {!editingAccount && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                style={{ height: 26, fontSize: 11.5 }}
+                disabled={detecting || busy}
+                onClick={() => void handleDetectServers(false)}
+              >
+                <RefreshCw size={12} className={detecting ? "spin" : undefined} aria-hidden="true" />
+                <span>{detecting ? t("acct.detectingServers") : t("acct.detectServersBtn")}</span>
+              </button>
+            )}
           </div>
-          {testResult.smtp_tested && testResult.smtp_ok && (
-            <div className="rf-acct-test-ok-sub">
-              <Check size={12} aria-hidden="true" />
-              <span>
-                {t("acct.smtpOk", {
-                  port: testResult.resolved_smtp_port ?? smtpPortDraft,
-                  tls: tlsDisplay(
-                    testResult.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
-                  ),
-                })}
-              </span>
-            </div>
-          )}
-          {testResult.sample_folders.length > 0 && (
-            <div className="rf-acct-test-ok-sub">
-              {t("acct.sampleFolders", {
-                folders: testResult.sample_folders.join(t("reading.keywordSep")),
+        </div>
+
+        <div className="rf-acct-server-grid">
+          <div className="rf-field" style={{ minWidth: 0 }}>
+            <label>{t("acct.imapHost")}</label>
+            <input
+              className="rf-input mono"
+              value={imapHost}
+              onChange={(e) => {
+                markManualServerTouched();
+                setImapHost(e.target.value);
+              }}
+              placeholder="imap.qq.com"
+            />
+          </div>
+          <div className="rf-field">
+            <label>{t("acct.port")}</label>
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              className="rf-input mono tabular"
+              value={imapPortDraft}
+              onChange={(e) => {
+                markManualServerTouched();
+                setImapPortDraft(e.target.value);
+              }}
+            />
+          </div>
+          <div className="rf-field">
+            <label>{t("acct.tlsMode")}</label>
+            <select
+              className="rf-input"
+              value={imapTls}
+              onChange={(e) => {
+                markManualServerTouched();
+                setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+              }}
+            >
+              <option value="implicit_tls">SSL/TLS</option>
+              <option value="start_tls">STARTTLS</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="rf-acct-server-grid">
+          <div className="rf-field" style={{ minWidth: 0 }}>
+            <label>{t("acct.smtpHost")}</label>
+            <input
+              className="rf-input mono"
+              value={smtpHost}
+              onChange={(e) => {
+                markManualServerTouched();
+                setSmtpHost(e.target.value);
+              }}
+              placeholder="smtp.qq.com"
+            />
+          </div>
+          <div className="rf-field">
+            <label>{t("acct.port")}</label>
+            <input
+              type="number"
+              min={1}
+              max={65535}
+              className="rf-input mono tabular"
+              value={smtpPortDraft}
+              onChange={(e) => {
+                markManualServerTouched();
+                setSmtpPortDraft(e.target.value);
+              }}
+            />
+          </div>
+          <div className="rf-field">
+            <label>{t("acct.tlsMode")}</label>
+            <select
+              className="rf-input"
+              value={smtpTls}
+              onChange={(e) => {
+                markManualServerTouched();
+                setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+              }}
+            >
+              <option value="implicit_tls">SSL/TLS</option>
+              <option value="start_tls">STARTTLS</option>
+            </select>
+          </div>
+        </div>
+
+        <label className="rf-toggle-row">
+          <span>{t("acct.sendImapId")}</span>
+          <input
+            type="checkbox"
+            checked={sendImapId}
+            onChange={(e) => {
+              markManualServerTouched();
+              setSendImapId(e.target.checked);
+            }}
+          />
+        </label>
+        <label className="rf-toggle-row">
+          <span>{t("acct.autoAppendSent")}</span>
+          <input
+            type="checkbox"
+            checked={autoAppendSent}
+            onChange={(e) => {
+              markManualServerTouched();
+              setAutoAppendSent(e.target.checked);
+            }}
+          />
+        </label>
+
+        {errorState?.category === "server" && <InlineErrorBox error={errorState} t={t} />}
+
+        {testResult && (
+          <div role="status" className={`rf-acct-test-ok${smtpFailed ? " is-partial" : ""}`}>
+            <div>
+              <strong>{smtpFailed ? t("acct.imapOkSmtpFailed") : t("acct.testOk")}</strong> ·{" "}
+              {t("acct.testSummary", {
+                folders: testResult.folder_count,
+                idle: testResult.idle_supported ? t("acct.supported") : t("acct.unsupported"),
+                rfcId: testResult.id_handshake_sent ? t("acct.idSent") : t("acct.idNotTriggered"),
               })}
             </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
+            {testResult.smtp_tested && testResult.smtp_ok && (
+              <div className="rf-acct-test-ok-sub">
+                <Check size={12} aria-hidden="true" />
+                <span>
+                  {t("acct.smtpOk", {
+                    port: testResult.resolved_smtp_port ?? smtpPortDraft,
+                    tls: tlsDisplay(
+                      testResult.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
+                    ),
+                  })}
+                </span>
+              </div>
+            )}
+            {testResult.sample_folders.length > 0 && (
+              <div className="rf-acct-test-ok-sub">
+                {t("acct.sampleFolders", {
+                  folders: testResult.sample_folders.join(t("reading.keywordSep")),
+                })}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderSyncPolicyFields = () => {
     const activePreset = detectSyncPreset(syncPolicyDraft);
@@ -1646,13 +1748,9 @@ export function AccountFormPanel({
     ? busy
       ? t("common.saving")
       : t("acct.saveChanges")
-    : manualServerOverride
-      ? busy
-        ? t("common.saving")
-        : t("acct.saveAccount")
-      : busy
-        ? t("common.processing")
-        : t("acct.autoSetupBtn");
+    : busy
+      ? t("common.processing")
+      : t("acct.autoSetupBtn");
 
   const stageText =
     autoStage === "discovering"
@@ -1662,6 +1760,9 @@ export function AccountFormPanel({
         : autoStage === "saving"
           ? t("acct.stageShortSaving")
           : null;
+
+  const showCollapsedServerError =
+    !editingAccount && !moreOptionsOpen && errorState?.category === "server";
 
   return (
     <div className="rf-acct-form-shell">
@@ -1697,7 +1798,7 @@ export function AccountFormPanel({
         )}
       </div>
 
-      {/* Step 1: Email input (read-only in edit mode, auto-focused in add mode) */}
+      {/* Step 1: Email input (auto-focused in add mode) */}
       {!editingAccount && (
         <div className="rf-field">
           <label htmlFor={emailInputId}>{t("acct.emailLabel")}</label>
@@ -1899,11 +2000,7 @@ export function AccountFormPanel({
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !busy && !testingConn) {
                     e.preventDefault();
-                    if (manualServerOverride) {
-                      void handleSaveAccount();
-                    } else {
-                      void handleAutoSetupAndAdd();
-                    }
+                    void handleVerifyAndAdd();
                   }
                 }}
                 placeholder={passwordPlaceholder}
@@ -2000,7 +2097,7 @@ export function AccountFormPanel({
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && !busy && !testingConn) {
                         e.preventDefault();
-                        void handleSaveAccount();
+                        void handleSaveWithoutVerify();
                       }
                     }}
                     placeholder={passwordPlaceholder}
@@ -2058,7 +2155,10 @@ export function AccountFormPanel({
         </div>
       )}
 
-      {errorState?.category === "general" && <InlineErrorBox error={errorState} t={t} />}
+      {/* Keep general errors OR server errors visible when More Options is collapsed */}
+      {(errorState?.category === "general" || showCollapsedServerError) && errorState && (
+        <InlineErrorBox error={errorState} t={t} />
+      )}
 
       {/* Submit row: shown in Edit mode or once provider is identified in Add mode */}
       {(editingAccount || providerIdentified) && (
@@ -2068,10 +2168,10 @@ export function AccountFormPanel({
             className="rf-btn-primary"
             disabled={busy || testingConn || detecting || (!editingAccount && isPersonalOauth)}
             onClick={() => {
-              if (editingAccount || manualServerOverride) {
-                void handleSaveAccount();
+              if (editingAccount) {
+                void handleSaveWithoutVerify();
               } else {
-                void handleAutoSetupAndAdd();
+                void handleVerifyAndAdd();
               }
             }}
           >
@@ -2086,9 +2186,20 @@ export function AccountFormPanel({
             </span>
           )}
 
+          {!stageText && !editingAccount && canSaveAnyway && !isPersonalOauth && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              disabled={busy || testingConn}
+              onClick={() => void handleSaveWithoutVerify()}
+            >
+              <span>{t("acct.saveAnywayBtn")}</span>
+            </button>
+          )}
+
           {!stageText &&
             ((editingAccount && editingAccount.kind === "imap") ||
-              (!editingAccount && manualServerOverride && !isPersonalOauth)) && (
+              (!editingAccount && moreOptionsOpen && !isPersonalOauth)) && (
               <button
                 type="button"
                 className="rf-btn-secondary"

@@ -1,4 +1,12 @@
 import { Archive, Globe } from "lucide-react";
+import logo126 from "../assets/provider-logos/netease-126.png";
+import logo139 from "../assets/provider-logos/cmcc-139.png";
+import logo163 from "../assets/provider-logos/netease-163.png";
+import logo189 from "../assets/provider-logos/telecom-189.png";
+import logoSina from "../assets/provider-logos/sina-mail.png";
+import logoSohu from "../assets/provider-logos/sohu-mail.png";
+import logoVip163 from "../assets/provider-logos/netease-vip163.png";
+import logoYeah from "../assets/provider-logos/netease-yeah.png";
 
 export type ProviderLogoKind =
   | "qq"
@@ -9,14 +17,14 @@ export type ProviderLogoKind =
   | "zoho"
   | "aliyun"
   | "outlook"
-  | "monogram_163"
-  | "monogram_126"
-  | "monogram_vip163"
-  | "monogram_yeah"
-  | "monogram_139"
-  | "monogram_189"
-  | "monogram_sina"
-  | "monogram_sohu"
+  | "netease_163"
+  | "netease_126"
+  | "netease_vip163"
+  | "netease_yeah"
+  | "cmcc_139"
+  | "telecom_189"
+  | "sina"
+  | "sohu"
   | "local_archive"
   | "custom";
 
@@ -30,12 +38,6 @@ export interface ProviderLogoProps {
   className?: string;
 }
 
-interface MonogramSpec {
-  text: string;
-  toneClass: string;
-  fontSize: number;
-}
-
 const HOST_TO_LOGO_KIND: Record<string, ProviderLogoKind> = {
   "imap.qq.com": "qq",
   "imap.gmail.com": "gmail",
@@ -46,25 +48,25 @@ const HOST_TO_LOGO_KIND: Record<string, ProviderLogoKind> = {
   "imap.zoho.com.cn": "zoho",
   "imap.aliyun.com": "aliyun",
   "outlook.office365.com": "outlook",
-  "imap.163.com": "monogram_163",
-  "imap.126.com": "monogram_126",
-  "imap.vip.163.com": "monogram_vip163",
-  "imap.yeah.net": "monogram_yeah",
-  "imap.139.com": "monogram_139",
-  "imap.189.cn": "monogram_189",
-  "imap.sina.com": "monogram_sina",
-  "imap.sohu.com": "monogram_sohu",
+  "imap.163.com": "netease_163",
+  "imap.126.com": "netease_126",
+  "imap.vip.163.com": "netease_vip163",
+  "imap.yeah.net": "netease_yeah",
+  "imap.139.com": "cmcc_139",
+  "imap.189.cn": "telecom_189",
+  "imap.sina.com": "sina",
+  "imap.sohu.com": "sohu",
 };
 
-const MONOGRAM_SPECS: Record<string, MonogramSpec> = {
-  monogram_163: { text: "163", toneClass: "rf-plogo-mono-163", fontSize: 9.2 },
-  monogram_126: { text: "126", toneClass: "rf-plogo-mono-126", fontSize: 9.2 },
-  monogram_vip163: { text: "VIP", toneClass: "rf-plogo-mono-vip", fontSize: 8.6 },
-  monogram_yeah: { text: "Y", toneClass: "rf-plogo-mono-yeah", fontSize: 13.5 },
-  monogram_139: { text: "139", toneClass: "rf-plogo-mono-139", fontSize: 9.2 },
-  monogram_189: { text: "189", toneClass: "rf-plogo-mono-189", fontSize: 9.2 },
-  monogram_sina: { text: "S", toneClass: "rf-plogo-mono-sina", fontSize: 13.5 },
-  monogram_sohu: { text: "SH", toneClass: "rf-plogo-mono-sohu", fontSize: 10.5 },
+const OFFICIAL_PNG_SRC: Partial<Record<ProviderLogoKind, string>> = {
+  netease_163: logo163,
+  netease_126: logo126,
+  netease_vip163: logoVip163,
+  netease_yeah: logoYeah,
+  cmcc_139: logo139,
+  telecom_189: logo189,
+  sina: logoSina,
+  sohu: logoSohu,
 };
 
 /**
@@ -125,31 +127,24 @@ export function ProviderLogo({
     );
   }
 
-  if (logoKind in MONOGRAM_SPECS) {
-    const spec = MONOGRAM_SPECS[logoKind];
+  const pngSrc = OFFICIAL_PNG_SRC[logoKind];
+  if (pngSrc) {
     return (
       <span
-        className={`${wrapperClass} ${spec.toneClass}`}
+        className={wrapperClass}
         style={boxStyle}
         data-provider-logo={logoKind}
         {...a11yProps}
       >
-        <svg viewBox="0 0 24 24" width={size} height={size} focusable="false" aria-hidden="true">
-          <rect x="0.5" y="0.5" width="23" height="23" rx="5.5" fill="currentColor" />
-          <text
-            x="12"
-            y="12.6"
-            textAnchor="middle"
-            dominantBaseline="central"
-            fill="#FFFFFF"
-            fontSize={spec.fontSize}
-            fontWeight="700"
-            fontFamily="var(--font-sans)"
-            letterSpacing={spec.text.length >= 3 ? "-0.04em" : "-0.01em"}
-          >
-            {spec.text}
-          </text>
-        </svg>
+        <img
+          src={pngSrc}
+          alt=""
+          width={size}
+          height={size}
+          draggable={false}
+          decoding="async"
+          className="rf-provider-logo-img"
+        />
       </span>
     );
   }
