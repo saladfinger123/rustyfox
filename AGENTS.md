@@ -54,7 +54,7 @@ crates/
   rustyfox-core/                    # Models, 12 IMAP+SMTP presets, MIME/RFC2047/2231/GB18030, search DSL, threading, ammonia HTML, .eml parser
   rustyfox-storage/                 # SQLite WAL + FTS5 trigram, EmlStore (.eml SSOT), streaming mbox/eml import/export + rebuild-index, Windows Credential Manager
   rustyfox-proto/                   # rustls TLS, async-imap (RFC 2971 ID, MUTF-7, IDLE), lettre SMTP, incremental UID sync
-  rustyfox-mcp-core/                # mcp_policy.toml loader, 19 MCP tools + 3 rustyfox:// resources, SQLite audit/rate-limit, axum localhost HTTP server
+  rustyfox-mcp-core/                # mcp_policy.toml loader, 24 MCP tools + 4 rustyfox:// resources (+ 2 templates), SQLite audit/rate-limit, axum localhost HTTP server
   rustyfox-mcp/                     # Standalone stdio MCP binary (desktop-first HTTP proxy -> WAL fallback)
   rustyfox-cli/                     # CLI: add-account, list-accounts, search, import-mbox, import-eml, export-mbox, rebuild-index, send, sync
 apps/
