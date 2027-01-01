@@ -174,7 +174,7 @@ describe("Direction B visual polish behaviors", () => {
     expect(container.querySelector(".rf-welcome-mark svg")).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "添加邮箱账户" }));
     expect(onOpenAddAccount).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByRole("button", { name: "导入邮件归档" }));
+    fireEvent.click(screen.getByRole("button", { name: "从其他邮件客户端导入" }));
     expect(onOpenImportArchive).toHaveBeenCalledTimes(1);
 
     // English welcome renders with zero CJK leftovers.

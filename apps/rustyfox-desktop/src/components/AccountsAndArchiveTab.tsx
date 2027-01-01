@@ -17,14 +17,37 @@ import { localizeFolderName, translate, useI18n } from "../i18n";
 import type {
   Account,
   AccountSyncPolicy,
+  ClientImportResult,
   Folder,
   ImportProgress,
   ImportStats,
+  PendingAccountSetup,
 } from "../types";
 import { getPreviewQueryParam } from "../utils/mail";
 import { AccountFormPanel, formatSyncPolicySummary } from "./AccountFormPanel";
+import { ClientImportPanel } from "./ClientImportPanel";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ProviderLogo } from "./ProviderLogo";
+
+const PREVIEW_PREFILL_PENDING: PendingAccountSetup = {
+  source_client: "thunderbird",
+  email: "alice@163.com",
+  display_name: "Alice Lin",
+  username: "alice_login",
+  imap_host: "imap.163.com",
+  imap_port: 993,
+  imap_security: "implicit_tls",
+  smtp_host: "smtp.163.com",
+  smtp_port: 465,
+  smtp_security: "implicit_tls",
+  imap_auth_oauth: false,
+  smtp_auth_oauth: false,
+  requires_oauth_unsupported: false,
+  needs_tls_choice: false,
+  signature_text: "Best regards,\nAlice Lin\nEngineering Team",
+  signature_html: null,
+  already_in_rustyfox: false,
+};
 
 interface AccountsAndArchiveTabProps {
   section: "accounts" | "archive";
@@ -51,14 +74,24 @@ export function AccountsAndArchiveTab({
 }: AccountsAndArchiveTabProps) {
   const { t, lang } = useI18n();
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [prefillPending, setPrefillPending] = useState<PendingAccountSetup | null>(() =>
+    !isTauriRuntime() && getPreviewQueryParam("acctMode") === "prefill"
+      ? PREVIEW_PREFILL_PENDING
+      : null,
+  );
+  const [persistedImportResult, setPersistedImportResult] =
+    useState<ClientImportResult | null>(null);
+  const [completedPendingEmails, setCompletedPendingEmails] = useState<string[]>([]);
   const [accountFormOpen, setAccountFormOpen] = useState(
     () =>
       accounts.length === 0 ||
       getPreviewQueryParam("acctMode") === "add" ||
+      getPreviewQueryParam("acctMode") === "prefill" ||
       Boolean(getPreviewQueryParam("acctEmail")),
   );
   const [recentlyAddedId, setRecentlyAddedId] = useState<string | null>(null);
-  const showAccountForm = accountFormOpen || Boolean(editingAccount) || accounts.length === 0;
+  const showAccountForm =
+    accountFormOpen || Boolean(editingAccount) || Boolean(prefillPending) || accounts.length === 0;
 
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null);
   const [deleteLocalEmls, setDeleteLocalEmls] = useState(false);
@@ -166,8 +199,13 @@ export function AccountsAndArchiveTab({
   }, [deleteTarget, deletingAcct]);
 
   const closeAccountForm = () => {
+    const returnToImport = Boolean(prefillPending && persistedImportResult);
     setEditingAccount(null);
+    setPrefillPending(null);
     setAccountFormOpen(false);
+    if (returnToImport) {
+      onChangeSection("archive");
+    }
   };
 
   const closeDeleteModal = () => {
@@ -316,17 +354,46 @@ export function AccountsAndArchiveTab({
         {section === "accounts" ? (
           showAccountForm ? (
             <AccountFormPanel
-              key={editingAccount ? `edit:${editingAccount.id}` : "add"}
+              key={
+                editingAccount
+                  ? `edit:${editingAccount.id}`
+                  : prefillPending
+                    ? `prefill:${prefillPending.email}`
+                    : "add"
+              }
               editingAccount={editingAccount}
-              canGoBack={Boolean(editingAccount || accounts.length > 0)}
+              prefill={prefillPending}
+              canGoBack={Boolean(editingAccount || prefillPending || accounts.length > 0)}
+              backLabel={
+                prefillPending && persistedImportResult
+                  ? t("cimp.backToImportResult")
+                  : undefined
+              }
               folders={folders}
               signatures={signatures}
               syncPolicies={syncPolicies}
               onCancel={closeAccountForm}
+              onOpenImportClients={() => {
+                setEditingAccount(null);
+                setPrefillPending(null);
+                setAccountFormOpen(false);
+                onChangeSection("archive");
+              }}
               onAccountSaved={(saved, isNew) => {
-                closeAccountForm();
+                const fromPending = prefillPending;
+                setEditingAccount(null);
+                setPrefillPending(null);
+                setAccountFormOpen(false);
                 if (isNew) {
                   setRecentlyAddedId(saved.id);
+                }
+                if (fromPending) {
+                  setCompletedPendingEmails((prev) =>
+                    Array.from(new Set([...prev, saved.email.trim().toLowerCase()])),
+                  );
+                  if (persistedImportResult) {
+                    onChangeSection("archive");
+                  }
                 }
                 onDataChanged();
               }}
@@ -426,8 +493,25 @@ export function AccountsAndArchiveTab({
             </div>
           )
         ) : (
-          <div className="rf-page-grid">
-            <div className="rf-section-box">
+          <div className="rf-page-stack">
+            <ClientImportPanel
+              accounts={accounts}
+              completedPendingEmails={completedPendingEmails}
+              persistedResult={persistedImportResult}
+              onResultChange={setPersistedImportResult}
+              onDataChanged={onDataChanged}
+              onSetupPendingAccount={(pending) => {
+                setEditingAccount(null);
+                setPrefillPending(pending);
+                setAccountFormOpen(true);
+                onChangeSection("accounts");
+              }}
+            />
+
+            <div className="rf-cimp-manual-divider">
+              <div className="rf-cimp-group-label">{t("acct.manualImportTitle")}</div>
+              <div className="rf-page-grid">
+                <div className="rf-section-box">
               <div className="rf-section-heading">
                 <span>{t("acct.importHeading")}</span>
               </div>
@@ -507,7 +591,7 @@ export function AccountsAndArchiveTab({
               <div style={{ display: "flex", gap: 8 }}>
                 <button
                   type="button"
-                  className="rf-btn-primary"
+                  className="rf-btn-secondary"
                   disabled={busy}
                   onClick={() => void handleImportMbox()}
                 >
@@ -629,6 +713,8 @@ export function AccountsAndArchiveTab({
                 </button>
               </div>
             </div>
+          </div>
+          </div>
           </div>
         )}
       </div>

@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FolderInput,
   Info,
   KeyRound,
   Loader2,
@@ -36,6 +37,7 @@ import type {
   FolderRoleOverride,
   HydrateOnOpen,
   ImapConnectionTestResult,
+  PendingAccountSetup,
   ProviderPreset,
   RetentionPolicy,
   SyncDownloadScope,
@@ -180,24 +182,49 @@ function InlineErrorBox({ error, t }: InlineErrorBoxProps) {
 
 export interface AccountFormPanelProps {
   editingAccount: Account | null;
+  prefill?: PendingAccountSetup | null;
   canGoBack: boolean;
+  backLabel?: string;
   folders: Folder[];
   signatures: Record<string, string>;
   syncPolicies?: Record<string, AccountSyncPolicy>;
   onCancel: () => void;
+  onOpenImportClients?: () => void;
   onAccountSaved: (account: Account, isNew: boolean) => void;
   onSignatureSaved: () => void;
   onPolicySaved?: () => void;
   onDataChanged: () => void;
 }
 
+function prefillClientLabel(kind: PendingAccountSetup["source_client"]): string {
+  switch (kind) {
+    case "thunderbird":
+      return "Thunderbird";
+    case "betterbird":
+      return "Betterbird";
+    case "sea_monkey":
+      return "SeaMonkey";
+  }
+}
+
+function escapeHtmlBasic(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\n", "<br>");
+}
+
 export function AccountFormPanel({
   editingAccount,
+  prefill,
   canGoBack,
+  backLabel,
   folders,
   signatures,
   syncPolicies,
   onCancel,
+  onOpenImportClients,
   onAccountSaved,
   onSignatureSaved,
   onPolicySaved,
@@ -207,27 +234,58 @@ export function AccountFormPanel({
   const emailInputId = useId();
   const passwordInputId = useId();
   const displayNameInputId = useId();
+  const usernameInputId = useId();
   const signatureInputId = useId();
 
-  const [email, setEmail] = useState(() => editingAccount?.email ?? "");
-  const [displayName, setDisplayName] = useState(() => editingAccount?.display_name ?? "");
+  const [email, setEmail] = useState(() => editingAccount?.email ?? prefill?.email ?? "");
+  const [displayName, setDisplayName] = useState(
+    () => editingAccount?.display_name ?? prefill?.display_name ?? "",
+  );
+  const [username, setUsername] = useState(
+    () => editingAccount?.username ?? prefill?.username ?? "",
+  );
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
 
-  const [imapHost, setImapHost] = useState(() => editingAccount?.imap_host ?? "");
+  const [imapHost, setImapHost] = useState(
+    () => editingAccount?.imap_host ?? prefill?.imap_host ?? "",
+  );
   const [imapPortDraft, setImapPortDraft] = useState(() =>
-    String(editingAccount?.imap_port || 993),
+    String(editingAccount?.imap_port || prefill?.imap_port || 993),
   );
-  const [imapTls, setImapTls] = useState<"implicit_tls" | "start_tls">(() =>
-    editingAccount?.imap_tls === "start_tls" ? "start_tls" : "implicit_tls",
+  const [imapTls, setImapTls] = useState<"implicit_tls" | "start_tls" | "">(() => {
+    if (editingAccount) {
+      return editingAccount.imap_tls === "start_tls" ? "start_tls" : "implicit_tls";
+    }
+    if (prefill) {
+      if (prefill.imap_security === "plaintext" || prefill.imap_security === "try_start_tls") {
+        return "";
+      }
+      return prefill.imap_security === "start_tls" ? "start_tls" : "implicit_tls";
+    }
+    return "implicit_tls";
+  });
+  const [smtpHost, setSmtpHost] = useState(
+    () => editingAccount?.smtp_host ?? prefill?.smtp_host ?? "",
   );
-  const [smtpHost, setSmtpHost] = useState(() => editingAccount?.smtp_host ?? "");
   const [smtpPortDraft, setSmtpPortDraft] = useState(() =>
-    String(editingAccount?.smtp_port || 465),
+    String(editingAccount?.smtp_port || prefill?.smtp_port || 465),
   );
-  const [smtpTls, setSmtpTls] = useState<"implicit_tls" | "start_tls">(() =>
-    editingAccount?.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
-  );
+  const [smtpTls, setSmtpTls] = useState<"implicit_tls" | "start_tls" | "">(() => {
+    if (editingAccount) {
+      return editingAccount.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
+    }
+    if (prefill) {
+      if (
+        prefill.smtp_host &&
+        (prefill.smtp_security === "plaintext" || prefill.smtp_security === "try_start_tls")
+      ) {
+        return "";
+      }
+      return prefill.smtp_security === "start_tls" ? "start_tls" : "implicit_tls";
+    }
+    return "implicit_tls";
+  });
   const [sendImapId, setSendImapId] = useState(() => editingAccount?.send_imap_id ?? false);
   const [autoAppendSent, setAutoAppendSent] = useState(() =>
     editingAccount ? editingAccount.auto_append_sent : true,
@@ -239,16 +297,23 @@ export function AccountFormPanel({
   const [otherSelected, setOtherSelected] = useState(false);
   const [changingProvider, setChangingProvider] = useState(false);
 
-  // Kept strictly separate:
-  // - moreOptionsOpen: UI visibility of the "More options" / server settings area
-  // - manualHostTouched: true ONLY when the user explicitly edited IMAP/SMTP host, port, or TLS
-  // - manualSendImapIdTouchedRef / manualAutoAppendSentTouchedRef: true when user toggled those
-  //   checkboxes, so auto-discovery can still detect hosts while preserving user checkbox choices
-  // - canSaveAnyway: true after a failed verification in Add mode so secondary "Save anyway" is offered
-  const [moreOptionsOpen, setMoreOptionsOpen] = useState(() =>
-    Boolean(editingAccount) || getPreviewQueryParam("acctMore") === "1",
+  const hasPrefillCustomDetails = Boolean(
+    prefill &&
+      (prefill.needs_tls_choice ||
+        (prefill.username &&
+          prefill.username.trim().toLowerCase() !== prefill.email.trim().toLowerCase()) ||
+        prefill.signature_text.trim().length > 0),
   );
-  const [manualHostTouched, setManualHostTouched] = useState(() => Boolean(editingAccount));
+
+  const [moreOptionsOpen, setMoreOptionsOpen] = useState(
+    () =>
+      Boolean(editingAccount) ||
+      hasPrefillCustomDetails ||
+      getPreviewQueryParam("acctMore") === "1",
+  );
+  const [manualHostTouched, setManualHostTouched] = useState(() =>
+    Boolean(editingAccount || (prefill && prefill.imap_host.trim())),
+  );
   const [canSaveAnyway, setCanSaveAnyway] = useState(false);
 
   const [autoStage, setAutoStage] = useState<null | "discovering" | "verifying" | "saving">(null);
@@ -259,8 +324,9 @@ export function AccountFormPanel({
   const [errorState, setErrorState] = useState<ClassifiedAccountError | null>(null);
 
   const [sigDraft, setSigDraft] = useState(() =>
-    editingAccount ? (signatures[editingAccount.id] ?? "") : "",
+    editingAccount ? (signatures[editingAccount.id] ?? "") : (prefill?.signature_text ?? ""),
   );
+  const [sigHtmlDraft] = useState<string | null>(() => prefill?.signature_html ?? null);
   const [savingSig, setSavingSig] = useState(false);
 
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<AccountSyncPolicy>(() =>
@@ -277,8 +343,10 @@ export function AccountFormPanel({
 
   const presetSeqRef = useRef(0);
   const detectSeqRef = useRef(0);
-  const latestEmailRef = useRef(editingAccount?.email ?? "");
-  const manualHostTouchedRef = useRef(Boolean(editingAccount));
+  const latestEmailRef = useRef(editingAccount?.email ?? prefill?.email ?? "");
+  const manualHostTouchedRef = useRef(
+    Boolean(editingAccount || (prefill && prefill.imap_host.trim())),
+  );
   const manualSendImapIdTouchedRef = useRef(Boolean(editingAccount));
   const manualAutoAppendSentTouchedRef = useRef(Boolean(editingAccount));
   const editPolicySeqRef = useRef(0);
@@ -298,6 +366,7 @@ export function AccountFormPanel({
     latestEmailRef.current = editingAccount.email;
     setEmail(editingAccount.email);
     setDisplayName(editingAccount.display_name);
+    setUsername(editingAccount.username);
     setPassword("");
     setShowPassword(false);
     setImapHost(editingAccount.imap_host);
@@ -357,14 +426,40 @@ export function AccountFormPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingAccount]);
 
-  // Auto-focus email input on entering Add mode.
+  // Auto-focus email (or password when prefilled) on entering Add mode, and look up preset
+  // metadata for prefilled accounts without overwriting their imported server/TLS settings.
   useEffect(() => {
     if (editingAccount) return;
+    if (prefill?.email) {
+      let stale = false;
+      void api
+        .lookupPreset(prefill.email)
+        .then((preset) => {
+          if (stale || !preset) return;
+          setMatchedPreset(preset);
+          if (!manualSendImapIdTouchedRef.current) {
+            setSendImapId(preset.send_imap_id);
+          }
+          if (!manualAutoAppendSentTouchedRef.current) {
+            setAutoAppendSent(preset.auto_append_sent);
+          }
+        })
+        .catch(() => {});
+      const raf = window.requestAnimationFrame(() => {
+        if (!prefill.requires_oauth_unsupported && !prefill.needs_tls_choice) {
+          passwordInputRef.current?.focus();
+        }
+      });
+      return () => {
+        stale = true;
+        window.cancelAnimationFrame(raf);
+      };
+    }
     const raf = window.requestAnimationFrame(() => {
       emailInputRef.current?.focus();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [editingAccount]);
+  }, [editingAccount, prefill]);
 
   // Dev-only preview state initializer for deterministic headless visual QA.
   useEffect(() => {
@@ -652,11 +747,18 @@ export function AccountFormPanel({
 
   const localizedPreset = matchedPreset ? localizePreset(matchedPreset, lang) : null;
   const activeDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
-  const requiresOauth = Boolean(matchedPreset?.requires_oauth || discoveredConfig?.requires_oauth);
+  const requiresOauth = Boolean(
+    matchedPreset?.requires_oauth ||
+      discoveredConfig?.requires_oauth ||
+      prefill?.requires_oauth_unsupported,
+  );
   const isPersonalOauth = Boolean(
     matchedPreset?.requires_oauth ||
+      prefill?.requires_oauth_unsupported ||
       (discoveredConfig?.source === "preset" && discoveredConfig.requires_oauth),
   );
+  const missingTlsChoice =
+    !editingAccount && (imapTls === "" || (Boolean(smtpHost.trim()) && smtpTls === ""));
   const activeImapHost =
     matchedPreset?.imap_host ?? discoveredConfig?.imap_host ?? (imapHost.trim() || null);
   const providerMeta = getProviderUiMeta(activeImapHost);
@@ -682,6 +784,17 @@ export function AccountFormPanel({
       toast.error(t("acct.oauthPersonalNotice"));
       return;
     }
+    if (missingTlsChoice) {
+      setMoreOptionsOpen(true);
+      setErrorState({
+        category: "server",
+        summaryKey: "acct.needTlsChoice",
+        rawError: "",
+        shouldExpandServer: true,
+      });
+      toast.error(t("acct.needTlsChoice"));
+      return;
+    }
     setTestingConn(true);
     setTestResult(null);
     setErrorState(null);
@@ -689,14 +802,15 @@ export function AccountFormPanel({
       const res = await api.testImapConnection({
         account_id: editingAccount?.id ?? null,
         email: email.trim(),
+        username: username.trim() || undefined,
         password: password || undefined,
         imap_host: imapHost.trim() || undefined,
         imap_port: parsedImapPort,
-        imap_tls: imapTls,
+        imap_tls: imapTls || "implicit_tls",
         send_imap_id: sendImapId,
         smtp_host: smtpHost.trim() || undefined,
         smtp_port: parsedSmtpPort,
-        smtp_tls: smtpTls,
+        smtp_tls: smtpTls || "implicit_tls",
         try_smtp_fallback: false,
       });
       setTestResult(res);
@@ -749,6 +863,17 @@ export function AccountFormPanel({
       toast.error(t("acct.oauthPersonalNotice"));
       return;
     }
+    if (missingTlsChoice) {
+      setMoreOptionsOpen(true);
+      setErrorState({
+        category: "server",
+        summaryKey: "acct.needTlsChoice",
+        rawError: "",
+        shouldExpandServer: true,
+      });
+      toast.error(t("acct.needTlsChoice"));
+      return;
+    }
     if (!password.trim()) {
       toast.error(t("acct.needPassword"));
       passwordInputRef.current?.focus();
@@ -760,10 +885,12 @@ export function AccountFormPanel({
 
     let curImapHost = imapHost.trim();
     let curImapPort = parseStrictPort(imapPortDraft);
-    let curImapTls: "implicit_tls" | "start_tls" = imapTls;
+    let curImapTls: "implicit_tls" | "start_tls" =
+      imapTls === "start_tls" ? "start_tls" : "implicit_tls";
     let curSmtpHost = smtpHost.trim();
     let curSmtpPort = parseStrictPort(smtpPortDraft);
-    let curSmtpTls: "implicit_tls" | "start_tls" = smtpTls;
+    let curSmtpTls: "implicit_tls" | "start_tls" =
+      smtpTls === "start_tls" ? "start_tls" : "implicit_tls";
     let curSendImapId = sendImapId;
     let curAutoAppendSent = autoAppendSent;
 
@@ -841,6 +968,7 @@ export function AccountFormPanel({
         verifyRes = await api.testImapConnection({
           account_id: null,
           email: cleanEmail,
+          username: username.trim() || undefined,
           password,
           imap_host: curImapHost,
           imap_port: finalImapPort,
@@ -929,6 +1057,7 @@ export function AccountFormPanel({
       const acct = await api.addImapAccount({
         email: cleanEmail,
         display_name: displayName.trim() || cleanEmail.split("@")[0],
+        username: username.trim() || undefined,
         password,
         imap_host: curImapHost,
         imap_port: finalImapPort,
@@ -940,6 +1069,21 @@ export function AccountFormPanel({
         auto_append_sent: curAutoAppendSent,
         sync_policy: syncPolicyDraft,
       });
+      if (sigDraft.trim() || sigHtmlDraft) {
+        const plainSig = sigDraft.trim();
+        await api.setAccountSignature(acct.id, plainSig).catch(() => {});
+        await api
+          .upsertSignature({
+            name: acct.display_name || acct.email,
+            account_id: acct.id,
+            html_body: sigHtmlDraft || escapeHtmlBasic(plainSig),
+            text_body: plainSig,
+            is_default_new: true,
+            is_default_reply: true,
+          })
+          .catch(() => {});
+        onSignatureSaved();
+      }
       toast.success(t("acct.autoAddedVerified", { email: acct.email }));
       onPolicySaved?.();
       onAccountSaved(acct, true);
@@ -995,13 +1139,14 @@ export function AccountFormPanel({
         const updated = await api.updateImapAccount({
           id: editingAccount.id,
           display_name: displayName.trim() || editingAccount.email.split("@")[0],
+          username: isImap ? username.trim() || undefined : undefined,
           password: password || undefined,
           imap_host: isImap ? imapHost.trim() || undefined : undefined,
           imap_port: parsedImapPort ?? undefined,
-          imap_tls: isImap ? imapTls : undefined,
+          imap_tls: isImap ? (imapTls || "implicit_tls") : undefined,
           smtp_host: isImap ? smtpHost.trim() || undefined : undefined,
           smtp_port: parsedSmtpPort ?? undefined,
-          smtp_tls: isImap ? smtpTls : undefined,
+          smtp_tls: isImap ? (smtpTls || "implicit_tls") : undefined,
           send_imap_id: isImap ? sendImapId : undefined,
           auto_append_sent: isImap ? autoAppendSent : undefined,
           sync_policy: isImap ? { ...syncPolicyDraft, account_id: editingAccount.id } : undefined,
@@ -1035,6 +1180,17 @@ export function AccountFormPanel({
       toast.error(t("acct.oauthPersonalNotice"));
       return;
     }
+    if (missingTlsChoice) {
+      setMoreOptionsOpen(true);
+      setErrorState({
+        category: "server",
+        summaryKey: "acct.needTlsChoice",
+        rawError: "",
+        shouldExpandServer: true,
+      });
+      toast.error(t("acct.needTlsChoice"));
+      return;
+    }
     if (!password.trim()) {
       toast.error(t("acct.needPassword"));
       passwordInputRef.current?.focus();
@@ -1052,17 +1208,33 @@ export function AccountFormPanel({
       const acct = await api.addImapAccount({
         email: cleanEmail,
         display_name: displayName.trim() || cleanEmail.split("@")[0],
+        username: username.trim() || undefined,
         password,
         imap_host: imapHost.trim() || undefined,
         imap_port: parsedImapPort,
-        imap_tls: imapTls,
+        imap_tls: imapTls || "implicit_tls",
         smtp_host: smtpHost.trim() || undefined,
         smtp_port: parsedSmtpPort,
-        smtp_tls: smtpTls,
+        smtp_tls: smtpTls || "implicit_tls",
         send_imap_id: sendImapId,
         auto_append_sent: autoAppendSent,
         sync_policy: syncPolicyDraft,
       });
+      if (sigDraft.trim() || sigHtmlDraft) {
+        const plainSig = sigDraft.trim();
+        await api.setAccountSignature(acct.id, plainSig).catch(() => {});
+        await api
+          .upsertSignature({
+            name: acct.display_name || acct.email,
+            account_id: acct.id,
+            html_body: sigHtmlDraft || escapeHtmlBasic(plainSig),
+            text_body: plainSig,
+            is_default_new: true,
+            is_default_reply: true,
+          })
+          .catch(() => {});
+        onSignatureSaved();
+      }
       toast.success(t("acct.added", { email: acct.email }));
       onPolicySaved?.();
       onAccountSaved(acct, true);
@@ -1136,6 +1308,18 @@ export function AccountFormPanel({
           </div>
         </div>
 
+        <div className="rf-field">
+          <label htmlFor={usernameInputId}>{t("acct.usernameLabel")}</label>
+          <input
+            id={usernameInputId}
+            className="rf-input mono"
+            value={username}
+            disabled={busy}
+            onChange={(e) => setUsername(e.target.value)}
+            placeholder={t("acct.usernamePlaceholder")}
+          />
+        </div>
+
         <div className="rf-acct-server-grid">
           <div className="rf-field" style={{ minWidth: 0 }}>
             <label>{t("acct.imapHost")}</label>
@@ -1167,12 +1351,15 @@ export function AccountFormPanel({
             <label>{t("acct.tlsMode")}</label>
             <select
               className="rf-input"
+              aria-label={`IMAP ${t("acct.tlsMode")}`}
               value={imapTls}
               onChange={(e) => {
                 markManualHostTouched();
-                setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+                const v = e.target.value;
+                setImapTls(v === "start_tls" ? "start_tls" : v === "implicit_tls" ? "implicit_tls" : "");
               }}
             >
+              {imapTls === "" && <option value="">{t("acct.selectTlsPlaceholder")}</option>}
               <option value="implicit_tls">SSL/TLS</option>
               <option value="start_tls">STARTTLS</option>
             </select>
@@ -1210,12 +1397,15 @@ export function AccountFormPanel({
             <label>{t("acct.tlsMode")}</label>
             <select
               className="rf-input"
+              aria-label={`SMTP ${t("acct.tlsMode")}`}
               value={smtpTls}
               onChange={(e) => {
                 markManualHostTouched();
-                setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+                const v = e.target.value;
+                setSmtpTls(v === "start_tls" ? "start_tls" : v === "implicit_tls" ? "implicit_tls" : "");
               }}
             >
+              {smtpTls === "" && <option value="">{t("acct.selectTlsPlaceholder")}</option>}
               <option value="implicit_tls">SSL/TLS</option>
               <option value="start_tls">STARTTLS</option>
             </select>
@@ -1811,8 +2001,19 @@ export function AccountFormPanel({
         <div>
           <button type="button" className="rf-acct-back-btn" onClick={onCancel}>
             <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
-            <span>{t("acct.backToList")}</span>
+            <span>{backLabel || t("acct.backToList")}</span>
           </button>
+        </div>
+      )}
+
+      {!editingAccount && prefill && (
+        <div className="rf-cimp-callout" data-testid="acct-prefill-banner">
+          <Info size={14} strokeWidth={1.8} aria-hidden="true" />
+          <span>
+            {t("acct.prefillBanner", {
+              client: prefillClientLabel(prefill.source_client),
+            })}
+          </span>
         </div>
       )}
 
@@ -1925,6 +2126,23 @@ export function AccountFormPanel({
               );
             })}
           </div>
+          {onOpenImportClients && !prefill && (
+            <div className="rf-acct-import-entry" data-testid="add-account-import-entry">
+              <div className="rf-acct-import-entry-text">
+                <span className="rf-acct-micro-label">{t("acct.importFromClientsBtn")}</span>
+                <span className="rf-acct-field-hint">{t("acct.importFromClientsHint")}</span>
+              </div>
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={busy}
+                onClick={onOpenImportClients}
+              >
+                <FolderInput size={13} aria-hidden="true" />
+                <span>{t("acct.importFromClientsBtn")}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1991,6 +2209,20 @@ export function AccountFormPanel({
       {/* Supported preset or custom domain password section (Add mode) */}
       {providerIdentified && !isPersonalOauth && (
         <div className="rf-acct-step-body">
+          {missingTlsChoice && (
+            <div
+              className="rf-cimp-callout is-warn"
+              role="alert"
+              data-testid="prefill-plaintext-warning"
+            >
+              <AlertTriangle size={15} strokeWidth={1.8} aria-hidden="true" />
+              <div className="rf-cimp-callout-body">
+                <strong>{t("acct.prefillPlaintextTitle")}</strong>
+                <span>{t("acct.prefillPlaintextBody")}</span>
+              </div>
+            </div>
+          )}
+
           {/* Guidance ABOVE the password input */}
           {providerMeta ? (
             <div className="rf-acct-guidance" data-testid="provider-auth-guidance">
@@ -2005,6 +2237,9 @@ export function AccountFormPanel({
                 </div>
               )}
               <p className="rf-acct-guidance-steps">{t(providerMeta.stepsKey)}</p>
+              {prefill && (prefill.imap_auth_oauth || prefill.smtp_auth_oauth) && (
+                <p className="rf-acct-guidance-steps">{t("acct.prefillOauthHint")}</p>
+              )}
               {helpUrl && (
                 <button
                   type="button"
@@ -2020,7 +2255,11 @@ export function AccountFormPanel({
             <div className="rf-acct-guidance is-neutral" data-testid="custom-domain-guidance">
               <div className="rf-acct-guidance-neutral-row">
                 <Info size={13} strokeWidth={1.8} aria-hidden="true" />
-                <span>{t("acct.customDomainHint", { domain: activeDomain })}</span>
+                <span>
+                  {prefill && (prefill.imap_auth_oauth || prefill.smtp_auth_oauth)
+                    ? t("acct.prefillOauthHint")
+                    : t("acct.customDomainHint", { domain: activeDomain })}
+                </span>
               </div>
             </div>
           )}
@@ -2098,6 +2337,21 @@ export function AccountFormPanel({
                     placeholder={t("acct.displayNamePlaceholder")}
                   />
                 </div>
+                {prefill && (
+                  <div className="rf-field">
+                    <label htmlFor={signatureInputId}>{t("acct.prefillSignatureLabel")}</label>
+                    <textarea
+                      id={signatureInputId}
+                      className="rf-input"
+                      rows={3}
+                      style={{ height: "auto", padding: "7px 9px", resize: "vertical" }}
+                      value={sigDraft}
+                      disabled={busy}
+                      onChange={(e) => setSigDraft(e.target.value)}
+                      placeholder={t("acct.sendSigPlaceholder")}
+                    />
+                  </div>
+                )}
                 {renderServerFields()}
                 {renderSyncPolicyFields()}
               </div>

@@ -1562,7 +1562,7 @@ export function ReadingPane({
                     onClick={onOpenImportArchive}
                   >
                     <FolderInput size={14} strokeWidth={1.8} />
-                    <span>{t("list.importArchive")}</span>
+                    <span>{t("acct.importFromClientsBtn")}</span>
                   </button>
                 )}
               </div>

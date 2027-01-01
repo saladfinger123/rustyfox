@@ -14,9 +14,13 @@ import type {
   AuditLogEntry,
   BulkQueryAction,
   BulkQueryActionResult,
+  ClientImportResult,
+  ClientImportSelection,
   Contact,
   ContactSuggestion,
   DiscoveredMailConfig,
+  DiscoveredProfileSummary,
+  DiskSpaceCheck,
   DivergenceMergePreview,
   DivergenceResolutionAction,
   DivergenceResolutionReport,
@@ -131,6 +135,7 @@ export const api = {
   async testImapConnection(input: {
     account_id?: string | null;
     email: string;
+    username?: string;
     password?: string;
     imap_host?: string;
     imap_port?: number;
@@ -148,6 +153,7 @@ export const api = {
   async addImapAccount(input: {
     email: string;
     display_name: string;
+    username?: string;
     password: string;
     imap_host?: string;
     imap_port?: number;
@@ -166,6 +172,7 @@ export const api = {
   async updateImapAccount(input: {
     id: string;
     display_name: string;
+    username?: string;
     password?: string;
     imap_host?: string;
     imap_port?: number;
@@ -654,6 +661,36 @@ export const api = {
   async rebuildIndex(): Promise<ImportStats> {
     if (isTauriRuntime()) return commands.rebuildIndexUi();
     return (await getPreviewApi()).rebuildIndex();
+  },
+
+  async scanEmailClients(): Promise<DiscoveredProfileSummary[]> {
+    if (isTauriRuntime()) return commands.scanEmailClients();
+    return (await getPreviewApi()).scanEmailClients();
+  },
+
+  async inspectManualClientProfile(sourceDir: string): Promise<DiscoveredProfileSummary[]> {
+    if (isTauriRuntime()) return commands.inspectManualClientProfile(sourceDir);
+    return (await getPreviewApi()).inspectManualClientProfile(sourceDir);
+  },
+
+  async checkClientImportDiskSpace(
+    profileId: string,
+    importMailAccountIds: string[],
+  ): Promise<DiskSpaceCheck> {
+    if (isTauriRuntime()) {
+      return commands.checkClientImportDiskSpace(profileId, importMailAccountIds);
+    }
+    return (await getPreviewApi()).checkClientImportDiskSpace(profileId, importMailAccountIds);
+  },
+
+  async startClientImport(selection: ClientImportSelection): Promise<ClientImportResult> {
+    if (isTauriRuntime()) return commands.startClientImport(selection);
+    return (await getPreviewApi()).startClientImport(selection);
+  },
+
+  async cancelClientImport(): Promise<boolean> {
+    if (isTauriRuntime()) return commands.cancelClientImport();
+    return (await getPreviewApi()).cancelClientImport();
   },
 
   async extractAttachment(messageId: string, partIndex: number, filename: string): Promise<string> {

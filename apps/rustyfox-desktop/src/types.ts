@@ -11,17 +11,26 @@ import type {
   AttachmentPreviewPayload_Serialize,
   AuditLogEntry_Serialize,
   BulkQueryActionResult,
+  ClientImportResult_Serialize,
+  ClientImportSelection,
+  ClientKind,
   Contact,
   ContactSuggestion,
   DataDirConflictInfo,
+  DiscoveredAccountSummary_Serialize,
+  DiscoveredImapSettings_Serialize,
   DiscoveredMailConfig_Serialize,
+  DiscoveredProfileSummary_Serialize,
+  DiscoveredSecurityMode,
   DiscoverySource,
+  DiskSpaceCheck,
   DivergenceKind,
   DivergenceMergePreview,
   DivergenceResolutionAction,
   DivergenceResolutionReport,
   DraftAttachmentView_Serialize,
   Draft_Serialize,
+  FailedFolderImport,
   FilterAction,
   FilterCondition_Serialize,
   FilterField,
@@ -38,6 +47,7 @@ import type {
   HydrateOnOpen,
   ImapConnectionTestResult_Serialize,
   ImportStats,
+  ImportedArchiveResult,
   Label,
   LabelWithCounts,
   LocalCoverageReason,
@@ -55,6 +65,7 @@ import type {
   OutgoingWarning,
   OutgoingWarningKind,
   ParsedSearchQueryResult_Serialize,
+  PendingAccountSetup_Serialize,
   PendingImapOp_Serialize,
   ProviderPreset,
   RenderedMessage_Serialize,
@@ -76,6 +87,8 @@ import type {
   SenderAuthStatus,
   ShellStatus,
   Signature_Serialize,
+  SourceAccountKind,
+  StorageFormatKind,
   SyncDownloadScope,
   SyncSummary_Serialize,
   SyncTimeWindow,
@@ -93,14 +106,19 @@ export type {
   AccountKind,
   ApprovalKind,
   BulkQueryActionResult,
+  ClientImportSelection,
+  ClientKind,
   Contact,
   ContactSuggestion,
   DataDirConflictInfo,
+  DiscoveredSecurityMode,
   DiscoverySource,
+  DiskSpaceCheck,
   DivergenceKind,
   DivergenceMergePreview,
   DivergenceResolutionAction,
   DivergenceResolutionReport,
+  FailedFolderImport,
   FilterAction,
   FilterField,
   FilterMatchMode,
@@ -113,6 +131,7 @@ export type {
   FolderSyncDivergence,
   HydrateOnOpen,
   ImportStats,
+  ImportedArchiveResult,
   Label,
   LabelWithCounts,
   LocalCoverageReason,
@@ -136,6 +155,8 @@ export type {
   ShellStatus,
   SkillInstallOutcome,
   SkillInstallState,
+  SourceAccountKind,
+  StorageFormatKind,
   SyncDownloadScope,
   SyncTimeWindow,
   TlsMode,
@@ -145,7 +166,27 @@ export type {
 };
 
 export type AccountConnectionStatus = AccountConnectionStatus_Serialize;
+export type ClientImportResult = ClientImportResult_Serialize;
+export type DiscoveredAccountSummary = DiscoveredAccountSummary_Serialize;
+export type DiscoveredImapSettings = DiscoveredImapSettings_Serialize;
+export type DiscoveredProfileSummary = DiscoveredProfileSummary_Serialize;
+export type PendingAccountSetup = PendingAccountSetup_Serialize;
 export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize;
+
+export interface ClientImportProgress {
+  phase: string;
+  current_account: string;
+  current_folder: string;
+  folders_touched: number;
+  imported_messages: number;
+  skipped_duplicates: number;
+  skipped_expunged: number;
+  failed_folders: number;
+  contacts_added: number;
+  contacts_merged: number;
+  done: boolean;
+  cancelled: boolean;
+}
 export type AccountSyncPolicy = AccountSyncPolicy_Serialize;
 export type ImapConnectionTestResult = ImapConnectionTestResult_Serialize;
 
