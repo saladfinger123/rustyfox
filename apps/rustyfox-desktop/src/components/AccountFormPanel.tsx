@@ -1,0 +1,2106 @@
+import { useEffect, useId, useRef, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Info,
+  KeyRound,
+  Loader2,
+  PlugZap,
+  RefreshCw,
+} from "lucide-react";
+import { toast } from "sonner";
+import { api } from "../api";
+import {
+  applyQuickDomainToEmail,
+  classifyAccountError,
+  getProviderUiMeta,
+  hasCompleteEmailDomain,
+  QUICK_PROVIDERS,
+  resolveProviderHelpUrl,
+  type ClassifiedAccountError,
+} from "../data/providerMeta";
+import { localizeFolderName, localizePreset, useI18n, type TranslateFn } from "../i18n";
+import type {
+  Account,
+  AccountSyncPolicy,
+  DiscoveredMailConfig,
+  DiscoverySource,
+  Folder,
+  FolderRoleOverride,
+  HydrateOnOpen,
+  ImapConnectionTestResult,
+  ProviderPreset,
+  RetentionPolicy,
+  SyncDownloadScope,
+  SyncTimeWindow,
+} from "../types";
+import { getPreviewQueryParam } from "../utils/mail";
+import { ProviderLogo } from "./ProviderLogo";
+import { isValidRecipientEntry } from "./RecipientInput";
+
+export type SpecialFolderRoleKey = "sent" | "drafts" | "trash" | "junk" | "archive";
+
+const SPECIAL_FOLDER_ROLES: SpecialFolderRoleKey[] = [
+  "sent",
+  "drafts",
+  "trash",
+  "junk",
+  "archive",
+];
+
+const EMPTY_ROLE_OVERRIDES: Record<SpecialFolderRoleKey, string> = {
+  sent: "",
+  drafts: "",
+  trash: "",
+  junk: "",
+  archive: "",
+};
+
+export function makeDefaultSyncPolicy(accountId = ""): AccountSyncPolicy {
+  return {
+    account_id: accountId,
+    auto_sync_enabled: true,
+    time_window: "all",
+    since_date: null,
+    download_scope: "full",
+    max_auto_download_mb: 0,
+    download_inline_images_kb: 512,
+    sync_junk_and_trash: true,
+    excluded_folders: [],
+    max_messages_per_folder: 500,
+    hydrate_on_open: "auto_body",
+    retention_policy: "keep_local",
+    sync_interval_mins: 30,
+  };
+}
+
+export type SyncPresetId = "skip" | "light" | "balanced" | "full" | "headers" | "custom";
+
+export function detectSyncPreset(p: AccountSyncPolicy): SyncPresetId {
+  if (!p.auto_sync_enabled && p.time_window === "new_only") return "skip";
+  if (p.auto_sync_enabled && p.time_window === "days30" && p.download_scope === "body_only") {
+    return "light";
+  }
+  if (
+    p.auto_sync_enabled &&
+    p.time_window === "days90" &&
+    p.download_scope === "full" &&
+    p.max_auto_download_mb === 10
+  ) {
+    return "balanced";
+  }
+  if (
+    p.auto_sync_enabled &&
+    p.time_window === "all" &&
+    p.download_scope === "full" &&
+    p.max_auto_download_mb === 0
+  ) {
+    return "full";
+  }
+  if (p.auto_sync_enabled && p.time_window === "days30" && p.download_scope === "headers_only") {
+    return "headers";
+  }
+  return "custom";
+}
+
+export function formatSyncPolicySummary(sp: AccountSyncPolicy, t: TranslateFn): string {
+  if (!sp.auto_sync_enabled) {
+    return t("accounts.syncBadgeDisabled");
+  }
+  const winMap: Record<SyncTimeWindow, string> = {
+    all: t("accounts.syncWindowAll"),
+    days7: t("accounts.syncWindowDays7"),
+    days30: t("accounts.syncWindowDays30"),
+    days90: t("accounts.syncWindowDays90"),
+    days180: t("accounts.syncWindowDays180"),
+    days365: t("accounts.syncWindowDays365"),
+    since_date: sp.since_date || t("accounts.syncWindowSinceDate"),
+    new_only: t("accounts.syncWindowNewOnly"),
+  };
+  const scopeMap: Record<SyncDownloadScope, string> = {
+    headers_only: t("accounts.syncScopeHeadersOnly"),
+    body_only: t("accounts.syncScopeBodyOnly"),
+    full: t("accounts.syncScopeFull"),
+  };
+  return t("accounts.syncBadgeSummary", {
+    window: winMap[sp.time_window],
+    scope: scopeMap[sp.download_scope],
+  });
+}
+
+function parseStrictPort(raw: string): number | null {
+  if (!/^\d+$/.test(raw.trim())) return null;
+  const n = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+  return n;
+}
+
+function tlsDisplay(mode: "implicit_tls" | "start_tls"): string {
+  return mode === "start_tls" ? "STARTTLS" : "SSL/TLS";
+}
+
+interface InlineErrorBoxProps {
+  error: ClassifiedAccountError;
+  t: TranslateFn;
+}
+
+function InlineErrorBox({ error, t }: InlineErrorBoxProps) {
+  const [showRaw, setShowRaw] = useState(false);
+
+  return (
+    <div className="rf-acct-error-box" role="alert">
+      <div className="rf-acct-error-head">
+        <AlertCircle size={14} strokeWidth={1.8} className="rf-acct-error-icon" aria-hidden="true" />
+        <span className="rf-acct-error-summary">{t(error.summaryKey)}</span>
+      </div>
+      {error.rawError && (
+        <div className="rf-acct-error-raw-wrap">
+          <button
+            type="button"
+            className="rf-acct-raw-toggle"
+            aria-expanded={showRaw}
+            onClick={() => setShowRaw((v) => !v)}
+          >
+            {showRaw ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+            <span>{showRaw ? t("acct.hideRawError") : t("acct.showRawError")}</span>
+          </button>
+          {showRaw && <pre className="rf-acct-error-raw mono">{error.rawError}</pre>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface AccountFormPanelProps {
+  editingAccount: Account | null;
+  canGoBack: boolean;
+  folders: Folder[];
+  signatures: Record<string, string>;
+  syncPolicies?: Record<string, AccountSyncPolicy>;
+  onCancel: () => void;
+  onAccountSaved: (account: Account, isNew: boolean) => void;
+  onSignatureSaved: () => void;
+  onPolicySaved?: () => void;
+  onDataChanged: () => void;
+}
+
+export function AccountFormPanel({
+  editingAccount,
+  canGoBack,
+  folders,
+  signatures,
+  syncPolicies,
+  onCancel,
+  onAccountSaved,
+  onSignatureSaved,
+  onPolicySaved,
+  onDataChanged,
+}: AccountFormPanelProps) {
+  const { t, lang } = useI18n();
+  const emailInputId = useId();
+  const passwordInputId = useId();
+  const displayNameInputId = useId();
+  const signatureInputId = useId();
+
+  const [email, setEmail] = useState(() => editingAccount?.email ?? "");
+  const [displayName, setDisplayName] = useState(() => editingAccount?.display_name ?? "");
+  const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+
+  const [imapHost, setImapHost] = useState(() => editingAccount?.imap_host ?? "");
+  const [imapPortDraft, setImapPortDraft] = useState(() =>
+    String(editingAccount?.imap_port || 993),
+  );
+  const [imapTls, setImapTls] = useState<"implicit_tls" | "start_tls">(() =>
+    editingAccount?.imap_tls === "start_tls" ? "start_tls" : "implicit_tls",
+  );
+  const [smtpHost, setSmtpHost] = useState(() => editingAccount?.smtp_host ?? "");
+  const [smtpPortDraft, setSmtpPortDraft] = useState(() =>
+    String(editingAccount?.smtp_port || 465),
+  );
+  const [smtpTls, setSmtpTls] = useState<"implicit_tls" | "start_tls">(() =>
+    editingAccount?.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
+  );
+  const [sendImapId, setSendImapId] = useState(() => editingAccount?.send_imap_id ?? false);
+  const [autoAppendSent, setAutoAppendSent] = useState(() =>
+    editingAccount ? editingAccount.auto_append_sent : true,
+  );
+
+  const [matchedPreset, setMatchedPreset] = useState<ProviderPreset | null>(null);
+  const [discoveredConfig, setDiscoveredConfig] = useState<DiscoveredMailConfig | null>(null);
+  const [pendingQuickDomain, setPendingQuickDomain] = useState<string | null>(null);
+  const [otherSelected, setOtherSelected] = useState(false);
+  const [changingProvider, setChangingProvider] = useState(false);
+
+  const [moreOptionsOpen, setMoreOptionsOpen] = useState(() =>
+    Boolean(editingAccount) || getPreviewQueryParam("acctMore") === "1",
+  );
+  const [manualServerOverride, setManualServerOverride] = useState(() => Boolean(editingAccount));
+
+  const [autoStage, setAutoStage] = useState<null | "discovering" | "verifying" | "saving">(null);
+  const [detecting, setDetecting] = useState(false);
+  const [testingConn, setTestingConn] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [testResult, setTestResult] = useState<ImapConnectionTestResult | null>(null);
+  const [errorState, setErrorState] = useState<ClassifiedAccountError | null>(null);
+
+  const [sigDraft, setSigDraft] = useState(() =>
+    editingAccount ? (signatures[editingAccount.id] ?? "") : "",
+  );
+  const [savingSig, setSavingSig] = useState(false);
+
+  const [syncPolicyDraft, setSyncPolicyDraft] = useState<AccountSyncPolicy>(() =>
+    editingAccount
+      ? (syncPolicies?.[editingAccount.id] ?? makeDefaultSyncPolicy(editingAccount.id))
+      : makeDefaultSyncPolicy(""),
+  );
+  const [syncAdvancedOpen, setSyncAdvancedOpen] = useState(false);
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [roleOverridesDraft, setRoleOverridesDraft] = useState<Record<SpecialFolderRoleKey, string>>(
+    { ...EMPTY_ROLE_OVERRIDES },
+  );
+  const [savingRoleOverrides, setSavingRoleOverrides] = useState(false);
+
+  const presetSeqRef = useRef(0);
+  const manualTouchedRef = useRef(Boolean(editingAccount));
+  const editPolicySeqRef = useRef(0);
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const passwordInputRef = useRef<HTMLInputElement | null>(null);
+  const serverSectionRef = useRef<HTMLDivElement | null>(null);
+  const quickProviderBtnsRef = useRef<Array<HTMLButtonElement | null>>([]);
+
+  // Sync edit mode fields when editingAccount changes.
+  useEffect(() => {
+    if (!editingAccount) return;
+    setEmail(editingAccount.email);
+    setDisplayName(editingAccount.display_name);
+    setPassword("");
+    setShowPassword(false);
+    setImapHost(editingAccount.imap_host);
+    setImapPortDraft(String(editingAccount.imap_port || 993));
+    setImapTls(editingAccount.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
+    setSmtpHost(editingAccount.smtp_host);
+    setSmtpPortDraft(String(editingAccount.smtp_port || 465));
+    setSmtpTls(editingAccount.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
+    setSendImapId(editingAccount.send_imap_id);
+    setAutoAppendSent(editingAccount.auto_append_sent);
+    setMatchedPreset(null);
+    setDiscoveredConfig(null);
+    setPendingQuickDomain(null);
+    setOtherSelected(false);
+    setChangingProvider(false);
+    setMoreOptionsOpen(true);
+    setManualServerOverride(true);
+    manualTouchedRef.current = true;
+    setTestResult(null);
+    setErrorState(null);
+    setSyncAdvancedOpen(false);
+    setSigDraft(signatures[editingAccount.id] ?? "");
+
+    if (editingAccount.kind === "imap") {
+      setSyncPolicyDraft(syncPolicies?.[editingAccount.id] ?? makeDefaultSyncPolicy(editingAccount.id));
+      setRoleOverridesDraft({ ...EMPTY_ROLE_OVERRIDES });
+      const seq = ++editPolicySeqRef.current;
+      void api
+        .getAccountSyncPolicy(editingAccount.id)
+        .then((p) => {
+          if (editPolicySeqRef.current === seq) {
+            setSyncPolicyDraft(p);
+          }
+        })
+        .catch(() => {});
+      void api
+        .getFolderRoleOverrides(editingAccount.id)
+        .then((rows) => {
+          if (editPolicySeqRef.current === seq) {
+            const next: Record<SpecialFolderRoleKey, string> = { ...EMPTY_ROLE_OVERRIDES };
+            for (const row of rows) {
+              if (SPECIAL_FOLDER_ROLES.includes(row.role as SpecialFolderRoleKey)) {
+                next[row.role as SpecialFolderRoleKey] = row.folder_id;
+              }
+            }
+            setRoleOverridesDraft(next);
+          }
+        })
+        .catch(() => {});
+    } else {
+      setSyncPolicyDraft(makeDefaultSyncPolicy(editingAccount.id));
+      setRoleOverridesDraft({ ...EMPTY_ROLE_OVERRIDES });
+    }
+    // Intentionally keyed on editingAccount id/reference changes so user edits aren't overwritten.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingAccount]);
+
+  // Auto-focus email input on entering Add mode.
+  useEffect(() => {
+    if (editingAccount) return;
+    const raf = window.requestAnimationFrame(() => {
+      emailInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [editingAccount]);
+
+  // Dev-only preview state initializer for deterministic headless visual QA.
+  useEffect(() => {
+    if (editingAccount) return;
+    const previewEmail = getPreviewQueryParam("acctEmail");
+    const previewErr = getPreviewQueryParam("acctErr");
+    if (previewEmail) {
+      void handleEmailChange(previewEmail);
+    }
+    if (previewErr === "auth") {
+      setPassword("demo-wrong-code-1234");
+      setErrorState(
+        classifyAccountError("IMAP LOGIN failed: NO [AUTHENTICATIONFAILED] Invalid credentials", {
+          stage: "verifying",
+          isPreset: true,
+        }),
+      );
+    } else if (previewErr === "server") {
+      setMoreOptionsOpen(true);
+      setManualServerOverride(true);
+      setErrorState(
+        classifyAccountError("TCP connection timed out connecting to imap.acme-corp.example:993", {
+          stage: "verifying",
+          isPreset: false,
+        }),
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const applyDiscoveredConfig = (cfg: DiscoveredMailConfig) => {
+    setDiscoveredConfig(cfg);
+    setImapHost(cfg.imap_host);
+    setImapPortDraft(String(cfg.imap_port));
+    setImapTls(cfg.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
+    setSmtpHost(cfg.smtp_host);
+    setSmtpPortDraft(String(cfg.smtp_port));
+    setSmtpTls(cfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls");
+    setSendImapId(cfg.send_imap_id);
+    setAutoAppendSent(cfg.auto_append_sent);
+  };
+
+  const sourceLabel = (src: DiscoverySource): string => {
+    switch (src) {
+      case "preset":
+        return t("acct.sourcePreset");
+      case "autoconfig_domain":
+        return t("acct.sourceAutoconfigDomain");
+      case "ispdb":
+        return t("acct.sourceIspdb");
+      case "dns_srv":
+        return t("acct.sourceDnsSrv");
+      case "dns_mx":
+        return t("acct.sourceDnsMx");
+      case "host_probe":
+        return t("acct.sourceHostProbe");
+    }
+  };
+
+  const handleEmailChange = async (val: string) => {
+    const prevDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
+    const nextDomain = val.trim().split("@")[1]?.toLowerCase() ?? "";
+    setEmail(val);
+    setTestResult(null);
+    setErrorState(null);
+    if (val.includes("@")) {
+      setPendingQuickDomain(null);
+    }
+    const seq = ++presetSeqRef.current;
+    if (!manualTouchedRef.current && prevDomain !== nextDomain) {
+      setDiscoveredConfig(null);
+      setImapHost("");
+      setImapPortDraft("993");
+      setImapTls("implicit_tls");
+      setSmtpHost("");
+      setSmtpPortDraft("465");
+      setSmtpTls("implicit_tls");
+      setSendImapId(false);
+      setAutoAppendSent(true);
+      setManualServerOverride(false);
+    }
+    if (val.includes("@")) {
+      let preset: ProviderPreset | null = null;
+      try {
+        preset = await api.lookupPreset(val);
+      } catch {
+        return;
+      }
+      if (presetSeqRef.current !== seq) return;
+      setMatchedPreset(preset);
+      if (preset) {
+        setChangingProvider(false);
+        setOtherSelected(false);
+        if (!manualTouchedRef.current) {
+          applyDiscoveredConfig({
+            email: val.trim(),
+            domain: nextDomain,
+            source: "preset",
+            provider_label: preset.label,
+            imap_host: preset.imap_host,
+            imap_port: preset.imap_port,
+            imap_tls: preset.imap_tls,
+            smtp_host: preset.smtp_host,
+            smtp_port: preset.smtp_port,
+            smtp_tls: preset.smtp_tls,
+            send_imap_id: preset.send_imap_id,
+            auto_append_sent: preset.auto_append_sent,
+            requires_oauth: preset.requires_oauth,
+            auth_hint: preset.auth_hint,
+          });
+        }
+      } else if (hasCompleteEmailDomain(val)) {
+        setChangingProvider(false);
+      }
+    } else {
+      setMatchedPreset(null);
+      if (!manualTouchedRef.current) {
+        setDiscoveredConfig(null);
+      }
+    }
+  };
+
+  const commitPendingDomain = (focusPasswordAfter = false) => {
+    if (!pendingQuickDomain) return false;
+    const completed = applyQuickDomainToEmail(email, pendingQuickDomain);
+    if (!completed) return false;
+    setPendingQuickDomain(null);
+    setChangingProvider(false);
+    void handleEmailChange(completed).then(() => {
+      if (focusPasswordAfter) {
+        window.requestAnimationFrame(() => {
+          passwordInputRef.current?.focus();
+        });
+      }
+    });
+    return true;
+  };
+
+  const handleSelectQuickProvider = (domain: string | null) => {
+    setErrorState(null);
+    setTestResult(null);
+    if (!domain) {
+      setPendingQuickDomain(null);
+      setOtherSelected(true);
+      emailInputRef.current?.focus();
+      return;
+    }
+    setOtherSelected(false);
+    const completed = applyQuickDomainToEmail(email, domain);
+    if (completed) {
+      setPendingQuickDomain(null);
+      setChangingProvider(false);
+      void handleEmailChange(completed).then(() => {
+        window.requestAnimationFrame(() => {
+          passwordInputRef.current?.focus();
+        });
+      });
+    } else {
+      setPendingQuickDomain(domain);
+      emailInputRef.current?.focus();
+    }
+  };
+
+  const handleQuickProviderKeyDown = (idx: number, e: React.KeyboardEvent<HTMLButtonElement>) => {
+    const count = QUICK_PROVIDERS.length;
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIdx = (idx + 1) % count;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIdx = (idx - 1 + count) % count;
+    }
+    if (nextIdx !== null) {
+      e.preventDefault();
+      quickProviderBtnsRef.current[nextIdx]?.focus();
+    }
+  };
+
+  const handleDetectServers = async (silentOnSuccess = false) => {
+    const cleanEmail = email.trim();
+    if (!isValidRecipientEntry(cleanEmail)) {
+      if (!silentOnSuccess) toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    setDetecting(true);
+    setErrorState(null);
+    try {
+      const cfg = await api.discoverMailConfig(cleanEmail);
+      manualTouchedRef.current = false;
+      applyDiscoveredConfig(cfg);
+      if (!silentOnSuccess) {
+        toast.success(t("acct.detectSuccess", { source: sourceLabel(cfg.source) }));
+      }
+    } catch (err) {
+      if (!silentOnSuccess) {
+        const raw = String(err) || t("acct.detectFailedFallback");
+        setErrorState(classifyAccountError(raw, { stage: "discovering", isPreset: false }));
+        setMoreOptionsOpen(true);
+        setManualServerOverride(true);
+        toast.error(raw);
+      }
+    } finally {
+      setDetecting(false);
+    }
+  };
+
+  const localizedPreset = matchedPreset ? localizePreset(matchedPreset, lang) : null;
+  const activeDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
+  const requiresOauth = Boolean(matchedPreset?.requires_oauth || discoveredConfig?.requires_oauth);
+  const isPersonalOauth = Boolean(
+    matchedPreset?.requires_oauth ||
+      (discoveredConfig?.source === "preset" && discoveredConfig.requires_oauth),
+  );
+  const activeImapHost =
+    matchedPreset?.imap_host ?? discoveredConfig?.imap_host ?? (imapHost.trim() || null);
+  const providerMeta = getProviderUiMeta(activeImapHost);
+  const helpUrl = resolveProviderHelpUrl(providerMeta, lang);
+  const domainComplete = hasCompleteEmailDomain(email);
+  const providerIdentified =
+    !editingAccount &&
+    !changingProvider &&
+    Boolean(matchedPreset || discoveredConfig || domainComplete);
+
+  const handleTestConnection = async () => {
+    if (!isValidRecipientEntry(email.trim())) {
+      toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    const parsedImapPort = parseStrictPort(imapPortDraft);
+    const parsedSmtpPort = parseStrictPort(smtpPortDraft);
+    if (parsedImapPort === null || parsedSmtpPort === null) {
+      toast.error(t("acct.invalidPort"));
+      return;
+    }
+    if (!editingAccount && isPersonalOauth) {
+      toast.error(t("acct.oauthPersonalNotice"));
+      return;
+    }
+    setTestingConn(true);
+    setTestResult(null);
+    setErrorState(null);
+    try {
+      const res = await api.testImapConnection({
+        account_id: editingAccount?.id ?? null,
+        email: email.trim(),
+        password: password || undefined,
+        imap_host: imapHost.trim() || undefined,
+        imap_port: parsedImapPort,
+        imap_tls: imapTls,
+        send_imap_id: sendImapId,
+        smtp_host: smtpHost.trim() || undefined,
+        smtp_port: parsedSmtpPort,
+        smtp_tls: smtpTls,
+        try_smtp_fallback: false,
+      });
+      setTestResult(res);
+      if (res.smtp_tested && !res.smtp_ok) {
+        const raw = res.smtp_error ?? t("acct.smtpFailed", { err: t("common.unknownError") });
+        const classified = classifyAccountError(raw, {
+          stage: "test",
+          isSmtpFailure: true,
+          isPreset: Boolean(matchedPreset),
+        });
+        setErrorState(classified);
+        if (classified.shouldExpandServer) {
+          setMoreOptionsOpen(true);
+          setManualServerOverride(true);
+        }
+        toast.error(raw);
+      } else {
+        toast.success(t("acct.testSuccess", { count: res.folder_count }));
+      }
+    } catch (err) {
+      const raw = requiresOauth ? t("acct.oauthPersonalNotice") : String(err);
+      const classified = classifyAccountError(raw, {
+        stage: "test",
+        isPreset: Boolean(matchedPreset),
+      });
+      setErrorState(classified);
+      if (!requiresOauth && classified.shouldExpandServer) {
+        setMoreOptionsOpen(true);
+        setManualServerOverride(true);
+      }
+      toast.error(raw);
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  const handleAutoSetupAndAdd = async () => {
+    const cleanEmail = email.trim();
+    if (!isValidRecipientEntry(cleanEmail)) {
+      toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    if (isPersonalOauth) {
+      toast.error(t("acct.oauthPersonalNotice"));
+      return;
+    }
+    if (!password.trim()) {
+      toast.error(t("acct.needPassword"));
+      passwordInputRef.current?.focus();
+      return;
+    }
+
+    setBusy(true);
+    setTestResult(null);
+    setErrorState(null);
+
+    try {
+      let activeCfg = discoveredConfig;
+      const needsDiscover =
+        !activeCfg ||
+        activeCfg.email.toLowerCase() !== cleanEmail.toLowerCase() ||
+        !imapHost.trim() ||
+        !smtpHost.trim();
+
+      let curImapHost = imapHost.trim();
+      let curImapPort = parseStrictPort(imapPortDraft) ?? 993;
+      let curImapTls: "implicit_tls" | "start_tls" = imapTls;
+      let curSmtpHost = smtpHost.trim();
+      let curSmtpPort = parseStrictPort(smtpPortDraft) ?? 465;
+      let curSmtpTls: "implicit_tls" | "start_tls" = smtpTls;
+      let curSendImapId = sendImapId;
+      let curAutoAppendSent = autoAppendSent;
+
+      if (needsDiscover) {
+        setAutoStage("discovering");
+        try {
+          activeCfg = await api.discoverMailConfig(cleanEmail);
+          manualTouchedRef.current = false;
+          applyDiscoveredConfig(activeCfg);
+          curImapHost = activeCfg.imap_host;
+          curImapPort = activeCfg.imap_port;
+          curImapTls = activeCfg.imap_tls === "start_tls" ? "start_tls" : "implicit_tls";
+          curSmtpHost = activeCfg.smtp_host;
+          curSmtpPort = activeCfg.smtp_port;
+          curSmtpTls = activeCfg.smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
+          curSendImapId = activeCfg.send_imap_id;
+          curAutoAppendSent = activeCfg.auto_append_sent;
+          if (activeCfg.requires_oauth && activeCfg.source === "preset") {
+            toast.error(t("acct.oauthPersonalNotice"));
+            return;
+          }
+        } catch (err) {
+          const raw = String(err);
+          setErrorState(classifyAccountError(raw, { stage: "discovering", isPreset: false }));
+          setMoreOptionsOpen(true);
+          setManualServerOverride(true);
+          toast.error(raw);
+          window.requestAnimationFrame(() => {
+            serverSectionRef.current?.scrollIntoView?.({ block: "nearest" });
+          });
+          return;
+        }
+      }
+
+      setAutoStage("verifying");
+      let verifyRes: ImapConnectionTestResult;
+      try {
+        verifyRes = await api.testImapConnection({
+          account_id: null,
+          email: cleanEmail,
+          password,
+          imap_host: curImapHost,
+          imap_port: curImapPort,
+          imap_tls: curImapTls,
+          send_imap_id: curSendImapId,
+          smtp_host: curSmtpHost,
+          smtp_port: curSmtpPort,
+          smtp_tls: curSmtpTls,
+          try_smtp_fallback: true,
+        });
+      } catch (err) {
+        const rawErr = String(err);
+        const isOauthCfg = Boolean(activeCfg?.requires_oauth || requiresOauth);
+        if (isOauthCfg) {
+          setErrorState({
+            category: "general",
+            summaryKey: "acct.oauthPersonalNotice",
+            rawError: rawErr,
+            shouldExpandServer: false,
+          });
+          toast.error(t("acct.oauthPersonalNotice"));
+          return;
+        }
+        const classified = classifyAccountError(rawErr, {
+          stage: "verifying",
+          isPreset: Boolean(matchedPreset || activeCfg?.source === "preset"),
+        });
+        setErrorState(classified);
+        if (classified.shouldExpandServer) {
+          setMoreOptionsOpen(true);
+          setManualServerOverride(true);
+          window.requestAnimationFrame(() => {
+            serverSectionRef.current?.scrollIntoView?.({ block: "nearest" });
+          });
+        }
+        toast.error(rawErr);
+        return;
+      }
+
+      if (verifyRes.resolved_smtp_port && verifyRes.resolved_smtp_tls) {
+        const nextSmtpTls =
+          verifyRes.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls";
+        if (verifyRes.resolved_smtp_port !== curSmtpPort || nextSmtpTls !== curSmtpTls) {
+          curSmtpPort = verifyRes.resolved_smtp_port;
+          curSmtpTls = nextSmtpTls;
+          setSmtpPortDraft(String(curSmtpPort));
+          setSmtpTls(curSmtpTls);
+          toast.info(
+            t("acct.smtpFallbackSwitched", { port: curSmtpPort, tls: tlsDisplay(curSmtpTls) }),
+          );
+        }
+      }
+
+      setTestResult(verifyRes);
+      if (verifyRes.smtp_tested && !verifyRes.smtp_ok) {
+        const isOauthCfg = Boolean(activeCfg?.requires_oauth || requiresOauth);
+        const rawErr =
+          verifyRes.smtp_error ?? t("acct.smtpFailed", { err: t("common.unknownError") });
+        if (isOauthCfg) {
+          setErrorState({
+            category: "general",
+            summaryKey: "acct.oauthPersonalNotice",
+            rawError: rawErr,
+            shouldExpandServer: false,
+          });
+          toast.error(t("acct.oauthPersonalNotice"));
+          return;
+        }
+        const classified = classifyAccountError(rawErr, {
+          stage: "verifying",
+          isSmtpFailure: true,
+          isPreset: Boolean(matchedPreset || activeCfg?.source === "preset"),
+        });
+        setErrorState(classified);
+        setMoreOptionsOpen(true);
+        setManualServerOverride(true);
+        toast.error(rawErr);
+        return;
+      }
+
+      setAutoStage("saving");
+      const acct = await api.addImapAccount({
+        email: cleanEmail,
+        display_name: displayName.trim() || cleanEmail.split("@")[0],
+        password,
+        imap_host: curImapHost,
+        imap_port: curImapPort,
+        imap_tls: curImapTls,
+        smtp_host: curSmtpHost,
+        smtp_port: curSmtpPort,
+        smtp_tls: curSmtpTls,
+        send_imap_id: curSendImapId,
+        auto_append_sent: curAutoAppendSent,
+        sync_policy: syncPolicyDraft,
+      });
+      toast.success(t("acct.autoAddedVerified", { email: acct.email }));
+      onPolicySaved?.();
+      onAccountSaved(acct, true);
+    } catch (err) {
+      const raw = String(err);
+      setErrorState(
+        classifyAccountError(raw, {
+          stage: "saving",
+          isPreset: Boolean(matchedPreset),
+        }),
+      );
+      toast.error(t("acct.addFailed", { err: raw }));
+    } finally {
+      setAutoStage(null);
+      setBusy(false);
+    }
+  };
+
+  const handleSaveAccount = async () => {
+    if (editingAccount) {
+      const isImap = editingAccount.kind === "imap";
+      const parsedImapPort = isImap ? parseStrictPort(imapPortDraft) : undefined;
+      const parsedSmtpPort = isImap ? parseStrictPort(smtpPortDraft) : undefined;
+      if (isImap && (parsedImapPort === null || parsedSmtpPort === null)) {
+        toast.error(t("acct.invalidPort"));
+        return;
+      }
+      const buildRoleOverridesPayload = (): FolderRoleOverride[] | null => {
+        const out: FolderRoleOverride[] = [];
+        const seen = new Set<string>();
+        for (const r of SPECIAL_FOLDER_ROLES) {
+          const fid = roleOverridesDraft[r]?.trim();
+          if (!fid) continue;
+          if (seen.has(fid)) {
+            toast.error(t("accounts.specialFoldersDuplicateErr"));
+            return null;
+          }
+          seen.add(fid);
+          out.push({ role: r, folder_id: fid });
+        }
+        return out;
+      };
+      const overridesPayload = isImap ? buildRoleOverridesPayload() : [];
+      if (isImap && overridesPayload === null) {
+        return;
+      }
+      setBusy(true);
+      setErrorState(null);
+      try {
+        const updated = await api.updateImapAccount({
+          id: editingAccount.id,
+          display_name: displayName.trim() || editingAccount.email.split("@")[0],
+          password: password || undefined,
+          imap_host: isImap ? imapHost.trim() || undefined : undefined,
+          imap_port: parsedImapPort ?? undefined,
+          imap_tls: isImap ? imapTls : undefined,
+          smtp_host: isImap ? smtpHost.trim() || undefined : undefined,
+          smtp_port: parsedSmtpPort ?? undefined,
+          smtp_tls: isImap ? smtpTls : undefined,
+          send_imap_id: isImap ? sendImapId : undefined,
+          auto_append_sent: isImap ? autoAppendSent : undefined,
+          sync_policy: isImap ? { ...syncPolicyDraft, account_id: editingAccount.id } : undefined,
+        });
+        if (isImap && overridesPayload) {
+          await api.setFolderRoleOverrides(editingAccount.id, overridesPayload);
+        }
+        if (isImap && sigDraft !== (signatures[editingAccount.id] ?? "")) {
+          await api.setAccountSignature(editingAccount.id, sigDraft);
+          onSignatureSaved();
+        }
+        toast.success(t("acct.updated", { email: updated.email }));
+        onPolicySaved?.();
+        onAccountSaved(updated, false);
+      } catch (err) {
+        const raw = String(err);
+        setErrorState(classifyAccountError(raw, { stage: "saving", isPreset: false }));
+        toast.error(t("acct.updateFailed", { err: raw }));
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+
+    const cleanEmail = email.trim();
+    if (!isValidRecipientEntry(cleanEmail)) {
+      toast.error(t("acct.invalidEmail"));
+      return;
+    }
+    if (isPersonalOauth) {
+      toast.error(t("acct.oauthPersonalNotice"));
+      return;
+    }
+    if (!password.trim()) {
+      toast.error(t("acct.needPassword"));
+      passwordInputRef.current?.focus();
+      return;
+    }
+    const parsedImapPort = parseStrictPort(imapPortDraft);
+    const parsedSmtpPort = parseStrictPort(smtpPortDraft);
+    if (parsedImapPort === null || parsedSmtpPort === null) {
+      toast.error(t("acct.invalidPort"));
+      return;
+    }
+    setBusy(true);
+    setErrorState(null);
+    try {
+      const acct = await api.addImapAccount({
+        email: cleanEmail,
+        display_name: displayName.trim() || cleanEmail.split("@")[0],
+        password,
+        imap_host: imapHost.trim() || undefined,
+        imap_port: parsedImapPort,
+        imap_tls: imapTls,
+        smtp_host: smtpHost.trim() || undefined,
+        smtp_port: parsedSmtpPort,
+        smtp_tls: smtpTls,
+        send_imap_id: sendImapId,
+        auto_append_sent: autoAppendSent,
+        sync_policy: syncPolicyDraft,
+      });
+      toast.success(t("acct.added", { email: acct.email }));
+      onPolicySaved?.();
+      onAccountSaved(acct, true);
+    } catch (err) {
+      const raw = String(err);
+      setErrorState(classifyAccountError(raw, { stage: "saving", isPreset: Boolean(matchedPreset) }));
+      toast.error(t("acct.addFailed", { err: raw }));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveSignatureOnly = () => {
+    if (!editingAccount) return;
+    setSavingSig(true);
+    void api
+      .setAccountSignature(editingAccount.id, sigDraft)
+      .then(() => {
+        toast.success(t("acct.sigSaved"));
+        onSignatureSaved();
+      })
+      .catch((err) => {
+        toast.error(t("acct.saveSigFailed", { err: String(err) }));
+      })
+      .finally(() => {
+        setSavingSig(false);
+      });
+  };
+
+  const passwordLabel = editingAccount
+    ? t("acct.passwordLabel")
+    : providerMeta
+      ? t(providerMeta.passwordLabelKey)
+      : t("acct.pwLabel.generic");
+
+  const passwordPlaceholder = editingAccount
+    ? t("acct.passwordKeepHint")
+    : providerMeta?.secretKind === "auth_code"
+      ? t("acct.pwPlaceholder.authCode")
+      : providerMeta?.secretKind === "app_password"
+        ? t("acct.pwPlaceholder.appPassword")
+        : t("acct.passwordPlaceholder");
+
+  const emailPlaceholder = pendingQuickDomain
+    ? t("acct.emailPrefixPlaceholder")
+    : otherSelected
+      ? t("acct.emailOtherPlaceholder")
+      : t("acct.emailPlaceholder");
+
+  const syncSummary = formatSyncPolicySummary(syncPolicyDraft, t);
+
+  const renderServerFields = () => (
+    <div ref={serverSectionRef} className="rf-acct-subsection">
+      <div className="rf-acct-subsection-head">
+        <span className="rf-acct-subsection-title">{t("acct.serverSectionTitle")}</span>
+        <div className="rf-acct-subsection-actions">
+          {!editingAccount && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 26, fontSize: 11.5 }}
+              disabled={detecting || busy}
+              onClick={() => void handleDetectServers(false)}
+            >
+              <RefreshCw size={12} className={detecting ? "spin" : undefined} aria-hidden="true" />
+              <span>{detecting ? t("acct.detectingServers") : t("acct.detectServersBtn")}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="rf-acct-server-grid">
+        <div className="rf-field" style={{ minWidth: 0 }}>
+          <label>{t("acct.imapHost")}</label>
+          <input
+            className="rf-input mono"
+            value={imapHost}
+            onChange={(e) => {
+              manualTouchedRef.current = true;
+              setManualServerOverride(true);
+              setImapHost(e.target.value);
+            }}
+            placeholder="imap.qq.com"
+          />
+        </div>
+        <div className="rf-field">
+          <label>{t("acct.port")}</label>
+          <input
+            type="number"
+            min={1}
+            max={65535}
+            className="rf-input mono tabular"
+            value={imapPortDraft}
+            onChange={(e) => {
+              manualTouchedRef.current = true;
+              setManualServerOverride(true);
+              setImapPortDraft(e.target.value);
+            }}
+          />
+        </div>
+        <div className="rf-field">
+          <label>{t("acct.tlsMode")}</label>
+          <select
+            className="rf-input"
+            value={imapTls}
+            onChange={(e) => {
+              manualTouchedRef.current = true;
+              setManualServerOverride(true);
+              setImapTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+            }}
+          >
+            <option value="implicit_tls">SSL/TLS</option>
+            <option value="start_tls">STARTTLS</option>
+          </select>
+        </div>
+      </div>
+
+      <div className="rf-acct-server-grid">
+        <div className="rf-field" style={{ minWidth: 0 }}>
+          <label>{t("acct.smtpHost")}</label>
+          <input
+            className="rf-input mono"
+            value={smtpHost}
+            onChange={(e) => {
+              manualTouchedRef.current = true;
+              setManualServerOverride(true);
+              setSmtpHost(e.target.value);
+            }}
+            placeholder="smtp.qq.com"
+          />
+        </div>
+        <div className="rf-field">
+          <label>{t("acct.port")}</label>
+          <input
+            type="number"
+            min={1}
+            max={65535}
+            className="rf-input mono tabular"
+            value={smtpPortDraft}
+            onChange={(e) => {
+              manualTouchedRef.current = true;
+              setManualServerOverride(true);
+              setSmtpPortDraft(e.target.value);
+            }}
+          />
+        </div>
+        <div className="rf-field">
+          <label>{t("acct.tlsMode")}</label>
+          <select
+            className="rf-input"
+            value={smtpTls}
+            onChange={(e) => {
+              manualTouchedRef.current = true;
+              setManualServerOverride(true);
+              setSmtpTls(e.target.value === "start_tls" ? "start_tls" : "implicit_tls");
+            }}
+          >
+            <option value="implicit_tls">SSL/TLS</option>
+            <option value="start_tls">STARTTLS</option>
+          </select>
+        </div>
+      </div>
+
+      <label className="rf-toggle-row">
+        <span>{t("acct.sendImapId")}</span>
+        <input
+          type="checkbox"
+          checked={sendImapId}
+          onChange={(e) => setSendImapId(e.target.checked)}
+        />
+      </label>
+      <label className="rf-toggle-row">
+        <span>{t("acct.autoAppendSent")}</span>
+        <input
+          type="checkbox"
+          checked={autoAppendSent}
+          onChange={(e) => setAutoAppendSent(e.target.checked)}
+        />
+      </label>
+
+      {errorState?.category === "server" && <InlineErrorBox error={errorState} t={t} />}
+
+      {testResult && (
+        <div role="status" className="rf-acct-test-ok">
+          <div>
+            <strong>{t("acct.testOk")}</strong> ·{" "}
+            {t("acct.testSummary", {
+              folders: testResult.folder_count,
+              idle: testResult.idle_supported ? t("acct.supported") : t("acct.unsupported"),
+              rfcId: testResult.id_handshake_sent ? t("acct.idSent") : t("acct.idNotTriggered"),
+            })}
+          </div>
+          {testResult.smtp_tested && testResult.smtp_ok && (
+            <div className="rf-acct-test-ok-sub">
+              <Check size={12} aria-hidden="true" />
+              <span>
+                {t("acct.smtpOk", {
+                  port: testResult.resolved_smtp_port ?? smtpPortDraft,
+                  tls: tlsDisplay(
+                    testResult.resolved_smtp_tls === "start_tls" ? "start_tls" : "implicit_tls",
+                  ),
+                })}
+              </span>
+            </div>
+          )}
+          {testResult.sample_folders.length > 0 && (
+            <div className="rf-acct-test-ok-sub">
+              {t("acct.sampleFolders", {
+                folders: testResult.sample_folders.join(t("reading.keywordSep")),
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+  const renderSyncPolicyFields = () => {
+    const activePreset = detectSyncPreset(syncPolicyDraft);
+    const applyPreset = (id: Exclude<SyncPresetId, "custom">) => {
+      setSyncPolicyDraft((prev) => {
+        const base = { ...prev };
+        if (id === "skip") {
+          return {
+            ...base,
+            auto_sync_enabled: false,
+            time_window: "new_only",
+            since_date: null,
+            download_scope: "full",
+          };
+        }
+        if (id === "light") {
+          return {
+            ...base,
+            auto_sync_enabled: true,
+            time_window: "days30",
+            since_date: null,
+            download_scope: "body_only",
+            max_auto_download_mb: 10,
+          };
+        }
+        if (id === "balanced") {
+          return {
+            ...base,
+            auto_sync_enabled: true,
+            time_window: "days90",
+            since_date: null,
+            download_scope: "full",
+            max_auto_download_mb: 10,
+          };
+        }
+        if (id === "headers") {
+          return {
+            ...base,
+            auto_sync_enabled: true,
+            time_window: "days30",
+            since_date: null,
+            download_scope: "headers_only",
+            hydrate_on_open: "auto_body",
+          };
+        }
+        return {
+          ...base,
+          auto_sync_enabled: true,
+          time_window: "all",
+          since_date: null,
+          download_scope: "full",
+          max_auto_download_mb: 0,
+        };
+      });
+    };
+    const presets: { id: Exclude<SyncPresetId, "custom">; label: string; desc: string }[] = [
+      { id: "skip", label: t("accounts.syncPresetSkipLabel"), desc: t("accounts.syncPresetSkipDesc") },
+      { id: "light", label: t("accounts.syncPresetLightLabel"), desc: t("accounts.syncPresetLightDesc") },
+      { id: "balanced", label: t("accounts.syncPresetBalancedLabel"), desc: t("accounts.syncPresetBalancedDesc") },
+      { id: "full", label: t("accounts.syncPresetFullLabel"), desc: t("accounts.syncPresetFullDesc") },
+      { id: "headers", label: t("accounts.syncPresetHeadersLabel"), desc: t("accounts.syncPresetHeadersDesc") },
+    ];
+    const acctFolders = editingAccount
+      ? folders.filter((f) => f.account_id === editingAccount.id)
+      : [];
+
+    return (
+      <div className="rf-acct-subsection">
+        <div className="rf-acct-subsection-head">
+          <div>
+            <span className="rf-acct-subsection-title">{t("accounts.syncPolicyTitle")}</span>
+            <div className="rf-acct-field-hint">{t("accounts.syncPolicyDesc")}</div>
+          </div>
+          {editingAccount && (
+            <button
+              type="button"
+              className="rf-btn-secondary"
+              style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+              disabled={savingPolicy}
+              onClick={() => {
+                setSavingPolicy(true);
+                void api
+                  .saveAccountSyncPolicy({ ...syncPolicyDraft, account_id: editingAccount.id })
+                  .then((saved) => {
+                    setSyncPolicyDraft(saved);
+                    onPolicySaved?.();
+                    toast.success(t("accounts.syncPolicySaved"));
+                  })
+                  .catch((err) => {
+                    toast.error(t("accounts.syncPolicySaveFailed", { err: String(err) }));
+                  })
+                  .finally(() => setSavingPolicy(false));
+              }}
+            >
+              {savingPolicy ? t("common.saving") : t("accounts.syncPolicySaveBtn")}
+            </button>
+          )}
+        </div>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {presets.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className={`rf-chip${activePreset === p.id ? " active" : ""}`}
+              aria-pressed={activePreset === p.id}
+              title={p.desc}
+              onClick={() => applyPreset(p.id)}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
+        {activePreset !== "custom" && (
+          <div className="rf-acct-field-hint">
+            {presets.find((p) => p.id === activePreset)?.desc}
+          </div>
+        )}
+
+        <label className="rf-toggle-row">
+          <span>{t("accounts.syncAutoEnabled")}</span>
+          <input
+            type="checkbox"
+            checked={syncPolicyDraft.auto_sync_enabled}
+            onChange={(e) =>
+              setSyncPolicyDraft((prev) => ({ ...prev, auto_sync_enabled: e.target.checked }))
+            }
+          />
+        </label>
+        {!syncPolicyDraft.auto_sync_enabled && (
+          <div className="rf-acct-field-hint">{t("accounts.syncAutoDisabledHint")}</div>
+        )}
+
+        <div className="rf-field-grid">
+          <div className="rf-field">
+            <label>{t("accounts.syncTimeWindowLabel")}</label>
+            <select
+              className="rf-input"
+              value={syncPolicyDraft.time_window}
+              onChange={(e) => {
+                const tw = e.target.value as SyncTimeWindow;
+                setSyncPolicyDraft((prev) => ({
+                  ...prev,
+                  time_window: tw,
+                  since_date:
+                    tw === "since_date"
+                      ? prev.since_date || new Date().toISOString().slice(0, 10)
+                      : null,
+                }));
+              }}
+            >
+              <option value="all">{t("accounts.syncWindowAll")}</option>
+              <option value="days7">{t("accounts.syncWindowDays7")}</option>
+              <option value="days30">{t("accounts.syncWindowDays30")}</option>
+              <option value="days90">{t("accounts.syncWindowDays90")}</option>
+              <option value="days180">{t("accounts.syncWindowDays180")}</option>
+              <option value="days365">{t("accounts.syncWindowDays365")}</option>
+              <option value="since_date">{t("accounts.syncWindowSinceDate")}</option>
+              <option value="new_only">{t("accounts.syncWindowNewOnly")}</option>
+            </select>
+          </div>
+
+          <div className="rf-field">
+            <label>{t("accounts.syncDownloadScopeLabel")}</label>
+            <select
+              className="rf-input"
+              value={syncPolicyDraft.download_scope}
+              onChange={(e) =>
+                setSyncPolicyDraft((prev) => ({
+                  ...prev,
+                  download_scope: e.target.value as SyncDownloadScope,
+                }))
+              }
+            >
+              <option value="headers_only">{t("accounts.syncScopeHeadersOnly")}</option>
+              <option value="body_only">{t("accounts.syncScopeBodyOnly")}</option>
+              <option value="full">{t("accounts.syncScopeFull")}</option>
+            </select>
+          </div>
+        </div>
+
+        {syncPolicyDraft.time_window === "since_date" && (
+          <div className="rf-field">
+            <label>{t("accounts.syncSinceDateLabel")}</label>
+            <input
+              className="rf-input"
+              type="date"
+              value={syncPolicyDraft.since_date ?? ""}
+              onChange={(e) =>
+                setSyncPolicyDraft((prev) => ({ ...prev, since_date: e.target.value || null }))
+              }
+            />
+          </div>
+        )}
+
+        <div className="rf-acct-field-hint">
+          {syncPolicyDraft.download_scope === "headers_only"
+            ? t("accounts.syncScopeHeadersDesc")
+            : syncPolicyDraft.download_scope === "body_only"
+              ? t("accounts.syncScopeBodyDesc")
+              : t("accounts.syncScopeFullDesc")}
+        </div>
+
+        <div>
+          <button
+            type="button"
+            className="rf-acct-raw-toggle"
+            aria-expanded={syncAdvancedOpen}
+            onClick={() => setSyncAdvancedOpen((v) => !v)}
+          >
+            {syncAdvancedOpen ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+            <span>
+              {syncAdvancedOpen
+                ? t("accounts.syncAdvancedToggleHide")
+                : t("accounts.syncAdvancedToggleShow")}
+            </span>
+          </button>
+        </div>
+
+        {syncAdvancedOpen && (
+          <div className="rf-acct-advanced-sync">
+            <div className="rf-field-grid">
+              <div className="rf-field">
+                <label>{t("accounts.syncMaxDownloadMbLabel")}</label>
+                <input
+                  className="rf-input mono tabular"
+                  type="number"
+                  min={0}
+                  value={syncPolicyDraft.max_auto_download_mb}
+                  onChange={(e) =>
+                    setSyncPolicyDraft((prev) => ({
+                      ...prev,
+                      max_auto_download_mb: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                    }))
+                  }
+                />
+                <span className="rf-acct-field-hint">{t("accounts.syncMaxDownloadMbHint")}</span>
+              </div>
+              <div className="rf-field">
+                <label>{t("accounts.syncInlineKbLabel")}</label>
+                <input
+                  className="rf-input mono tabular"
+                  type="number"
+                  min={0}
+                  value={syncPolicyDraft.download_inline_images_kb}
+                  onChange={(e) =>
+                    setSyncPolicyDraft((prev) => ({
+                      ...prev,
+                      download_inline_images_kb: Math.max(
+                        0,
+                        Number.parseInt(e.target.value, 10) || 0,
+                      ),
+                    }))
+                  }
+                />
+                <span className="rf-acct-field-hint">{t("accounts.syncInlineKbHint")}</span>
+              </div>
+            </div>
+
+            <div className="rf-field-grid">
+              <div className="rf-field">
+                <label>{t("accounts.syncHydrateOnOpenLabel")}</label>
+                <select
+                  className="rf-input"
+                  value={syncPolicyDraft.hydrate_on_open}
+                  onChange={(e) =>
+                    setSyncPolicyDraft((prev) => ({
+                      ...prev,
+                      hydrate_on_open: e.target.value as HydrateOnOpen,
+                    }))
+                  }
+                >
+                  <option value="auto_body">{t("accounts.syncHydrateAutoBody")}</option>
+                  <option value="auto_full">{t("accounts.syncHydrateAutoFull")}</option>
+                  <option value="manual">{t("accounts.syncHydrateManual")}</option>
+                </select>
+              </div>
+              <div className="rf-field">
+                <label>{t("accounts.syncRetentionLabel")}</label>
+                <select
+                  className="rf-input"
+                  value={syncPolicyDraft.retention_policy}
+                  onChange={(e) =>
+                    setSyncPolicyDraft((prev) => ({
+                      ...prev,
+                      retention_policy: e.target.value as RetentionPolicy,
+                    }))
+                  }
+                >
+                  <option value="keep_local">{t("accounts.syncRetentionKeepLocal")}</option>
+                  <option value="prune_to_headers">{t("accounts.syncRetentionPruneToHeaders")}</option>
+                  <option value="prune_local">{t("accounts.syncRetentionPruneLocal")}</option>
+                </select>
+              </div>
+            </div>
+            <div className="rf-acct-field-hint">{t("accounts.syncRetentionSafetyNote")}</div>
+
+            <div className="rf-field-grid">
+              <div className="rf-field">
+                <label>{t("accounts.syncMaxPerFolderLabel")}</label>
+                <input
+                  className="rf-input mono tabular"
+                  type="number"
+                  min={10}
+                  value={syncPolicyDraft.max_messages_per_folder}
+                  onChange={(e) =>
+                    setSyncPolicyDraft((prev) => ({
+                      ...prev,
+                      max_messages_per_folder: Math.max(
+                        10,
+                        Number.parseInt(e.target.value, 10) || 10,
+                      ),
+                    }))
+                  }
+                />
+              </div>
+              <div className="rf-field">
+                <label>{t("accounts.syncIntervalMinsLabel")}</label>
+                <input
+                  className="rf-input mono tabular"
+                  type="number"
+                  min={0}
+                  value={syncPolicyDraft.sync_interval_mins}
+                  onChange={(e) =>
+                    setSyncPolicyDraft((prev) => ({
+                      ...prev,
+                      sync_interval_mins: Math.max(0, Number.parseInt(e.target.value, 10) || 0),
+                    }))
+                  }
+                />
+                <span className="rf-acct-field-hint">{t("accounts.syncIntervalMinsHint")}</span>
+              </div>
+            </div>
+
+            <label className="rf-toggle-row">
+              <span>{t("accounts.syncJunkTrashLabel")}</span>
+              <input
+                type="checkbox"
+                checked={syncPolicyDraft.sync_junk_and_trash}
+                onChange={(e) =>
+                  setSyncPolicyDraft((prev) => ({
+                    ...prev,
+                    sync_junk_and_trash: e.target.checked,
+                  }))
+                }
+              />
+            </label>
+
+            <div className="rf-field">
+              <label>{t("accounts.syncExcludedFoldersLabel")}</label>
+              {acctFolders.length === 0 ? (
+                <div className="rf-acct-field-hint">{t("accounts.syncExcludedFoldersEmpty")}</div>
+              ) : (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                  {acctFolders.map((f) => {
+                    const excluded = syncPolicyDraft.excluded_folders.includes(f.imap_name);
+                    return (
+                      <label
+                        key={f.id}
+                        style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 12 }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={excluded}
+                          onChange={(e) => {
+                            const check = e.target.checked;
+                            setSyncPolicyDraft((prev) => ({
+                              ...prev,
+                              excluded_folders: check
+                                ? Array.from(new Set([...prev.excluded_folders, f.imap_name]))
+                                : prev.excluded_folders.filter((n) => n !== f.imap_name),
+                            }));
+                          }}
+                        />
+                        <span>{localizeFolderName(f.role, f.display_name, lang)}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderSpecialFolderMapping = () => {
+    if (!editingAccount || editingAccount.kind !== "imap") return null;
+    const selectableFolders = folders.filter(
+      (f) =>
+        f.account_id === editingAccount.id &&
+        f.role !== "inbox" &&
+        f.imap_name.toLowerCase() !== "inbox",
+    );
+    const roleLabelMap: Record<SpecialFolderRoleKey, string> = {
+      sent: t("accounts.specialRoleSent"),
+      drafts: t("accounts.specialRoleDrafts"),
+      trash: t("accounts.specialRoleTrash"),
+      junk: t("accounts.specialRoleJunk"),
+      archive: t("accounts.specialRoleArchive"),
+    };
+    const handleSaveRoleOverrides = () => {
+      const payload: FolderRoleOverride[] = [];
+      const seen = new Set<string>();
+      for (const r of SPECIAL_FOLDER_ROLES) {
+        const fid = roleOverridesDraft[r]?.trim();
+        if (!fid) continue;
+        if (seen.has(fid)) {
+          toast.error(t("accounts.specialFoldersDuplicateErr"));
+          return;
+        }
+        seen.add(fid);
+        payload.push({ role: r, folder_id: fid });
+      }
+      setSavingRoleOverrides(true);
+      void api
+        .setFolderRoleOverrides(editingAccount.id, payload)
+        .then((saved) => {
+          const next: Record<SpecialFolderRoleKey, string> = { ...EMPTY_ROLE_OVERRIDES };
+          for (const row of saved) {
+            if (SPECIAL_FOLDER_ROLES.includes(row.role as SpecialFolderRoleKey)) {
+              next[row.role as SpecialFolderRoleKey] = row.folder_id;
+            }
+          }
+          setRoleOverridesDraft(next);
+          onDataChanged();
+          toast.success(t("accounts.specialFoldersSaved"));
+        })
+        .catch((err) => {
+          toast.error(t("accounts.specialFoldersSaveFailed", { err: String(err) }));
+        })
+        .finally(() => setSavingRoleOverrides(false));
+    };
+
+    return (
+      <div className="rf-acct-subsection" data-testid="special-folder-mapping-section">
+        <div className="rf-acct-subsection-head">
+          <div>
+            <span className="rf-acct-subsection-title">{t("accounts.specialFoldersTitle")}</span>
+            <div className="rf-acct-field-hint">{t("accounts.specialFoldersDesc")}</div>
+          </div>
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+            disabled={savingRoleOverrides || selectableFolders.length === 0}
+            onClick={handleSaveRoleOverrides}
+          >
+            {savingRoleOverrides ? t("common.saving") : t("accounts.specialFoldersSaveBtn")}
+          </button>
+        </div>
+        {selectableFolders.length === 0 ? (
+          <div className="rf-acct-field-hint">{t("accounts.specialFoldersEmpty")}</div>
+        ) : (
+          <div className="rf-field-grid">
+            {SPECIAL_FOLDER_ROLES.map((roleKey) => {
+              const currentVal = roleOverridesDraft[roleKey] ?? "";
+              const usedByOther = new Set<string>(
+                SPECIAL_FOLDER_ROLES.filter((other) => other !== roleKey)
+                  .map((other) => roleOverridesDraft[other])
+                  .filter((v): v is string => Boolean(v)),
+              );
+              const selectId = `rf-special-role-${roleKey}`;
+              return (
+                <div className="rf-field" key={roleKey} style={{ minWidth: 0 }}>
+                  <label htmlFor={selectId}>{roleLabelMap[roleKey]}</label>
+                  <select
+                    id={selectId}
+                    className="rf-input"
+                    value={currentVal}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val && usedByOther.has(val)) {
+                        toast.error(t("accounts.specialFoldersDuplicateErr"));
+                        return;
+                      }
+                      setRoleOverridesDraft((prev) => ({
+                        ...prev,
+                        [roleKey]: val,
+                      }));
+                    }}
+                  >
+                    <option value="">{t("accounts.specialFoldersAuto")}</option>
+                    {selectableFolders.map((f) => {
+                      const taken = usedByOther.has(f.id);
+                      const fullPath = f.display_name || f.imap_name;
+                      return (
+                        <option key={f.id} value={f.id} disabled={taken}>
+                          {taken ? `${fullPath}${t("accounts.specialFoldersInUseSuffix")}` : fullPath}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const primarySubmitLabel = editingAccount
+    ? busy
+      ? t("common.saving")
+      : t("acct.saveChanges")
+    : manualServerOverride
+      ? busy
+        ? t("common.saving")
+        : t("acct.saveAccount")
+      : busy
+        ? t("common.processing")
+        : t("acct.autoSetupBtn");
+
+  const stageText =
+    autoStage === "discovering"
+      ? t("acct.stageShortDiscovering")
+      : autoStage === "verifying"
+        ? t("acct.stageShortVerifying")
+        : autoStage === "saving"
+          ? t("acct.stageShortSaving")
+          : null;
+
+  return (
+    <div className="rf-acct-form-shell">
+      {canGoBack && (
+        <div>
+          <button type="button" className="rf-acct-back-btn" onClick={onCancel}>
+            <ArrowLeft size={14} strokeWidth={1.75} aria-hidden="true" />
+            <span>{t("acct.backToList")}</span>
+          </button>
+        </div>
+      )}
+
+      <div className="rf-acct-form-header">
+        {editingAccount ? (
+          <div className="rf-acct-edit-title-row">
+            <ProviderLogo
+              imapHost={editingAccount.imap_host}
+              kind={editingAccount.kind}
+              size={24}
+              decorative
+            />
+            <div style={{ minWidth: 0 }}>
+              <h2 className="rf-acct-form-title">
+                {t("acct.editTitle", { email: editingAccount.email })}
+              </h2>
+            </div>
+          </div>
+        ) : (
+          <>
+            <h2 className="rf-acct-form-title">{t("acct.addTitle")}</h2>
+            <p className="rf-acct-form-subtitle">{t("acct.addSubtitle")}</p>
+          </>
+        )}
+      </div>
+
+      {/* Step 1: Email input (read-only in edit mode, auto-focused in add mode) */}
+      {!editingAccount && (
+        <div className="rf-field">
+          <label htmlFor={emailInputId}>{t("acct.emailLabel")}</label>
+          <div className="rf-acct-email-wrap">
+            <input
+              ref={emailInputRef}
+              id={emailInputId}
+              type="email"
+              className={`rf-input rf-acct-email-input${pendingQuickDomain ? " has-suffix" : ""}`}
+              value={email}
+              disabled={busy}
+              autoComplete="email"
+              onChange={(e) => void handleEmailChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (pendingQuickDomain && !email.includes("@")) {
+                  if (e.key === "Enter" && email.trim()) {
+                    e.preventDefault();
+                    commitPendingDomain(true);
+                  } else if (e.key === "Tab" && !e.shiftKey && email.trim()) {
+                    commitPendingDomain(false);
+                  }
+                }
+              }}
+              onBlur={(e) => {
+                if (pendingQuickDomain && email.trim() && !email.includes("@")) {
+                  const nextEl = e.relatedTarget as HTMLElement | null;
+                  if (!nextEl?.closest("[data-quick-provider]")) {
+                    commitPendingDomain(false);
+                  }
+                }
+              }}
+              placeholder={emailPlaceholder}
+            />
+            {pendingQuickDomain && !email.includes("@") && (
+              <button
+                type="button"
+                className="rf-acct-domain-suffix mono"
+                tabIndex={-1}
+                title={t("acct.completeDomainTip", { domain: pendingQuickDomain })}
+                onClick={() => {
+                  if (!commitPendingDomain(true)) {
+                    emailInputRef.current?.focus();
+                  }
+                }}
+              >
+                @{pendingQuickDomain}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Quick-pick providers (collapsed once provider identified) */}
+      {!editingAccount && !providerIdentified && (
+        <div className="rf-provider-quick-section">
+          <div className="rf-acct-micro-label">{t("acct.quickProvidersLabel")}</div>
+          <div
+            className="rf-provider-quick-grid"
+            role="group"
+            aria-label={t("acct.quickProvidersLabel")}
+          >
+            {QUICK_PROVIDERS.map((item, idx) => {
+              const isSelected =
+                (item.domain !== null && pendingQuickDomain === item.domain) ||
+                (item.domain === null && otherSelected);
+              return (
+                <button
+                  key={item.id}
+                  ref={(el) => {
+                    quickProviderBtnsRef.current[idx] = el;
+                  }}
+                  type="button"
+                  data-quick-provider={item.id}
+                  className={`rf-provider-quick-btn${isSelected ? " active" : ""}`}
+                  aria-pressed={isSelected}
+                  disabled={busy}
+                  onClick={() => handleSelectQuickProvider(item.domain)}
+                  onKeyDown={(e) => handleQuickProviderKeyDown(idx, e)}
+                >
+                  <ProviderLogo imapHost={item.imapHost} size={18} decorative />
+                  <span>{t(item.labelKey)}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Step 2: Provider identity row (Add mode, after identification) */}
+      {providerIdentified && (
+        <div className="rf-provider-id-row" data-testid="provider-identity-row">
+          <div className="rf-provider-id-main">
+            <ProviderLogo
+              imapHost={matchedPreset?.imap_host ?? discoveredConfig?.imap_host ?? null}
+              size={22}
+              decorative
+            />
+            <div className="rf-provider-id-text">
+              <span className="rf-provider-id-name">
+                {localizedPreset?.label ?? discoveredConfig?.provider_label ?? activeDomain}
+              </span>
+              {!matchedPreset && !discoveredConfig && (
+                <span className="rf-badge-tag">{t("acct.customDomainTag")}</span>
+              )}
+              {discoveredConfig && discoveredConfig.source !== "preset" && (
+                <span className="rf-badge-tag">{sourceLabel(discoveredConfig.source)}</span>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            className="rf-acct-change-btn"
+            disabled={busy}
+            onClick={() => {
+              setChangingProvider(true);
+              setErrorState(null);
+              window.requestAnimationFrame(() => {
+                emailInputRef.current?.focus();
+                emailInputRef.current?.select();
+              });
+            }}
+          >
+            {t("acct.changeProvider")}
+          </button>
+        </div>
+      )}
+
+      {/* OAuth unsupported branch: block password & disable submit */}
+      {providerIdentified && isPersonalOauth && (
+        <div className="rf-acct-callout is-unsupported" role="alert">
+          <div className="rf-acct-callout-head">
+            <AlertTriangle size={15} strokeWidth={1.8} aria-hidden="true" />
+            <strong>{t("acct.oauthUnsupportedTitle")}</strong>
+          </div>
+          <p className="rf-acct-callout-body">{t("acct.oauthPersonalNotice")}</p>
+          {helpUrl && (
+            <button
+              type="button"
+              className="rf-acct-help-link"
+              onClick={() => void api.openExternalUrl(helpUrl)}
+            >
+              <span>{t("acct.openMicrosoftNotice")}</span>
+              <ExternalLink size={12} aria-hidden="true" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Supported preset or custom domain password section (Add mode) */}
+      {providerIdentified && !isPersonalOauth && (
+        <div className="rf-acct-step-body">
+          {/* Guidance ABOVE the password input */}
+          {providerMeta ? (
+            <div className="rf-acct-guidance" data-testid="provider-auth-guidance">
+              {providerMeta.notWebPassword && (
+                <div className="rf-acct-guidance-warn">
+                  <KeyRound size={13} strokeWidth={1.85} aria-hidden="true" />
+                  <span>
+                    {providerMeta.secretKind === "app_password"
+                      ? t("acct.notWebPasswordAppPw")
+                      : t("acct.notWebPasswordAuthCode")}
+                  </span>
+                </div>
+              )}
+              <p className="rf-acct-guidance-steps">{t(providerMeta.stepsKey)}</p>
+              {helpUrl && (
+                <button
+                  type="button"
+                  className="rf-acct-help-link"
+                  onClick={() => void api.openExternalUrl(helpUrl)}
+                >
+                  <span>{t("acct.openOfficialGuide")}</span>
+                  <ExternalLink size={12} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="rf-acct-guidance is-neutral" data-testid="custom-domain-guidance">
+              <div className="rf-acct-guidance-neutral-row">
+                <Info size={13} strokeWidth={1.8} aria-hidden="true" />
+                <span>{t("acct.customDomainHint", { domain: activeDomain })}</span>
+              </div>
+            </div>
+          )}
+
+          <div className="rf-field">
+            <label htmlFor={passwordInputId}>{passwordLabel}</label>
+            <div className="rf-acct-pw-row">
+              <input
+                ref={passwordInputRef}
+                id={passwordInputId}
+                type={showPassword ? "text" : "password"}
+                className="rf-input"
+                style={{ flex: 1, minWidth: 0 }}
+                value={password}
+                disabled={busy}
+                autoComplete="current-password"
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !busy && !testingConn) {
+                    e.preventDefault();
+                    if (manualServerOverride) {
+                      void handleSaveAccount();
+                    } else {
+                      void handleAutoSetupAndAdd();
+                    }
+                  }
+                }}
+                placeholder={passwordPlaceholder}
+              />
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                aria-label={showPassword ? t("acct.hidePassword") : t("acct.showPassword")}
+                title={showPassword ? t("acct.hidePassword") : t("acct.showPassword")}
+                onClick={() => setShowPassword((v) => !v)}
+                style={{ padding: "0 8px", flexShrink: 0 }}
+              >
+                {showPassword ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+              </button>
+            </div>
+            <span className="rf-acct-field-hint">{t("acct.credentialSafeHint")}</span>
+          </div>
+
+          {errorState?.category === "auth" && <InlineErrorBox error={errorState} t={t} />}
+
+          {/* Single collapsible "More options" containing Display Name, Manual Server, Sync Policy */}
+          <div className="rf-acct-more-wrap">
+            <button
+              type="button"
+              className="rf-acct-more-trigger"
+              aria-expanded={moreOptionsOpen}
+              onClick={() => setMoreOptionsOpen((v) => !v)}
+            >
+              <span className="rf-acct-more-left">
+                {moreOptionsOpen ? (
+                  <ChevronDown size={14} aria-hidden="true" />
+                ) : (
+                  <ChevronRight size={14} aria-hidden="true" />
+                )}
+                <span>{t("acct.moreOptionsLabel")}</span>
+              </span>
+              {!moreOptionsOpen && (
+                <span className="rf-acct-more-summary">
+                  {t("acct.moreOptionsSummary", { summary: syncSummary })}
+                </span>
+              )}
+            </button>
+
+            {moreOptionsOpen && (
+              <div className="rf-acct-more-body">
+                <div className="rf-field">
+                  <label htmlFor={displayNameInputId}>{t("acct.displayNameLabel")}</label>
+                  <input
+                    id={displayNameInputId}
+                    className="rf-input"
+                    value={displayName}
+                    disabled={busy}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder={t("acct.displayNamePlaceholder")}
+                  />
+                </div>
+                {renderServerFields()}
+                {renderSyncPolicyFields()}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Edit mode single-column body */}
+      {editingAccount && (
+        <div className="rf-acct-step-body">
+          <div className="rf-field">
+            <label htmlFor={displayNameInputId}>{t("acct.displayNameLabel")}</label>
+            <input
+              id={displayNameInputId}
+              className="rf-input"
+              value={displayName}
+              disabled={busy}
+              onChange={(e) => setDisplayName(e.target.value)}
+              placeholder={t("acct.displayNamePlaceholder")}
+            />
+          </div>
+
+          {editingAccount.kind === "imap" && (
+            <>
+              <div className="rf-field">
+                <label htmlFor={passwordInputId}>{passwordLabel}</label>
+                <div className="rf-acct-pw-row">
+                  <input
+                    ref={passwordInputRef}
+                    id={passwordInputId}
+                    type={showPassword ? "text" : "password"}
+                    className="rf-input"
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={password}
+                    disabled={busy}
+                    onChange={(e) => setPassword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !busy && !testingConn) {
+                        e.preventDefault();
+                        void handleSaveAccount();
+                      }
+                    }}
+                    placeholder={passwordPlaceholder}
+                  />
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    aria-label={showPassword ? t("acct.hidePassword") : t("acct.showPassword")}
+                    title={showPassword ? t("acct.hidePassword") : t("acct.showPassword")}
+                    onClick={() => setShowPassword((v) => !v)}
+                    style={{ padding: "0 8px", flexShrink: 0 }}
+                  >
+                    {showPassword ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+                  </button>
+                </div>
+              </div>
+
+              {errorState?.category === "auth" && <InlineErrorBox error={errorState} t={t} />}
+
+              {/* Plaintext signature moved from account list into Edit view */}
+              <div className="rf-acct-subsection">
+                <div className="rf-acct-subsection-head">
+                  <div>
+                    <label htmlFor={signatureInputId} className="rf-acct-subsection-title">
+                      {t("acct.sendSigLabel")}
+                    </label>
+                    <div className="rf-acct-field-hint">{t("acct.sigLegacyHint")}</div>
+                  </div>
+                  <button
+                    type="button"
+                    className="rf-btn-secondary"
+                    style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
+                    disabled={savingSig}
+                    onClick={handleSaveSignatureOnly}
+                  >
+                    {savingSig ? t("common.saving") : t("acct.saveSigBtn")}
+                  </button>
+                </div>
+                <textarea
+                  id={signatureInputId}
+                  className="rf-input"
+                  rows={3}
+                  style={{ height: "auto", padding: "7px 9px", resize: "vertical" }}
+                  value={sigDraft}
+                  onChange={(e) => setSigDraft(e.target.value)}
+                  placeholder={t("acct.sendSigPlaceholder")}
+                />
+              </div>
+
+              {renderServerFields()}
+              {renderSyncPolicyFields()}
+              {renderSpecialFolderMapping()}
+            </>
+          )}
+        </div>
+      )}
+
+      {errorState?.category === "general" && <InlineErrorBox error={errorState} t={t} />}
+
+      {/* Submit row: shown in Edit mode or once provider is identified in Add mode */}
+      {(editingAccount || providerIdentified) && (
+        <div className="rf-acct-submit-row">
+          <button
+            type="button"
+            className="rf-btn-primary"
+            disabled={busy || testingConn || detecting || (!editingAccount && isPersonalOauth)}
+            onClick={() => {
+              if (editingAccount || manualServerOverride) {
+                void handleSaveAccount();
+              } else {
+                void handleAutoSetupAndAdd();
+              }
+            }}
+          >
+            {busy && <Loader2 size={13} className="spin" aria-hidden="true" />}
+            <span>{primarySubmitLabel}</span>
+          </button>
+
+          {stageText && (
+            <span className="rf-acct-stage-inline" role="status" aria-live="polite">
+              <Loader2 size={13} className="spin" aria-hidden="true" />
+              <span>{stageText}</span>
+            </span>
+          )}
+
+          {!stageText &&
+            ((editingAccount && editingAccount.kind === "imap") ||
+              (!editingAccount && manualServerOverride && !isPersonalOauth)) && (
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                disabled={testingConn || busy}
+                onClick={() => void handleTestConnection()}
+              >
+                <PlugZap size={13} aria-hidden="true" />
+                <span>{testingConn ? t("acct.testingConn") : t("acct.testConnBtn")}</span>
+              </button>
+            )}
+        </div>
+      )}
+    </div>
+  );
+}

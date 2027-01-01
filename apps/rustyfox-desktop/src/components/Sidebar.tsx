@@ -30,6 +30,7 @@ import {
   X,
 } from "lucide-react";
 import { localizeFolderName, useI18n } from "../i18n";
+import { ProviderLogo } from "./ProviderLogo";
 import { RollingNumber, useVerticalRowGlide } from "../motion/microInteractions";
 import { animateFolderAbsorb } from "../motion/signatureMotion";
 import type {
@@ -1015,6 +1016,13 @@ export function Sidebar({
                       {acctColor && (
                         <span className="rf-rail-acct-dot" style={{ background: acctColor }} />
                       )}
+                      <ProviderLogo
+                        imapHost={acct.imap_host}
+                        kind={acct.kind}
+                        size={14}
+                        decorative
+                        className="rf-rail-acct-logo"
+                      />
                       <span className="rf-nav-label">
                         {acct.kind === "local_archive" ? acct.display_name : acct.email}
                       </span>
