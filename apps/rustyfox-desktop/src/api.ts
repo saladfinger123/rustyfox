@@ -16,6 +16,7 @@ import type {
   BulkQueryActionResult,
   ClientImportResult,
   ClientImportSelection,
+  ClientImportStateSnapshot,
   Contact,
   ContactSuggestion,
   DiscoveredMailConfig,
@@ -49,6 +50,7 @@ import type {
   OutboxSendEvent,
   OutgoingWarning,
   ParsedSearchQueryResult,
+  PendingAccountSetup,
   PendingImapOp,
   ProviderPreset,
   RenderedMessage,
@@ -673,6 +675,32 @@ export const api = {
     return (await getPreviewApi()).inspectManualClientProfile(sourceDir);
   },
 
+  async authorizeExternalAccountStorage(
+    profileId: string,
+    accountId: string,
+    sourceDir: string,
+  ): Promise<DiscoveredProfileSummary> {
+    if (isTauriRuntime()) {
+      return commands.authorizeExternalAccountStorage(profileId, accountId, sourceDir);
+    }
+    return (await getPreviewApi()).authorizeExternalAccountStorage(profileId, accountId, sourceDir);
+  },
+
+  async getClientImportState(): Promise<ClientImportStateSnapshot> {
+    if (isTauriRuntime()) return commands.getClientImportState();
+    return (await getPreviewApi()).getClientImportState();
+  },
+
+  async clearClientImportResult(): Promise<boolean> {
+    if (isTauriRuntime()) return commands.clearClientImportResult();
+    return (await getPreviewApi()).clearClientImportResult();
+  },
+
+  async getPreviewPendingPrefill(): Promise<PendingAccountSetup | null> {
+    if (isTauriRuntime()) return null;
+    return (await getPreviewApi()).getPreviewPendingPrefill();
+  },
+
   async checkClientImportDiskSpace(
     profileId: string,
     importMailAccountIds: string[],
@@ -920,6 +948,7 @@ export const api = {
     text_body: string;
     is_default_new?: boolean;
     is_default_reply?: boolean;
+    sanitize_strict?: boolean | null;
   }): Promise<Signature> {
     if (isTauriRuntime()) return commands.upsertSignature(input);
     return (await getPreviewApi()).upsertSignature(input);

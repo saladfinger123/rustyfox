@@ -11,8 +11,10 @@ import type {
   AttachmentPreviewPayload_Serialize,
   AuditLogEntry_Serialize,
   BulkQueryActionResult,
+  ClientImportProgress,
   ClientImportResult_Serialize,
   ClientImportSelection,
+  ClientImportStateSnapshot_Serialize,
   ClientKind,
   Contact,
   ContactSuggestion,
@@ -31,6 +33,7 @@ import type {
   DraftAttachmentView_Serialize,
   Draft_Serialize,
   FailedFolderImport,
+  FailedMessageItem,
   FilterAction,
   FilterCondition_Serialize,
   FilterField,
@@ -106,6 +109,7 @@ export type {
   AccountKind,
   ApprovalKind,
   BulkQueryActionResult,
+  ClientImportProgress,
   ClientImportSelection,
   ClientKind,
   Contact,
@@ -119,6 +123,7 @@ export type {
   DivergenceResolutionAction,
   DivergenceResolutionReport,
   FailedFolderImport,
+  FailedMessageItem,
   FilterAction,
   FilterField,
   FilterMatchMode,
@@ -167,26 +172,12 @@ export type {
 
 export type AccountConnectionStatus = AccountConnectionStatus_Serialize;
 export type ClientImportResult = ClientImportResult_Serialize;
+export type ClientImportStateSnapshot = ClientImportStateSnapshot_Serialize;
 export type DiscoveredAccountSummary = DiscoveredAccountSummary_Serialize;
 export type DiscoveredImapSettings = DiscoveredImapSettings_Serialize;
 export type DiscoveredProfileSummary = DiscoveredProfileSummary_Serialize;
 export type PendingAccountSetup = PendingAccountSetup_Serialize;
 export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize;
-
-export interface ClientImportProgress {
-  phase: string;
-  current_account: string;
-  current_folder: string;
-  folders_touched: number;
-  imported_messages: number;
-  skipped_duplicates: number;
-  skipped_expunged: number;
-  failed_folders: number;
-  contacts_added: number;
-  contacts_merged: number;
-  done: boolean;
-  cancelled: boolean;
-}
 export type AccountSyncPolicy = AccountSyncPolicy_Serialize;
 export type ImapConnectionTestResult = ImapConnectionTestResult_Serialize;
 

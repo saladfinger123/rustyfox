@@ -8100,7 +8100,7 @@ select option,
 }
 
 .rf-cimp-step.is-done {
-  color: var(--accent);
+  color: var(--ink-secondary);
 }
 
 .rf-cimp-profile-bar {

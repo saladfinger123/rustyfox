@@ -215,6 +215,24 @@ function escapeHtmlBasic(text: string): string {
     .replaceAll("\n", "<br>");
 }
 
+/**
+ * Synchronous host-based provider flags matching `rustyfox_proto::autoconfig::apply_provider_heuristics`,
+ * so NetEase hosts (including custom domains hosted on `imap.163.com` / `imap.qiye.163.com`)
+ * never miss RFC 2971 IMAP ID even before async preset lookup resolves.
+ */
+function inferHostProviderFlags(host: string): { sendImapId: boolean; autoAppendSent: boolean } {
+  const lower = host.trim().toLowerCase();
+  const sendImapId =
+    lower.endsWith(".163.com") ||
+    lower.endsWith(".126.com") ||
+    lower.endsWith(".yeah.net") ||
+    lower.endsWith(".netease.com") ||
+    lower === "imap.qiye.163.com" ||
+    lower === "imaphz.qiye.163.com";
+  const autoAppendSent = !(lower.endsWith(".gmail.com") || lower.endsWith(".googlemail.com"));
+  return { sendImapId, autoAppendSent };
+}
+
 export function AccountFormPanel({
   editingAccount,
   prefill,
@@ -286,9 +304,15 @@ export function AccountFormPanel({
     }
     return "implicit_tls";
   });
-  const [sendImapId, setSendImapId] = useState(() => editingAccount?.send_imap_id ?? false);
+  const [sendImapId, setSendImapId] = useState(() =>
+    editingAccount
+      ? editingAccount.send_imap_id
+      : inferHostProviderFlags(prefill?.imap_host ?? "").sendImapId,
+  );
   const [autoAppendSent, setAutoAppendSent] = useState(() =>
-    editingAccount ? editingAccount.auto_append_sent : true,
+    editingAccount
+      ? editingAccount.auto_append_sent
+      : inferHostProviderFlags(prefill?.imap_host ?? "").autoAppendSent,
   );
 
   const [matchedPreset, setMatchedPreset] = useState<ProviderPreset | null>(null);
@@ -300,6 +324,8 @@ export function AccountFormPanel({
   const hasPrefillCustomDetails = Boolean(
     prefill &&
       (prefill.needs_tls_choice ||
+        Boolean(prefill.smtp_username) ||
+        prefill.external_signature_skipped ||
         (prefill.username &&
           prefill.username.trim().toLowerCase() !== prefill.email.trim().toLowerCase()) ||
         prefill.signature_text.trim().length > 0),
@@ -327,6 +353,7 @@ export function AccountFormPanel({
     editingAccount ? (signatures[editingAccount.id] ?? "") : (prefill?.signature_text ?? ""),
   );
   const [sigHtmlDraft] = useState<string | null>(() => prefill?.signature_html ?? null);
+  const [sigEdited, setSigEdited] = useState(false);
   const [savingSig, setSavingSig] = useState(false);
 
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<AccountSyncPolicy>(() =>
@@ -582,9 +609,9 @@ export function AccountFormPanel({
     const seq = ++presetSeqRef.current;
 
     // In Add mode, ANY domain change unconditionally invalidates in-flight discovery
-    // and clears stale server settings, manual flags, discovered config, and matched preset
-    // so credentials can never be sent to a previous provider's host. Editing only the local
-    // part before "@" preserves manual server settings and checkbox selections.
+    // and clears stale server settings, login username, manual flags, discovered config,
+    // and matched preset so credentials can never be sent to a previous provider's host.
+    // Editing only the local part before "@" preserves manual server settings and checkboxes.
     if (domainChanged) {
       detectSeqRef.current += 1;
       setDetecting(false);
@@ -595,6 +622,7 @@ export function AccountFormPanel({
       setCanSaveAnyway(false);
       setMatchedPreset(null);
       setDiscoveredConfig(null);
+      setUsername("");
       setImapHost("");
       setImapPortDraft("993");
       setImapTls("implicit_tls");
@@ -798,6 +826,8 @@ export function AccountFormPanel({
     setTestingConn(true);
     setTestResult(null);
     setErrorState(null);
+    const hostFlags = inferHostProviderFlags(imapHost);
+    const effectiveSendImapId = sendImapId || hostFlags.sendImapId;
     try {
       const res = await api.testImapConnection({
         account_id: editingAccount?.id ?? null,
@@ -807,7 +837,7 @@ export function AccountFormPanel({
         imap_host: imapHost.trim() || undefined,
         imap_port: parsedImapPort,
         imap_tls: imapTls || "implicit_tls",
-        send_imap_id: sendImapId,
+        send_imap_id: effectiveSendImapId,
         smtp_host: smtpHost.trim() || undefined,
         smtp_port: parsedSmtpPort,
         smtp_tls: smtpTls || "implicit_tls",
@@ -961,6 +991,11 @@ export function AccountFormPanel({
 
       const finalImapPort = curImapPort ?? 993;
       const finalSmtpPort = curSmtpPort ?? 465;
+      const hostFlags = inferHostProviderFlags(curImapHost);
+      curSendImapId = curSendImapId || hostFlags.sendImapId;
+      if (!manualAutoAppendSentTouchedRef.current && !hostFlags.autoAppendSent) {
+        curAutoAppendSent = false;
+      }
 
       setAutoStage("verifying");
       let verifyRes: ImapConnectionTestResult;
@@ -1069,22 +1104,33 @@ export function AccountFormPanel({
         auto_append_sent: curAutoAppendSent,
         sync_policy: syncPolicyDraft,
       });
-      if (sigDraft.trim() || sigHtmlDraft) {
-        const plainSig = sigDraft.trim();
-        await api.setAccountSignature(acct.id, plainSig).catch(() => {});
-        await api
-          .upsertSignature({
+      const plainSig = sigDraft.trim();
+      const useOriginalHtml = !sigEdited && Boolean(sigHtmlDraft);
+      let sigSavedOk = true;
+      if (plainSig || useOriginalHtml) {
+        try {
+          await api.setAccountSignature(acct.id, plainSig);
+          await api.upsertSignature({
             name: acct.display_name || acct.email,
             account_id: acct.id,
-            html_body: sigHtmlDraft || escapeHtmlBasic(plainSig),
+            html_body:
+              useOriginalHtml && sigHtmlDraft ? sigHtmlDraft : escapeHtmlBasic(plainSig),
             text_body: plainSig,
             is_default_new: true,
             is_default_reply: true,
-          })
-          .catch(() => {});
-        onSignatureSaved();
+            sanitize_strict: useOriginalHtml,
+          });
+          onSignatureSaved();
+        } catch (sigErr) {
+          sigSavedOk = false;
+          toast.warning(
+            t("acct.addedSigSaveFailed", { email: acct.email, err: String(sigErr) }),
+          );
+        }
       }
-      toast.success(t("acct.autoAddedVerified", { email: acct.email }));
+      if (sigSavedOk) {
+        toast.success(t("acct.autoAddedVerified", { email: acct.email }));
+      }
       onPolicySaved?.();
       onAccountSaved(acct, true);
     } catch (err) {
@@ -1204,6 +1250,12 @@ export function AccountFormPanel({
     }
     setBusy(true);
     setErrorState(null);
+    const hostFlags = inferHostProviderFlags(imapHost);
+    const effectiveSendImapId = sendImapId || hostFlags.sendImapId;
+    const effectiveAutoAppendSent =
+      !manualAutoAppendSentTouchedRef.current && !hostFlags.autoAppendSent
+        ? false
+        : autoAppendSent;
     try {
       const acct = await api.addImapAccount({
         email: cleanEmail,
@@ -1216,26 +1268,37 @@ export function AccountFormPanel({
         smtp_host: smtpHost.trim() || undefined,
         smtp_port: parsedSmtpPort,
         smtp_tls: smtpTls || "implicit_tls",
-        send_imap_id: sendImapId,
-        auto_append_sent: autoAppendSent,
+        send_imap_id: effectiveSendImapId,
+        auto_append_sent: effectiveAutoAppendSent,
         sync_policy: syncPolicyDraft,
       });
-      if (sigDraft.trim() || sigHtmlDraft) {
-        const plainSig = sigDraft.trim();
-        await api.setAccountSignature(acct.id, plainSig).catch(() => {});
-        await api
-          .upsertSignature({
+      const plainSig = sigDraft.trim();
+      const useOriginalHtml = !sigEdited && Boolean(sigHtmlDraft);
+      let sigSavedOk = true;
+      if (plainSig || useOriginalHtml) {
+        try {
+          await api.setAccountSignature(acct.id, plainSig);
+          await api.upsertSignature({
             name: acct.display_name || acct.email,
             account_id: acct.id,
-            html_body: sigHtmlDraft || escapeHtmlBasic(plainSig),
+            html_body:
+              useOriginalHtml && sigHtmlDraft ? sigHtmlDraft : escapeHtmlBasic(plainSig),
             text_body: plainSig,
             is_default_new: true,
             is_default_reply: true,
-          })
-          .catch(() => {});
-        onSignatureSaved();
+            sanitize_strict: useOriginalHtml,
+          });
+          onSignatureSaved();
+        } catch (sigErr) {
+          sigSavedOk = false;
+          toast.warning(
+            t("acct.addedSigSaveFailed", { email: acct.email, err: String(sigErr) }),
+          );
+        }
       }
-      toast.success(t("acct.added", { email: acct.email }));
+      if (sigSavedOk) {
+        toast.success(t("acct.added", { email: acct.email }));
+      }
       onPolicySaved?.();
       onAccountSaved(acct, true);
     } catch (err) {
@@ -1328,7 +1391,15 @@ export function AccountFormPanel({
               value={imapHost}
               onChange={(e) => {
                 markManualHostTouched();
-                setImapHost(e.target.value);
+                const nextHost = e.target.value;
+                setImapHost(nextHost);
+                const inferred = inferHostProviderFlags(nextHost);
+                if (!manualSendImapIdTouchedRef.current) {
+                  setSendImapId(inferred.sendImapId);
+                }
+                if (!manualAutoAppendSentTouchedRef.current) {
+                  setAutoAppendSent(inferred.autoAppendSent);
+                }
               }}
               placeholder="imap.qq.com"
             />
@@ -2223,6 +2294,23 @@ export function AccountFormPanel({
             </div>
           )}
 
+          {prefill?.smtp_username &&
+            activeDomain === (prefill.email.trim().split("@")[1]?.toLowerCase() ?? "") && (
+              <div
+                className="rf-cimp-callout is-warn"
+                role="status"
+                data-testid="acct-smtp-username-notice"
+              >
+                <AlertTriangle size={15} strokeWidth={1.8} aria-hidden="true" />
+                <span>
+                  {t("acct.prefillSmtpUsernameDiff", {
+                    smtpUser: prefill.smtp_username,
+                    imapUser: username.trim() || prefill.username || prefill.email,
+                  })}
+                </span>
+              </div>
+            )}
+
           {/* Guidance ABOVE the password input */}
           {providerMeta ? (
             <div className="rf-acct-guidance" data-testid="provider-auth-guidance">
@@ -2340,6 +2428,11 @@ export function AccountFormPanel({
                 {prefill && (
                   <div className="rf-field">
                     <label htmlFor={signatureInputId}>{t("acct.prefillSignatureLabel")}</label>
+                    {prefill.external_signature_skipped && (
+                      <span className="rf-acct-field-hint">
+                        {t("acct.prefillExternalSigSkipped")}
+                      </span>
+                    )}
                     <textarea
                       id={signatureInputId}
                       className="rf-input"
@@ -2347,7 +2440,10 @@ export function AccountFormPanel({
                       style={{ height: "auto", padding: "7px 9px", resize: "vertical" }}
                       value={sigDraft}
                       disabled={busy}
-                      onChange={(e) => setSigDraft(e.target.value)}
+                      onChange={(e) => {
+                        setSigDraft(e.target.value);
+                        setSigEdited(true);
+                      }}
                       placeholder={t("acct.sendSigPlaceholder")}
                     />
                   </div>

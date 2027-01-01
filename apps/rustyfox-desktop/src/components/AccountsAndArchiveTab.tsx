@@ -29,26 +29,6 @@ import { ClientImportPanel } from "./ClientImportPanel";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { ProviderLogo } from "./ProviderLogo";
 
-const PREVIEW_PREFILL_PENDING: PendingAccountSetup = {
-  source_client: "thunderbird",
-  email: "alice@163.com",
-  display_name: "Alice Lin",
-  username: "alice_login",
-  imap_host: "imap.163.com",
-  imap_port: 993,
-  imap_security: "implicit_tls",
-  smtp_host: "smtp.163.com",
-  smtp_port: 465,
-  smtp_security: "implicit_tls",
-  imap_auth_oauth: false,
-  smtp_auth_oauth: false,
-  requires_oauth_unsupported: false,
-  needs_tls_choice: false,
-  signature_text: "Best regards,\nAlice Lin\nEngineering Team",
-  signature_html: null,
-  already_in_rustyfox: false,
-};
-
 interface AccountsAndArchiveTabProps {
   section: "accounts" | "archive";
   accounts: Account[];
@@ -74,11 +54,7 @@ export function AccountsAndArchiveTab({
 }: AccountsAndArchiveTabProps) {
   const { t, lang } = useI18n();
   const [editingAccount, setEditingAccount] = useState<Account | null>(null);
-  const [prefillPending, setPrefillPending] = useState<PendingAccountSetup | null>(() =>
-    !isTauriRuntime() && getPreviewQueryParam("acctMode") === "prefill"
-      ? PREVIEW_PREFILL_PENDING
-      : null,
-  );
+  const [prefillPending, setPrefillPending] = useState<PendingAccountSetup | null>(null);
   const [persistedImportResult, setPersistedImportResult] =
     useState<ClientImportResult | null>(null);
   const [completedPendingEmails, setCompletedPendingEmails] = useState<string[]>([]);
@@ -87,8 +63,27 @@ export function AccountsAndArchiveTab({
       accounts.length === 0 ||
       getPreviewQueryParam("acctMode") === "add" ||
       getPreviewQueryParam("acctMode") === "prefill" ||
+      getPreviewQueryParam("acctMode") === "prefill_smtp_diff" ||
       Boolean(getPreviewQueryParam("acctEmail")),
   );
+
+  useEffect(() => {
+    if (isTauriRuntime()) return;
+    const mode = getPreviewQueryParam("acctMode");
+    if (mode !== "prefill" && mode !== "prefill_smtp_diff") return;
+    let cancelled = false;
+    void api
+      .getPreviewPendingPrefill()
+      .then((pending) => {
+        if (!cancelled && pending) {
+          setPrefillPending(pending);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   const [recentlyAddedId, setRecentlyAddedId] = useState<string | null>(null);
   const showAccountForm =
     accountFormOpen || Boolean(editingAccount) || Boolean(prefillPending) || accounts.length === 0;

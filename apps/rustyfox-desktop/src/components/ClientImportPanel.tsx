@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
@@ -25,7 +25,6 @@ import type {
   DiskSpaceCheck,
   PendingAccountSetup,
 } from "../types";
-import { getPreviewQueryParam } from "../utils/mail";
 
 export interface ClientImportPanelProps {
   accounts: Account[];
@@ -71,7 +70,12 @@ function buildDefaultSelectionForProfile(profile: DiscoveredProfileSummary): {
     if (a.default_import_mail && a.storage_format !== "unsupported") {
       mailIds.add(a.id);
     }
-    if (a.source_kind === "imap" && a.imap_settings && !a.imap_settings.already_in_rustyfox) {
+    if (
+      a.source_kind === "imap" &&
+      a.imap_settings &&
+      !a.imap_settings.already_in_rustyfox &&
+      !a.imap_settings.requires_oauth_unsupported
+    ) {
       imapIds.add(a.id);
     }
   }
@@ -91,21 +95,16 @@ export function ClientImportPanel({
   onSetupPendingAccount,
 }: ClientImportPanelProps) {
   const { t } = useI18n();
-  const previewStep = !isTauriRuntime() ? getPreviewQueryParam("importStep") : null;
 
-  const [step, setStep] = useState<WizardStep>(() => {
-    if (persistedResult) return "result";
-    if (previewStep === "progress") return "progress";
-    if (previewStep === "result") return "result";
-    return "discover";
-  });
-  const [scanning, setScanning] = useState<boolean>(() => !persistedResult && !previewStep);
+  const [step, setStep] = useState<WizardStep>(() => (persistedResult ? "result" : "discover"));
+  const [scanning, setScanning] = useState<boolean>(() => !persistedResult);
   const [profiles, setProfiles] = useState<DiscoveredProfileSummary[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string>("");
   const [selectedMailIds, setSelectedMailIds] = useState<Set<string>>(() => new Set());
   const [selectedImapIds, setSelectedImapIds] = useState<Set<string>>(() => new Set());
   const [importContacts, setImportContacts] = useState<boolean>(true);
   const [diskCheck, setDiskCheck] = useState<DiskSpaceCheck | null>(null);
+  const [authorizingAccountId, setAuthorizingAccountId] = useState<string | null>(null);
 
   const [progress, setProgress] = useState<ClientImportProgress | null>(null);
   const [cancelling, setCancelling] = useState<boolean>(false);
@@ -150,141 +149,84 @@ export function ClientImportPanel({
     }
   }, [applyProfileDefaults, t]);
 
+  const initialPersistedResultRef = useRef(persistedResult);
+  const onResultChangeRef = useRef(onResultChange);
+  onResultChangeRef.current = onResultChange;
+  const runScanRef = useRef(runScan);
+  runScanRef.current = runScan;
+
   useEffect(() => {
-    if (persistedResult) {
-      setResult(persistedResult);
-      setStep("result");
-      setScanning(false);
-      return;
-    }
-    if (previewStep === "progress") {
-      setProgress({
-        phase: "mail",
-        current_account: "Thunderbird · Local Folders",
-        current_folder: "工作项目/2026合同",
-        folders_touched: 6,
-        imported_messages: 342,
-        skipped_duplicates: 12,
-        skipped_expunged: 8,
-        failed_folders: 0,
-        contacts_added: 0,
-        contacts_merged: 0,
-        done: false,
-        cancelled: false,
-      });
-      setStep("progress");
-      setScanning(false);
-      return;
-    }
-    if (previewStep === "result") {
-      const mockResult: ClientImportResult = {
-        cancelled: false,
-        imported_messages: 486,
-        skipped_duplicates: 14,
-        skipped_expunged: 9,
-        folders_touched: 8,
-        failed_folders: [
-          {
-            folder_name: "旧归档/损坏记录",
-            reason: "permission denied",
-          },
-        ],
-        archives: [
-          {
-            archive_account_id: "archive_imp_local_folders_demo",
-            archive_name: "Thunderbird · Local Folders",
-            folders_touched: 8,
-            imported: 486,
-            skipped_duplicates: 14,
-            skipped_expunged: 9,
-            errors: 1,
-            failed_folders: [
-              {
-                folder_name: "旧归档/损坏记录",
-                reason: "permission denied",
-              },
-            ],
-          },
-        ],
-        contacts_added: 38,
-        contacts_merged: 6,
-        contacts_skipped: 4,
-        pending_accounts: [
-          {
-            source_client: "thunderbird",
-            email: "alice@163.com",
-            display_name: "Alice Lin",
-            username: "alice@163.com",
-            imap_host: "imap.163.com",
-            imap_port: 993,
-            imap_security: "implicit_tls",
-            smtp_host: "smtp.163.com",
-            smtp_port: 465,
-            smtp_security: "implicit_tls",
-            imap_auth_oauth: false,
-            smtp_auth_oauth: false,
-            requires_oauth_unsupported: false,
-            needs_tls_choice: false,
-            signature_text: "Best regards,\nAlice Lin",
-            signature_html: null,
-            already_in_rustyfox: false,
-          },
-          {
-            source_client: "thunderbird",
-            email: "ops@corp.example.com",
-            display_name: "Ops Desk",
-            username: "corp_ops",
-            imap_host: "mail.corp.example.com",
-            imap_port: 143,
-            imap_security: "plaintext",
-            smtp_host: "smtp.corp.example.com",
-            smtp_port: 25,
-            smtp_security: "plaintext",
-            imap_auth_oauth: false,
-            smtp_auth_oauth: false,
-            requires_oauth_unsupported: false,
-            needs_tls_choice: true,
-            signature_text: "",
-            signature_html: null,
-            already_in_rustyfox: false,
-          },
-          {
-            source_client: "thunderbird",
-            email: "demo.ms@outlook.com",
-            display_name: "Outlook Demo",
-            username: "demo.ms@outlook.com",
-            imap_host: "outlook.office365.com",
-            imap_port: 993,
-            imap_security: "implicit_tls",
-            smtp_host: "smtp-mail.outlook.com",
-            smtp_port: 587,
-            smtp_security: "start_tls",
-            imap_auth_oauth: true,
-            smtp_auth_oauth: true,
-            requires_oauth_unsupported: true,
-            needs_tls_choice: false,
-            signature_text: "",
-            signature_html: null,
-            already_in_rustyfox: false,
-          },
-        ],
-        already_added_emails: ["alex.chen@rustyfox.dev"],
-      };
-      setResult(mockResult);
-      setStep("result");
-      setScanning(false);
-      return;
-    }
-    void runScan();
-  }, [persistedResult, previewStep, runScan]);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const snap = await api.getClientImportState();
+        if (cancelled) return;
+        if (snap && snap.phase === "running") {
+          setProgress(
+            snap.progress ?? {
+              phase: "preparing",
+              current_account: "",
+              current_folder: "",
+              folders_touched: 0,
+              imported_messages: 0,
+              skipped_duplicates: 0,
+              skipped_expunged: 0,
+              failed_folders: 0,
+              failed_messages: 0,
+              contacts_added: 0,
+              contacts_merged: 0,
+              done: false,
+              cancelled: false,
+            },
+          );
+          setStep("progress");
+          setScanning(false);
+          return;
+        }
+        if (snap && snap.phase === "finished" && snap.result) {
+          setResult(snap.result);
+          onResultChangeRef.current?.(snap.result);
+          setStep("result");
+          setScanning(false);
+          return;
+        }
+      } catch {
+        // Fallback to local persisted result or fresh scan if state query is unavailable.
+      }
+      if (cancelled) return;
+      if (initialPersistedResultRef.current) {
+        setResult(initialPersistedResultRef.current);
+        setStep("result");
+        setScanning(false);
+        return;
+      }
+      await runScanRef.current();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let cancelled = false;
     let unlisten: (() => void) | null = null;
     void listen<ClientImportProgress>("client-import-progress", (ev) => {
-      if (!cancelled) {
-        setProgress(ev.payload);
+      if (cancelled) return;
+      setProgress(ev.payload);
+      if (ev.payload.done) {
+        void api
+          .getClientImportState()
+          .then((snap) => {
+            if (cancelled) return;
+            if (snap && snap.phase === "finished" && snap.result) {
+              setResult(snap.result);
+              onResultChange?.(snap.result);
+              setStep("result");
+              onDataChanged();
+            }
+          })
+          .catch(() => {});
       }
     })
       .then((fn) => {
@@ -296,7 +238,7 @@ export function ClientImportPanel({
       cancelled = true;
       unlisten?.();
     };
-  }, []);
+  }, [onDataChanged, onResultChange]);
 
   const mailIdsKey = useMemo(
     () => Array.from(selectedMailIds).sort().join(","),
@@ -354,6 +296,33 @@ export function ClientImportPanel({
     }
   };
 
+  const handlePickExternalAccountFolder = async (accountId: string) => {
+    if (!activeProfile) return;
+    try {
+      const picked = await api.pickPath("folder");
+      if (!picked) return;
+      setAuthorizingAccountId(accountId);
+      const updated = await api.authorizeExternalAccountStorage(
+        activeProfile.id,
+        accountId,
+        picked,
+      );
+      setProfiles((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      const updatedAcct = updated.accounts.find((a) => a.id === accountId);
+      if (updatedAcct?.default_import_mail && updatedAcct.storage_format !== "unsupported") {
+        setSelectedMailIds((prev) => {
+          const next = new Set(prev);
+          next.add(accountId);
+          return next;
+        });
+      }
+    } catch (err) {
+      toast.error(t("cimp.authorizeExternalFailed", { err: String(err) }));
+    } finally {
+      setAuthorizingAccountId(null);
+    }
+  };
+
   const toggleMailId = (id: string) => {
     setSelectedMailIds((prev) => {
       const next = new Set(prev);
@@ -396,6 +365,7 @@ export function ClientImportPanel({
       skipped_duplicates: 0,
       skipped_expunged: 0,
       failed_folders: 0,
+      failed_messages: 0,
       contacts_added: 0,
       contacts_merged: 0,
       done: false,
@@ -458,19 +428,41 @@ export function ClientImportPanel({
     if (lower === "permission denied") return t("cimp.errPermissionDenied");
     if (lower === "file not found") return t("cimp.errFileNotFound");
     if (lower === "invalid or corrupted file data") return t("cimp.errCorruptedData");
+    if (lower === "invalid_mbox_header") return t("cimp.errInvalidMboxHeader");
+    if (lower === "message_too_large") return t("cimp.errMessageTooLarge");
+    if (lower === "line_too_long") return t("cimp.errLineTooLong");
+    if (lower === "unreadable_message_file") return t("cimp.errUnreadableMessage");
     return reason;
+  };
+
+  const localizeFatalError = (code: string): string => {
+    const lower = code.trim().toLowerCase();
+    if (lower === "disk_full") return t("cimp.fatalDiskFull");
+    if (lower === "database_locked") return t("cimp.fatalDbLocked");
+    if (lower === "permission_denied") return t("cimp.fatalPermissionDenied");
+    if (lower === "storage_write_failed") return t("cimp.fatalStorageWriteFailed");
+    return code;
+  };
+
+  const localizeWarning = (code: string): string => {
+    if (code === "prefs_missing_or_unreadable") return t("cimp.warnPrefsUnreadable");
+    if (code === "blocked_unsafe_storage_path") return t("cimp.warnExternalStorage");
+    if (code === "blocked_unsafe_signature_path") return t("cimp.warnExternalSignature");
+    return t("cimp.warnGeneric", { detail: code });
   };
 
   const renderLocalAccountRow = (a: DiscoveredAccountSummary) => {
     const unsupported = a.storage_format === "unsupported";
-    const selectable = !unsupported && a.has_local_mail;
+    const needsExternalPick = a.external_storage_required && !a.external_storage_authorized;
+    const selectable = !unsupported && a.has_local_mail && !needsExternalPick;
     const disabled = !selectable || Boolean(activeProfile?.client_running);
     const checked = selectedMailIds.has(a.id) && selectable;
     const kindText =
       a.source_kind === "local_folders" ? t("cimp.kindLocalFolders") : t("cimp.kindPop3Archive");
+    const isAuthorizing = authorizingAccountId === a.id;
     return (
-      <label key={a.id} className="rf-cimp-row">
-        <div className="rf-cimp-row-main">
+      <div key={a.id} className="rf-cimp-row" data-testid={`cimp-account-row-${a.id}`}>
+        <label className="rf-cimp-row-main">
           <input
             type="checkbox"
             checked={checked}
@@ -484,18 +476,40 @@ export function ClientImportPanel({
               {unsupported && (
                 <span className="rf-cimp-badge-warn">{t("cimp.unsupportedFormatBadge")}</span>
               )}
+              {needsExternalPick && (
+                <span className="rf-cimp-badge-warn">{t("cimp.externalStorageNotice")}</span>
+              )}
+              {a.external_storage_required && a.external_storage_authorized && (
+                <span className="rf-cimp-badge-ok">{t("cimp.externalStorageAuthorizedBadge")}</span>
+              )}
             </div>
             <div className="rf-cimp-row-meta">
               {unsupported
                 ? a.unsupported_format_label || t("cimp.unsupportedFormatBadge")
-                : t("cimp.folderSizeMeta", {
-                    folders: a.folder_count,
-                    size: formatImportBytes(a.estimated_bytes),
-                  })}
+                : needsExternalPick
+                  ? t("cimp.externalStorageNotice")
+                  : a.external_storage_authorized && !a.has_local_mail
+                    ? t("cimp.externalStorageEmpty")
+                    : t("cimp.folderSizeMeta", {
+                        folders: a.folder_count,
+                        size: formatImportBytes(a.estimated_bytes),
+                      })}
             </div>
           </div>
-        </div>
-      </label>
+        </label>
+        {a.external_storage_required && (
+          <button
+            type="button"
+            className="rf-btn-secondary"
+            style={{ height: 28, fontSize: 12, flexShrink: 0 }}
+            disabled={Boolean(activeProfile?.client_running) || isAuthorizing}
+            onClick={() => void handlePickExternalAccountFolder(a.id)}
+          >
+            <FolderOpen size={12} aria-hidden="true" />
+            <span>{t("cimp.chooseExternalFolderBtn")}</span>
+          </button>
+        )}
+      </div>
     );
   };
 
@@ -505,19 +519,22 @@ export function ClientImportPanel({
       cfg?.already_in_rustyfox ||
         (cfg?.email && existingImapEmails.has(cfg.email.trim().toLowerCase())),
     );
+    const msUnsupported = Boolean(cfg?.requires_oauth_unsupported);
     const settingsChecked = selectedImapIds.has(a.id);
     const cacheChecked = selectedMailIds.has(a.id);
     const unsupportedStore = a.storage_format === "unsupported";
+    const needsExternalPick = a.external_storage_required && !a.external_storage_authorized;
     const lockedByRunning = Boolean(activeProfile?.client_running);
+    const isAuthorizing = authorizingAccountId === a.id;
 
     return (
-      <div key={a.id} className="rf-cimp-row">
+      <div key={a.id} className="rf-cimp-row" data-testid={`cimp-account-row-${a.id}`}>
         <div className="rf-cimp-row-main">
           <input
             type="checkbox"
             aria-label={cfg?.email || a.display_name}
-            checked={settingsChecked && !alreadyAdded}
-            disabled={alreadyAdded || !cfg || lockedByRunning}
+            checked={settingsChecked && !alreadyAdded && !msUnsupported}
+            disabled={alreadyAdded || msUnsupported || !cfg || lockedByRunning}
             onChange={() => toggleImapId(a.id)}
           />
           <div className="rf-cimp-row-text">
@@ -530,10 +547,10 @@ export function ClientImportPanel({
                   <span>{t("cimp.alreadyAddedBadge")}</span>
                 </span>
               )}
-              {!alreadyAdded && cfg?.requires_oauth_unsupported && (
+              {!alreadyAdded && msUnsupported && (
                 <span className="rf-cimp-badge-warn">{t("cimp.oauthUnsupportedBadge")}</span>
               )}
-              {!alreadyAdded && cfg?.needs_tls_choice && (
+              {!alreadyAdded && !msUnsupported && cfg?.needs_tls_choice && (
                 <span className="rf-cimp-badge-warn">{t("cimp.plaintextBadge")}</span>
               )}
               {unsupportedStore && (
@@ -542,12 +559,28 @@ export function ClientImportPanel({
             </div>
             {!alreadyAdded && cfg && (
               <div className="rf-cimp-row-meta">
-                {cfg.requires_oauth_unsupported
-                  ? t("cimp.oauthUnsupportedDesc")
-                  : t("cimp.imapSettingsCheck")}
+                {msUnsupported ? t("cimp.oauthUnsupportedDesc") : t("cimp.imapSettingsCheck")}
               </div>
             )}
-            {a.has_local_mail && !unsupportedStore && (
+            {!alreadyAdded && cfg?.external_signature_skipped && (
+              <div className="rf-cimp-row-meta">{t("cimp.externalSignatureSkippedHint")}</div>
+            )}
+            {needsExternalPick && (
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
+                <span className="rf-cimp-row-meta">{t("cimp.externalStorageNotice")}</span>
+                <button
+                  type="button"
+                  className="rf-btn-secondary"
+                  style={{ height: 26, fontSize: 11.5 }}
+                  disabled={lockedByRunning || isAuthorizing}
+                  onClick={() => void handlePickExternalAccountFolder(a.id)}
+                >
+                  <FolderOpen size={12} aria-hidden="true" />
+                  <span>{t("cimp.chooseExternalFolderBtn")}</span>
+                </button>
+              </div>
+            )}
+            {a.has_local_mail && !unsupportedStore && !needsExternalPick && (
               <label className="rf-cimp-subcheck">
                 <input
                   type="checkbox"
@@ -712,6 +745,21 @@ export function ClientImportPanel({
                 </div>
               )}
 
+              {activeProfile.warnings.length > 0 && (
+                <div
+                  className="rf-cimp-callout is-warn"
+                  role="status"
+                  data-testid="client-import-warnings"
+                >
+                  <AlertTriangle size={15} strokeWidth={1.8} aria-hidden="true" />
+                  <div className="rf-cimp-callout-body">
+                    {activeProfile.warnings.map((w, idx) => (
+                      <div key={`${w}-${idx}`}>{localizeWarning(w)}</div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <div className="rf-cimp-callout">
                 <Info size={14} strokeWidth={1.8} aria-hidden="true" />
                 <span>{t("cimp.passwordNotice")}</span>
@@ -842,7 +890,8 @@ export function ClientImportPanel({
               imported: progress?.imported_messages ?? 0,
               dups: progress?.skipped_duplicates ?? 0,
               expunged: progress?.skipped_expunged ?? 0,
-              failed: progress?.failed_folders ?? 0,
+              failedMsgs: progress?.failed_messages ?? 0,
+              failedFolders: progress?.failed_folders ?? 0,
             })}
           </div>
 
@@ -867,13 +916,18 @@ export function ClientImportPanel({
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }} data-testid="client-import-result">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
             <strong style={{ fontSize: 14.5, color: "var(--ink-primary)" }}>
-              {result.cancelled ? t("cimp.resultCancelledTitle") : t("cimp.resultDoneTitle")}
+              {result.fatal_error
+                ? t("cimp.resultFatalTitle")
+                : result.cancelled
+                  ? t("cimp.resultCancelledTitle")
+                  : t("cimp.resultDoneTitle")}
             </strong>
             <button
               type="button"
               className="rf-btn-secondary"
               style={{ height: 28, fontSize: 12 }}
               onClick={() => {
+                void api.clearClientImportResult().catch(() => {});
                 setResult(null);
                 onResultChange?.(null);
                 setStep("discover");
@@ -883,6 +937,24 @@ export function ClientImportPanel({
               <span>{t("cimp.importMoreBtn")}</span>
             </button>
           </div>
+
+          {result.fatal_error && (
+            <div
+              className="rf-cimp-callout is-danger"
+              role="alert"
+              data-testid="client-import-fatal-error"
+            >
+              <AlertCircle size={15} aria-hidden="true" />
+              <div className="rf-cimp-callout-body">
+                <span>
+                  {t("cimp.fatalErrorSummary", {
+                    count: result.imported_messages,
+                    reason: localizeFatalError(result.fatal_error),
+                  })}
+                </span>
+              </div>
+            </div>
+          )}
 
           <div className="rf-cimp-stat-grid">
             <div className="rf-cimp-stat-cell">
@@ -902,13 +974,43 @@ export function ClientImportPanel({
               </span>
             </div>
             <div className="rf-cimp-stat-cell">
+              <span className="rf-cimp-stat-k">{t("cimp.statFailedMessages")}</span>
+              <span className="rf-cimp-stat-v">{result.failed_messages_count ?? 0}</span>
+            </div>
+            <div className="rf-cimp-stat-cell">
               <span className="rf-cimp-stat-k">{t("cimp.statFailed")}</span>
               <span className="rf-cimp-stat-v">{result.failed_folders.length}</span>
             </div>
           </div>
 
+          {(result.failed_messages?.length ?? 0) > 0 && (
+            <div
+              className="rf-cimp-callout is-warn"
+              role="alert"
+              data-testid="client-import-failed-messages"
+            >
+              <AlertTriangle size={15} aria-hidden="true" />
+              <div className="rf-cimp-callout-body">
+                <strong>{t("cimp.failedMessagesTitle")}</strong>
+                {result.failed_messages.map((item, idx) => (
+                  <div key={`${item.folder_name}-${item.reason}-${idx}`} style={{ fontSize: 12 }}>
+                    {t("cimp.failedMessageRow", {
+                      folder: item.folder_name,
+                      count: item.count,
+                      reason: localizeFailureReason(item.reason),
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {result.failed_folders.length > 0 && (
-            <div className="rf-cimp-callout is-warn" role="alert">
+            <div
+              className="rf-cimp-callout is-warn"
+              role="alert"
+              data-testid="client-import-failed-folders"
+            >
               <AlertTriangle size={15} aria-hidden="true" />
               <div className="rf-cimp-callout-body">
                 <strong>{t("cimp.failedFoldersTitle")}</strong>
@@ -981,6 +1083,17 @@ export function ClientImportPanel({
               <span>
                 {t("cimp.alreadyAddedTitle", {
                   emails: result.already_added_emails.join(", "),
+                })}
+              </span>
+            </div>
+          )}
+
+          {(result.unsupported_oauth_emails?.length ?? 0) > 0 && (
+            <div className="rf-cimp-callout is-warn">
+              <AlertTriangle size={14} aria-hidden="true" />
+              <span>
+                {t("cimp.unsupportedOauthResultNotice", {
+                  emails: result.unsupported_oauth_emails.join(", "),
                 })}
               </span>
             </div>

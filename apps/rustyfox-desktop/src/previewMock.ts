@@ -3072,6 +3072,7 @@ export const previewApi = {
       return [];
     }
     const isRunning = step === "running";
+    const isExternalDemo = step === "external";
     return [
       {
         id: "imp_prof_demo_tb",
@@ -3089,10 +3090,12 @@ export const previewApi = {
             email: null,
             storage_format: "mbox" as const,
             unsupported_format_label: null,
-            folder_count: 6,
-            estimated_bytes: 148 * 1024 * 1024,
-            has_local_mail: true,
-            default_import_mail: true,
+            folder_count: isExternalDemo ? 0 : 6,
+            estimated_bytes: isExternalDemo ? 0 : 148 * 1024 * 1024,
+            has_local_mail: !isExternalDemo,
+            default_import_mail: !isExternalDemo,
+            external_storage_required: isExternalDemo,
+            external_storage_authorized: false,
             imap_settings: null,
           },
           {
@@ -3106,6 +3109,8 @@ export const previewApi = {
             estimated_bytes: 42 * 1024 * 1024,
             has_local_mail: true,
             default_import_mail: true,
+            external_storage_required: false,
+            external_storage_authorized: false,
             imap_settings: null,
           },
           {
@@ -3119,10 +3124,13 @@ export const previewApi = {
             estimated_bytes: 86 * 1024 * 1024,
             has_local_mail: true,
             default_import_mail: false,
+            external_storage_required: false,
+            external_storage_authorized: false,
             imap_settings: {
               email: "alice@163.com",
               display_name: "Alice Lin",
               username: "alice@163.com",
+              smtp_username: null,
               imap_host: "imap.163.com",
               imap_port: 993,
               imap_security: "implicit_tls" as const,
@@ -3135,6 +3143,7 @@ export const previewApi = {
               needs_tls_choice: false,
               signature_text: "Best regards,\nAlice Lin",
               signature_html: null,
+              external_signature_skipped: isExternalDemo,
               already_in_rustyfox: false,
             },
           },
@@ -3145,14 +3154,17 @@ export const previewApi = {
             email: "demo.ms@outlook.com",
             storage_format: "mbox" as const,
             unsupported_format_label: null,
-            folder_count: 0,
-            estimated_bytes: 0,
-            has_local_mail: false,
+            folder_count: 2,
+            estimated_bytes: 24 * 1024 * 1024,
+            has_local_mail: true,
             default_import_mail: false,
+            external_storage_required: false,
+            external_storage_authorized: false,
             imap_settings: {
               email: "demo.ms@outlook.com",
               display_name: "Outlook Demo",
               username: "demo.ms@outlook.com",
+              smtp_username: null,
               imap_host: "outlook.office365.com",
               imap_port: 993,
               imap_security: "implicit_tls" as const,
@@ -3165,13 +3177,16 @@ export const previewApi = {
               needs_tls_choice: false,
               signature_text: "",
               signature_html: null,
+              external_signature_skipped: false,
               already_in_rustyfox: false,
             },
           },
         ],
         contacts_count: 44,
         has_unsupported_legacy_contacts: false,
-        warnings: [],
+        warnings: isExternalDemo
+          ? ["blocked_unsafe_storage_path", "blocked_unsafe_signature_path"]
+          : [],
       },
       {
         id: "imp_prof_demo_bb",
@@ -3193,6 +3208,8 @@ export const previewApi = {
             estimated_bytes: 18 * 1024 * 1024,
             has_local_mail: true,
             default_import_mail: true,
+            external_storage_required: false,
+            external_storage_authorized: false,
             imap_settings: null,
           },
         ],
@@ -3205,6 +3222,218 @@ export const previewApi = {
 
   async inspectManualClientProfile(_sourceDir: string) {
     return this.scanEmailClients();
+  },
+
+  async authorizeExternalAccountStorage(
+    profileId: string,
+    accountId: string,
+    _sourceDir: string,
+  ) {
+    const list = await this.scanEmailClients();
+    const prof = list.find((p) => p.id === profileId) ?? list[0];
+    return {
+      ...prof,
+      accounts: prof.accounts.map((a) =>
+        a.id === accountId
+          ? {
+              ...a,
+              folder_count: 4,
+              estimated_bytes: 96 * 1024 * 1024,
+              has_local_mail: true,
+              default_import_mail: a.source_kind !== "imap",
+              external_storage_authorized: true,
+            }
+          : a,
+      ),
+    };
+  },
+
+  async getClientImportState() {
+    const step = getPreviewQueryParam("importStep");
+    if (step === "progress") {
+      return {
+        phase: "running",
+        profile_id: "imp_prof_demo_tb",
+        progress: {
+          phase: "mail",
+          current_account: "Thunderbird · 本地文件夹",
+          current_folder: "工作项目/2026合同",
+          folders_touched: 6,
+          imported_messages: 342,
+          skipped_duplicates: 12,
+          skipped_expunged: 8,
+          failed_folders: 1,
+          failed_messages: 2,
+          contacts_added: 0,
+          contacts_merged: 0,
+          done: false,
+          cancelled: false,
+        },
+        result: null,
+      };
+    }
+    if (step === "result" || step === "result_failed_msgs" || step === "result_disk_full") {
+      const isDiskFull = step === "result_disk_full";
+      return {
+        phase: "finished",
+        profile_id: "imp_prof_demo_tb",
+        progress: null,
+        result: {
+          cancelled: false,
+          fatal_error: isDiskFull ? "disk_full" : null,
+          imported_messages: isDiskFull ? 215 : 486,
+          skipped_duplicates: 14,
+          skipped_expunged: 9,
+          folders_touched: isDiskFull ? 4 : 8,
+          failed_folders: isDiskFull
+            ? []
+            : [
+                {
+                  folder_name: "旧归档/损坏记录",
+                  reason: "invalid_mbox_header",
+                },
+              ],
+          failed_messages: isDiskFull
+            ? []
+            : [
+                {
+                  folder_name: "工作项目/2026合同",
+                  reason: "message_too_large",
+                  count: 2,
+                },
+                {
+                  folder_name: "收件箱",
+                  reason: "unreadable_message_file",
+                  count: 1,
+                },
+              ],
+          failed_messages_count: isDiskFull ? 0 : 3,
+          archives: [
+            {
+              archive_account_id: "archive_imp_demo1234567890ab",
+              archive_name: "Thunderbird · 本地文件夹",
+              folders_touched: isDiskFull ? 4 : 8,
+              imported: isDiskFull ? 215 : 486,
+              skipped_duplicates: 14,
+              skipped_expunged: 9,
+              failed_messages_count: isDiskFull ? 0 : 3,
+              failed_messages: [],
+              failed_folders: [],
+            },
+          ],
+          contacts_added: isDiskFull ? 0 : 38,
+          contacts_merged: isDiskFull ? 0 : 6,
+          contacts_skipped: isDiskFull ? 0 : 4,
+          pending_accounts: [
+            {
+              source_client: "thunderbird" as const,
+              email: "alice@163.com",
+              display_name: "Alice Lin",
+              username: "alice@163.com",
+              smtp_username: null,
+              imap_host: "imap.163.com",
+              imap_port: 993,
+              imap_security: "implicit_tls" as const,
+              smtp_host: "smtp.163.com",
+              smtp_port: 465,
+              smtp_security: "implicit_tls" as const,
+              imap_auth_oauth: false,
+              smtp_auth_oauth: false,
+              requires_oauth_unsupported: false,
+              needs_tls_choice: false,
+              signature_text: "Best regards,\nAlice Lin",
+              signature_html: null,
+              external_signature_skipped: false,
+              already_in_rustyfox: false,
+            },
+            {
+              source_client: "thunderbird" as const,
+              email: "ops@corp.example.com",
+              display_name: "Ops Desk",
+              username: "corp_ops",
+              smtp_username: "corp_smtp_relay",
+              imap_host: "mail.corp.example.com",
+              imap_port: 143,
+              imap_security: "plaintext" as const,
+              smtp_host: "smtp.corp.example.com",
+              smtp_port: 25,
+              smtp_security: "plaintext" as const,
+              imap_auth_oauth: false,
+              smtp_auth_oauth: false,
+              requires_oauth_unsupported: false,
+              needs_tls_choice: true,
+              signature_text: "",
+              signature_html: null,
+              external_signature_skipped: true,
+              already_in_rustyfox: false,
+            },
+          ],
+          already_added_emails: ["alex.chen@rustyfox.dev"],
+          unsupported_oauth_emails: [],
+        },
+      };
+    }
+    return {
+      phase: "idle",
+      profile_id: null,
+      progress: null,
+      result: null,
+    };
+  },
+
+  async clearClientImportResult(): Promise<boolean> {
+    return true;
+  },
+
+  async getPreviewPendingPrefill() {
+    const mode = getPreviewQueryParam("acctMode");
+    if (mode === "prefill_smtp_diff") {
+      return {
+        source_client: "thunderbird" as const,
+        email: "ops@corp.example.com",
+        display_name: "Ops Desk",
+        username: "corp_imap_user",
+        smtp_username: "corp_smtp_relay",
+        imap_host: "mail.corp.example.com",
+        imap_port: 993,
+        imap_security: "implicit_tls" as const,
+        smtp_host: "smtp.corp.example.com",
+        smtp_port: 465,
+        smtp_security: "implicit_tls" as const,
+        imap_auth_oauth: false,
+        smtp_auth_oauth: false,
+        requires_oauth_unsupported: false,
+        needs_tls_choice: false,
+        signature_text: "Best regards,\nOps Desk",
+        signature_html: null,
+        external_signature_skipped: true,
+        already_in_rustyfox: false,
+      };
+    }
+    if (mode === "prefill") {
+      return {
+        source_client: "thunderbird" as const,
+        email: "alice@163.com",
+        display_name: "Alice Lin",
+        username: "alice_login",
+        smtp_username: null,
+        imap_host: "imap.163.com",
+        imap_port: 993,
+        imap_security: "implicit_tls" as const,
+        smtp_host: "smtp.163.com",
+        smtp_port: 465,
+        smtp_security: "implicit_tls" as const,
+        imap_auth_oauth: false,
+        smtp_auth_oauth: false,
+        requires_oauth_unsupported: false,
+        needs_tls_choice: false,
+        signature_text: "Best regards,\nAlice Lin\nEngineering Team",
+        signature_html: null,
+        external_signature_skipped: false,
+        already_in_rustyfox: false,
+      };
+    }
+    return null;
   },
 
   async checkClientImportDiskSpace(_profileId: string, importMailAccountIds: string[]) {
@@ -3225,11 +3454,14 @@ export const previewApi = {
   async startClientImport(_selection?: unknown) {
     return {
       cancelled: false,
+      fatal_error: null,
       imported_messages: 486,
       skipped_duplicates: 14,
       skipped_expunged: 9,
       folders_touched: 8,
       failed_folders: [],
+      failed_messages: [],
+      failed_messages_count: 0,
       archives: [],
       contacts_added: 38,
       contacts_merged: 6,
@@ -3240,6 +3472,7 @@ export const previewApi = {
           email: "alice@163.com",
           display_name: "Alice Lin",
           username: "alice@163.com",
+          smtp_username: null,
           imap_host: "imap.163.com",
           imap_port: 993,
           imap_security: "implicit_tls" as const,
@@ -3252,10 +3485,12 @@ export const previewApi = {
           needs_tls_choice: false,
           signature_text: "Best regards,\nAlice Lin",
           signature_html: null,
+          external_signature_skipped: false,
           already_in_rustyfox: false,
         },
       ],
       already_added_emails: [],
+      unsupported_oauth_emails: [],
     };
   },
 
