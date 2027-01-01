@@ -304,6 +304,14 @@ pub(crate) async fn test_imap_connection(
         }
     };
 
+    let login_username = input
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| email.clone());
+
     let mut temp_acct = Account {
         id: input
             .account_id
@@ -317,7 +325,7 @@ pub(crate) async fn test_imap_connection(
         smtp_host: smtp_host.clone(),
         smtp_port,
         smtp_tls,
-        username: email,
+        username: login_username,
         send_imap_id,
         auto_append_sent: true,
     };
@@ -453,6 +461,14 @@ pub(crate) async fn add_imap_account(
         is_zh,
     )?;
 
+    let login_username = input
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| email.clone());
+
     let account = Account {
         id: format!("acc_{}", Uuid::new_v4().simple()),
         kind: AccountKind::Imap,
@@ -468,7 +484,7 @@ pub(crate) async fn add_imap_account(
         smtp_host,
         smtp_port,
         smtp_tls,
-        username: email,
+        username: login_username,
         send_imap_id: input
             .send_imap_id
             .or_else(|| preset.map(|p| p.send_imap_id))
@@ -622,6 +638,11 @@ pub(crate) async fn update_imap_account(
         }
 
         if acct.kind == AccountKind::Imap {
+            if let Some(ref uname) = input.username
+                && !uname.trim().is_empty()
+            {
+                acct.username = uname.trim().to_string();
+            }
             if let Some(ref host) = input.imap_host
                 && !host.trim().is_empty()
             {

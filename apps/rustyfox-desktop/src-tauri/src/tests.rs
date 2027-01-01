@@ -443,6 +443,8 @@ use crate::{
             account_statuses: Mutex::new(HashMap::new()),
             recent_otps: Mutex::new(std::collections::VecDeque::new()),
             probe_cache: Mutex::new(HashMap::new()),
+            client_import_profiles: Mutex::new(HashMap::new()),
+            client_import_cancel: Mutex::new(None),
         };
 
         // In-memory recent OTP cache: dedup, newest-first, capped at 3.
@@ -1079,6 +1081,8 @@ use crate::{
             account_statuses: Mutex::new(HashMap::new()),
             recent_otps: Mutex::new(std::collections::VecDeque::new()),
             probe_cache: Mutex::new(HashMap::new()),
+            client_import_profiles: Mutex::new(HashMap::new()),
+            client_import_cancel: Mutex::new(None),
         }
     }
 
@@ -1620,6 +1624,118 @@ use crate::{
         assert_eq!(offline_folders[0].role, FolderRole::Inbox);
 
         drop(store);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn client_import_rejects_forged_ids_and_unapproved_manual_paths() {
+        use rustyfox_storage::{ClientImportSelection, DiscoveryEnvironment};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rf_client_import_sec_{}",
+            Uuid::new_v4().simple()
+        ));
+        let data_dir = dir.join("data");
+        let prof_dir = dir.join("tb_prof");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(prof_dir.join("Mail").join("Local Folders")).unwrap();
+        std::fs::write(
+            prof_dir.join("Mail").join("Local Folders").join("Inbox"),
+            "From a@example.com Mon Jan 01 10:00:00 2026\r\n\
+             From: a@example.com\r\n\
+             To: b@example.com\r\n\
+             Subject: Sec Test\r\n\
+             Date: Mon, 01 Jan 2026 10:00:00 +0000\r\n\
+             Message-ID: <sec-1@example.com>\r\n\
+             \r\n\
+             hello\r\n",
+        )
+        .unwrap();
+
+        let state = make_test_app_state(&data_dir);
+        let env = DiscoveryEnvironment::with_roots(dir.join("unused"))
+            .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+
+        // 1. Forged profile ID must be rejected on both disk check and start import
+        let disk_err = crate::commands::client_import::check_client_import_disk_space_with_env(
+            &state,
+            "imp_prof_forged_id".to_string(),
+            vec![],
+            env.clone(),
+        )
+        .await
+        .expect_err("forged profile id must fail");
+        assert!(!disk_err.is_empty());
+
+        let start_err = crate::commands::client_import::start_client_import_with_env(
+            &state,
+            ClientImportSelection {
+                profile_id: "imp_prof_forged_id".to_string(),
+                import_mail_account_ids: vec![],
+                import_contacts: false,
+                extract_imap_account_ids: vec![],
+            },
+            env.clone(),
+            |_| {},
+        )
+        .await
+        .expect_err("forged profile id must fail");
+        assert!(!start_err.is_empty());
+
+        // 2. Unapproved manual path must be rejected (must go through system picker approval)
+        let unapproved = crate::commands::client_import::inspect_manual_client_profile_with_env(
+            &state,
+            prof_dir.to_string_lossy().to_string(),
+            env.clone(),
+        )
+        .await
+        .expect_err("unapproved manual path must be rejected");
+        assert!(!unapproved.is_empty());
+
+        // 3. Approve manual path -> inspect -> reject forged account id -> accept valid opaque IDs
+        let approved_norm = state.approve_read_path(&prof_dir).unwrap();
+        let summaries = crate::commands::client_import::inspect_manual_client_profile_with_env(
+            &state,
+            approved_norm.to_string_lossy().to_string(),
+            env.clone(),
+        )
+        .await
+        .expect("approved manual profile should inspect");
+        assert_eq!(summaries.len(), 1);
+        let prof_id = summaries[0].id.clone();
+        let acct_id = summaries[0].accounts[0].id.clone();
+
+        let forged_acct_err = crate::commands::client_import::start_client_import_with_env(
+            &state,
+            ClientImportSelection {
+                profile_id: prof_id.clone(),
+                import_mail_account_ids: vec!["imp_acc_forged".to_string()],
+                import_contacts: false,
+                extract_imap_account_ids: vec![],
+            },
+            env.clone(),
+            |_| {},
+        )
+        .await
+        .expect_err("forged account id must be rejected");
+        assert!(!forged_acct_err.is_empty());
+
+        let result = crate::commands::client_import::start_client_import_with_env(
+            &state,
+            ClientImportSelection {
+                profile_id: prof_id,
+                import_mail_account_ids: vec![acct_id],
+                import_contacts: false,
+                extract_imap_account_ids: vec![],
+            },
+            env,
+            |_| {},
+        )
+        .await
+        .expect("valid opaque ids should succeed");
+        assert_eq!(result.imported_messages, 1);
+
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

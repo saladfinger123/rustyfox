@@ -93,6 +93,11 @@ export const commands = {
 	importEmlUi: (sourceDir: string, archiveName: string, mergeAccountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("import_eml_ui", { sourceDir, archiveName, mergeAccountId }, options),
 	exportMboxUi: (folderId: string, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<number>("export_mbox_ui", { folderId, destPath }, options),
 	rebuildIndexUi: (options?: InvokeOptions) => __TAURI_INVOKE<ImportStats>("rebuild_index_ui", undefined, options),
+	scanEmailClients: (options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredProfileSummary_Serialize[]>("scan_email_clients", undefined, options),
+	inspectManualClientProfile: (sourceDir: string, options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredProfileSummary_Serialize[]>("inspect_manual_client_profile", { sourceDir }, options),
+	checkClientImportDiskSpace: (profileId: string, importMailAccountIds: string[], options?: InvokeOptions) => __TAURI_INVOKE<DiskSpaceCheck>("check_client_import_disk_space", { profileId, importMailAccountIds }, options),
+	startClientImport: (selection: ClientImportSelection, options?: InvokeOptions) => __TAURI_INVOKE<ClientImportResult_Serialize>("start_client_import", { selection }, options),
+	cancelClientImport: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_client_import", undefined, options),
 	listPendingImapOps: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<PendingImapOp_Serialize[]>("list_pending_imap_ops", { accountId }, options),
 	retryPendingImapOps: (opIds: number[] | null, accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("retry_pending_imap_ops", { opIds, accountId }, options),
 	discardPendingImapOps: (opIds: number[], options?: InvokeOptions) => __TAURI_INVOKE<number>("discard_pending_imap_ops", { opIds }, options),
@@ -262,6 +267,7 @@ export type AddImapAccountInput_Deserialize = {
 	email: string,
 	display_name: string,
 	password: string,
+	username?: string | null,
 	imap_host?: string | null,
 	imap_port?: number | null,
 	imap_tls?: string | null,
@@ -277,6 +283,7 @@ export type AddImapAccountInput_Serialize = {
 	email: string,
 	display_name: string,
 	password: string,
+	username: string | null,
 	imap_host: string | null,
 	imap_port: number | null,
 	imap_tls: string | null,
@@ -481,6 +488,47 @@ export type BulkQueryActionResult = {
 	moved_items: RestoreFolderItem[],
 };
 
+export type ClientImportResult = ClientImportResult_Serialize | ClientImportResult_Deserialize;
+
+export type ClientImportResult_Deserialize = {
+	cancelled: boolean,
+	imported_messages: number,
+	skipped_duplicates: number,
+	skipped_expunged: number,
+	folders_touched: number,
+	failed_folders: FailedFolderImport[],
+	archives: ImportedArchiveResult[],
+	contacts_added: number,
+	contacts_merged: number,
+	contacts_skipped: number,
+	pending_accounts: PendingAccountSetup_Deserialize[],
+	already_added_emails: string[],
+};
+
+export type ClientImportResult_Serialize = {
+	cancelled: boolean,
+	imported_messages: number,
+	skipped_duplicates: number,
+	skipped_expunged: number,
+	folders_touched: number,
+	failed_folders: FailedFolderImport[],
+	archives: ImportedArchiveResult[],
+	contacts_added: number,
+	contacts_merged: number,
+	contacts_skipped: number,
+	pending_accounts: PendingAccountSetup_Serialize[],
+	already_added_emails: string[],
+};
+
+export type ClientImportSelection = {
+	profile_id: string,
+	import_mail_account_ids: string[],
+	import_contacts: boolean,
+	extract_imap_account_ids: string[],
+};
+
+export type ClientKind = "thunderbird" | "betterbird" | "sea_monkey";
+
 export type Contact = {
 	id: string,
 	display_name: string,
@@ -546,6 +594,76 @@ export type DetectedMagicLink = {
 	domain: string,
 };
 
+export type DiscoveredAccountSummary = DiscoveredAccountSummary_Serialize | DiscoveredAccountSummary_Deserialize;
+
+export type DiscoveredAccountSummary_Deserialize = {
+	id: string,
+	source_kind: SourceAccountKind,
+	display_name: string,
+	email?: string | null,
+	storage_format: StorageFormatKind,
+	unsupported_format_label?: string | null,
+	folder_count: number,
+	estimated_bytes: number,
+	has_local_mail: boolean,
+	default_import_mail: boolean,
+	imap_settings?: DiscoveredImapSettings_Deserialize | null,
+};
+
+export type DiscoveredAccountSummary_Serialize = {
+	id: string,
+	source_kind: SourceAccountKind,
+	display_name: string,
+	email: string | null,
+	storage_format: StorageFormatKind,
+	unsupported_format_label: string | null,
+	folder_count: number,
+	estimated_bytes: number,
+	has_local_mail: boolean,
+	default_import_mail: boolean,
+	imap_settings: DiscoveredImapSettings_Serialize | null,
+};
+
+export type DiscoveredImapSettings = DiscoveredImapSettings_Serialize | DiscoveredImapSettings_Deserialize;
+
+export type DiscoveredImapSettings_Deserialize = {
+	email: string,
+	display_name: string,
+	username: string,
+	imap_host: string,
+	imap_port: number,
+	imap_security: DiscoveredSecurityMode,
+	smtp_host: string,
+	smtp_port: number,
+	smtp_security: DiscoveredSecurityMode,
+	imap_auth_oauth: boolean,
+	smtp_auth_oauth: boolean,
+	requires_oauth_unsupported: boolean,
+	needs_tls_choice: boolean,
+	signature_text: string,
+	signature_html?: string | null,
+	already_in_rustyfox: boolean,
+};
+
+export type DiscoveredImapSettings_Serialize = {
+	email: string,
+	display_name: string,
+	username: string,
+	imap_host: string,
+	imap_port: number,
+	imap_security: DiscoveredSecurityMode,
+	smtp_host: string,
+	smtp_port: number,
+	smtp_security: DiscoveredSecurityMode,
+	imap_auth_oauth: boolean,
+	smtp_auth_oauth: boolean,
+	requires_oauth_unsupported: boolean,
+	needs_tls_choice: boolean,
+	signature_text: string,
+	signature_html: string | null,
+	already_in_rustyfox: boolean,
+};
+
 export type DiscoveredMailConfig = DiscoveredMailConfig_Serialize | DiscoveredMailConfig_Deserialize;
 
 export type DiscoveredMailConfig_Deserialize = {
@@ -582,7 +700,47 @@ export type DiscoveredMailConfig_Serialize = {
 	auth_hint: string | null,
 };
 
+export type DiscoveredProfileSummary = DiscoveredProfileSummary_Serialize | DiscoveredProfileSummary_Deserialize;
+
+export type DiscoveredProfileSummary_Deserialize = {
+	id: string,
+	client_kind: ClientKind,
+	profile_name: string,
+	is_default: boolean,
+	is_manual: boolean,
+	client_running: boolean,
+	running_reason?: string | null,
+	accounts: DiscoveredAccountSummary_Deserialize[],
+	contacts_count: number,
+	has_unsupported_legacy_contacts: boolean,
+	warnings: string[],
+};
+
+export type DiscoveredProfileSummary_Serialize = {
+	id: string,
+	client_kind: ClientKind,
+	profile_name: string,
+	is_default: boolean,
+	is_manual: boolean,
+	client_running: boolean,
+	running_reason: string | null,
+	accounts: DiscoveredAccountSummary_Serialize[],
+	contacts_count: number,
+	has_unsupported_legacy_contacts: boolean,
+	warnings: string[],
+};
+
+export type DiscoveredSecurityMode = "implicit_tls" | "start_tls" | "plaintext" | "try_start_tls";
+
 export type DiscoverySource = "preset" | "autoconfig_domain" | "ispdb" | "dns_srv" | "dns_mx" | "host_probe";
+
+export type DiskSpaceCheck = {
+	estimated_source_bytes: number,
+	required_bytes: number,
+	available_bytes: number,
+	sufficient: boolean,
+	shortfall_bytes: number,
+};
 
 export type DivergenceKind = "server_empty" | "mass_disappeared" | "folder_vanished";
 
@@ -730,6 +888,11 @@ export type Draft_Serialize = {
 	text_body: string,
 	in_reply_to: string | null,
 	updated_at: number,
+};
+
+export type FailedFolderImport = {
+	folder_name: string,
+	reason: string,
 };
 
 export type FilterAction = { type: "mark_read" } | { type: "mark_unread" } | { type: "star" } | { type: "add_label"; label_name: string } | { type: "move_to_folder"; folder_id: string } | { type: "archive" } | { type: "move_to_trash" } | { type: "move_to_junk" };
@@ -947,6 +1110,17 @@ export type ImportStats = {
 	skipped_expunged: number,
 	skipped_duplicates: number,
 	errors: number,
+};
+
+export type ImportedArchiveResult = {
+	archive_account_id: string,
+	archive_name: string,
+	folders_touched: number,
+	imported: number,
+	skipped_duplicates: number,
+	skipped_expunged: number,
+	errors: number,
+	failed_folders: FailedFolderImport[],
 };
 
 export type Label = {
@@ -1313,6 +1487,48 @@ export type ParsedSearchQueryResult_Serialize = {
 	draft: SearchFilterDraft_Serialize,
 	warnings: SearchWarning_Serialize[],
 	has_blocking_error: boolean,
+};
+
+export type PendingAccountSetup = PendingAccountSetup_Serialize | PendingAccountSetup_Deserialize;
+
+export type PendingAccountSetup_Deserialize = {
+	source_client: ClientKind,
+	email: string,
+	display_name: string,
+	username: string,
+	imap_host: string,
+	imap_port: number,
+	imap_security: DiscoveredSecurityMode,
+	smtp_host: string,
+	smtp_port: number,
+	smtp_security: DiscoveredSecurityMode,
+	imap_auth_oauth: boolean,
+	smtp_auth_oauth: boolean,
+	requires_oauth_unsupported: boolean,
+	needs_tls_choice: boolean,
+	signature_text: string,
+	signature_html?: string | null,
+	already_in_rustyfox: boolean,
+};
+
+export type PendingAccountSetup_Serialize = {
+	source_client: ClientKind,
+	email: string,
+	display_name: string,
+	username: string,
+	imap_host: string,
+	imap_port: number,
+	imap_security: DiscoveredSecurityMode,
+	smtp_host: string,
+	smtp_port: number,
+	smtp_security: DiscoveredSecurityMode,
+	imap_auth_oauth: boolean,
+	smtp_auth_oauth: boolean,
+	requires_oauth_unsupported: boolean,
+	needs_tls_choice: boolean,
+	signature_text: string,
+	signature_html: string | null,
+	already_in_rustyfox: boolean,
 };
 
 export type PendingImapOp = PendingImapOp_Serialize | PendingImapOp_Deserialize;
@@ -1767,6 +1983,10 @@ export type SkillTargetStatus_Serialize = {
 	bundled_version: string,
 };
 
+export type SourceAccountKind = "local_folders" | "pop3" | "imap";
+
+export type StorageFormatKind = "mbox" | "maildir" | "unsupported";
+
 export type SyncDownloadScope = "headers_only" | "body_only" | "full";
 
 export type SyncSummary = SyncSummary_Serialize | SyncSummary_Deserialize;
@@ -1804,6 +2024,7 @@ export type TestImapConnectionInput = TestImapConnectionInput_Serialize | TestIm
 export type TestImapConnectionInput_Deserialize = {
 	account_id?: string | null,
 	email: string,
+	username?: string | null,
 	password?: string | null,
 	imap_host?: string | null,
 	imap_port?: number | null,
@@ -1818,6 +2039,7 @@ export type TestImapConnectionInput_Deserialize = {
 export type TestImapConnectionInput_Serialize = {
 	account_id: string | null,
 	email: string,
+	username: string | null,
 	password: string | null,
 	imap_host: string | null,
 	imap_port: number | null,
@@ -1925,6 +2147,7 @@ export type UpdateImapAccountInput = UpdateImapAccountInput_Serialize | UpdateIm
 export type UpdateImapAccountInput_Deserialize = {
 	id: string,
 	display_name: string,
+	username?: string | null,
 	password?: string | null,
 	imap_host?: string | null,
 	imap_port?: number | null,
@@ -1940,6 +2163,7 @@ export type UpdateImapAccountInput_Deserialize = {
 export type UpdateImapAccountInput_Serialize = {
 	id: string,
 	display_name: string,
+	username: string | null,
 	password: string | null,
 	imap_host: string | null,
 	imap_port: number | null,

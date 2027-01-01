@@ -128,6 +128,11 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::import_eml_ui,
             commands::compose_sync::export_mbox_ui,
             commands::compose_sync::rebuild_index_ui,
+            commands::client_import::scan_email_clients,
+            commands::client_import::inspect_manual_client_profile,
+            commands::client_import::check_client_import_disk_space,
+            commands::client_import::start_client_import,
+            commands::client_import::cancel_client_import,
             commands::compose_sync::list_pending_imap_ops,
             commands::compose_sync::retry_pending_imap_ops,
             commands::compose_sync::discard_pending_imap_ops,
@@ -391,6 +396,8 @@ pub fn run() {
                 account_statuses: Mutex::new(initial_statuses),
                 recent_otps: Mutex::new(std::collections::VecDeque::new()),
                 probe_cache: Mutex::new(HashMap::new()),
+                client_import_profiles: Mutex::new(HashMap::new()),
+                client_import_cancel: Mutex::new(None),
             });
 
             let deep_link_handle = app.handle().clone();

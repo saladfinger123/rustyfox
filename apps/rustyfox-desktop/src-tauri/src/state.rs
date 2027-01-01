@@ -165,6 +165,9 @@ pub(crate) struct AppState {
     pub(crate) account_statuses: Mutex<HashMap<String, AccountStatusEntry>>,
     pub(crate) recent_otps: Mutex<VecDeque<RecentOtpEntry>>,
     pub(crate) probe_cache: Mutex<HashMap<ProbeCacheKey, CachedImapProbe>>,
+    pub(crate) client_import_profiles:
+        Mutex<HashMap<String, rustyfox_storage::DiscoveredProfileInternal>>,
+    pub(crate) client_import_cancel: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 #[derive(Debug, Clone, Serialize, specta::Type)]
@@ -219,6 +222,79 @@ impl AppState {
         let mut guard = self.probe_cache.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| v.fetched_at.elapsed() <= IMAP_PROBE_CACHE_TTL);
         guard.remove(key).map(|entry| entry.report)
+    }
+
+    pub(crate) fn store_client_import_profiles(
+        &self,
+        profiles: Vec<rustyfox_storage::DiscoveredProfileInternal>,
+        replace_auto: bool,
+    ) -> Vec<rustyfox_storage::DiscoveredProfileSummary> {
+        let mut guard = self
+            .client_import_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if replace_auto {
+            guard.retain(|_, v| v.summary.is_manual);
+        }
+        if guard.len() + profiles.len() > 64 {
+            guard.clear();
+        }
+        let mut summaries = Vec::with_capacity(profiles.len());
+        for prof in profiles {
+            summaries.push(prof.summary.clone());
+            guard.insert(prof.summary.id.clone(), prof);
+        }
+        summaries
+    }
+
+    pub(crate) fn get_client_import_profile(
+        &self,
+        profile_id: &str,
+    ) -> Option<rustyfox_storage::DiscoveredProfileInternal> {
+        let guard = self
+            .client_import_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(profile_id.trim()).cloned()
+    }
+
+    pub(crate) fn begin_client_import_cancel_token(&self) -> Result<Arc<AtomicBool>, String> {
+        let mut guard = self
+            .client_import_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            return Err(self
+                .tr(
+                    "已有导入任务正在进行，请等待完成或先取消",
+                    "Another client import is already running",
+                )
+                .to_string());
+        }
+        let token = Arc::new(AtomicBool::new(false));
+        *guard = Some(Arc::clone(&token));
+        Ok(token)
+    }
+
+    pub(crate) fn clear_client_import_cancel_token(&self) {
+        let mut guard = self
+            .client_import_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
+    pub(crate) fn cancel_active_client_import(&self) -> bool {
+        let guard = self
+            .client_import_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref token) = *guard {
+            token.store(true, std::sync::atomic::Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn account_sync_lock(&self, account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -787,6 +863,8 @@ pub(crate) struct AddImapAccountInput {
     pub(crate) email: String,
     pub(crate) display_name: String,
     pub(crate) password: String,
+    #[serde(default)]
+    pub(crate) username: Option<String>,
     pub(crate) imap_host: Option<String>,
     pub(crate) imap_port: Option<u16>,
     pub(crate) imap_tls: Option<String>,
@@ -803,6 +881,8 @@ pub(crate) struct AddImapAccountInput {
 pub(crate) struct TestImapConnectionInput {
     pub(crate) account_id: Option<String>,
     pub(crate) email: String,
+    #[serde(default)]
+    pub(crate) username: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) imap_host: Option<String>,
     pub(crate) imap_port: Option<u16>,
@@ -833,6 +913,8 @@ pub(crate) struct ImapConnectionTestResult {
 pub(crate) struct UpdateImapAccountInput {
     pub(crate) id: String,
     pub(crate) display_name: String,
+    #[serde(default)]
+    pub(crate) username: Option<String>,
     pub(crate) password: Option<String>,
     pub(crate) imap_host: Option<String>,
     pub(crate) imap_port: Option<u16>,
