@@ -75,17 +75,31 @@ pub struct FailedFolderImport {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct FailedMessageItem {
+    pub folder_name: String,
+    pub reason: String,
+    pub count: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct FolderImportTarget {
     pub path: PathBuf,
     pub folder_path: String,
     pub is_maildir: bool,
+    /// When set during discovery (e.g. a non-empty file with a sibling `.msf` whose header is
+    /// not a valid `From ` mbox separator), the folder is reported as a failed folder instead of
+    /// being silently skipped.
+    pub corrupted_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ControlledImportOutcome {
     pub stats: ImportStats,
     pub failed_folders: Vec<FailedFolderImport>,
+    pub failed_messages: Vec<FailedMessageItem>,
+    pub failed_messages_count: usize,
+    pub fatal_error: Option<String>,
     pub cancelled: bool,
 }
 
@@ -108,11 +122,22 @@ pub struct ImportProgress {
     pub skipped_expunged: usize,
     pub skipped_duplicates: usize,
     pub errors: usize,
+    #[serde(default)]
+    pub failed_folders: usize,
+    #[serde(default)]
+    pub failed_messages: usize,
     pub done: bool,
 }
 
 impl ImportProgress {
-    fn from_stats(phase: &str, current_folder: &str, stats: &ImportStats, done: bool) -> Self {
+    fn from_stats(
+        phase: &str,
+        current_folder: &str,
+        stats: &ImportStats,
+        failed_folders: usize,
+        failed_messages: usize,
+        done: bool,
+    ) -> Self {
         Self {
             phase: phase.to_string(),
             current_folder: current_folder.to_string(),
@@ -121,8 +146,68 @@ impl ImportProgress {
             skipped_expunged: stats.skipped_expunged,
             skipped_duplicates: stats.skipped_duplicates,
             errors: stats.errors,
+            failed_folders,
+            failed_messages,
             done,
         }
+    }
+}
+
+fn record_failed_message(
+    list: &mut Vec<FailedMessageItem>,
+    count_total: &mut usize,
+    folder_name: &str,
+    reason: &str,
+) {
+    *count_total += 1;
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|item| item.folder_name == folder_name && item.reason == reason)
+    {
+        existing.count += 1;
+    } else {
+        list.push(FailedMessageItem {
+            folder_name: folder_name.to_string(),
+            reason: reason.to_string(),
+            count: 1,
+        });
+    }
+}
+
+pub(crate) fn classify_fatal_storage_error(err: &StorageError) -> String {
+    match err {
+        StorageError::Io(io_err) => {
+            if matches!(io_err.raw_os_error(), Some(112 | 39 | 28))
+                || io_err.kind() == std::io::ErrorKind::StorageFull
+            {
+                "disk_full".to_string()
+            } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                "permission_denied".to_string()
+            } else {
+                "storage_write_failed".to_string()
+            }
+        }
+        StorageError::Sqlite(sql_err) => {
+            if let rusqlite::Error::SqliteFailure(code, _) = sql_err {
+                match code.code {
+                    rusqlite::ErrorCode::DiskFull => return "disk_full".to_string(),
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                        return "database_locked".to_string();
+                    }
+                    rusqlite::ErrorCode::ReadOnly => return "permission_denied".to_string(),
+                    _ => {}
+                }
+            }
+            let lower = sql_err.to_string().to_ascii_lowercase();
+            if lower.contains("disk is full") || lower.contains("disk full") {
+                "disk_full".to_string()
+            } else if lower.contains("locked") || lower.contains("busy") {
+                "database_locked".to_string()
+            } else {
+                "storage_write_failed".to_string()
+            }
+        }
+        _ => "storage_write_failed".to_string(),
     }
 }
 
@@ -247,6 +332,7 @@ pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
             path,
             folder_path,
             is_maildir: false,
+            corrupted_reason: None,
         })
         .collect();
     let outcome = import_folder_targets_inner(
@@ -313,6 +399,9 @@ fn import_folder_targets_inner(
         ..ImportStats::default()
     };
     let mut failed_folders = Vec::new();
+    let mut failed_messages = Vec::new();
+    let mut failed_messages_count = 0usize;
+    let mut fatal_error: Option<String> = None;
     let mut cancelled = false;
     let mut last_folder = String::new();
 
@@ -324,7 +413,37 @@ fn import_folder_targets_inner(
         stats.folders_touched += 1;
         last_folder = target.folder_path.clone();
         let phase = if target.is_maildir { "maildir" } else { "mbox" };
-        on_progress(&ImportProgress::from_stats(phase, &target.folder_path, &stats, false));
+        on_progress(&ImportProgress::from_stats(
+            phase,
+            &target.folder_path,
+            &stats,
+            failed_folders.len(),
+            failed_messages_count,
+            false,
+        ));
+
+        if let Some(ref reason) = target.corrupted_reason {
+            if continue_on_folder_error {
+                stats.errors += 1;
+                failed_folders.push(FailedFolderImport {
+                    folder_name: target.folder_path.clone(),
+                    reason: reason.clone(),
+                });
+                on_progress(&ImportProgress::from_stats(
+                    phase,
+                    &target.folder_path,
+                    &stats,
+                    failed_folders.len(),
+                    failed_messages_count,
+                    false,
+                ));
+                continue;
+            }
+            return Err(StorageError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                reason.clone(),
+            )));
+        }
 
         let res = if target.is_maildir {
             import_single_maildir_streaming(
@@ -338,6 +457,9 @@ fn import_folder_targets_inner(
                 max_msg_bytes,
                 cancel,
                 &mut stats,
+                failed_folders.len(),
+                &mut failed_messages,
+                &mut failed_messages_count,
                 on_progress,
             )
         } else {
@@ -352,6 +474,9 @@ fn import_folder_targets_inner(
                 max_msg_bytes,
                 cancel,
                 &mut stats,
+                failed_folders.len(),
+                &mut failed_messages,
+                &mut failed_messages_count,
                 on_progress,
             )
         };
@@ -368,17 +493,43 @@ fn import_folder_targets_inner(
                     folder_name: target.folder_path.clone(),
                     reason: sanitize_source_io_reason(&io_err),
                 });
+                on_progress(&ImportProgress::from_stats(
+                    phase,
+                    &target.folder_path,
+                    &stats,
+                    failed_folders.len(),
+                    failed_messages_count,
+                    false,
+                ));
             }
             Err(FolderStreamError::SourceIo(io_err)) => return Err(StorageError::Io(io_err)),
+            Err(FolderStreamError::Fatal(err)) if continue_on_folder_error => {
+                fatal_error = Some(classify_fatal_storage_error(&err));
+                break;
+            }
             Err(FolderStreamError::Fatal(err)) => return Err(err),
         }
     }
 
-    store.refresh_folder_unread_counts()?;
-    on_progress(&ImportProgress::from_stats("mbox", &last_folder, &stats, true));
+    if fatal_error.is_some() {
+        let _ = store.refresh_folder_unread_counts();
+    } else {
+        store.refresh_folder_unread_counts()?;
+    }
+    on_progress(&ImportProgress::from_stats(
+        "mbox",
+        &last_folder,
+        &stats,
+        failed_folders.len(),
+        failed_messages_count,
+        true,
+    ));
     Ok(ControlledImportOutcome {
         stats,
         failed_folders,
+        failed_messages,
+        failed_messages_count,
+        fatal_error,
         cancelled,
     })
 }
@@ -454,6 +605,7 @@ struct BatchTxGuard<'a> {
     eml_store: Option<&'a EmlStore>,
     in_tx: bool,
     pending: usize,
+    pending_imported: usize,
     uncommitted_emls: Vec<String>,
 }
 
@@ -464,6 +616,7 @@ impl<'a> BatchTxGuard<'a> {
             eml_store,
             in_tx: false,
             pending: 0,
+            pending_imported: 0,
             uncommitted_emls: Vec::new(),
         }
     }
@@ -480,11 +633,13 @@ impl<'a> BatchTxGuard<'a> {
         self.uncommitted_emls.push(rel_path);
     }
 
-    fn commit(&mut self) -> Result<(), StorageError> {
+    fn commit_into(&mut self, stats: &mut ImportStats) -> Result<(), StorageError> {
         if self.in_tx {
             self.store.commit_tx()?;
             self.in_tx = false;
+            stats.imported += self.pending_imported;
             self.pending = 0;
+            self.pending_imported = 0;
             self.uncommitted_emls.clear();
         }
         Ok(())
@@ -496,6 +651,8 @@ impl Drop for BatchTxGuard<'_> {
         if self.in_tx {
             let _ = self.store.rollback_tx();
             self.in_tx = false;
+            self.pending = 0;
+            self.pending_imported = 0;
         }
         if let Some(es) = self.eml_store {
             for rel in self.uncommitted_emls.drain(..) {
@@ -505,7 +662,7 @@ impl Drop for BatchTxGuard<'_> {
     }
 }
 
-fn is_mbox_separator(line: &[u8]) -> bool {
+pub(crate) fn is_mbox_separator(line: &[u8]) -> bool {
     // Standard mbox envelope line: "From <sender> <dow> <mon> <day> <HH:MM:SS> [tz] <YYYY>"
     // Also accepts empty envelope sender: "From  <dow> <mon> <day> <HH:MM:SS> [tz] <YYYY>"
     let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
@@ -606,12 +763,27 @@ fn flush_imported_message(
             &detail.header.subject,
             detail.header.date_ts,
         )?,
-        DedupScope::Folder => store.is_duplicate_message_in_folder(
-            folder_id,
-            detail.header.rfc_message_id.as_deref(),
-            &detail.header.subject,
-            detail.header.date_ts,
-        )?,
+        DedupScope::Folder => {
+            let needs_sha = detail
+                .header
+                .rfc_message_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            let pre_sha = if needs_sha {
+                hex_sha256(raw_eml)
+            } else {
+                String::new()
+            };
+            store.is_duplicate_message_in_folder(
+                folder_id,
+                detail.header.rfc_message_id.as_deref(),
+                &detail.header.from_addr,
+                &detail.header.subject,
+                detail.header.date_ts,
+                &pre_sha,
+            )?
+        }
     };
     if is_dup {
         stats.skipped_duplicates += 1;
@@ -631,10 +803,10 @@ fn flush_imported_message(
 
     tx_guard.ensure_tx()?;
     store.insert_message(&detail)?;
-    stats.imported += 1;
+    tx_guard.pending_imported += 1;
     tx_guard.pending += 1;
     if tx_guard.pending >= batch_size {
-        tx_guard.commit()?;
+        tx_guard.commit_into(stats)?;
     }
     Ok(())
 }
@@ -651,6 +823,9 @@ fn import_single_mbox_streaming(
     max_message_bytes: usize,
     cancel: Option<&AtomicBool>,
     stats: &mut ImportStats,
+    failed_folders_so_far: usize,
+    failed_messages: &mut Vec<FailedMessageItem>,
+    failed_messages_count: &mut usize,
     on_progress: &mut dyn FnMut(&ImportProgress),
 ) -> Result<FolderStreamOutcome, FolderStreamError> {
     let meta = std::fs::symlink_metadata(mbox_path).map_err(FolderStreamError::SourceIo)?;
@@ -661,13 +836,47 @@ fn import_single_mbox_streaming(
         )));
     }
     let file = File::open(mbox_path).map_err(FolderStreamError::SourceIo)?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+    import_mbox_reader_streaming(
+        store,
+        eml_store,
+        account_id,
+        folder_path,
+        reader,
+        dedup_scope,
+        batch_size,
+        max_message_bytes,
+        cancel,
+        stats,
+        failed_folders_so_far,
+        failed_messages,
+        failed_messages_count,
+        on_progress,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn import_mbox_reader_streaming<R: BufRead>(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account_id: &str,
+    folder_path: &str,
+    mut reader: R,
+    dedup_scope: DedupScope,
+    batch_size: usize,
+    max_message_bytes: usize,
+    cancel: Option<&AtomicBool>,
+    stats: &mut ImportStats,
+    failed_folders_so_far: usize,
+    failed_messages: &mut Vec<FailedMessageItem>,
+    failed_messages_count: &mut usize,
+    on_progress: &mut dyn FnMut(&ImportProgress),
+) -> Result<FolderStreamOutcome, FolderStreamError> {
     let role = infer_folder_role(folder_path, &[]);
     let folder = store
         .get_or_create_folder(account_id, folder_path, role)
         .map_err(FolderStreamError::Fatal)?;
 
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut msg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
     let mut in_message = false;
@@ -679,18 +888,30 @@ fn import_single_mbox_streaming(
     let line_cap = max_message_bytes.saturating_add(1) as u64;
     loop {
         if is_cancelled(cancel) {
-            tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+            tx_guard
+                .commit_into(stats)
+                .map_err(FolderStreamError::Fatal)?;
             return Ok(FolderStreamOutcome::Cancelled);
         }
         line_buf.clear();
         if line_buf.capacity() > 1024 * 1024 {
             line_buf.shrink_to(64 * 1024);
         }
-        let n = reader
+        let n = match reader
             .by_ref()
             .take(line_cap)
             .read_until(b'\n', &mut line_buf)
-            .map_err(FolderStreamError::SourceIo)?;
+        {
+            Ok(n) => n,
+            Err(io_err) => {
+                // Commit all previously completed messages before surfacing the source I/O error
+                // so `stats.imported`, SQLite rows, and `.eml` files stay strictly consistent.
+                tx_guard
+                    .commit_into(stats)
+                    .map_err(FolderStreamError::Fatal)?;
+                return Err(FolderStreamError::SourceIo(io_err));
+            }
+        };
         if n == 0 {
             break;
         }
@@ -708,6 +929,12 @@ fn import_single_mbox_streaming(
                 msg_buf.clear();
                 msg_buf.shrink_to(32 * 1024);
                 stats.errors += 1;
+                record_failed_message(
+                    failed_messages,
+                    failed_messages_count,
+                    folder_path,
+                    "line_too_long",
+                );
             }
             continue;
         }
@@ -733,7 +960,16 @@ fn import_single_mbox_streaming(
                 .map_err(FolderStreamError::Fatal)?;
                 processed += 1;
                 if processed.is_multiple_of(50) || tx_guard.pending == 0 {
-                    on_progress(&ImportProgress::from_stats("mbox", folder_path, stats, false));
+                    let mut progress_stats = stats.clone();
+                    progress_stats.imported += tx_guard.pending_imported;
+                    on_progress(&ImportProgress::from_stats(
+                        "mbox",
+                        folder_path,
+                        &progress_stats,
+                        failed_folders_so_far,
+                        *failed_messages_count,
+                        false,
+                    ));
                 }
                 msg_buf.clear();
                 if msg_buf.capacity() > 1024 * 1024 {
@@ -750,6 +986,12 @@ fn import_single_mbox_streaming(
                 msg_buf.clear();
                 msg_buf.shrink_to(32 * 1024);
                 stats.errors += 1;
+                record_failed_message(
+                    failed_messages,
+                    failed_messages_count,
+                    folder_path,
+                    "message_too_large",
+                );
             } else {
                 msg_buf.extend_from_slice(unescaped);
             }
@@ -773,7 +1015,9 @@ fn import_single_mbox_streaming(
         .map_err(FolderStreamError::Fatal)?;
     }
 
-    tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+    tx_guard
+        .commit_into(stats)
+        .map_err(FolderStreamError::Fatal)?;
     if is_cancelled(cancel) {
         Ok(FolderStreamOutcome::Cancelled)
     } else {
@@ -793,6 +1037,9 @@ fn import_single_maildir_streaming(
     max_message_bytes: usize,
     cancel: Option<&AtomicBool>,
     stats: &mut ImportStats,
+    failed_folders_so_far: usize,
+    failed_messages: &mut Vec<FailedMessageItem>,
+    failed_messages_count: &mut usize,
     on_progress: &mut dyn FnMut(&ImportProgress),
 ) -> Result<FolderStreamOutcome, FolderStreamError> {
     let dir_meta = std::fs::symlink_metadata(maildir_path).map_err(FolderStreamError::SourceIo)?;
@@ -818,6 +1065,12 @@ fn import_single_maildir_streaming(
             let path = entry.path();
             let Ok(meta) = std::fs::symlink_metadata(&path) else {
                 stats.errors += 1;
+                record_failed_message(
+                    failed_messages,
+                    failed_messages_count,
+                    folder_path,
+                    "unreadable_message_file",
+                );
                 continue;
             };
             if is_symlink_or_reparse(&meta) || !meta.is_file() {
@@ -839,23 +1092,44 @@ fn import_single_maildir_streaming(
 
     for msg_path in msg_files {
         if is_cancelled(cancel) {
-            tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+            tx_guard
+                .commit_into(stats)
+                .map_err(FolderStreamError::Fatal)?;
             return Ok(FolderStreamOutcome::Cancelled);
         }
         let Ok(meta) = std::fs::symlink_metadata(&msg_path) else {
             stats.errors += 1;
+            record_failed_message(
+                failed_messages,
+                failed_messages_count,
+                folder_path,
+                "unreadable_message_file",
+            );
             continue;
         };
-        if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 || meta.len() > max_u64 {
-            if meta.len() > max_u64 {
-                stats.errors += 1;
-            }
+        if is_symlink_or_reparse(&meta) || !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if meta.len() > max_u64 {
+            stats.errors += 1;
+            record_failed_message(
+                failed_messages,
+                failed_messages_count,
+                folder_path,
+                "message_too_large",
+            );
             continue;
         }
         let raw_eml = match std::fs::read(&msg_path) {
             Ok(bytes) => bytes,
             Err(_) => {
                 stats.errors += 1;
+                record_failed_message(
+                    failed_messages,
+                    failed_messages_count,
+                    folder_path,
+                    "unreadable_message_file",
+                );
                 continue;
             }
         };
@@ -874,11 +1148,22 @@ fn import_single_maildir_streaming(
         .map_err(FolderStreamError::Fatal)?;
         processed += 1;
         if processed.is_multiple_of(50) || tx_guard.pending == 0 {
-            on_progress(&ImportProgress::from_stats("maildir", folder_path, stats, false));
+            let mut progress_stats = stats.clone();
+            progress_stats.imported += tx_guard.pending_imported;
+            on_progress(&ImportProgress::from_stats(
+                "maildir",
+                folder_path,
+                &progress_stats,
+                failed_folders_so_far,
+                *failed_messages_count,
+                false,
+            ));
         }
     }
 
-    tx_guard.commit().map_err(FolderStreamError::Fatal)?;
+    tx_guard
+        .commit_into(stats)
+        .map_err(FolderStreamError::Fatal)?;
     if is_cancelled(cancel) {
         Ok(FolderStreamOutcome::Cancelled)
     } else {
@@ -937,7 +1222,7 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
         last_folder = folder_path.clone();
         if seen_folders.insert(folder.id.clone()) {
             stats.folders_touched += 1;
-            on_progress(&ImportProgress::from_stats("eml", &folder_path, &stats, false));
+            on_progress(&ImportProgress::from_stats("eml", &folder_path, &stats, 0, stats.errors, false));
         }
 
         let moz = parse_x_mozilla_status(&raw_eml);
@@ -980,18 +1265,20 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
 
         tx_guard.ensure_tx()?;
         store.insert_message(&detail)?;
-        stats.imported += 1;
+        tx_guard.pending_imported += 1;
         tx_guard.pending += 1;
         if tx_guard.pending >= batch_size {
-            tx_guard.commit()?;
+            tx_guard.commit_into(&mut stats)?;
         }
         if (idx + 1).is_multiple_of(50) || tx_guard.pending == 0 {
-            on_progress(&ImportProgress::from_stats("eml", &folder_path, &stats, false));
+            let mut progress_stats = stats.clone();
+            progress_stats.imported += tx_guard.pending_imported;
+            on_progress(&ImportProgress::from_stats("eml", &folder_path, &progress_stats, 0, stats.errors, false));
         }
     }
-    tx_guard.commit()?;
+    tx_guard.commit_into(&mut stats)?;
     store.refresh_folder_unread_counts()?;
-    on_progress(&ImportProgress::from_stats("eml", &last_folder, &stats, true));
+    on_progress(&ImportProgress::from_stats("eml", &last_folder, &stats, 0, stats.errors, true));
     Ok(stats)
 }
 
@@ -2098,6 +2385,86 @@ mod tests {
                 Some(vec!["KeepCase"])
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn item5_mid_read_io_error_commits_completed_messages_and_keeps_counts_exact() {
+        struct FailAfterBytesReader {
+            data: Vec<u8>,
+            pos: usize,
+            fail_at: usize,
+        }
+        impl std::io::Read for FailAfterBytesReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.fail_at {
+                    return Err(std::io::Error::other("simulated disk sector read failure"));
+                }
+                let max_n = (self.fail_at - self.pos).min(buf.len()).min(self.data.len() - self.pos);
+                if max_n == 0 {
+                    return Ok(0);
+                }
+                buf[..max_n].copy_from_slice(&self.data[self.pos..self.pos + max_n]);
+                self.pos += max_n;
+                Ok(max_n)
+            }
+        }
+
+        let root = make_temp_dir("mbox_mid_io");
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+        let acct = Account::new_local_archive("archive_mid_io", "MidIO");
+        store.upsert_account(&acct).unwrap();
+
+        let m1 = b"From a@example.com Fri Dec 20 08:00:00 2026\nFrom: a@example.com\r\nSubject: One\r\nMessage-ID: <m1@example.com>\r\n\r\nBody 1\r\n\n";
+        let m2 = b"From a@example.com Fri Dec 20 08:01:00 2026\nFrom: a@example.com\r\nSubject: Two\r\nMessage-ID: <m2@example.com>\r\n\r\nBody 2\r\n\n";
+        let m3 = b"From a@example.com Fri Dec 20 08:02:00 2026\nFrom: a@example.com\r\nSubject: Three\r\nMessage-ID: <m3@example.com>\r\n\r\nBody 3 truncated half way";
+        let mut combined = Vec::new();
+        combined.extend_from_slice(m1);
+        combined.extend_from_slice(m2);
+        let fail_at = combined.len() + 60; // past m3's `From ` line, halfway through m3 headers
+        combined.extend_from_slice(m3);
+
+        let reader = BufReader::new(FailAfterBytesReader {
+            data: combined,
+            pos: 0,
+            fail_at,
+        });
+        let mut stats = ImportStats {
+            account_id: acct.id.clone(),
+            ..ImportStats::default()
+        };
+        let mut failed_messages = Vec::new();
+        let mut failed_messages_count = 0usize;
+        let res = import_mbox_reader_streaming(
+            &store,
+            &eml_store,
+            &acct.id,
+            "BrokenMidway",
+            reader,
+            DedupScope::Folder,
+            500, // larger than 2 messages so they are STILL in the uncommitted batch when read fails!
+            DEFAULT_MAX_MBOX_MESSAGE_BYTES,
+            None,
+            &mut stats,
+            0,
+            &mut failed_messages,
+            &mut failed_messages_count,
+            &mut |_| {},
+        );
+        assert!(matches!(res, Err(FolderStreamError::SourceIo(_))));
+
+        // Count `.eml` files on disk
+        let mut eml_files = Vec::new();
+        walk_all_emls(&eml_store.mail_root(), &mut eml_files).unwrap();
+        let db_rows = store.search_messages("", 100).unwrap().len();
+
+        // All three MUST agree strictly: 2 completely read messages committed, 0 inflated, 0 orphans!
+        assert_eq!(stats.imported, 2);
+        assert_eq!(db_rows, 2);
+        assert_eq!(eml_files.len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
     }

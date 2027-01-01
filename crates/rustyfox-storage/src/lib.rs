@@ -13,10 +13,10 @@ pub use client_import::{
     ClientKind, DiscoveredAccountInternal, DiscoveredAccountSummary, DiscoveredAddressBookInternal,
     DiscoveredImapSettings, DiscoveredProfileInternal, DiscoveredProfileSummary,
     DiscoveredSecurityMode, DiscoveryEnvironment, DiskSpaceCheck, ImportedArchiveResult,
-    PendingAccountSetup, SourceAccountKind, StorageFormatKind, builtin_sources,
-    check_disk_space_for_selection, collect_existing_imap_emails, discover_clients,
-    estimate_required_disk_bytes, execute_client_import, inspect_manual_profile_dir,
-    stable_archive_account_id,
+    PendingAccountSetup, SourceAccountKind, StorageFormatKind, authorize_external_account_dir,
+    builtin_sources, check_disk_space_for_selection, collect_existing_imap_emails,
+    discover_clients, estimate_required_disk_bytes, execute_client_import,
+    inspect_manual_profile_dir, stable_archive_account_id,
 };
 
 pub use data_dir::{
@@ -38,10 +38,10 @@ pub use db::{
 };
 pub use eml_store::EmlStore;
 pub use mbox::{
-    ControlledImportOutcome, DedupScope, FailedFolderImport, FolderImportTarget, ImportOptions,
-    ImportProgress, ImportStats, export_mbox_folder, import_eml_dir, import_eml_dir_with_progress,
-    import_folder_targets_controlled, import_mbox_path, import_mbox_path_with_progress,
-    rebuild_index,
+    ControlledImportOutcome, DedupScope, FailedFolderImport, FailedMessageItem, FolderImportTarget,
+    ImportOptions, ImportProgress, ImportStats, export_mbox_folder, import_eml_dir,
+    import_eml_dir_with_progress, import_folder_targets_controlled, import_mbox_path,
+    import_mbox_path_with_progress, rebuild_index,
 };
 pub use pool::{PooledStorage, StoragePool};
 pub use secrets::WindowsCredentialStore;

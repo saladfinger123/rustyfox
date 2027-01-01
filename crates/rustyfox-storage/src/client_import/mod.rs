@@ -13,10 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     EmlStore, StorageError, StorageStore,
-    eml_store::{hex_sha256, sanitize_path_segment},
+    eml_store::hex_sha256,
     mbox::{
-        DedupScope, FailedFolderImport, FolderImportTarget, ImportOptions,
-        import_folder_targets_controlled, is_symlink_or_reparse,
+        DedupScope, FailedFolderImport, FailedMessageItem, FolderImportTarget, ImportOptions,
+        classify_fatal_storage_error, import_folder_targets_controlled, is_symlink_or_reparse,
     },
 };
 
@@ -101,6 +101,7 @@ pub struct DiscoveredImapSettings {
     pub email: String,
     pub display_name: String,
     pub username: String,
+    pub smtp_username: Option<String>,
     pub imap_host: String,
     pub imap_port: u16,
     pub imap_security: DiscoveredSecurityMode,
@@ -113,6 +114,7 @@ pub struct DiscoveredImapSettings {
     pub needs_tls_choice: bool,
     pub signature_text: String,
     pub signature_html: Option<String>,
+    pub external_signature_skipped: bool,
     pub already_in_rustyfox: bool,
 }
 
@@ -128,6 +130,8 @@ pub struct DiscoveredAccountSummary {
     pub estimated_bytes: u64,
     pub has_local_mail: bool,
     pub default_import_mail: bool,
+    pub external_storage_required: bool,
+    pub external_storage_authorized: bool,
     pub imap_settings: Option<DiscoveredImapSettings>,
 }
 
@@ -173,6 +177,7 @@ pub struct ClientImportProgress {
     pub skipped_duplicates: usize,
     pub skipped_expunged: usize,
     pub failed_folders: usize,
+    pub failed_messages: usize,
     pub contacts_added: usize,
     pub contacts_merged: usize,
     pub done: bool,
@@ -185,6 +190,7 @@ pub struct PendingAccountSetup {
     pub email: String,
     pub display_name: String,
     pub username: String,
+    pub smtp_username: Option<String>,
     pub imap_host: String,
     pub imap_port: u16,
     pub imap_security: DiscoveredSecurityMode,
@@ -197,6 +203,7 @@ pub struct PendingAccountSetup {
     pub needs_tls_choice: bool,
     pub signature_text: String,
     pub signature_html: Option<String>,
+    pub external_signature_skipped: bool,
     pub already_in_rustyfox: bool,
 }
 
@@ -208,24 +215,29 @@ pub struct ImportedArchiveResult {
     pub imported: usize,
     pub skipped_duplicates: usize,
     pub skipped_expunged: usize,
-    pub errors: usize,
+    pub failed_messages_count: usize,
+    pub failed_messages: Vec<FailedMessageItem>,
     pub failed_folders: Vec<FailedFolderImport>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct ClientImportResult {
     pub cancelled: bool,
+    pub fatal_error: Option<String>,
     pub imported_messages: usize,
     pub skipped_duplicates: usize,
     pub skipped_expunged: usize,
     pub folders_touched: usize,
     pub failed_folders: Vec<FailedFolderImport>,
+    pub failed_messages: Vec<FailedMessageItem>,
+    pub failed_messages_count: usize,
     pub archives: Vec<ImportedArchiveResult>,
     pub contacts_added: usize,
     pub contacts_merged: usize,
     pub contacts_skipped: usize,
     pub pending_accounts: Vec<PendingAccountSetup>,
     pub already_added_emails: Vec<String>,
+    pub unsupported_oauth_emails: Vec<String>,
 }
 
 /// Internal representation holding backend-only filesystem paths. Never serialized to frontend.
@@ -233,6 +245,7 @@ pub struct ClientImportResult {
 pub struct DiscoveredAccountInternal {
     pub summary: DiscoveredAccountSummary,
     pub stable_key: String,
+    pub store_contract: String,
     pub folder_targets: Vec<FolderImportTarget>,
 }
 
@@ -441,11 +454,14 @@ pub fn check_disk_space_for_selection(
     })
 }
 
+/// Stable, display-name-independent archive account ID derived solely from client kind,
+/// profile identity, and the account's immutable stable key (e.g. `server1`).
+/// Renaming the account in the source client or switching RustyFox's UI language will never
+/// change this ID, so repeat imports always land in the same local archive.
 pub fn stable_archive_account_id(
     client_kind: ClientKind,
     profile_identity: &str,
     account_stable_key: &str,
-    display_name: &str,
 ) -> String {
     let material = format!(
         "{}\0{}\0{}",
@@ -454,19 +470,57 @@ pub fn stable_archive_account_id(
         account_stable_key
     );
     let hash = hex_sha256(material.as_bytes());
-    let mut slug = sanitize_path_segment(display_name);
-    if slug.chars().count() > 24 {
-        slug = slug.chars().take(24).collect();
-    }
-    format!("archive_imp_{slug}_{}", &hash[..12])
+    format!("archive_imp_{}", &hash[..16])
 }
 
+/// Authorize a user-selected external directory (chosen via OS folder picker) for a single
+/// account whose mail storage resides outside the profile directory. Rejects symlinks/junctions
+/// and updates only that account's folder targets and size estimate.
+pub fn authorize_external_account_dir(
+    profile: &mut DiscoveredProfileInternal,
+    account_id: &str,
+    approved_dir: &Path,
+) -> Result<DiscoveredProfileSummary, StorageError> {
+    let safe_dir = verify_profile_dir_not_symlink(approved_dir)
+        .map_err(|reason| StorageError::InvalidInput(format!("unsafe_external_dir:{reason}")))?;
+
+    let acct_idx = profile
+        .accounts
+        .iter()
+        .position(|a| a.summary.id == account_id)
+        .ok_or_else(|| StorageError::InvalidInput(format!("unknown account id: {account_id}")))?;
+
+    let store_contract = profile.accounts[acct_idx].store_contract.clone();
+    let (fmt, targets, estimated_bytes, unsupported_label) =
+        mozilla::scan_authorized_external_account_dir(&profile.profile_dir, &safe_dir, &store_contract);
+
+    let acct = &mut profile.accounts[acct_idx];
+    let has_local_mail = !targets.is_empty();
+    acct.folder_targets = targets;
+    acct.summary.storage_format = fmt;
+    acct.summary.unsupported_format_label = unsupported_label;
+    acct.summary.folder_count = acct.folder_targets.len();
+    acct.summary.estimated_bytes = estimated_bytes;
+    acct.summary.has_local_mail = has_local_mail;
+    acct.summary.external_storage_authorized = true;
+    acct.summary.default_import_mail = matches!(
+        acct.summary.source_kind,
+        SourceAccountKind::LocalFolders | SourceAccountKind::Pop3
+    ) && has_local_mail
+        && fmt != StorageFormatKind::Unsupported;
+
+    profile.summary.accounts = profile.accounts.iter().map(|a| a.summary.clone()).collect();
+    Ok(profile.summary.clone())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
     store: &StorageStore,
     eml_store: &EmlStore,
     profile: &DiscoveredProfileInternal,
     selection: &ClientImportSelection,
     env: &DiscoveryEnvironment,
+    locale_is_zh: bool,
     cancel: Option<&AtomicBool>,
     mut on_progress: F,
 ) -> Result<ClientImportResult, StorageError> {
@@ -542,13 +596,13 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
             profile.summary.client_kind,
             &profile.profile_identity,
             &acct.stable_key,
-            &acct.summary.display_name,
         );
         let archive_name = format_archive_display_name(
             profile.summary.client_kind,
             &profile.summary.profile_name,
             &acct.summary.display_name,
             acct.summary.source_kind == SourceAccountKind::Imap,
+            locale_is_zh,
         );
 
         let opts = ImportOptions {
@@ -565,10 +619,11 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
         let base_dups = result.skipped_duplicates;
         let base_expunged = result.skipped_expunged;
         let base_folders = result.folders_touched;
-        let base_failed = result.failed_folders.len();
+        let base_failed_folders = result.failed_folders.len();
+        let base_failed_messages = result.failed_messages_count;
         let acct_label = acct.summary.display_name.clone();
 
-        let outcome = import_folder_targets_controlled(
+        let outcome = match import_folder_targets_controlled(
             store,
             eml_store,
             &acct.folder_targets,
@@ -582,17 +637,30 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
                 progress.imported_messages = base_imported + sub.imported;
                 progress.skipped_duplicates = base_dups + sub.skipped_duplicates;
                 progress.skipped_expunged = base_expunged + sub.skipped_expunged;
-                progress.failed_folders = base_failed + sub.errors;
+                progress.failed_folders = base_failed_folders + sub.failed_folders;
+                progress.failed_messages = base_failed_messages + sub.failed_messages;
                 on_progress(&progress);
             },
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                // Fatal failure before entering folder loop (e.g. creating archive account on a
+                // full disk): preserve everything committed so far and transition to result view.
+                result.fatal_error = Some(classify_fatal_storage_error(&err));
+                break;
+            }
+        };
 
         result.imported_messages += outcome.stats.imported;
         result.skipped_duplicates += outcome.stats.skipped_duplicates;
         result.skipped_expunged += outcome.stats.skipped_expunged;
         result.folders_touched += outcome.stats.folders_touched;
+        result.failed_messages_count += outcome.failed_messages_count;
         for f in &outcome.failed_folders {
             result.failed_folders.push(f.clone());
+        }
+        for fm in &outcome.failed_messages {
+            result.failed_messages.push(fm.clone());
         }
         result.archives.push(ImportedArchiveResult {
             archive_account_id: outcome.stats.account_id,
@@ -601,33 +669,50 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
             imported: outcome.stats.imported,
             skipped_duplicates: outcome.stats.skipped_duplicates,
             skipped_expunged: outcome.stats.skipped_expunged,
-            errors: outcome.stats.errors,
+            failed_messages_count: outcome.failed_messages_count,
+            failed_messages: outcome.failed_messages,
             failed_folders: outcome.failed_folders,
         });
 
+        if let Some(fatal) = outcome.fatal_error {
+            result.fatal_error = Some(fatal);
+            break;
+        }
         if outcome.cancelled {
             result.cancelled = true;
             break;
         }
     }
 
-    if !result.cancelled && selection.import_contacts && !profile.parsed_contacts.is_empty() {
+    if !result.cancelled
+        && result.fatal_error.is_none()
+        && selection.import_contacts
+        && !profile.parsed_contacts.is_empty()
+    {
         progress.phase = "contacts".to_string();
         progress.current_account.clear();
         progress.current_folder.clear();
         on_progress(&progress);
 
-        let cstats = store.merge_imported_contacts(&profile.parsed_contacts)?;
-        result.contacts_added = cstats.added;
-        result.contacts_merged = cstats.merged;
-        result.contacts_skipped = cstats.skipped;
-        progress.contacts_added = cstats.added;
-        progress.contacts_merged = cstats.merged;
+        match store.merge_imported_contacts(&profile.parsed_contacts) {
+            Ok(cstats) => {
+                result.contacts_added = cstats.added;
+                result.contacts_merged = cstats.merged;
+                result.contacts_skipped = cstats.skipped;
+                progress.contacts_added = cstats.added;
+                progress.contacts_merged = cstats.merged;
+            }
+            Err(err) => {
+                result.fatal_error = Some(classify_fatal_storage_error(&err));
+            }
+        }
     }
 
     // Extract IMAP settings into pending accounts (in-memory only; never written to `accounts` DB
-    // until the user verifies and saves each account in AccountFormPanel).
-    let existing_emails = collect_existing_imap_emails(store)?;
+    // until the user verifies and saves each account in AccountFormPanel). Still populated even
+    // if mail/contact import stopped early on a fatal storage error so the user does not lose
+    // their discovered account setups.
+    let existing_emails = collect_existing_imap_emails(store).unwrap_or_default();
     let extract_set: HashSet<&str> = selection
         .extract_imap_account_ids
         .iter()
@@ -643,6 +728,16 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
         };
         let norm_email = imap.email.trim().to_ascii_lowercase();
         if norm_email.is_empty() {
+            continue;
+        }
+        if imap.requires_oauth_unsupported {
+            if !result
+                .unsupported_oauth_emails
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(&norm_email))
+            {
+                result.unsupported_oauth_emails.push(imap.email.clone());
+            }
             continue;
         }
         if existing_emails.contains(&norm_email) {
@@ -663,6 +758,7 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
             email: imap.email.clone(),
             display_name: imap.display_name.clone(),
             username: imap.username.clone(),
+            smtp_username: imap.smtp_username.clone(),
             imap_host: imap.imap_host.clone(),
             imap_port: imap.imap_port,
             imap_security: imap.imap_security,
@@ -671,10 +767,11 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
             smtp_security: imap.smtp_security,
             imap_auth_oauth: imap.imap_auth_oauth,
             smtp_auth_oauth: imap.smtp_auth_oauth,
-            requires_oauth_unsupported: imap.requires_oauth_unsupported,
+            requires_oauth_unsupported: false,
             needs_tls_choice: imap.needs_tls_choice,
             signature_text: imap.signature_text.clone(),
             signature_html: imap.signature_html.clone(),
+            external_signature_skipped: imap.external_signature_skipped,
             already_in_rustyfox: false,
         });
     }
@@ -682,7 +779,12 @@ pub fn execute_client_import<F: FnMut(&ClientImportProgress)>(
     progress.phase = "done".to_string();
     progress.done = true;
     progress.cancelled = result.cancelled;
+    progress.imported_messages = result.imported_messages;
+    progress.skipped_duplicates = result.skipped_duplicates;
+    progress.skipped_expunged = result.skipped_expunged;
+    progress.folders_touched = result.folders_touched;
     progress.failed_folders = result.failed_folders.len();
+    progress.failed_messages = result.failed_messages_count;
     on_progress(&progress);
 
     Ok(result)
@@ -693,12 +795,24 @@ fn format_archive_display_name(
     profile_name: &str,
     account_name: &str,
     is_imap_offline_copy: bool,
+    locale_is_zh: bool,
 ) -> String {
     let client = client_kind.display_label();
     let acct = account_name.trim();
     let prof = profile_name.trim();
-    let suffix = if is_imap_offline_copy { " (离线归档)" } else { "" };
-    if prof.is_empty() || prof.eq_ignore_ascii_case("default") || prof.eq_ignore_ascii_case("default-release") {
+    let suffix = if is_imap_offline_copy {
+        if locale_is_zh {
+            " (离线归档)"
+        } else {
+            " (Offline Archive)"
+        }
+    } else {
+        ""
+    };
+    if prof.is_empty()
+        || prof.eq_ignore_ascii_case("default")
+        || prof.eq_ignore_ascii_case("default-release")
+    {
         format!("{client} · {acct}{suffix}")
     } else {
         format!("{client} ({prof}) · {acct}{suffix}")

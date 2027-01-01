@@ -1,12 +1,16 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
-    io::Read,
+    io::{BufRead, BufReader, Read},
     path::{Component, Path, PathBuf},
 };
 
 use rusqlite::{Connection, OpenFlags};
-use rustyfox_core::{mime::decode_mutf7_folder, vcard::ParsedVcardContact};
+use rustyfox_core::{
+    html::sanitize_imported_signature_html,
+    mime::decode_mutf7_folder,
+    vcard::{ParsedVcardContact, parse_vcard},
+};
 use uuid::Uuid;
 
 use super::{
@@ -18,17 +22,63 @@ use super::{
     is_microsoft_oauth_account, read_bounded_jailed_file, resolve_jailed_path,
     verify_profile_dir_not_symlink,
 };
-use crate::mbox::{FolderImportTarget, is_symlink_or_reparse};
+use crate::mbox::{FolderImportTarget, is_mbox_separator, is_symlink_or_reparse};
 
 const STORE_BERKELEY_MBOX: &str = "@mozilla.org/msgstore/berkeleystore;1";
 const STORE_MAILDIR: &str = "@mozilla.org/msgstore/maildirstore;1";
 const MAX_FOLDER_DEPTH: usize = 32;
 
-/// Non-mbox sidecar extensions in Mozilla Mail/ImapMail folders.
-const SKIP_MBOX_EXTENSIONS: &[&str] = &[
-    "msf", "dat", "json", "sqlite", "sqlite-wal", "sqlite-shm", "db", "ini", "txt", "html", "htm",
-    "xml", "rdf", "log", "bak", "tmp", "wdseml", "eml", "sbd", "mozmsgs", "mab",
+/// Strict Mozilla sidecar extensions that are NEVER mbox mail files.
+/// Deliberately excludes user-plausible extensions (`.db`, `.log`, `.txt`, `.dat`, `.json`,
+/// `.html`, `.xml`, `.ini`, `.bak`) so folders like `合同.db`, `Project.log`, or `v1.txt`
+/// are detected by sibling `.msf` and mbox header inspection instead of silently skipped.
+const MOZILLA_SIDECAR_EXTENSIONS: &[&str] = &[
+    "msf", "sbd", "mozmsgs", "wdseml", "eml", "sqlite", "sqlite-wal", "sqlite-shm", "mab",
 ];
+
+/// Exact Mozilla internal metadata/state filenames that are never mail folders.
+const MOZILLA_INTERNAL_FILENAMES: &[&str] = &[
+    "msgfilterrules.dat",
+    "popstate.dat",
+    "panacea.dat",
+    "foldercache.json",
+    "prefs.js",
+    "virtualfolders.dat",
+    "feeds.rdf",
+    "feeditems.rdf",
+    "filterlog.html",
+    "junklog.html",
+    "training.dat",
+    "traits.dat",
+    "mailviews.dat",
+    "localstore.rdf",
+    "xulstore.json",
+    "session.json",
+    "directorytree.json",
+];
+
+fn push_unique_warning(warnings: &mut Vec<String>, code: &str) {
+    if !warnings.iter().any(|w| w == code) {
+        warnings.push(code.to_string());
+    }
+}
+
+fn is_mozilla_sidecar_file(disk_name: &str, path: &Path) -> bool {
+    if MOZILLA_INTERNAL_FILENAMES
+        .iter()
+        .any(|name| disk_name.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str())
+        && MOZILLA_SIDECAR_EXTENSIONS
+            .iter()
+            .any(|skip| ext.eq_ignore_ascii_case(skip))
+    {
+        return true;
+    }
+    false
+}
 
 pub struct MozillaImportSource;
 
@@ -496,9 +546,12 @@ fn inspect_single_mozilla_profile(
                         estimated_bytes: bytes,
                         has_local_mail: has_mail,
                         default_import_mail: has_mail && fmt != StorageFormatKind::Unsupported,
+                        external_storage_required: false,
+                        external_storage_authorized: false,
                         imap_settings: None,
                     },
                     stable_key: "fallback_local_folders".to_string(),
+                    store_contract: STORE_BERKELEY_MBOX.to_string(),
                     folder_targets: targets,
                 });
             }
@@ -593,13 +646,13 @@ pub(crate) fn parse_prefs_js(input: &str) -> PrefsMap {
         if i >= len {
             break;
         }
-        // Match call identifier (`user_pref`, `pref`, `sticky_pref`)
+        // Match call identifier (`user_pref`, `pref`, `sticky_pref`) on ASCII bytes only.
         let ident_start = i;
         while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
             i += 1;
         }
-        let ident = &input[ident_start..i];
-        if !matches!(ident, "user_pref" | "pref" | "sticky_pref") {
+        let ident = &bytes[ident_start..i];
+        if !matches!(ident, b"user_pref" | b"pref" | b"sticky_pref") {
             skip_to_next_statement(bytes, &mut i);
             continue;
         }
@@ -679,18 +732,31 @@ fn skip_to_next_statement(bytes: &[u8], i: &mut usize) {
     }
 }
 
+fn parse_ascii_hex_u32(bytes: &[u8], start: usize, count: usize) -> Option<u32> {
+    let slice = bytes.get(start..start.checked_add(count)?)?;
+    let mut val = 0u32;
+    for &b in slice {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
+}
+
 fn parse_js_value(input: &str, i: &mut usize) -> Option<PrefValue> {
     let bytes = input.as_bytes();
-    if *i >= bytes.len() {
-        return None;
-    }
-    match bytes[*i] {
+    let &first = bytes.get(*i)?;
+    match first {
         b'"' | b'\'' => parse_js_string(input, i).map(PrefValue::Str),
-        b't' if input[*i..].starts_with("true") => {
+        b't' if bytes.get(*i..)?.starts_with(b"true") => {
             *i += 4;
             Some(PrefValue::Bool(true))
         }
-        b'f' if input[*i..].starts_with("false") => {
+        b'f' if bytes.get(*i..)?.starts_with(b"false") => {
             *i += 5;
             Some(PrefValue::Bool(false))
         }
@@ -706,7 +772,11 @@ fn parse_js_value(input: &str, i: &mut usize) -> Option<PrefValue> {
             if *i == digits_start {
                 return None;
             }
-            input[start..*i].parse::<i64>().ok().map(PrefValue::Int)
+            std::str::from_utf8(bytes.get(start..*i)?)
+                .ok()?
+                .parse::<i64>()
+                .ok()
+                .map(PrefValue::Int)
         }
         _ => None,
     }
@@ -714,10 +784,7 @@ fn parse_js_value(input: &str, i: &mut usize) -> Option<PrefValue> {
 
 fn parse_js_string(input: &str, i: &mut usize) -> Option<String> {
     let bytes = input.as_bytes();
-    if *i >= bytes.len() {
-        return None;
-    }
-    let quote = bytes[*i];
+    let &quote = bytes.get(*i)?;
     if quote != b'"' && quote != b'\'' {
         return None;
     }
@@ -732,8 +799,7 @@ fn parse_js_string(input: &str, i: &mut usize) -> Option<String> {
         }
     };
 
-    while *i < bytes.len() {
-        let b = bytes[*i];
+    while let Some(&b) = bytes.get(*i) {
         if b == quote {
             *i += 1;
             flush_surrogate(&mut out, &mut pending_high_surrogate);
@@ -745,99 +811,86 @@ fn parse_js_string(input: &str, i: &mut usize) -> Option<String> {
         }
         if b == b'\\' {
             *i += 1;
-            if *i >= bytes.len() {
-                return None;
-            }
-            let esc = bytes[*i];
-            *i += 1;
-            match esc {
-                b'\\' => {
+            let esc_ch = input.get(*i..)?.chars().next()?;
+            *i += esc_ch.len_utf8();
+            match esc_ch {
+                '\\' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\\');
                 }
-                b'"' => {
+                '"' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('"');
                 }
-                b'\'' => {
+                '\'' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\'');
                 }
-                b'n' => {
+                'n' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\n');
                 }
-                b'r' => {
+                'r' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\r');
                 }
-                b't' => {
+                't' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\t');
                 }
-                b'b' => {
+                'b' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\u{0008}');
                 }
-                b'f' => {
+                'f' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
                     out.push('\u{000C}');
                 }
-                b'x' => {
+                'x' => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
-                    if *i + 2 <= bytes.len()
-                        && let Ok(v) = u8::from_str_radix(&input[*i..*i + 2], 16)
-                    {
-                        out.push(v as char);
-                        *i += 2;
-                    } else {
-                        return None;
-                    }
+                    let v = parse_ascii_hex_u32(bytes, *i, 2)?;
+                    out.push(char::from_u32(v).unwrap_or('\u{FFFD}'));
+                    *i += 2;
                 }
-                b'u' => {
-                    if *i + 4 <= bytes.len()
-                        && let Ok(unit) = u16::from_str_radix(&input[*i..*i + 4], 16)
-                    {
-                        *i += 4;
-                        if let Some(high) = pending_high_surrogate.take() {
-                            if (0xDC00..=0xDFFF).contains(&unit) {
-                                let cp = 0x10000
-                                    + (((high as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
-                                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
-                            } else {
-                                out.push('\u{FFFD}');
-                                if (0xD800..=0xDBFF).contains(&unit) {
-                                    pending_high_surrogate = Some(unit);
-                                } else {
-                                    out.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
-                                }
-                            }
-                        } else if (0xD800..=0xDBFF).contains(&unit) {
-                            pending_high_surrogate = Some(unit);
-                        } else if (0xDC00..=0xDFFF).contains(&unit) {
-                            out.push('\u{FFFD}');
+                'u' => {
+                    let unit = parse_ascii_hex_u32(bytes, *i, 4)? as u16;
+                    *i += 4;
+                    if let Some(high) = pending_high_surrogate.take() {
+                        if (0xDC00..=0xDFFF).contains(&unit) {
+                            let cp = 0x10000
+                                + (((high as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                            out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                         } else {
-                            out.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
+                            out.push('\u{FFFD}');
+                            if (0xD800..=0xDBFF).contains(&unit) {
+                                pending_high_surrogate = Some(unit);
+                            } else {
+                                out.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
+                            }
                         }
+                    } else if (0xD800..=0xDBFF).contains(&unit) {
+                        pending_high_surrogate = Some(unit);
+                    } else if (0xDC00..=0xDFFF).contains(&unit) {
+                        out.push('\u{FFFD}');
                     } else {
-                        return None;
+                        out.push(char::from_u32(unit as u32).unwrap_or('\u{FFFD}'));
                     }
                 }
-                b'\r' => {
+                '\r' => {
                     // Line continuation `\` + `\r\n`
-                    if *i < bytes.len() && bytes[*i] == b'\n' {
+                    if bytes.get(*i) == Some(&b'\n') {
                         *i += 1;
                     }
                 }
-                b'\n' => {}
+                '\n' => {}
                 other => {
                     flush_surrogate(&mut out, &mut pending_high_surrogate);
-                    out.push(other as char);
+                    out.push(other);
                 }
             }
         } else {
             flush_surrogate(&mut out, &mut pending_high_surrogate);
-            let ch = input[*i..].chars().next()?;
+            let ch = input.get(*i..)?.chars().next()?;
             out.push(ch);
             *i += ch.len_utf8();
         }
@@ -996,7 +1049,7 @@ fn extract_accounts_from_prefs(
             .filter(|s| !s.is_empty())
             .unwrap_or(default_store_contract);
 
-        let storage_dir = resolve_server_storage_dir(
+        let storage_lookup = resolve_server_storage_dir(
             profile_dir,
             prefs,
             &srv_key,
@@ -1004,19 +1057,25 @@ fn extract_accounts_from_prefs(
             &hostname,
             warnings,
         );
+        let external_storage_required = matches!(storage_lookup, StorageDirLookup::OutsideProfile);
 
         let (storage_format, folder_targets, estimated_bytes, unsupported_label) =
-            if let Some(ref sdir) = storage_dir {
-                scan_account_storage(profile_dir, sdir, store_contract, folder_cache)
-            } else if !is_known_store_contract(store_contract) {
-                (
-                    StorageFormatKind::Unsupported,
-                    Vec::new(),
-                    0,
-                    Some(store_contract.to_string()),
-                )
-            } else {
-                (StorageFormatKind::Mbox, Vec::new(), 0, None)
+            match &storage_lookup {
+                StorageDirLookup::Found(sdir) => {
+                    scan_account_storage(profile_dir, sdir, store_contract, folder_cache)
+                }
+                StorageDirLookup::OutsideProfile | StorageDirLookup::Missing => {
+                    if !is_known_store_contract(store_contract) {
+                        (
+                            StorageFormatKind::Unsupported,
+                            Vec::new(),
+                            0,
+                            Some(store_contract.to_string()),
+                        )
+                    } else {
+                        (StorageFormatKind::Mbox, Vec::new(), 0, None)
+                    }
+                }
             };
 
         let imap_settings = if source_kind == SourceAccountKind::Imap {
@@ -1047,29 +1106,43 @@ fn extract_accounts_from_prefs(
                 .map(str::to_string)
                 .or_else(|| default_smtp_key.clone());
 
-            let (smtp_host, smtp_port, smtp_sec, smtp_auth_oauth) = if let Some(ref sk) = smtp_key {
-                let shost = prefs
-                    .get_str(&format!("mail.smtpserver.{sk}.hostname"))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let ssec =
-                    map_mozilla_socket_type(prefs.get_int(&format!("mail.smtpserver.{sk}.try_ssl")));
-                let sport = prefs
-                    .get_int(&format!("mail.smtpserver.{sk}.port"))
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p > 0)
-                    .unwrap_or(match ssec {
-                        DiscoveredSecurityMode::ImplicitTls => 465,
-                        _ => 587,
-                    });
-                let soauth = prefs.get_int(&format!("mail.smtpserver.{sk}.authMethod")) == Some(10);
-                (shost, sport, ssec, soauth)
-            } else {
-                (String::new(), 465, DiscoveredSecurityMode::ImplicitTls, false)
-            };
+            let (smtp_host, smtp_port, smtp_sec, smtp_auth_oauth, raw_smtp_user) =
+                if let Some(ref sk) = smtp_key {
+                    let shost = prefs
+                        .get_str(&format!("mail.smtpserver.{sk}.hostname"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let ssec = map_mozilla_socket_type(
+                        prefs.get_int(&format!("mail.smtpserver.{sk}.try_ssl")),
+                    );
+                    let sport = prefs
+                        .get_int(&format!("mail.smtpserver.{sk}.port"))
+                        .and_then(|p| u16::try_from(p).ok())
+                        .filter(|&p| p > 0)
+                        .unwrap_or(match ssec {
+                            DiscoveredSecurityMode::ImplicitTls => 465,
+                            _ => 587,
+                        });
+                    let soauth =
+                        prefs.get_int(&format!("mail.smtpserver.{sk}.authMethod")) == Some(10);
+                    let suser = prefs
+                        .get_str(&format!("mail.smtpserver.{sk}.username"))
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    (shost, sport, ssec, soauth, suser)
+                } else {
+                    (
+                        String::new(),
+                        465,
+                        DiscoveredSecurityMode::ImplicitTls,
+                        false,
+                        String::new(),
+                    )
+                };
 
-            let (sig_text, sig_html) = primary_id
+            let (sig_text, sig_html, external_signature_skipped) = primary_id
                 .as_deref()
                 .map(|id| extract_identity_signature(profile_dir, prefs, id, warnings))
                 .unwrap_or_default();
@@ -1086,6 +1159,13 @@ fn extract_accounts_from_prefs(
             } else {
                 email.clone()
             };
+            let smtp_username = if !raw_smtp_user.is_empty()
+                && !raw_smtp_user.eq_ignore_ascii_case(&effective_username)
+            {
+                Some(raw_smtp_user)
+            } else {
+                None
+            };
             let effective_display = id_fullname
                 .clone()
                 .unwrap_or_else(|| server_display_name.clone());
@@ -1095,6 +1175,7 @@ fn extract_accounts_from_prefs(
                     email,
                     display_name: effective_display,
                     username: effective_username,
+                    smtp_username,
                     imap_host: hostname.clone(),
                     imap_port,
                     imap_security: imap_sec,
@@ -1107,6 +1188,7 @@ fn extract_accounts_from_prefs(
                     needs_tls_choice,
                     signature_text: sig_text,
                     signature_html: sig_html,
+                    external_signature_skipped,
                     already_in_rustyfox: already,
                 })
             } else {
@@ -1125,20 +1207,19 @@ fn extract_accounts_from_prefs(
         ) && has_local_mail
             && storage_format != StorageFormatKind::Unsupported;
 
+        // Keep accounts whose mail lives outside the profile so the user can explicitly grant
+        // access to that folder via the OS directory picker instead of silently dropping them.
         if source_kind != SourceAccountKind::Imap
             && !has_local_mail
+            && !external_storage_required
             && storage_format != StorageFormatKind::Unsupported
         {
             continue;
         }
 
-        let stable_key = if let Some(ref sdir) = storage_dir
-            && let Ok(rel) = sdir.strip_prefix(profile_dir)
-        {
-            format!("{srv_key}:{}", rel.to_string_lossy().replace('\\', "/").to_lowercase())
-        } else {
-            srv_key.clone()
-        };
+        // Use the immutable Mozilla server key (e.g. `server1`) so renaming the account or later
+        // authorizing an external directory never changes the archive account ID.
+        let stable_key = srv_key.clone();
 
         out.push(DiscoveredAccountInternal {
             summary: DiscoveredAccountSummary {
@@ -1152,9 +1233,12 @@ fn extract_accounts_from_prefs(
                 estimated_bytes,
                 has_local_mail,
                 default_import_mail,
+                external_storage_required,
+                external_storage_authorized: false,
                 imap_settings,
             },
             stable_key,
+            store_contract: store_contract.to_string(),
             folder_targets,
         });
     }
@@ -1174,6 +1258,12 @@ fn map_mozilla_socket_type(raw: Option<i64>) -> DiscoveredSecurityMode {
     }
 }
 
+enum StorageDirLookup {
+    Found(PathBuf),
+    OutsideProfile,
+    Missing,
+}
+
 fn resolve_server_storage_dir(
     profile_dir: &Path,
     prefs: &PrefsMap,
@@ -1181,18 +1271,19 @@ fn resolve_server_storage_dir(
     source_kind: SourceAccountKind,
     hostname: &str,
     warnings: &mut Vec<String>,
-) -> Option<PathBuf> {
+) -> StorageDirLookup {
+    let mut saw_outside = false;
+
     // 1. Prefer `directory-rel` (`[ProfD]Mail/...`) so copied/portable profiles resolve reliably.
     if let Some(rel_raw) = prefs.get_str(&format!("mail.server.{srv_key}.directory-rel")) {
         match resolve_mozilla_rel_path(profile_dir, rel_raw) {
-            Ok(dir) if dir.is_dir() => return Some(dir),
+            Ok(dir) if dir.is_dir() => return StorageDirLookup::Found(dir),
             Err(reason)
                 if reason.contains("outside")
                     || reason.contains("symlink")
                     || reason.contains("escapes") =>
             {
-                warnings.push("blocked_unsafe_storage_path".to_string());
-                return None;
+                saw_outside = true;
             }
             _ => {}
         }
@@ -1203,17 +1294,21 @@ fn resolve_server_storage_dir(
         && !abs_raw.trim().is_empty()
     {
         match resolve_jailed_path(profile_dir, Path::new(abs_raw.trim())) {
-            Ok(dir) if dir.is_dir() => return Some(dir),
+            Ok(dir) if dir.is_dir() => return StorageDirLookup::Found(dir),
             Err(reason)
                 if reason.contains("outside")
                     || reason.contains("symlink")
                     || reason.contains("escapes") =>
             {
-                warnings.push("blocked_unsafe_storage_path".to_string());
-                return None;
+                saw_outside = true;
             }
             _ => {}
         }
+    }
+
+    if saw_outside {
+        push_unique_warning(warnings, "blocked_unsafe_storage_path");
+        return StorageDirLookup::OutsideProfile;
     }
 
     // 3. Fallback to standard directory inside profile when prefs omitted directory keys.
@@ -1221,11 +1316,12 @@ fn resolve_server_storage_dir(
         SourceAccountKind::LocalFolders => PathBuf::from("Mail").join("Local Folders"),
         SourceAccountKind::Pop3 if !hostname.is_empty() => PathBuf::from("Mail").join(hostname),
         SourceAccountKind::Imap if !hostname.is_empty() => PathBuf::from("ImapMail").join(hostname),
-        _ => return None,
+        _ => return StorageDirLookup::Missing,
     };
-    resolve_jailed_path(profile_dir, &default_rel)
-        .ok()
-        .filter(|p| p.is_dir())
+    match resolve_jailed_path(profile_dir, &default_rel) {
+        Ok(p) if p.is_dir() => StorageDirLookup::Found(p),
+        _ => StorageDirLookup::Missing,
+    }
 }
 
 fn resolve_mozilla_rel_path(profile_dir: &Path, raw: &str) -> Result<PathBuf, String> {
@@ -1250,10 +1346,11 @@ fn extract_identity_signature(
     prefs: &PrefsMap,
     id_key: &str,
     warnings: &mut Vec<String>,
-) -> (String, Option<String>) {
+) -> (String, Option<String>, bool) {
     let attach_file = prefs
         .get_bool(&format!("mail.identity.{id_key}.attach_signature"))
         .unwrap_or(false);
+    let mut external_signature_skipped = false;
 
     if attach_file {
         let sig_path = prefs
@@ -1261,7 +1358,8 @@ fn extract_identity_signature(
             .and_then(|raw| match resolve_mozilla_rel_path(profile_dir, raw) {
                 Ok(p) => Some(p),
                 Err(_) => {
-                    warnings.push("blocked_unsafe_signature_path".to_string());
+                    external_signature_skipped = true;
+                    push_unique_warning(warnings, "blocked_unsafe_signature_path");
                     None
                 }
             })
@@ -1271,7 +1369,8 @@ fn extract_identity_signature(
                     .and_then(|raw| match resolve_jailed_path(profile_dir, Path::new(raw.trim())) {
                         Ok(p) => Some(p),
                         Err(_) => {
-                            warnings.push("blocked_unsafe_signature_path".to_string());
+                            external_signature_skipped = true;
+                            push_unique_warning(warnings, "blocked_unsafe_signature_path");
                             None
                         }
                     })
@@ -1287,10 +1386,12 @@ fn extract_identity_signature(
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
                 if is_html {
-                    let plain = html_to_plain_signature(&content);
-                    return (plain, Some(content));
+                    let clean_html = sanitize_imported_signature_html(&content);
+                    let plain = html_to_plain_signature(&clean_html);
+                    let opt_html = (!clean_html.trim().is_empty()).then_some(clean_html);
+                    return (plain, opt_html, false);
                 }
-                return (content, None);
+                return (content, None, false);
             }
         }
     }
@@ -1302,14 +1403,16 @@ fn extract_identity_signature(
                 .get_bool(&format!("mail.identity.{id_key}.htmlSigFormat"))
                 .unwrap_or(false);
             if is_html {
-                let plain = html_to_plain_signature(trimmed);
-                return (plain, Some(trimmed.to_string()));
+                let clean_html = sanitize_imported_signature_html(trimmed);
+                let plain = html_to_plain_signature(&clean_html);
+                let opt_html = (!clean_html.trim().is_empty()).then_some(clean_html);
+                return (plain, opt_html, external_signature_skipped);
             }
-            return (trimmed.to_string(), None);
+            return (trimmed.to_string(), None, external_signature_skipped);
         }
     }
 
-    (String::new(), None)
+    (String::new(), None, external_signature_skipped)
 }
 
 fn html_to_plain_signature(html: &str) -> String {
@@ -1355,8 +1458,20 @@ fn is_known_store_contract(contract_id: &str) -> bool {
         || contract_id.eq_ignore_ascii_case(STORE_MAILDIR)
 }
 
-fn scan_account_storage(
+/// Scan a user-authorized external mail storage directory for one account.
+/// Jails all `.msf` and folder reads strictly to `authorized_dir` while reusing `folderCache.json`
+/// from `profile_dir` when available.
+pub(crate) fn scan_authorized_external_account_dir(
     profile_dir: &Path,
+    authorized_dir: &Path,
+    store_contract: &str,
+) -> (StorageFormatKind, Vec<FolderImportTarget>, u64, Option<String>) {
+    let folder_cache = load_folder_cache(profile_dir);
+    scan_account_storage(authorized_dir, authorized_dir, store_contract, &folder_cache)
+}
+
+fn scan_account_storage(
+    jail_root: &Path,
     account_dir: &Path,
     store_contract: &str,
     folder_cache: &FolderNameCache,
@@ -1378,7 +1493,7 @@ fn scan_account_storage(
 
     if prefer_maildir {
         collect_maildir_folders(
-            profile_dir,
+            jail_root,
             account_dir,
             "",
             0,
@@ -1390,7 +1505,7 @@ fn scan_account_storage(
     }
 
     collect_mbox_folders(
-        profile_dir,
+        jail_root,
         account_dir,
         "",
         0,
@@ -1404,7 +1519,7 @@ fn scan_account_storage(
 
     // Check if the directory actually contains Maildir folders (e.g., when prefs.js was missing).
     collect_maildir_folders(
-        profile_dir,
+        jail_root,
         account_dir,
         "",
         0,
@@ -1421,7 +1536,7 @@ fn scan_account_storage(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_mbox_folders(
-    profile_dir: &Path,
+    jail_root: &Path,
     dir: &Path,
     prefix: &str,
     depth: usize,
@@ -1453,14 +1568,14 @@ fn collect_mbox_folders(
         if meta.is_dir() {
             if let Some(base_disk_name) = disk_name.strip_suffix(".sbd") {
                 let display_seg =
-                    resolve_folder_display_name(profile_dir, dir, base_disk_name, folder_cache);
+                    resolve_folder_display_name(jail_root, dir, base_disk_name, folder_cache);
                 let next_prefix = if prefix.is_empty() {
                     display_seg
                 } else {
                     format!("{prefix}/{display_seg}")
                 };
                 collect_mbox_folders(
-                    profile_dir,
+                    jail_root,
                     &path,
                     &next_prefix,
                     depth + 1,
@@ -1474,34 +1589,61 @@ fn collect_mbox_folders(
         if !meta.is_file() {
             continue;
         }
-        if let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && SKIP_MBOX_EXTENSIONS
-                .iter()
-                .any(|skip| ext.eq_ignore_ascii_case(skip))
-        {
+        if is_mozilla_sidecar_file(&disk_name, &path) {
             continue;
         }
         if meta.len() == 0 {
             continue;
         }
-        let mut head = [0u8; 5];
-        if let Ok(mut f) = File::open(&path)
-            && f.read_exact(&mut head).is_ok()
-            && &head == b"From "
-        {
-            let display_seg =
-                resolve_folder_display_name(profile_dir, dir, &disk_name, folder_cache);
-            let folder_path = if prefix.is_empty() {
-                display_seg
-            } else {
-                format!("{prefix}/{display_seg}")
-            };
-            *total_bytes = total_bytes.saturating_add(meta.len());
-            out.push(FolderImportTarget {
-                path,
-                folder_path,
-                is_maildir: false,
-            });
+
+        let msf_path = dir.join(format!("{disk_name}.msf"));
+        let has_sibling_msf = std::fs::symlink_metadata(&msf_path)
+            .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file());
+
+        let mut first_line = Vec::new();
+        let read_res = File::open(&path).and_then(|f| {
+            let mut rdr = BufReader::new(f.take(1024));
+            rdr.read_until(b'\n', &mut first_line).map(|_| ())
+        });
+
+        let display_seg = resolve_folder_display_name(jail_root, dir, &disk_name, folder_cache);
+        let folder_path = if prefix.is_empty() {
+            display_seg
+        } else {
+            format!("{prefix}/{display_seg}")
+        };
+
+        match read_res {
+            Ok(()) if is_mbox_separator(&first_line) => {
+                *total_bytes = total_bytes.saturating_add(meta.len());
+                out.push(FolderImportTarget {
+                    path,
+                    folder_path,
+                    is_maildir: false,
+                    corrupted_reason: None,
+                });
+            }
+            Ok(()) if has_sibling_msf => {
+                // Non-empty file backed by a `.msf` summary that does NOT begin with a valid
+                // `From ` mbox envelope: surface as a failed folder instead of silently skipping.
+                out.push(FolderImportTarget {
+                    path,
+                    folder_path,
+                    is_maildir: false,
+                    corrupted_reason: Some("invalid_mbox_header".to_string()),
+                });
+            }
+            Err(_) if has_sibling_msf => {
+                // Unreadable folder backed by `.msf`: let streaming import report the open error.
+                *total_bytes = total_bytes.saturating_add(meta.len());
+                out.push(FolderImportTarget {
+                    path,
+                    folder_path,
+                    is_maildir: false,
+                    corrupted_reason: None,
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -1577,6 +1719,7 @@ fn collect_maildir_folders(
             path,
             folder_path,
             is_maildir: true,
+            corrupted_reason: None,
         });
     }
 }
@@ -2067,18 +2210,41 @@ fn read_mozilla_address_book_sqlite(
 
     for card_id in card_keys {
         let props = &cards[&card_id];
-        let primary = props
-            .get("PrimaryEmail")
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
-        let secondary = props
-            .get("SecondEmail")
-            .map(String::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_lowercase();
+
+        // Thunderbird 102+ stores authoritative card data in `properties.name = '_vCard'`
+        // (see comm-central `mailnews/addrbook/modules/SQLiteDirectory.sys.mjs`,
+        // `AddrBookCard.sys.mjs`, and `VCardProperties.sys.mjs`), where phones, notes, job
+        // titles, and 3rd+ emails may reside exclusively without mirrored legacy EAV rows.
+        let vcard_contacts = props
+            .get("_vCard")
+            .map(|raw| parse_vcard(raw.as_bytes()))
+            .unwrap_or_default();
+
+        let mut emails: Vec<String> = Vec::new();
+        let mut seen_emails: HashSet<String> = HashSet::new();
+        for key in ["PrimaryEmail", "SecondEmail"] {
+            if let Some(raw) = props.get(key) {
+                let norm = raw.trim().to_ascii_lowercase();
+                if norm.contains('@')
+                    && !norm.contains(char::is_whitespace)
+                    && seen_emails.insert(norm.clone())
+                {
+                    emails.push(norm);
+                }
+            }
+        }
+        for vc in &vcard_contacts {
+            let norm = vc.email.trim().to_ascii_lowercase();
+            if norm.contains('@')
+                && !norm.contains(char::is_whitespace)
+                && seen_emails.insert(norm.clone())
+            {
+                emails.push(norm);
+            }
+        }
+        if emails.is_empty() {
+            continue;
+        }
 
         let display_name = props
             .get("DisplayName")
@@ -2101,9 +2267,22 @@ fn read_mozilla_address_book_sqlite(
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
             })
+            .or_else(|| {
+                vcard_contacts
+                    .iter()
+                    .find_map(|vc| (!vc.display_name.trim().is_empty()).then(|| vc.display_name.trim().to_string()))
+            })
             .unwrap_or_default();
 
-        let mut note_parts = Vec::new();
+        let mut note_parts: Vec<String> = Vec::new();
+        let mut seen_notes: HashSet<String> = HashSet::new();
+        let mut push_note = |part: String| {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && seen_notes.insert(trimmed.to_ascii_lowercase()) {
+                note_parts.push(trimmed.to_string());
+            }
+        };
+
         for (label, key) in [
             ("Company", "Company"),
             ("Department", "Department"),
@@ -2112,23 +2291,26 @@ fn read_mozilla_address_book_sqlite(
             ("Mobile", "CellularNumber"),
         ] {
             if let Some(val) = props.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                note_parts.push(format!("{label}: {val}"));
+                push_note(format!("{label}: {val}"));
             }
         }
         if let Some(notes) = props.get("Notes").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            note_parts.push(notes.to_string());
+            push_note(notes.to_string());
+        }
+        if let Some(vc_first) = vcard_contacts.first() {
+            for seg in vc_first.notes.split(" | ") {
+                push_note(seg.to_string());
+            }
         }
         let combined_notes = note_parts.join(" | ");
 
-        for email in [primary, secondary] {
-            if email.contains('@') && !email.contains(char::is_whitespace) {
-                out.push(ParsedVcardContact {
-                    display_name: display_name.clone(),
-                    email,
-                    group_name: group_name.to_string(),
-                    notes: combined_notes.clone(),
-                });
-            }
+        for email in emails {
+            out.push(ParsedVcardContact {
+                display_name: display_name.clone(),
+                email,
+                group_name: group_name.to_string(),
+                notes: combined_notes.clone(),
+            });
         }
     }
 

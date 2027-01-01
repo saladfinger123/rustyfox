@@ -176,12 +176,20 @@ impl StorageStore {
     /// Check whether a message already exists in the given folder only, preserving copies of
     /// the same `Message-ID` that intentionally live in different folders while still
     /// preventing duplicates on repeated imports.
+    ///
+    /// When `rfc_message_id` is present and non-empty, deduplication relies strictly on
+    /// `(folder_id, rfc_message_id)` so two distinct messages with the same subject and
+    /// timestamp (different `Message-ID`s) are never falsely treated as duplicates.
+    /// When `rfc_message_id` is absent, falls back to exact `content_sha256` within the folder
+    /// (plus `(folder_id, from_addr, subject, date_ts)` only if `content_sha256` is empty).
     pub fn is_duplicate_message_in_folder(
         &self,
         folder_id: &str,
         rfc_message_id: Option<&str>,
+        from_addr: &str,
         subject: &str,
         date_ts: i64,
+        content_sha256: &str,
     ) -> Result<bool, StorageError> {
         if let Some(mid) = rfc_message_id
             && !mid.trim().is_empty()
@@ -192,15 +200,22 @@ impl StorageStore {
             let found: Option<i64> = stmt
                 .query_row(params![folder_id, mid], |r| r.get(0))
                 .optional()?;
-            if found.is_some() {
-                return Ok(true);
-            }
+            return Ok(found.is_some());
+        }
+        if !content_sha256.trim().is_empty() {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT 1 FROM messages WHERE folder_id = ?1 AND content_sha256 = ?2 LIMIT 1",
+            )?;
+            let found: Option<i64> = stmt
+                .query_row(params![folder_id, content_sha256], |r| r.get(0))
+                .optional()?;
+            return Ok(found.is_some());
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT 1 FROM messages WHERE folder_id = ?1 AND subject = ?2 AND date_ts = ?3 LIMIT 1",
+            "SELECT 1 FROM messages WHERE folder_id = ?1 AND LOWER(from_addr) = LOWER(?2) AND subject = ?3 AND date_ts = ?4 LIMIT 1",
         )?;
         let fallback: Option<i64> = stmt
-            .query_row(params![folder_id, subject, date_ts], |r| r.get(0))
+            .query_row(params![folder_id, from_addr, subject, date_ts], |r| r.get(0))
             .optional()?;
         Ok(fallback.is_some())
     }

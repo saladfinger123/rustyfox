@@ -563,13 +563,15 @@ user_pref("mail.smtpserver.smtp_plain.try_ssl", 0);
         ],
     };
 
-    let res1 = execute_client_import(&store, &eml_store, disc, &selection, &env, None, |_| {})
+    let res1 = execute_client_import(&store, &eml_store, disc, &selection, &env, true, None, |_| {})
         .expect("import 1");
     // 2 copies of shared_msg in 2 folders + 1 POP3 + 1 IMAP offline copy = 4 messages; 1 expunged skipped
     assert_eq!(res1.imported_messages, 4);
     assert_eq!(res1.skipped_expunged, 1);
     assert_eq!(res1.skipped_duplicates, 0);
-    assert_eq!(res1.pending_accounts.len(), 3);
+    // Microsoft OAuth account is excluded from actionable pending_accounts and listed separately
+    assert_eq!(res1.pending_accounts.len(), 2);
+    assert_eq!(res1.unsupported_oauth_emails.len(), 1);
     assert_eq!(res1.contacts_added, 2); // carol + dave
     assert_eq!(res1.contacts_merged, 1); // bob had empty notes filled, custom display_name + group preserved!
 
@@ -597,7 +599,7 @@ user_pref("mail.smtpserver.smtp_plain.try_ssl", 0);
     );
 
     // Repeat import -> 0 new messages, all 4 skipped as duplicates, same 3 LocalArchives!
-    let res2 = execute_client_import(&store, &eml_store, disc, &selection, &env, None, |_| {})
+    let res2 = execute_client_import(&store, &eml_store, disc, &selection, &env, true, None, |_| {})
         .expect("import 2");
     assert_eq!(res2.imported_messages, 0);
     assert_eq!(res2.skipped_duplicates, 4);
@@ -621,26 +623,22 @@ fn same_name_archives_across_profiles_do_not_collide_and_repeat_matches() {
     let id_p1_a = stable_archive_account_id(
         ClientKind::Thunderbird,
         "c:\\profiles\\p1",
-        "server1:mail/local folders",
-        "Local Folders",
+        "server1",
     );
     let id_p1_repeat = stable_archive_account_id(
         ClientKind::Thunderbird,
         "c:\\profiles\\p1",
-        "server1:mail/local folders",
-        "Local Folders",
+        "server1",
     );
     let id_p2 = stable_archive_account_id(
         ClientKind::Thunderbird,
         "c:\\profiles\\p2",
-        "server1:mail/local folders",
-        "Local Folders",
+        "server1",
     );
     let id_p1_b = stable_archive_account_id(
         ClientKind::Thunderbird,
         "c:\\profiles\\p1",
-        "server2:mail/pop.example.com",
-        "Local Folders",
+        "server2",
     );
     assert_eq!(id_p1_a, id_p1_repeat);
     assert_ne!(id_p1_a, id_p2);
@@ -667,11 +665,13 @@ fn single_folder_failure_continues_and_lists_failed_item() {
             path: missing_mbox,
             folder_path: "BrokenFolder".to_string(),
             is_maildir: false,
+            corrupted_reason: None,
         },
         FolderImportTarget {
             path: good_mbox,
             folder_path: "GoodFolder".to_string(),
             is_maildir: false,
+            corrupted_reason: None,
         },
     ];
     let opts = ImportOptions {
@@ -713,6 +713,7 @@ fn cancel_preserves_committed_leaves_zero_orphan_emls_and_resumes_cleanly() {
         path: mbox_path,
         folder_path: "Inbox".to_string(),
         is_maildir: false,
+        corrupted_reason: None,
     }];
     let opts = ImportOptions {
         archive_account_id: Some("archive_cancel_test".to_string()),
@@ -791,7 +792,7 @@ fn insufficient_disk_space_blocks_import_with_shortfall() {
         import_contacts: false,
         extract_imap_account_ids: Vec::new(),
     };
-    let err = execute_client_import(&store, &eml_store, disc, &sel, &env, None, |_| {})
+    let err = execute_client_import(&store, &eml_store, disc, &sel, &env, true, None, |_| {})
         .expect_err("must block import when disk space is insufficient");
     assert!(err.to_string().contains("insufficient_disk_space"));
 }
@@ -854,7 +855,7 @@ fn detects_running_client_via_exclusive_parent_lock_and_process_list() {
             import_contacts: false,
             extract_imap_account_ids: Vec::new(),
         };
-        let err = execute_client_import(&store, &eml_store, &found_lock[0], &sel, &env_lock, None, |_| {})
+        let err = execute_client_import(&store, &eml_store, &found_lock[0], &sel, &env_lock, true, None, |_| {})
             .expect_err("must block import while source client is running");
         assert!(err.to_string().contains("source_client_running"));
     }
@@ -1023,7 +1024,618 @@ user_pref("mail.server.server2.storeContractID", "@mozilla.org/msgstore/sqlitest
         import_contacts: false,
         extract_imap_account_ids: Vec::new(),
     };
-    let res = execute_client_import(&store, &eml_store, &found[0], &sel, &env, None, |_| {})
+    let res = execute_client_import(&store, &eml_store, &found[0], &sel, &env, true, None, |_| {})
         .expect("import maildir");
     assert_eq!(res.imported_messages, 1);
+}
+
+// ---------------------------------------------------------------------------
+// Rework Regression Tests (Items 1-12 + Polish)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn item1_prefs_js_parser_never_panics_on_multibyte_escapes_and_truncation() {
+    let tricky_inputs = [
+        // `\x` followed by 3-byte UTF-8 Chinese char (previously sliced mid-char & panicked)
+        "user_pref(\"a\", \"\\x中文\");",
+        // `\u` followed by multi-byte chars (previously sliced mid-char & panicked)
+        "user_pref(\"b\", \"\\u中文测试\");",
+        // backslash followed by multi-byte char (previously advanced 1 byte & panicked on next char)
+        "user_pref(\"c\", \"\\中文\");",
+        // truncated escapes at EOF
+        "user_pref(\"d\", \"abc\\",
+        "user_pref(\"e\", \"\\x4",
+        "user_pref(\"f\", \"\\u12",
+        "user_pref(\"g\", \"\\uD83D",
+        "user_pref(\"h\", \"\\uD83D\\u中\");",
+        // valid entry after broken multi-byte entries must still parse
+        "user_pref(\"bad1\", \"\\x中文\");\nuser_pref(\"bad2\", \"\\中\");\nuser_pref(\"ok\", \"\\u4E2D\\u6587\");",
+    ];
+    for input in tricky_inputs {
+        let _ = super::mozilla::parse_prefs_js(input);
+    }
+    let map = super::mozilla::parse_prefs_js(tricky_inputs[8]);
+    assert_eq!(map.get_str("ok"), Some("中文"));
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #[test]
+    fn item1_prop_parse_prefs_js_never_panics_on_arbitrary_unicode(s in ".*") {
+        let wrapped = format!("user_pref(\"k\", \"{s}\");\n{s}");
+        let _ = super::mozilla::parse_prefs_js(&wrapped);
+    }
+}
+
+#[test]
+fn item2_external_storage_account_retained_and_explicit_authorization_works() {
+    let sb = TestSandbox::new("item2-ext-storage");
+    let outside = sb.path().join("ExternalDriveMail");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(
+        outside.join("Inbox"),
+        make_mbox_entry("ext-1", "External Mail", "body on D drive", "0001"),
+    )
+    .unwrap();
+    fs::write(outside.join("ext_sig.html"), "<p>Outside Sig</p>").unwrap();
+
+    let prof = sb.path().join("prof");
+    fs::create_dir_all(&prof).unwrap();
+    fs::write(
+        prof.join("prefs.js"),
+        format!(
+            r#"
+user_pref("mail.accountmanager.accounts", "account1,account2");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.account.account2.identities", "id2");
+
+user_pref("mail.server.server1.type", "none");
+user_pref("mail.server.server1.name", "Moved Local Folders");
+user_pref("mail.server.server1.directory", "{}");
+
+user_pref("mail.server.server2.type", "imap");
+user_pref("mail.server.server2.hostname", "imap.example.com");
+user_pref("mail.server.server2.socketType", 3);
+user_pref("mail.identity.id2.useremail", "ext@example.com");
+user_pref("mail.identity.id2.attach_signature", true);
+user_pref("mail.identity.id2.sig_file", "{}");
+"#,
+            outside.to_string_lossy().replace('\\', "\\\\"),
+            outside.join("ext_sig.html").to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"))
+        .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+    let mut found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    assert_eq!(found.len(), 1);
+    let prof_disc = &mut found[0];
+
+    // Warnings surfaced
+    assert!(prof_disc.summary.warnings.iter().any(|w| w == "blocked_unsafe_storage_path"));
+    assert!(prof_disc.summary.warnings.iter().any(|w| w == "blocked_unsafe_signature_path"));
+
+    // Local Folders account with external storage is NOT dropped, reads 0 files automatically
+    let lf = prof_disc
+        .accounts
+        .iter()
+        .find(|a| a.summary.display_name == "Moved Local Folders")
+        .expect("external local folders account must still be listed");
+    assert!(lf.summary.external_storage_required);
+    assert!(!lf.summary.external_storage_authorized);
+    assert!(!lf.summary.has_local_mail);
+    assert_eq!(lf.folder_targets.len(), 0);
+    let lf_id = lf.summary.id.clone();
+
+    // IMAP external signature skipped flag set
+    let imap = prof_disc
+        .accounts
+        .iter()
+        .find(|a| a.summary.source_kind == SourceAccountKind::Imap)
+        .unwrap();
+    assert!(imap.summary.imap_settings.as_ref().unwrap().external_signature_skipped);
+
+    // Reject symlink/junction as authorized external directory
+    #[cfg(windows)]
+    {
+        let junction = sb.path().join("ExternalJunction");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink /J");
+        assert!(status.status.success());
+        let rej = super::authorize_external_account_dir(prof_disc, &lf_id, &junction);
+        assert!(rej.is_err(), "symlink/junction must be rejected for external dir");
+    }
+
+    // Authorize real external directory for that account only
+    let updated = super::authorize_external_account_dir(prof_disc, &lf_id, &outside)
+        .expect("authorized external dir");
+    let lf_after = updated.accounts.iter().find(|a| a.id == lf_id).unwrap();
+    assert!(lf_after.external_storage_required);
+    assert!(lf_after.external_storage_authorized);
+    assert!(lf_after.has_local_mail);
+    assert!(lf_after.default_import_mail);
+    assert_eq!(lf_after.folder_count, 1);
+    assert!(lf_after.estimated_bytes > 0);
+
+    // Now import succeeds from authorized external folder
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let sel = ClientImportSelection {
+        profile_id: prof_disc.summary.id.clone(),
+        import_mail_account_ids: vec![lf_id],
+        import_contacts: false,
+        extract_imap_account_ids: Vec::new(),
+    };
+    let res = execute_client_import(&store, &eml_store, prof_disc, &sel, &env, true, None, |_| {})
+        .expect("import authorized external folder");
+    assert_eq!(res.imported_messages, 1);
+}
+
+#[test]
+fn item3_extension_named_folders_imported_and_corrupted_msf_folder_reported() {
+    let sb = TestSandbox::new("item3-ext-folders");
+    let prof = sb.path().join("prof");
+    let lf = prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&lf).unwrap();
+
+    // Folders whose names look like common file extensions
+    fs::write(
+        lf.join("合同.db"),
+        make_mbox_entry("ext-db-1", "Contract DB Folder", "body", "0001"),
+    )
+    .unwrap();
+    fs::write(lf.join("合同.db.msf"), "// mork").unwrap();
+    fs::write(
+        lf.join("Project.log"),
+        make_mbox_entry("ext-log-1", "Project Log Folder", "body", "0001"),
+    )
+    .unwrap();
+    fs::write(
+        lf.join("v1.txt"),
+        make_mbox_entry("ext-txt-1", "V1 Txt Folder", "body", "0001"),
+    )
+    .unwrap();
+
+    // Non-empty file WITH sibling `.msf` that does NOT start with `From ` -> must fail, not skip!
+    fs::write(lf.join("CorruptedBox"), b"NOT AN MBOX HEADER AT ALL\r\n").unwrap();
+    fs::write(lf.join("CorruptedBox.msf"), "// mork").unwrap();
+
+    // Forbidden credential file even if someone drops a fake `.msf` beside it -> NEVER opened!
+    fs::write(lf.join("logins.json"), b"{\"logins\":[]}").unwrap();
+    fs::write(lf.join("logins.json.msf"), "// mork").unwrap();
+
+    // Regular non-mbox file without `.msf` -> ignored
+    fs::write(lf.join("random_notes.txt"), "just a plain note").unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"))
+        .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    assert_eq!(found.len(), 1);
+    let acct = &found[0].accounts[0];
+
+    let folder_names: Vec<&str> = acct
+        .folder_targets
+        .iter()
+        .map(|t| t.folder_path.as_str())
+        .collect();
+    assert!(folder_names.contains(&"合同.db"), "got {folder_names:?}");
+    assert!(folder_names.contains(&"Project.log"), "got {folder_names:?}");
+    assert!(folder_names.contains(&"v1.txt"), "got {folder_names:?}");
+    assert!(folder_names.contains(&"CorruptedBox"), "got {folder_names:?}");
+    assert!(!folder_names.contains(&"logins.json"));
+    assert!(!folder_names.contains(&"random_notes.txt"));
+
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let sel = ClientImportSelection {
+        profile_id: found[0].summary.id.clone(),
+        import_mail_account_ids: vec![acct.summary.id.clone()],
+        import_contacts: false,
+        extract_imap_account_ids: Vec::new(),
+    };
+    let res = execute_client_import(&store, &eml_store, &found[0], &sel, &env, true, None, |_| {})
+        .expect("import");
+    assert_eq!(res.imported_messages, 3);
+    assert_eq!(res.failed_folders.len(), 1);
+    assert_eq!(res.failed_folders[0].folder_name, "CorruptedBox");
+    assert_eq!(res.failed_folders[0].reason, "invalid_mbox_header");
+}
+
+#[test]
+fn item4_failed_single_messages_separated_from_failed_folders() {
+    let sb = TestSandbox::new("item4-failed-msgs");
+    let mbox = sb.path().join("MixedFolder");
+    let mut raw = String::new();
+    raw.push_str(&make_mbox_entry("ok-m1", "Small OK", "short", "0001"));
+    raw.push_str(&make_mbox_entry(
+        "too-big-m2",
+        "Huge Message",
+        &format!("{}\r\n", "X".repeat(100)).repeat(30),
+        "0001",
+    ));
+    raw.push_str(&make_mbox_entry("ok-m3", "Small OK 2", "short2", "0001"));
+    fs::write(&mbox, raw).unwrap();
+
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let targets = vec![FolderImportTarget {
+        path: mbox,
+        folder_path: "ArchiveBox".to_string(),
+        is_maildir: false,
+        corrupted_reason: None,
+    }];
+    let opts = ImportOptions {
+        archive_account_id: Some("archive_item4".to_string()),
+        archive_name: "Item4".to_string(),
+        dedup_scope: DedupScope::Folder,
+        continue_on_folder_error: true,
+        max_message_bytes: 2048,
+        ..ImportOptions::default()
+    };
+
+    let mut progress_seen_failed_msgs = 0usize;
+    let mut progress_seen_failed_folders = 0usize;
+    let outcome = import_folder_targets_controlled(&store, &eml_store, &targets, &opts, None, |p| {
+        progress_seen_failed_msgs = progress_seen_failed_msgs.max(p.failed_messages);
+        progress_seen_failed_folders = progress_seen_failed_folders.max(p.failed_folders);
+    })
+    .unwrap();
+
+    assert_eq!(outcome.stats.imported, 2);
+    assert_eq!(outcome.failed_folders.len(), 0);
+    assert_eq!(outcome.failed_messages_count, 1);
+    assert_eq!(outcome.failed_messages.len(), 1);
+    assert_eq!(outcome.failed_messages[0].folder_name, "ArchiveBox");
+    assert_eq!(outcome.failed_messages[0].reason, "message_too_large");
+    assert_eq!(outcome.failed_messages[0].count, 1);
+    assert_eq!(progress_seen_failed_msgs, 1);
+    assert_eq!(progress_seen_failed_folders, 0);
+}
+
+#[test]
+fn item6_per_folder_dedup_keeps_distinct_same_second_messages_and_dedups_repeat() {
+    let sb = TestSandbox::new("item6-dedup");
+    let mbox = sb.path().join("Alerts");
+    // Two distinct notifications with identical Subject and identical Date (same second)
+    // but DIFFERENT Message-IDs -> BOTH must be imported!
+    let m1 = "From alerts@example.com Fri Dec 20 08:00:00 2026\n\
+From: alerts@example.com\r\n\
+To: user@example.com\r\n\
+Subject: System Alert\r\n\
+Date: Fri, 20 Dec 2026 08:00:00 +0000\r\n\
+Message-ID: <alert-001@example.com>\r\n\
+\r\n\
+Alert body #1\r\n\n";
+    let m2 = "From alerts@example.com Fri Dec 20 08:00:00 2026\n\
+From: alerts@example.com\r\n\
+To: user@example.com\r\n\
+Subject: System Alert\r\n\
+Date: Fri, 20 Dec 2026 08:00:00 +0000\r\n\
+Message-ID: <alert-002@example.com>\r\n\
+\r\n\
+Alert body #2\r\n\n";
+    // Two messages WITHOUT Message-ID, same subject & timestamp, DIFFERENT body/sender -> BOTH imported!
+    let m3 = "From a@example.com Fri Dec 20 08:00:00 2026\n\
+From: a@example.com\r\n\
+To: user@example.com\r\n\
+Subject: No ID Notice\r\n\
+Date: Fri, 20 Dec 2026 08:00:00 +0000\r\n\
+\r\n\
+First no-id content\r\n\n";
+    let m4 = "From b@example.com Fri Dec 20 08:00:00 2026\n\
+From: b@example.com\r\n\
+To: user@example.com\r\n\
+Subject: No ID Notice\r\n\
+Date: Fri, 20 Dec 2026 08:00:00 +0000\r\n\
+\r\n\
+Second no-id content\r\n\n";
+
+    fs::write(&mbox, format!("{m1}{m2}{m3}{m4}")).unwrap();
+
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let targets = vec![FolderImportTarget {
+        path: mbox,
+        folder_path: "Alerts".to_string(),
+        is_maildir: false,
+        corrupted_reason: None,
+    }];
+    let opts = ImportOptions {
+        archive_account_id: Some("archive_item6".to_string()),
+        archive_name: "Item6".to_string(),
+        dedup_scope: DedupScope::Folder,
+        continue_on_folder_error: true,
+        ..ImportOptions::default()
+    };
+
+    let first =
+        import_folder_targets_controlled(&store, &eml_store, &targets, &opts, None, |_| {}).unwrap();
+    assert_eq!(first.stats.imported, 4, "all 4 distinct messages must be kept");
+    assert_eq!(first.stats.skipped_duplicates, 0);
+
+    // Repeat import -> 0 new, all 4 skipped as duplicates!
+    let second =
+        import_folder_targets_controlled(&store, &eml_store, &targets, &opts, None, |_| {}).unwrap();
+    assert_eq!(second.stats.imported, 0);
+    assert_eq!(second.stats.skipped_duplicates, 4);
+}
+
+#[test]
+fn item7_tb102_vcard_property_imports_third_email_phones_title_and_notes() {
+    let sb = TestSandbox::new("item7-vcard");
+    let prof = sb.path().join("prof");
+    fs::create_dir_all(&prof).unwrap();
+    let ab_path = prof.join("abook.sqlite");
+    let conn = Connection::open(&ab_path).unwrap();
+    conn.execute(
+        "CREATE TABLE properties (card TEXT, name TEXT, value TEXT)",
+        [],
+    )
+    .unwrap();
+    // TB 102+ card where 3rd email, TEL, TITLE, and NOTE exist ONLY inside `_vCard`
+    let vcard = "BEGIN:VCARD\r\n\
+VERSION:4.0\r\n\
+FN:Alice Zhang\r\n\
+ORG:Acme Corp\r\n\
+TITLE:Principal Engineer\r\n\
+TEL;TYPE=cell:+86-138-0000-1111\r\n\
+EMAIL;TYPE=work:alice.work@example.com\r\n\
+EMAIL;TYPE=home:alice.home@example.com\r\n\
+EMAIL;TYPE=other:alice.third@example.com\r\n\
+NOTE:Only stored in vCard\r\n\
+END:VCARD\r\n";
+    conn.execute(
+        "INSERT INTO properties (card, name, value) VALUES ('c1', 'DisplayName', 'Alice Zhang')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO properties (card, name, value) VALUES ('c1', 'PrimaryEmail', 'alice.work@example.com')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO properties (card, name, value) VALUES ('c1', '_vCard', ?1)",
+        [vcard],
+    )
+    .unwrap();
+    drop(conn);
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    assert_eq!(found.len(), 1);
+    let contacts = &found[0].parsed_contacts;
+    let emails: Vec<&str> = contacts.iter().map(|c| c.email.as_str()).collect();
+    assert_eq!(emails.len(), 3, "must import 1st, 2nd, and 3rd email: {emails:?}");
+    assert!(emails.contains(&"alice.work@example.com"));
+    assert!(emails.contains(&"alice.home@example.com"));
+    assert!(emails.contains(&"alice.third@example.com"));
+    for c in contacts {
+        assert_eq!(c.display_name, "Alice Zhang");
+        assert!(c.notes.contains("+86-138-0000-1111"), "missing phone: {}", c.notes);
+        assert!(c.notes.contains("Principal Engineer"), "missing title: {}", c.notes);
+        assert!(c.notes.contains("Only stored in vCard"), "missing note: {}", c.notes);
+    }
+}
+
+#[test]
+fn item10_and_polish2_archive_id_stable_across_rename_and_locale_switch() {
+    let sb = TestSandbox::new("item10-stable-id");
+    let prof = sb.path().join("prof");
+    let imap_dir = prof.join("ImapMail").join("imap.example.com");
+    fs::create_dir_all(&imap_dir).unwrap();
+    fs::write(
+        imap_dir.join("INBOX"),
+        make_mbox_entry("st-1", "Stable Msg", "body", "0001"),
+    )
+    .unwrap();
+    fs::write(
+        prof.join("prefs.js"),
+        r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.name", "Old Account Name");
+user_pref("mail.server.server1.hostname", "imap.example.com");
+user_pref("mail.server.server1.socketType", 3);
+user_pref("mail.server.server1.directory-rel", "[ProfD]ImapMail/imap.example.com");
+user_pref("mail.identity.id1.useremail", "u@example.com");
+"#,
+    )
+    .unwrap();
+
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"))
+        .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+
+    // Run 1 (Chinese locale, "Old Account Name")
+    let found1 = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    let sel1 = ClientImportSelection {
+        profile_id: found1[0].summary.id.clone(),
+        import_mail_account_ids: vec![found1[0].accounts[0].summary.id.clone()],
+        import_contacts: false,
+        extract_imap_account_ids: Vec::new(),
+    };
+    let res1 = execute_client_import(&store, &eml_store, &found1[0], &sel1, &env, true, None, |_| {})
+        .unwrap();
+    assert_eq!(res1.imported_messages, 1);
+    assert!(res1.archives[0].archive_name.contains("(离线归档)"));
+
+    // Rename account in prefs.js AND switch UI locale to English
+    fs::write(
+        prof.join("prefs.js"),
+        r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.name", "Renamed Account Name");
+user_pref("mail.server.server1.hostname", "imap.example.com");
+user_pref("mail.server.server1.socketType", 3);
+user_pref("mail.server.server1.directory-rel", "[ProfD]ImapMail/imap.example.com");
+user_pref("mail.identity.id1.useremail", "u@example.com");
+"#,
+    )
+    .unwrap();
+    let found2 = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    let sel2 = ClientImportSelection {
+        profile_id: found2[0].summary.id.clone(),
+        import_mail_account_ids: vec![found2[0].accounts[0].summary.id.clone()],
+        import_contacts: false,
+        extract_imap_account_ids: Vec::new(),
+    };
+    let res2 = execute_client_import(&store, &eml_store, &found2[0], &sel2, &env, false, None, |_| {})
+        .unwrap();
+    assert_eq!(
+        res1.archives[0].archive_account_id,
+        res2.archives[0].archive_account_id,
+        "archive ID must not change when account is renamed or locale switches"
+    );
+    assert_eq!(res2.imported_messages, 0);
+    assert_eq!(res2.skipped_duplicates, 1);
+    assert!(res2.archives[0].archive_name.contains("(Offline Archive)"));
+}
+
+#[test]
+fn item12_signature_sanitization_and_distinct_smtp_username() {
+    let sb = TestSandbox::new("item12-sig-smtp");
+    let prof = sb.path().join("prof");
+    fs::create_dir_all(&prof).unwrap();
+    fs::write(
+        prof.join("prefs.js"),
+        r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.example.com");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.socketType", 3);
+user_pref("mail.server.server1.userName", "imap-user");
+
+user_pref("mail.identity.id1.useremail", "u@example.com");
+user_pref("mail.identity.id1.smtpServer", "smtp1");
+user_pref("mail.identity.id1.htmlSigFormat", true);
+user_pref("mail.identity.id1.htmlSigText", "<div onclick=\"alert(1)\"><script>evil()</script><p>Regards, <b>Team</b></p><img src=\"https://tracker.example.com/px.gif\"><img src=\"file:///C:/secret.png\"></div>");
+
+user_pref("mail.smtpserver.smtp1.hostname", "smtp.example.com");
+user_pref("mail.smtpserver.smtp1.port", 465);
+user_pref("mail.smtpserver.smtp1.try_ssl", 3);
+user_pref("mail.smtpserver.smtp1.username", "smtp-relay-user");
+"#,
+    )
+    .unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    let imap = found[0].accounts[0].summary.imap_settings.as_ref().unwrap();
+    assert_eq!(imap.username, "imap-user");
+    assert_eq!(imap.smtp_username.as_deref(), Some("smtp-relay-user"));
+    let html = imap.signature_html.as_deref().unwrap();
+    assert!(html.contains("Regards,"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("onclick"));
+    assert!(!html.contains("<img"));
+    assert!(!html.contains("tracker.example.com"));
+    assert!(!html.contains("file:///"));
+}
+
+#[test]
+fn item9_mid_import_fatal_error_preserves_committed_count_and_pending_accounts() {
+    let sb = TestSandbox::new("item9-fatal-mid");
+    let prof = sb.path().join("prof");
+    let lf = prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&lf).unwrap();
+    fs::write(
+        lf.join("01_First"),
+        make_mbox_entry("f1", "First Good", "body1", "0001"),
+    )
+    .unwrap();
+    fs::write(
+        lf.join("02_Second"),
+        make_mbox_entry("f2", "Second Triggers Fatal", "body2", "0001"),
+    )
+    .unwrap();
+    fs::write(
+        prof.join("prefs.js"),
+        r#"
+user_pref("mail.accountmanager.accounts", "account1,account2");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account2.server", "server2");
+user_pref("mail.account.account2.identities", "id2");
+
+user_pref("mail.server.server1.type", "none");
+user_pref("mail.server.server1.name", "Local Folders");
+user_pref("mail.server.server1.directory-rel", "[ProfD]Mail/Local Folders");
+
+user_pref("mail.server.server2.type", "imap");
+user_pref("mail.server.server2.hostname", "imap.example.com");
+user_pref("mail.server.server2.socketType", 3);
+user_pref("mail.identity.id2.useremail", "keep@example.com");
+"#,
+    )
+    .unwrap();
+
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"))
+        .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    let lf_acct = found[0]
+        .accounts
+        .iter()
+        .find(|a| a.summary.source_kind == SourceAccountKind::LocalFolders)
+        .unwrap();
+    let imap_acct = found[0]
+        .accounts
+        .iter()
+        .find(|a| a.summary.source_kind == SourceAccountKind::Imap)
+        .unwrap();
+
+    // Place a regular file blocking creation of the `02_Second` Mail subdirectory so folder 1
+    // commits cleanly and folder 2 hits a fatal target write I/O error!
+    let archive_id = stable_archive_account_id(
+        found[0].summary.client_kind,
+        &found[0].profile_identity,
+        &lf_acct.stable_key,
+    );
+    let blocker_parent = eml_store.mail_root().join(&archive_id);
+    fs::create_dir_all(&blocker_parent).unwrap();
+    fs::write(blocker_parent.join("02_Second"), b"blocker file").unwrap();
+
+    let sel = ClientImportSelection {
+        profile_id: found[0].summary.id.clone(),
+        import_mail_account_ids: vec![lf_acct.summary.id.clone()],
+        import_contacts: false,
+        extract_imap_account_ids: vec![imap_acct.summary.id.clone()],
+    };
+    let res = execute_client_import(&store, &eml_store, &found[0], &sel, &env, true, None, |_| {})
+        .expect("fatal mid-import error must return partial ClientImportResult");
+
+    assert!(res.fatal_error.is_some(), "expected fatal_error to be set");
+    assert_eq!(res.imported_messages, 1, "committed message from folder 1 must be preserved");
+    assert_eq!(res.pending_accounts.len(), 1, "pending accounts must still be returned");
+    assert_eq!(res.pending_accounts[0].email, "keep@example.com");
+    assert_eq!(store.search_messages("", 20).unwrap().len(), 1);
+    assert_eq!(count_eml_files_on_disk(&eml_store.mail_root()), 1);
 }

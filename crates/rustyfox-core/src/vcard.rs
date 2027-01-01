@@ -193,9 +193,12 @@ pub fn parse_vcard(raw: &[u8]) -> Vec<ParsedVcardContact> {
     let mut in_card = false;
     let mut fn_name = String::new();
     let mut n_name = String::new();
+    let mut nick_name = String::new();
     let mut emails: Vec<String> = Vec::new();
     let mut group_name = String::new();
     let mut org_name = String::new();
+    let mut title = String::new();
+    let mut phones: Vec<String> = Vec::new();
     let mut notes = String::new();
 
     for line in unfold_vcard_lines(&text) {
@@ -208,9 +211,12 @@ pub fn parse_vcard(raw: &[u8]) -> Vec<ParsedVcardContact> {
             in_card = true;
             fn_name.clear();
             n_name.clear();
+            nick_name.clear();
             emails.clear();
             group_name.clear();
             org_name.clear();
+            title.clear();
+            phones.clear();
             notes.clear();
             continue;
         }
@@ -218,17 +224,47 @@ pub fn parse_vcard(raw: &[u8]) -> Vec<ParsedVcardContact> {
             if in_card {
                 let display = if !fn_name.trim().is_empty() {
                     fn_name.trim().to_string()
-                } else {
+                } else if !n_name.trim().is_empty() {
                     n_name.trim().to_string()
+                } else {
+                    nick_name.trim().to_string()
                 };
                 let grp = if !group_name.trim().is_empty() {
                     group_name.trim().to_string()
                 } else {
                     org_name.trim().to_string()
                 };
+                let mut extra_notes: Vec<String> = Vec::new();
+                if !title.trim().is_empty() {
+                    extra_notes.push(format!("Title: {}", title.trim()));
+                }
+                for ph in phones.drain(..) {
+                    if !ph.is_empty() {
+                        extra_notes.push(format!("Phone: {ph}"));
+                    }
+                }
+                if !notes.trim().is_empty() {
+                    extra_notes.push(notes.trim().to_string());
+                }
+                let combined_notes = if extra_notes.len() == 1 && !notes.trim().is_empty() {
+                    notes.trim().to_string()
+                } else {
+                    extra_notes.join(" | ")
+                };
+
+                let mut seen_emails = std::collections::HashSet::new();
                 for email in emails.drain(..) {
-                    let clean_email = email.trim().to_lowercase();
-                    if clean_email.contains('@') && !clean_email.contains(char::is_whitespace) {
+                    let clean_email = email
+                        .trim()
+                        .strip_prefix("mailto:")
+                        .or_else(|| email.trim().strip_prefix("MAILTO:"))
+                        .unwrap_or(email.trim())
+                        .trim_matches(['<', '>'])
+                        .to_lowercase();
+                    if clean_email.contains('@')
+                        && !clean_email.contains(char::is_whitespace)
+                        && seen_emails.insert(clean_email.clone())
+                    {
                         out.push(ParsedVcardContact {
                             display_name: if display.is_empty() {
                                 clean_email
@@ -241,7 +277,7 @@ pub fn parse_vcard(raw: &[u8]) -> Vec<ParsedVcardContact> {
                             },
                             email: clean_email,
                             group_name: grp.clone(),
-                            notes: notes.trim().to_string(),
+                            notes: combined_notes.clone(),
                         });
                     }
                 }
@@ -279,6 +315,31 @@ pub fn parse_vcard(raw: &[u8]) -> Vec<ParsedVcardContact> {
                 let formatted = format_n_fallback(&decoded);
                 if !formatted.is_empty() {
                     n_name = formatted;
+                }
+            }
+            "NICKNAME" => {
+                let decoded = decode_vcard_value(params, rhs);
+                if !decoded.trim().is_empty() && nick_name.is_empty() {
+                    nick_name = decoded;
+                }
+            }
+            "TITLE" | "ROLE" => {
+                let decoded = decode_vcard_value(params, rhs);
+                if !decoded.trim().is_empty() && title.is_empty() {
+                    title = decoded;
+                }
+            }
+            "TEL" => {
+                let decoded = decode_vcard_value(params, rhs);
+                let clean_tel = decoded
+                    .trim()
+                    .strip_prefix("tel:")
+                    .or_else(|| decoded.trim().strip_prefix("TEL:"))
+                    .unwrap_or(decoded.trim())
+                    .trim()
+                    .to_string();
+                if !clean_tel.is_empty() && !phones.contains(&clean_tel) {
+                    phones.push(clean_tel);
                 }
             }
             "EMAIL" => {

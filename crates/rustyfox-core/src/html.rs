@@ -276,6 +276,74 @@ pub fn sanitize_email_html(raw_html: &str) -> String {
     EMAIL_HTML_SANITIZER.clean(pre.as_ref()).to_string()
 }
 
+static IMPORTED_SIGNATURE_SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
+    let mut builder = ammonia::Builder::default();
+    let mut url_schemes = HashSet::new();
+    url_schemes.insert("http");
+    url_schemes.insert("https");
+    url_schemes.insert("mailto");
+    builder.url_schemes(url_schemes);
+    // Do not allow <img>, <script>, <iframe>, <object>, <form>, <style> in imported signatures
+    // so remote tracking pixels, local file:// references, and active content cannot slip through.
+    builder.rm_tags(["img", "script", "iframe", "object", "embed", "form", "style", "svg"]);
+    builder.add_generic_attributes(["style", "align", "dir", "lang"]);
+    builder.add_tags(["font", "div", "span", "p", "br", "hr", "table", "tbody", "tr", "td", "th"]);
+    builder.add_tag_attributes("font", ["color", "size", "face"]);
+    builder.filter_style_properties(HashSet::from([
+        "color",
+        "background-color",
+        "font-family",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "line-height",
+        "text-align",
+        "text-decoration",
+        "margin",
+        "margin-top",
+        "margin-bottom",
+        "padding",
+        "border-top",
+        "border-bottom",
+    ]));
+    builder.attribute_filter(|_element, attribute, value| {
+        if attribute == "style" {
+            let lower = value.to_ascii_lowercase();
+            if lower.contains("url(")
+                || lower.contains("expression(")
+                || lower.contains("javascript:")
+                || lower.contains("file:")
+            {
+                return None;
+            }
+            let cleaned = sanitize_style_declaration_list(value);
+            return if cleaned.is_empty() {
+                None
+            } else {
+                Some(Cow::Owned(cleaned))
+            };
+        }
+        let lower_val = value.trim().to_ascii_lowercase();
+        if lower_val.starts_with("file:")
+            || lower_val.starts_with("javascript:")
+            || lower_val.starts_with("data:")
+            || lower_val.starts_with("\\\\")
+        {
+            return None;
+        }
+        Some(Cow::Borrowed(value))
+    });
+    builder.link_rel(Some("noopener noreferrer"));
+    builder
+});
+
+/// Strictly sanitize untrusted external HTML signatures imported from other email clients:
+/// strips scripts, event handlers, forms, remote/local image/file references, and CSS `url(...)`,
+/// keeping only safe formatting and `http(s)`/`mailto:` links.
+pub fn sanitize_imported_signature_html(raw_html: &str) -> String {
+    IMPORTED_SIGNATURE_SANITIZER.clean(raw_html).to_string()
+}
+
 const MAX_CID_RESOLVED_HTML_BYTES: usize = 32 * 1024 * 1024;
 
 pub fn percent_decode_cid(input: &str) -> String {
