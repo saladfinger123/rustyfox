@@ -1639,3 +1639,54 @@ user_pref("mail.identity.id2.useremail", "keep@example.com");
     assert_eq!(store.search_messages("", 20).unwrap().len(), 1);
     assert_eq!(count_eml_files_on_disk(&eml_store.mail_root()), 1);
 }
+
+#[test]
+fn discovery_and_import_share_relaxed_first_line_mbox_rule() {
+    let sb = TestSandbox::new("relaxed-discovery");
+    let prof = sb.path().join("prof");
+    let lf = prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&lf).unwrap();
+
+    // Bare `From \r\n` folder with `.msf` must be accepted (NOT flagged as corrupted!)
+    fs::write(
+        lf.join("BareFrom"),
+        "From \r\nFrom: a@example.com\r\nSubject: Bare One\r\nMessage-ID: <bf1@example.com>\r\n\r\nHi 1\r\n\r\n\
+         From \r\nFrom: b@example.com\r\nSubject: Bare Two\r\nMessage-ID: <bf2@example.com>\r\n\r\nHi 2\r\n",
+    )
+    .unwrap();
+    fs::write(lf.join("BareFrom.msf"), "// mork").unwrap();
+
+    // Non-standard date `From - 2024` folder with `.msf` must also be accepted
+    fs::write(
+        lf.join("NonStdDate"),
+        "From - 2024-01-01\nFrom: c@example.com\nSubject: NonStd\nMessage-ID: <ns1@example.com>\n\nHi 3\n",
+    )
+    .unwrap();
+    fs::write(lf.join("NonStdDate.msf"), "// mork").unwrap();
+
+    // Non-`From ` file with `.msf` must still be flagged as corrupted
+    fs::write(lf.join("StillBad"), b"NOT MBOX CONTENT\r\n").unwrap();
+    fs::write(lf.join("StillBad.msf"), "// mork").unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"))
+        .with_available_disk_bytes(50 * 1024 * 1024 * 1024);
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    assert_eq!(found.len(), 1);
+    let acct = &found[0].accounts[0];
+
+    let data_dir = sb.path().join("data");
+    let store = StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = EmlStore::new(&data_dir).unwrap();
+    let sel = ClientImportSelection {
+        profile_id: found[0].summary.id.clone(),
+        import_mail_account_ids: vec![acct.summary.id.clone()],
+        import_contacts: false,
+        extract_imap_account_ids: Vec::new(),
+    };
+    let res = execute_client_import(&store, &eml_store, &found[0], &sel, &env, true, None, |_| {})
+        .expect("import relaxed mbox folders");
+    assert_eq!(res.imported_messages, 3);
+    assert_eq!(res.failed_folders.len(), 1);
+    assert_eq!(res.failed_folders[0].folder_name, "StillBad");
+    assert_eq!(res.failed_folders[0].reason, "invalid_mbox_header");
+}

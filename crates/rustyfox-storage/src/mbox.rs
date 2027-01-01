@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::File,
     io::{BufRead, BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -574,7 +575,7 @@ fn collect_thunderbird_mbox_files(
         let mut head = [0u8; 5];
         if let Ok(mut f) = File::open(&path) {
             use std::io::Read;
-            if f.read_exact(&mut head).is_ok() && &head == b"From " {
+            if f.read_exact(&mut head).is_ok() && is_mbox_file_start_line(&head) {
                 let folder_path = if prefix.is_empty() {
                     name
                 } else {
@@ -659,6 +660,157 @@ impl Drop for BatchTxGuard<'_> {
                 let _ = es.delete_eml(&rel);
             }
         }
+    }
+}
+
+/// Bounded lookahead caps when disambiguating un-dated mid-file `From ` lines.
+const MAX_LOOKAHEAD_LINES: usize = 32;
+const MAX_LOOKAHEAD_BYTES: usize = 16 * 1024;
+
+/// Shared first-line rule between discovery (`mozilla.rs`) and streaming import (`mbox.rs`):
+/// at the start of an mbox file, any line beginning with `From ` is accepted.
+pub(crate) fn is_mbox_file_start_line(line: &[u8]) -> bool {
+    line.starts_with(b"From ")
+}
+
+fn strip_line_ending(line: &[u8]) -> &[u8] {
+    let s = line.strip_suffix(b"\n").unwrap_or(line);
+    s.strip_suffix(b"\r").unwrap_or(s)
+}
+
+/// Check whether a line resembles an RFC 5322 header field (`field-name: ...`):
+/// field name must be non-empty printable US-ASCII (`33..=126`) with no colons, followed by `:`.
+fn is_header_like_line(line: &[u8]) -> bool {
+    let trimmed = strip_line_ending(line);
+    let Some(colon_pos) = trimmed.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    if colon_pos == 0 {
+        return false;
+    }
+    trimmed[..colon_pos]
+        .iter()
+        .all(|&b| (33..=126).contains(&b))
+}
+
+/// Check whether a line is an RFC 5322 folded header continuation (leading SP/HTAB, non-empty).
+fn is_folded_header_continuation(line: &[u8]) -> bool {
+    let trimmed = strip_line_ending(line);
+    !trimmed.is_empty() && matches!(trimmed[0], b' ' | b'\t')
+}
+
+struct QueuedChunk {
+    bytes: Vec<u8>,
+    /// `true` when this chunk stopped at the lookahead byte cap without seeing `\n`, so normal
+    /// reading must continue fetching the remainder of the same physical line from `inner`.
+    incomplete: bool,
+}
+
+struct MboxLineReader<R: BufRead> {
+    inner: R,
+    queue: VecDeque<QueuedChunk>,
+    eof: bool,
+}
+
+impl<R: BufRead> MboxLineReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            queue: VecDeque::new(),
+            eof: false,
+        }
+    }
+
+    fn read_line_bounded(&mut self, out: &mut Vec<u8>, line_cap: u64) -> std::io::Result<usize> {
+        out.clear();
+        if let Some(front) = self.queue.pop_front() {
+            out.extend_from_slice(&front.bytes);
+            if !front.incomplete || out.len() as u64 >= line_cap || self.eof {
+                return Ok(out.len());
+            }
+            let remaining = line_cap - out.len() as u64;
+            let extra = self.inner.by_ref().take(remaining).read_until(b'\n', out)?;
+            if extra == 0 {
+                self.eof = true;
+            }
+            return Ok(out.len());
+        }
+        if self.eof {
+            return Ok(0);
+        }
+        let n = self.inner.by_ref().take(line_cap).read_until(b'\n', out)?;
+        if n == 0 {
+            self.eof = true;
+        }
+        Ok(n)
+    }
+
+    /// Bounded lookahead from the current stream position: returns `true` iff at least two
+    /// header-like lines immediately follow (allowing RFC 5322 folded continuation lines),
+    /// within `MAX_LOOKAHEAD_LINES` and `MAX_LOOKAHEAD_BYTES`. All peeked bytes remain queued
+    /// verbatim so zero bytes are lost when returning `false`.
+    fn peek_has_two_header_lines(&mut self) -> std::io::Result<bool> {
+        let mut headers_found = 0usize;
+        let mut in_header = false;
+        let mut lines_scanned = 0usize;
+        let mut bytes_scanned = 0usize;
+        let mut idx = 0usize;
+
+        while headers_found < 2 {
+            if lines_scanned >= MAX_LOOKAHEAD_LINES || bytes_scanned >= MAX_LOOKAHEAD_BYTES {
+                return Ok(false);
+            }
+
+            if idx >= self.queue.len() {
+                if self.eof {
+                    return Ok(false);
+                }
+                let remaining = MAX_LOOKAHEAD_BYTES - bytes_scanned;
+                if remaining == 0 {
+                    return Ok(false);
+                }
+                let mut buf = Vec::new();
+                let n = self
+                    .inner
+                    .by_ref()
+                    .take(remaining as u64)
+                    .read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                let hit_nl = buf.ends_with(b"\n");
+                let incomplete = !hit_nl && buf.len() == remaining;
+                self.queue.push_back(QueuedChunk {
+                    bytes: buf,
+                    incomplete,
+                });
+            }
+
+            let chunk = &self.queue[idx];
+            idx += 1;
+            lines_scanned += 1;
+            bytes_scanned = bytes_scanned.saturating_add(chunk.bytes.len());
+
+            if chunk.incomplete {
+                return Ok(false);
+            }
+
+            let trimmed = strip_line_ending(&chunk.bytes);
+            if trimmed.is_empty() {
+                return Ok(false);
+            }
+            if is_header_like_line(trimmed) {
+                headers_found += 1;
+                in_header = true;
+            } else if in_header && is_folded_header_continuation(trimmed) {
+                // Folded continuation line of the current header; keep scanning.
+            } else {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 }
 
@@ -861,7 +1013,7 @@ fn import_mbox_reader_streaming<R: BufRead>(
     eml_store: &EmlStore,
     account_id: &str,
     folder_path: &str,
-    mut reader: R,
+    reader: R,
     dedup_scope: DedupScope,
     batch_size: usize,
     max_message_bytes: usize,
@@ -877,8 +1029,10 @@ fn import_mbox_reader_streaming<R: BufRead>(
         .get_or_create_folder(account_id, folder_path, role)
         .map_err(FolderStreamError::Fatal)?;
 
+    let mut line_reader = MboxLineReader::new(reader);
     let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
     let mut msg_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
+    let mut seen_first_line = false;
     let mut in_message = false;
     let mut skipping_oversized = false;
     let mut discarding_overlong_line = false;
@@ -897,11 +1051,7 @@ fn import_mbox_reader_streaming<R: BufRead>(
         if line_buf.capacity() > 1024 * 1024 {
             line_buf.shrink_to(64 * 1024);
         }
-        let n = match reader
-            .by_ref()
-            .take(line_cap)
-            .read_until(b'\n', &mut line_buf)
-        {
+        let n = match line_reader.read_line_bounded(&mut line_buf, line_cap) {
             Ok(n) => n,
             Err(io_err) => {
                 // Commit all previously completed messages before surfacing the source I/O error
@@ -924,6 +1074,7 @@ fn import_mbox_reader_streaming<R: BufRead>(
         }
         if !hit_newline && line_buf.len() > max_message_bytes {
             discarding_overlong_line = true;
+            seen_first_line = true;
             if in_message && !skipping_oversized {
                 skipping_oversized = true;
                 msg_buf.clear();
@@ -938,7 +1089,27 @@ fn import_mbox_reader_streaming<R: BufRead>(
             }
             continue;
         }
-        if is_mbox_separator(&line_buf) {
+
+        let is_sep = if !seen_first_line {
+            seen_first_line = true;
+            is_mbox_file_start_line(&line_buf)
+        } else if is_mbox_separator(&line_buf) {
+            true
+        } else if line_buf.starts_with(b"From ") {
+            match line_reader.peek_has_two_header_lines() {
+                Ok(is_real_from) => is_real_from,
+                Err(io_err) => {
+                    tx_guard
+                        .commit_into(stats)
+                        .map_err(FolderStreamError::Fatal)?;
+                    return Err(FolderStreamError::SourceIo(io_err));
+                }
+            }
+        } else {
+            false
+        };
+
+        if is_sep {
             if skipping_oversized {
                 skipping_oversized = false;
                 msg_buf.clear();
@@ -2465,6 +2636,113 @@ mod tests {
         assert_eq!(stats.imported, 2);
         assert_eq!(db_rows, 2);
         assert_eq!(eml_files.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relaxed_mbox_separators_handle_bare_from_nonstandard_dates_folded_headers_and_body_from_lines() {
+        // 1. Bare `From \r\n` + CRLF, non-standard date `From - 2024/01/02`, folded headers,
+        //    body `From now on ...` (not split), body `From ` with only 1 header-like line
+        //    (not split), and `From ` right before EOF (not split, verbatim preserved).
+        let crlf_mbox = concat!(
+            "From \r\n",
+            "From: alice@example.com\r\n",
+            "Subject: Bare CRLF First\r\n",
+            "Message-ID: <bare-crlf-1@example.com>\r\n",
+            "\r\n",
+            "Opening paragraph.\r\n",
+            "From now on we ship on Tuesdays.\r\n",
+            "Another plain line.\r\n",
+            "From fake-one-header\r\n",
+            "Note: only one header-like line here\r\n",
+            "Not a second header at all.\r\n",
+            "\r\n",
+            "From - 2024/01/02 99:99\r\n",
+            "Received: from mx1.example.com\r\n",
+            "\tby mx2.example.com\r\n",
+            " with ESMTP id 12345\r\n",
+            "Subject: Folded Nonstandard Second\r\n",
+            "From: bob@example.com\r\n",
+            "Message-ID: <bare-crlf-2@example.com>\r\n",
+            "\r\n",
+            "Second body line.\r\n",
+            "From trailing-eof-candidate\r\n",
+            "Only-One-Header: at-eof"
+        );
+
+        let root = make_temp_dir("mbox_relaxed_crlf");
+        let crlf_file = root.join("InboxCRLF");
+        std::fs::write(&crlf_file, crlf_mbox).unwrap();
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        let stats = import_mbox_path(
+            &store,
+            &eml_store,
+            &crlf_file,
+            &ImportOptions {
+                archive_name: "RelaxedCRLF".into(),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.imported, 2, "must split into exactly 2 messages");
+
+        let hit1 = store.search_messages("Bare CRLF First", 5).unwrap();
+        assert_eq!(hit1.len(), 1);
+        let d1 = store.get_message_detail(&hit1[0].id).unwrap().unwrap();
+        assert!(d1.text_body.contains("From now on we ship on Tuesdays."));
+        assert!(d1.text_body.contains("From fake-one-header"));
+        assert!(d1.text_body.contains("Note: only one header-like line here"));
+        assert!(d1.text_body.contains("Not a second header at all."));
+
+        let hit2 = store.search_messages("Folded Nonstandard Second", 5).unwrap();
+        assert_eq!(hit2.len(), 1);
+        let d2 = store.get_message_detail(&hit2[0].id).unwrap().unwrap();
+        assert!(d2.text_body.contains("Second body line."));
+        assert!(d2.text_body.contains("From trailing-eof-candidate"));
+        assert!(d2.text_body.contains("Only-One-Header: at-eof"));
+
+        // 2. LF variant: two messages separated purely by bare `From \n` + a >16 KiB body line
+        //    immediately after an unescaped `From ` line (verifying bounded lookahead loses 0 bytes).
+        let big_body_line = format!("BIGLINE_START_{}_BIGLINE_END", "Z".repeat(20_000));
+        let lf_mbox = format!(
+            "From \n\
+             From: lf1@example.com\n\
+             Subject: LF Bare One\n\
+             Message-ID: <lf-bare-1@example.com>\n\n\
+             From body-before-long-line\n\
+             {big_body_line}\n\n\
+             From \n\
+             From: lf2@example.com\n\
+             Subject: LF Bare Two\n\
+             Message-ID: <lf-bare-2@example.com>\n\n\
+             Body two.\n\
+             From eof-only-line"
+        );
+        let lf_file = root.join("InboxLF");
+        std::fs::write(&lf_file, &lf_mbox).unwrap();
+        let stats_lf = import_mbox_path(
+            &store,
+            &eml_store,
+            &lf_file,
+            &ImportOptions {
+                archive_name: "RelaxedLF".into(),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats_lf.imported, 2);
+        let lf1 = store.search_messages("LF Bare One", 5).unwrap();
+        let d_lf1 = store.get_message_detail(&lf1[0].id).unwrap().unwrap();
+        assert!(d_lf1.text_body.contains("From body-before-long-line"));
+        assert!(d_lf1.text_body.contains("BIGLINE_START_"));
+        assert!(d_lf1.text_body.contains("_BIGLINE_END"));
+        let lf2 = store.search_messages("LF Bare Two", 5).unwrap();
+        let d_lf2 = store.get_message_detail(&lf2[0].id).unwrap().unwrap();
+        assert!(d_lf2.text_body.contains("From eof-only-line"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

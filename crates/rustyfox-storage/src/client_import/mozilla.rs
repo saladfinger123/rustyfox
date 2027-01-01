@@ -22,7 +22,7 @@ use super::{
     is_microsoft_oauth_account, read_bounded_jailed_file, resolve_jailed_path,
     verify_profile_dir_not_symlink,
 };
-use crate::mbox::{FolderImportTarget, is_mbox_separator, is_symlink_or_reparse};
+use crate::mbox::{FolderImportTarget, is_mbox_file_start_line, is_symlink_or_reparse};
 
 const STORE_BERKELEY_MBOX: &str = "@mozilla.org/msgstore/berkeleystore;1";
 const STORE_MAILDIR: &str = "@mozilla.org/msgstore/maildirstore;1";
@@ -1614,7 +1614,7 @@ fn collect_mbox_folders(
         };
 
         match read_res {
-            Ok(()) if is_mbox_separator(&first_line) => {
+            Ok(()) if is_mbox_file_start_line(&first_line) => {
                 *total_bytes = total_bytes.saturating_add(meta.len());
                 out.push(FolderImportTarget {
                     path,
