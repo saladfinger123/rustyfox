@@ -257,7 +257,7 @@ fn ensure_target_account(store: &StorageStore, opts: &ImportOptions) -> Result<S
 /// `0xA000_0003`) redirect traversal to another target. Non-name-surrogate reparse points such as
 /// OneDrive cloud placeholders (`0x9000_*01A`), WOF compression (`0x8000_0017`), and NTFS
 /// deduplication (`0x8000_0013`) stay inside the current tree and must not be skipped.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn is_name_surrogate_reparse_point(file_attributes: u32, reparse_tag: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
