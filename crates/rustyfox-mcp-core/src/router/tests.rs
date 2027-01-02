@@ -2914,4 +2914,34 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn mcp_export_filename_rejects_reserved_device_names_with_spaces_and_extended_forms() {
+        for bad in [
+            "NUL .txt",
+            "CON  .pdf",
+            "CONIN$",
+            "conin$.txt",
+            "CONOUT$ .log",
+            "COM¹.txt",
+            "LPT².csv",
+            "COM0.txt",
+            "CLOCK$.txt",
+        ] {
+            let res = super::authz::validate_mcp_export_filename(bad);
+            assert!(
+                res.is_err(),
+                "validate_mcp_export_filename must reject `{bad}`, got {res:?}"
+            );
+        }
+        assert_eq!(
+            super::authz::validate_mcp_export_filename("invoice_2026.pdf").unwrap(),
+            "invoice_2026.pdf"
+        );
+        assert_eq!(
+            super::authz::validate_mcp_export_filename("COM10.txt").unwrap(),
+            "COM10.txt"
+        );
+    }
+
+
 

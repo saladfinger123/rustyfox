@@ -7,6 +7,7 @@ use std::{
 use rustyfox_core::{
     display::{BodySource, display_text},
     html::sanitize_email_html,
+    mime::is_reserved_windows_device_name,
     model::{AccountKind, AttachmentMeta, Folder, MessageDetail, MessageHeader, MessageSyncState},
     sender_warnings::MessageWarning,
 };
@@ -23,11 +24,6 @@ pub const MAX_MESSAGE_BODY_MAX_CHARS: usize = 100_000;
 pub const DEFAULT_THREAD_BODY_MAX_CHARS: usize = 4_000;
 pub const MAX_THREAD_BODY_MAX_CHARS: usize = 50_000;
 pub const MAX_INLINE_BASE64_BYTES: usize = 256 * 1024;
-
-const RESERVED_WIN_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -207,8 +203,13 @@ pub(super) fn validate_mcp_export_filename(raw: &str) -> Result<String, String> 
     if path.file_name() != Some(OsStr::new(raw)) {
         return Err("invalid filename".to_string());
     }
-    let stem = raw.split('.').next().unwrap_or(raw).to_ascii_uppercase();
-    if RESERVED_WIN_NAMES.contains(&stem.as_str()) {
+    if is_reserved_windows_device_name(raw) {
+        let stem = raw
+            .split('.')
+            .next()
+            .unwrap_or(raw)
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
         return Err(format!("reserved Windows device name: {stem}"));
     }
     Ok(raw.to_string())

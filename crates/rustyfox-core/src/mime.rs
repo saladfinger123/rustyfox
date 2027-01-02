@@ -1,9 +1,24 @@
 use crate::model::FolderRole;
 
 const RESERVED_WIN_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+    "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "COM\u{00B9}", "COM\u{00B2}", "COM\u{00B3}",
+    "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "LPT\u{00B9}", "LPT\u{00B2}", "LPT\u{00B3}",
 ];
+
+/// Returns `true` when `filename` matches a Windows reserved DOS/console device name
+/// (case-insensitive, stripping everything from the first `.` onward and any trailing ASCII
+/// spaces before that dot, e.g. `CON .txt`, `CONIN$`, `COM¹.pdf`).
+pub fn is_reserved_windows_device_name(filename: &str) -> bool {
+    let stem = match filename.find('.') {
+        Some(idx) => &filename[..idx],
+        None => filename,
+    };
+    let stem_upper = stem.trim_end_matches(' ').to_ascii_uppercase();
+    RESERVED_WIN_NAMES.contains(&stem_upper.as_str())
+}
 
 fn is_js_ws(c: char) -> bool {
     matches!(
@@ -340,13 +355,7 @@ pub fn sanitize_windows_filename(name: &str) -> String {
         trimmed
     };
 
-    let stem = match bounded.find('.') {
-        Some(idx) => &bounded[..idx],
-        None => bounded,
-    };
-    // Windows treats trailing spaces before the first dot (e.g. `CON .txt`) as the reserved device name.
-    let stem_upper = stem.trim_end_matches(' ').to_uppercase();
-    if RESERVED_WIN_NAMES.contains(&stem_upper.as_str()) {
+    if is_reserved_windows_device_name(bounded) {
         format!("_{bounded}")
     } else {
         bounded.to_string()
@@ -732,9 +741,8 @@ mod tests {
             prop_assert!(!cleaned.ends_with(' '));
             prop_assert_ne!(cleaned.as_str(), ".");
             prop_assert_ne!(cleaned.as_str(), "..");
-            let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
             prop_assert!(
-                !RESERVED_WIN_NAMES.contains(&stem.as_str()),
+                !is_reserved_windows_device_name(&cleaned),
                 "reserved Windows device name leaked: {cleaned:?} from {raw:?}"
             );
         }
@@ -760,5 +768,30 @@ mod tests {
         assert_eq!(decode_bytes_with_charset("\u{FEFF}你好".as_bytes(), "utf-8"), "你好");
         let q_bytes = decode_q_payload("hello_=E4=B8=AD_中");
         assert_eq!(std::str::from_utf8(&q_bytes).unwrap(), "hello 中 中");
+    }
+
+    #[test]
+    fn sanitize_windows_filename_prefixes_extended_reserved_device_names() {
+        for raw in [
+            "CON .txt",
+            "NUL  .pdf",
+            "CONIN$",
+            "conin$.txt",
+            "CONOUT$ .log",
+            "COM¹.txt",
+            "com².pdf",
+            "LPT³ .csv",
+            "COM0.txt",
+            "LPT0.bin",
+            "CLOCK$.txt",
+        ] {
+            let cleaned = sanitize_windows_filename(raw);
+            assert!(
+                cleaned.starts_with('_'),
+                "reserved Windows device name `{raw}` must be prefixed, got `{cleaned}`"
+            );
+        }
+        assert_eq!(sanitize_windows_filename("console.txt"), "console.txt");
+        assert_eq!(sanitize_windows_filename("COM10.txt"), "COM10.txt");
     }
 }
