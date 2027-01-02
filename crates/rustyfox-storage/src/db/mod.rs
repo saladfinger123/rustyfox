@@ -14,6 +14,7 @@ mod contacts_signatures;
 mod divergence;
 mod drafts_imap;
 mod filters_labels;
+mod followup;
 mod mcp_audit;
 mod messages_search;
 mod outbox;
@@ -34,9 +35,15 @@ pub use divergence::{
 pub use drafts_imap::PendingImapOp;
 pub use rustyfox_core::model::RolledBackMoveOp;
 pub use filters_labels::{FilterMatchPreview, FilterRunReport};
+pub use followup::{
+    FollowupReconcileReport, FollowupReminder, FollowupStatus, FollowupTargetLocation,
+    UpsertFollowupInput,
+};
 pub use mcp_audit::{AuditLogEntry, McpAuditRecord, SendSlotReservation};
 pub use messages_search::PendingEmlMove;
-pub use outbox::{NewOutboxMessage, OutboxMessage, OutboxStatus};
+pub use outbox::{
+    MISSED_SCHEDULE_GRACE_SECS, NewOutboxMessage, OutboxMessage, OutboxScheduleKind, OutboxStatus,
+};
 
 const MIGRATION_0001: &str = include_str!("../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../migrations/0002_filters_and_labels.sql");
@@ -58,7 +65,8 @@ const MIGRATION_0017: &str = include_str!("../../migrations/0017_saved_searches.
 const MIGRATION_0018: &str = include_str!("../../migrations/0018_folder_alignment.sql");
 const MIGRATION_0019: &str = include_str!("../../migrations/0019_sync_divergence.sql");
 const MIGRATION_0020: &str = include_str!("../../migrations/0020_signature_separator.sql");
-const LATEST_SCHEMA_VERSION: i64 = 20;
+const MIGRATION_0021: &str = include_str!("../../migrations/0021_scheduled_send_and_followup.sql");
+const LATEST_SCHEMA_VERSION: i64 = 21;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -339,6 +347,76 @@ impl StorageStore {
                         conn.execute_batch(MIGRATION_0020)?;
                     }
                     conn.execute_batch("PRAGMA user_version = 20;")?;
+                }
+                if cur < 21 {
+                    let has_outbox_col = |col_name: &str| -> Result<bool, rusqlite::Error> {
+                        Ok(conn
+                            .prepare("PRAGMA table_info(outbox_messages)")?
+                            .query_map([], |r| r.get::<_, String>(1))?
+                            .filter_map(Result::ok)
+                            .any(|col| col == col_name))
+                    };
+                    let has_msg_auto = conn
+                        .prepare("PRAGMA table_info(messages)")?
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .filter_map(Result::ok)
+                        .any(|col| col == "is_auto_reply");
+                    if !has_outbox_col("schedule_kind")? && !has_msg_auto {
+                        conn.execute_batch(MIGRATION_0021)?;
+                    } else {
+                        if !has_outbox_col("schedule_kind")? {
+                            conn.execute_batch(
+                                "ALTER TABLE outbox_messages ADD COLUMN schedule_kind TEXT NOT NULL DEFAULT 'undo';",
+                            )?;
+                        }
+                        if !has_outbox_col("interrupted_reason")? {
+                            conn.execute_batch(
+                                "ALTER TABLE outbox_messages ADD COLUMN interrupted_reason TEXT NOT NULL DEFAULT '';",
+                            )?;
+                        }
+                        if !has_outbox_col("followup_delay_secs")? {
+                            conn.execute_batch(
+                                "ALTER TABLE outbox_messages ADD COLUMN followup_delay_secs INTEGER;",
+                            )?;
+                        }
+                        if !has_outbox_col("followup_remind_at")? {
+                            conn.execute_batch(
+                                "ALTER TABLE outbox_messages ADD COLUMN followup_remind_at INTEGER;",
+                            )?;
+                        }
+                        if !has_msg_auto {
+                            conn.execute_batch(
+                                "ALTER TABLE messages ADD COLUMN is_auto_reply INTEGER NOT NULL DEFAULT 0;",
+                            )?;
+                        }
+                        conn.execute_batch(
+                            "CREATE INDEX IF NOT EXISTS idx_outbox_kind_status_not_before
+                                ON outbox_messages(schedule_kind, status, not_before ASC);
+                             CREATE TABLE IF NOT EXISTS followup_reminders (
+                                id                  TEXT PRIMARY KEY,
+                                account_id          TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                rfc_message_id      TEXT NOT NULL,
+                                rfc_message_id_norm TEXT NOT NULL,
+                                message_id          TEXT,
+                                subject             TEXT NOT NULL DEFAULT '',
+                                to_addrs            TEXT NOT NULL DEFAULT '',
+                                sent_at             INTEGER NOT NULL,
+                                remind_at           INTEGER NOT NULL,
+                                status              TEXT NOT NULL DEFAULT 'pending',
+                                notified_at         INTEGER,
+                                replied_msg_id      TEXT,
+                                replied_at          INTEGER,
+                                created_at          INTEGER NOT NULL,
+                                updated_at          INTEGER NOT NULL,
+                                UNIQUE(account_id, rfc_message_id_norm)
+                             );
+                             CREATE INDEX IF NOT EXISTS idx_followup_status_remind_at
+                                ON followup_reminders(status, remind_at ASC);
+                             CREATE INDEX IF NOT EXISTS idx_followup_account_status
+                                ON followup_reminders(account_id, status);",
+                        )?;
+                    }
+                    conn.execute_batch("PRAGMA user_version = 21;")?;
                 }
                 Ok(())
             })();

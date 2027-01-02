@@ -207,6 +207,135 @@ fn normalize_msg_id_token(raw: &str) -> Option<String> {
     }
 }
 
+/// Normalize an RFC 5322 Message-ID into a canonical comparison key (stripped angle brackets,
+/// trimmed, ASCII-lowercased) so `<id@host>` and `id@host` compare identically.
+pub fn canonical_message_id_key(raw: &str) -> Option<String> {
+    let clean = raw.trim().trim_matches(['<', '>']).trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_lowercase())
+    }
+}
+
+/// Extract a normalized lowercase bare email address from an address string such as
+/// `"Alice <Alice@Example.COM>"` or `"alice@example.com"`.
+pub fn extract_bare_email_lower(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.rfind('<')
+        && let Some(end_rel) = trimmed[start + 1..].find('>')
+    {
+        return trimmed[start + 1..start + 1 + end_rel]
+            .trim()
+            .trim_matches('"')
+            .to_lowercase();
+    }
+    trimmed
+        .trim_matches(['<', '>', '"', '\''])
+        .trim()
+        .to_lowercase()
+}
+
+/// Returns `true` when the sender address is an unambiguous automated bounce / mailer-daemon.
+pub fn is_bounce_sender_addr(from_addr: &str) -> bool {
+    let email = extract_bare_email_lower(from_addr);
+    let Some((local, _domain)) = email.split_once('@') else {
+        return false;
+    };
+    matches!(
+        local,
+        "mailer-daemon" | "mail-delivery-subsystem" | "postmaster-bounce" | "bounce" | "bounces"
+    ) || local.starts_with("mailer-daemon+")
+        || local.starts_with("mailer-daemon-")
+}
+
+/// Returns `true` when a `postmaster@` message also carries typical bounce/DSN subject phrasing.
+pub fn is_postmaster_bounce(from_addr: &str, subject: &str) -> bool {
+    let email = extract_bare_email_lower(from_addr);
+    let Some((local, _)) = email.split_once('@') else {
+        return false;
+    };
+    if local != "postmaster" {
+        return false;
+    }
+    let subj = subject.to_lowercase();
+    [
+        "undeliverable",
+        "delivery status",
+        "delivery failure",
+        "returned mail",
+        "failure notice",
+        "mail delivery",
+        "退信",
+        "投递失败",
+        "无法送达",
+    ]
+    .iter()
+    .any(|kw| subj.contains(kw))
+}
+
+/// Inspect raw RFC 5322 headers to detect auto-replies (RFC 3834 `Auto-Submitted` != `no`,
+/// `X-Autoreply: yes`, `X-Autorespond`) and delivery status notifications / bounces
+/// (`Return-Path: <>`, `multipart/report`, `message/delivery-status`, mailer-daemon).
+pub fn is_auto_reply_or_bounce_headers(raw_eml: &[u8]) -> bool {
+    let headers = unfold_headers(raw_eml);
+    let mut from_val = String::new();
+    let mut subj_val = String::new();
+    for (name, val) in &headers {
+        match name.as_str() {
+            "auto-submitted" => {
+                let primary = val.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                if !primary.is_empty() && primary != "no" {
+                    return true;
+                }
+            }
+            "x-autoreply" => {
+                let v = val.trim().to_ascii_lowercase();
+                if v == "yes" || v == "true" || v == "1" {
+                    return true;
+                }
+            }
+            "x-autorespond" => {
+                if !val.trim().is_empty() {
+                    return true;
+                }
+            }
+            "return-path" => {
+                let v = val.trim();
+                if v == "<>" || v == "< >" {
+                    return true;
+                }
+            }
+            "content-type" => {
+                let lower = val.to_ascii_lowercase();
+                let media = lower.split(';').next().unwrap_or("").trim();
+                if media == "multipart/report"
+                    || media == "message/delivery-status"
+                    || lower.contains("report-type=delivery-status")
+                    || lower.contains("report-type=\"delivery-status\"")
+                    || lower.contains("report-type=disposition-notification")
+                    || lower.contains("report-type=\"disposition-notification\"")
+                {
+                    return true;
+                }
+            }
+            "from" if from_val.is_empty() => {
+                from_val = val.clone();
+            }
+            "subject" if subj_val.is_empty() => {
+                subj_val = decode_rfc2047_header(val);
+            }
+            _ => {}
+        }
+    }
+    if !from_val.is_empty()
+        && (is_bounce_sender_addr(&from_val) || is_postmaster_bounce(&from_val, &subj_val))
+    {
+        return true;
+    }
+    false
+}
+
 fn extract_references(val: &HeaderValue<'_>) -> Vec<String> {
     match val {
         HeaderValue::Text(s) => s
@@ -1134,5 +1263,46 @@ mod tests {
             );
             proptest::prop_assert_eq!(detail.header.id, "fuzz_id");
         }
+    }
+
+    #[test]
+    fn canonical_message_id_and_auto_reply_bounce_detection() {
+        assert_eq!(
+            canonical_message_id_key(" <Msg-123@Example.COM> "),
+            Some("msg-123@example.com".into())
+        );
+        assert_eq!(
+            canonical_message_id_key("msg-123@example.com"),
+            Some("msg-123@example.com".into())
+        );
+        assert_eq!(canonical_message_id_key(" <> "), None);
+        assert_eq!(
+            extract_bare_email_lower("张明 <Zhang.Ming@Example.ORG>"),
+            "zhang.ming@example.org"
+        );
+
+        let ooo = b"From: partner@example.com\r\nAuto-Submitted: auto-replied\r\nSubject: Out of Office\r\n\r\nOOO";
+        assert!(is_auto_reply_or_bounce_headers(ooo));
+
+        let auto_gen = b"From: bot@example.com\r\nAuto-Submitted: auto-generated; owner=example\r\nSubject: Auto\r\n\r\nHi";
+        assert!(is_auto_reply_or_bounce_headers(auto_gen));
+
+        let explicit_no = b"From: human@example.com\r\nAuto-Submitted: no\r\nSubject: Re: Budget\r\n\r\nSounds good";
+        assert!(!is_auto_reply_or_bounce_headers(explicit_no));
+
+        let x_autoreply = b"From: human@example.com\r\nX-Autoreply: yes\r\nSubject: Vacation\r\n\r\nAway";
+        assert!(is_auto_reply_or_bounce_headers(x_autoreply));
+
+        let bounce_rp = b"Return-Path: <>\r\nFrom: mail@example.com\r\nSubject: Notice\r\n\r\nFailed";
+        assert!(is_auto_reply_or_bounce_headers(bounce_rp));
+
+        let bounce_dsn = b"From: postmaster@example.com\r\nContent-Type: multipart/report; report-type=delivery-status; boundary=b\r\nSubject: Delivery Status Notification\r\n\r\n--b--";
+        assert!(is_auto_reply_or_bounce_headers(bounce_dsn));
+
+        let bounce_daemon = b"From: Mail Delivery Subsystem <MAILER-DAEMON@example.com>\r\nSubject: Returned mail\r\n\r\nUser unknown";
+        assert!(is_auto_reply_or_bounce_headers(bounce_daemon));
+
+        let normal_outlook = b"From: colleague@example.com\r\nX-Auto-Response-Suppress: DR, OOF, AutoReply\r\nSubject: Re: Plan\r\n\r\nApproved";
+        assert!(!is_auto_reply_or_bounce_headers(normal_outlook));
     }
 }

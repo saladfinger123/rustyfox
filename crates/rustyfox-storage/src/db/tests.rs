@@ -2591,6 +2591,9 @@ use crate::EmlStore;
                 not_before: now + 60,
                 draft_id: None,
                 sent_folder_imap: None,
+                schedule_kind: crate::OutboxScheduleKind::Undo,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .unwrap();
         store
@@ -2607,6 +2610,9 @@ use crate::EmlStore;
                 not_before: now + 60,
                 draft_id: None,
                 sent_folder_imap: None,
+                schedule_kind: crate::OutboxScheduleKind::Undo,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .unwrap();
 
@@ -4570,6 +4576,9 @@ use crate::EmlStore;
                 not_before: 0,
                 draft_id: None,
                 sent_folder_imap: Some("Sent".into()),
+                schedule_kind: crate::OutboxScheduleKind::Undo,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .unwrap();
         let finished_out = store
@@ -4586,6 +4595,9 @@ use crate::EmlStore;
                 not_before: 0,
                 draft_id: None,
                 sent_folder_imap: Some("Sent".into()),
+                schedule_kind: crate::OutboxScheduleKind::Undo,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .unwrap();
         assert!(store.claim_outbox_for_sending(&finished_out.id).unwrap());
@@ -6160,6 +6172,9 @@ use crate::EmlStore;
                     not_before: 1_700_000_000,
                     draft_id: None,
                     sent_folder_imap: Some("Sent".into()),
+                    schedule_kind: crate::OutboxScheduleKind::Undo,
+                    followup_delay_secs: None,
+                    followup_remind_at: None,
                 })
                 .unwrap();
         }
@@ -6177,6 +6192,9 @@ use crate::EmlStore;
                 not_before: 1_700_000_000,
                 draft_id: None,
                 sent_folder_imap: Some("Sent".into()),
+                schedule_kind: crate::OutboxScheduleKind::Undo,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .unwrap();
         assert!(store.claim_outbox_for_sending("out_sending").unwrap());
@@ -6214,4 +6232,622 @@ use crate::EmlStore;
             Some(crate::OutboxStatus::InterruptedScheduled)
         );
         assert!(!store.requeue_outbox_for_manual_retry("out_s2").unwrap());
+    }
+
+    #[test]
+    fn migration_0021_upgrades_from_v19_and_v20_preserving_existing_outbox_and_messages() {
+        for start_ver in [19i64, 20i64] {
+            let dir = std::env::temp_dir().join(format!(
+                "rf_mig21_v{start_ver}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let db_path = dir.join("rustyfox.db");
+
+            {
+                let conn = rusqlite::Connection::open(&db_path).unwrap();
+                let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                    | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+                conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+                    let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                    Ok(rustyfox_core::search::normalize_fullwidth_alnum(&s))
+                })
+                .unwrap();
+                conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+                    let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                    Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(&s)))
+                })
+                .unwrap();
+                conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+                    let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                    let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+                    let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                    Ok(rustyfox_core::search::format_code_tokens_column(&[
+                        s0.as_str(),
+                        s1.as_str(),
+                        s2.as_str(),
+                    ]))
+                })
+                .unwrap();
+                conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+                let migrations: [&str; 20] = [
+                    super::MIGRATION_0001,
+                    super::MIGRATION_0002,
+                    super::MIGRATION_0003,
+                    super::MIGRATION_0004,
+                    super::MIGRATION_0005,
+                    super::MIGRATION_0006,
+                    super::MIGRATION_0007,
+                    super::MIGRATION_0008,
+                    super::MIGRATION_0009,
+                    super::MIGRATION_0010,
+                    super::MIGRATION_0011,
+                    super::MIGRATION_0012,
+                    super::MIGRATION_0013,
+                    super::MIGRATION_0014,
+                    super::MIGRATION_0015,
+                    super::MIGRATION_0016,
+                    super::MIGRATION_0017,
+                    super::MIGRATION_0018,
+                    super::MIGRATION_0019,
+                    super::MIGRATION_0020,
+                ];
+                for (idx, sql) in migrations.iter().take(start_ver as usize).enumerate() {
+                    conn.execute_batch(sql).unwrap();
+                    conn.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+                        .unwrap();
+                }
+                conn.execute(
+                    "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                     VALUES ('acc_up', 'imap', 'owner@example.com', 'Owner', 'imap.example.com', 993, 'implicit_tls', 'smtp.example.com', 465, 'implicit_tls', 'owner@example.com', 0, 1, 1700000000)",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                     VALUES ('fld_sent', 'acc_up', 'Sent', 'Sent', 'sent')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO outbox_messages (id, account_id, rfc_message_id, subject, to_addrs, cc_addrs, bcc_addrs, eml_rel_path, content_sha256, status, not_before, created_at, updated_at)
+                     VALUES ('ob_legacy', 'acc_up', '<legacy@example.com>', '旧待发邮件', '[\"to@example.com\"]', '[]', '[]', 'Outbox/acc_up/ob_legacy.eml', 'sha', 'scheduled', 1700000000, 1700000000, 1700000000)",
+                    [],
+                )
+                .unwrap();
+            }
+
+            let store = StorageStore::open_file(&db_path).unwrap();
+            let ver: i64 = store
+                .conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 21);
+
+            let legacy = store.get_outbox_message("ob_legacy").unwrap().unwrap();
+            assert_eq!(legacy.schedule_kind, crate::OutboxScheduleKind::Undo);
+            assert_eq!(legacy.interrupted_reason, "");
+            assert_eq!(legacy.followup_delay_secs, None);
+            assert_eq!(legacy.followup_remind_at, None);
+
+            let flw = store
+                .upsert_followup_reminder_at(
+                    &crate::UpsertFollowupInput {
+                        account_id: "acc_up".into(),
+                        rfc_message_id: "<upgraded-msg@example.com>".into(),
+                        message_id: None,
+                        subject: "升级后提醒测试".into(),
+                        to_addrs: "client@example.org".into(),
+                        sent_at: 1_750_000_000,
+                        remind_at: 1_750_086_400,
+                    },
+                    1_750_000_000,
+                )
+                .unwrap();
+            assert_eq!(flw.status, crate::FollowupStatus::Pending);
+
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn make_sched_test_account(id: &str) -> Account {
+        Account {
+            id: id.into(),
+            kind: AccountKind::Imap,
+            email: format!("{id}@example.com"),
+            display_name: "Test User".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: format!("{id}@example.com"),
+            send_imap_id: false,
+            auto_append_sent: true,
+        }
+    }
+
+    #[test]
+    fn scheduled_send_exit_recovery_ten_minute_boundary_and_clock_jumps() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_sched_bounds_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let acct = make_sched_test_account("acc_sched");
+        store.upsert_account(&acct).unwrap();
+
+        let draft = Draft {
+            id: "dft_cn_1".into(),
+            account_id: acct.id.clone(),
+            to_addrs: "王敏 <wang@example.com>".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "季度预算定时发送".into(),
+            html_body: "<p>正文</p>".into(),
+            text_body: "正文".into(),
+            in_reply_to: None,
+            updated_at: 1_800_000_000,
+        };
+        store.save_draft(&draft).unwrap();
+
+        let base_now = 1_800_000_000i64;
+        store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "ob_undo".into(),
+                account_id: acct.id.clone(),
+                rfc_message_id: "<undo@example.com>".into(),
+                subject: "Undo Window Mail".into(),
+                to_addrs: "[\"peer@example.com\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: "Outbox/acc_sched/ob_undo.eml".into(),
+                content_sha256: "sha_u".into(),
+                not_before: base_now + 5,
+                draft_id: None,
+                sent_folder_imap: Some("Sent".into()),
+                schedule_kind: crate::OutboxScheduleKind::Undo,
+                followup_delay_secs: None,
+                followup_remind_at: None,
+            })
+            .unwrap();
+        store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "ob_future".into(),
+                account_id: acct.id.clone(),
+                rfc_message_id: "<future@example.com>".into(),
+                subject: "季度预算定时发送".into(),
+                to_addrs: "[\"王敏 <wang@example.com>\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: "Outbox/acc_sched/ob_future.eml".into(),
+                content_sha256: "sha_f".into(),
+                not_before: base_now + 3600,
+                draft_id: Some("dft_cn_1".into()),
+                sent_folder_imap: Some("Sent".into()),
+                schedule_kind: crate::OutboxScheduleKind::UserScheduled,
+                followup_delay_secs: Some(3 * 86400),
+                followup_remind_at: None,
+            })
+            .unwrap();
+        assert!(
+            store.get_draft("dft_cn_1").unwrap().is_none(),
+            "scheduling a user_scheduled email must delete the source draft to avoid duplicate sends"
+        );
+
+        let undo_only = store
+            .list_scheduled_outbox_by_kind(crate::OutboxScheduleKind::Undo)
+            .unwrap();
+        assert_eq!(undo_only.len(), 1);
+        assert_eq!(undo_only[0].id, "ob_undo");
+        let cancelled_paths = store.cancel_all_scheduled_outbox().unwrap();
+        assert_eq!(cancelled_paths.len(), 1);
+        assert_eq!(
+            store.get_outbox_message("ob_undo").unwrap().unwrap().status,
+            crate::OutboxStatus::Cancelled
+        );
+        assert_eq!(
+            store.get_outbox_message("ob_future").unwrap().unwrap().status,
+            crate::OutboxStatus::Scheduled,
+            "cancel_all_scheduled_outbox must never cancel user_scheduled rows"
+        );
+
+        for (id, kind, not_before) in [
+            ("ob_at_600", crate::OutboxScheduleKind::UserScheduled, base_now - 600),
+            ("ob_at_601", crate::OutboxScheduleKind::UserScheduled, base_now - 601),
+            ("ob_undo_leftover", crate::OutboxScheduleKind::Undo, base_now + 3),
+        ] {
+            store
+                .enqueue_outbox_message(&crate::NewOutboxMessage {
+                    id: id.into(),
+                    account_id: acct.id.clone(),
+                    rfc_message_id: format!("<{id}@example.com>"),
+                    subject: id.into(),
+                    to_addrs: "[\"to@example.com\"]".into(),
+                    cc_addrs: "[]".into(),
+                    bcc_addrs: "[]".into(),
+                    eml_rel_path: format!("Outbox/acc_sched/{id}.eml"),
+                    content_sha256: format!("sha_{id}"),
+                    not_before,
+                    draft_id: None,
+                    sent_folder_imap: Some("Sent".into()),
+                    schedule_kind: kind,
+                    followup_delay_secs: None,
+                    followup_remind_at: None,
+                })
+                .unwrap();
+        }
+
+        let paused = store.recover_interrupted_scheduled_outbox_at(base_now).unwrap();
+        assert_eq!(paused, 2, "only ob_undo_leftover and ob_at_601 (>10m) should pause");
+
+        let r_undo = store.get_outbox_message("ob_undo_leftover").unwrap().unwrap();
+        assert_eq!(r_undo.status, crate::OutboxStatus::InterruptedScheduled);
+        assert_eq!(r_undo.interrupted_reason, "app_restarted");
+
+        let r_601 = store.get_outbox_message("ob_at_601").unwrap().unwrap();
+        assert_eq!(r_601.status, crate::OutboxStatus::InterruptedScheduled);
+        assert_eq!(r_601.interrupted_reason, "missed_schedule");
+
+        let r_600 = store.get_outbox_message("ob_at_600").unwrap().unwrap();
+        assert_eq!(r_600.status, crate::OutboxStatus::Scheduled);
+        let due_at_base = store.list_due_user_scheduled_outbox(base_now).unwrap();
+        assert_eq!(due_at_base.len(), 1);
+        assert_eq!(due_at_base[0].id, "ob_at_600");
+
+        assert!(!store.claim_due_user_scheduled_for_sending("ob_future", base_now - 7200).unwrap());
+        assert_eq!(
+            store.get_outbox_message("ob_future").unwrap().unwrap().status,
+            crate::OutboxStatus::Scheduled
+        );
+
+        let missed = store
+            .pause_missed_user_scheduled_outbox_at(base_now + 3600 + 601)
+            .unwrap();
+        assert!(missed >= 1);
+        let r_future = store.get_outbox_message("ob_future").unwrap().unwrap();
+        assert_eq!(r_future.status, crate::OutboxStatus::InterruptedScheduled);
+        assert_eq!(r_future.interrupted_reason, "missed_schedule");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_send_concurrent_double_claim_and_reschedule_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_sched_race_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = crate::StoragePool::for_data_dir(&dir);
+        let due_ts = 1_850_000_000i64;
+        {
+            let store = pool.get().unwrap();
+            let acct = make_sched_test_account("acc_race");
+            store.upsert_account(&acct).unwrap();
+            store
+                .enqueue_outbox_message(&crate::NewOutboxMessage {
+                    id: "ob_claim_race".into(),
+                    account_id: acct.id.clone(),
+                    rfc_message_id: "<race1@example.com>".into(),
+                    subject: "并发领取测试".into(),
+                    to_addrs: "[\"to@example.com\"]".into(),
+                    cc_addrs: "[]".into(),
+                    bcc_addrs: "[]".into(),
+                    eml_rel_path: "Outbox/acc_race/ob_claim_race.eml".into(),
+                    content_sha256: "sha_r1".into(),
+                    not_before: due_ts,
+                    draft_id: None,
+                    sent_folder_imap: Some("Sent".into()),
+                    schedule_kind: crate::OutboxScheduleKind::UserScheduled,
+                    followup_delay_secs: None,
+                    followup_remind_at: None,
+                })
+                .unwrap();
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let p = pool.clone();
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let s = p.get().unwrap();
+                b.wait();
+                s.claim_due_user_scheduled_for_sending("ob_claim_race", due_ts)
+                    .unwrap()
+            }));
+        }
+        let wins = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&ok| ok)
+            .count();
+        assert_eq!(wins, 1, "exactly one worker may claim a due scheduled message");
+        {
+            let s = pool.get().unwrap();
+            let row = s.get_outbox_message("ob_claim_race").unwrap().unwrap();
+            assert_eq!(row.status, crate::OutboxStatus::Sending);
+            assert_eq!(row.attempts, 1);
+            assert!(
+                s.reschedule_user_scheduled_outbox_at("ob_claim_race", due_ts + 3600, due_ts)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        for iter in 0..10 {
+            let oid = format!("ob_resched_race_{iter}");
+            {
+                let s = pool.get().unwrap();
+                s.enqueue_outbox_message(&crate::NewOutboxMessage {
+                    id: oid.clone(),
+                    account_id: "acc_race".into(),
+                    rfc_message_id: format!("<rr{iter}@example.com>"),
+                    subject: "改时间并发测试".into(),
+                    to_addrs: "[\"to@example.com\"]".into(),
+                    cc_addrs: "[]".into(),
+                    bcc_addrs: "[]".into(),
+                    eml_rel_path: format!("Outbox/acc_race/{oid}.eml"),
+                    content_sha256: format!("sha_rr_{iter}"),
+                    not_before: due_ts,
+                    draft_id: None,
+                    sent_folder_imap: Some("Sent".into()),
+                    schedule_kind: crate::OutboxScheduleKind::UserScheduled,
+                    followup_delay_secs: None,
+                    followup_remind_at: None,
+                })
+                .unwrap();
+            }
+            let b = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let p1 = pool.clone();
+            let b1 = std::sync::Arc::clone(&b);
+            let o1 = oid.clone();
+            let t_claim = std::thread::spawn(move || {
+                let s = p1.get().unwrap();
+                b1.wait();
+                s.claim_due_user_scheduled_for_sending(&o1, due_ts).unwrap()
+            });
+            let p2 = pool.clone();
+            let b2 = std::sync::Arc::clone(&b);
+            let o2 = oid.clone();
+            let t_resched = std::thread::spawn(move || {
+                let s = p2.get().unwrap();
+                b2.wait();
+                s.reschedule_user_scheduled_outbox_at(&o2, due_ts + 7200, due_ts)
+                    .unwrap()
+                    .is_some()
+            });
+            let claimed = t_claim.join().unwrap();
+            let rescheduled = t_resched.join().unwrap();
+            assert_ne!(
+                claimed, rescheduled,
+                "reschedule and due claim must be strictly mutually exclusive (iter={iter})"
+            );
+        }
+
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn followup_reply_detection_edge_cases_and_rebuild_index_preservation() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_followup_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let mut acct1 = make_sched_test_account("acc_f1");
+        acct1.email = "alice@example.com".into();
+        store.upsert_account(&acct1).unwrap();
+        let mut acct2 = make_sched_test_account("acc_f2");
+        acct2.email = "alice.alt@example.org".into();
+        store.upsert_account(&acct2).unwrap();
+
+        for (fid, imap, disp, role) in [
+            ("f_sent", "Sent", "Sent", FolderRole::Sent),
+            ("f_inbox", "INBOX", "Inbox", FolderRole::Inbox),
+            ("f_proj", "Projects/2027", "Projects/2027", FolderRole::Custom),
+        ] {
+            store
+                .upsert_folder(&Folder {
+                    id: fid.into(),
+                    account_id: acct1.id.clone(),
+                    imap_name: imap.into(),
+                    display_name: disp.into(),
+                    role,
+                    uid_validity: Some(1),
+                    last_uid: 10,
+                    unread_count: 0,
+                })
+                .unwrap();
+        }
+
+        let sent_ts = 1_800_000_000i64;
+        let sent_raw = b"From: Alice <alice@example.com>\r\n\
+To: \xe5\xbc\xa0\xe6\x98\x8e <zhang@example.net>\r\n\
+Subject: =?UTF-8?B?MjAyN+W5tOWQiOWQjOadoeasvuW9kuiupA==?=\r\n\
+Message-ID: <Sent-Contract-01@Example.COM>\r\n\
+Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
+        let (sent_rel, sent_sha) = eml_store
+            .write_eml(&acct1.id, "Sent", sent_ts, "m_sent_local", sent_raw)
+            .unwrap();
+        let mut sent_detail = rustyfox_core::eml::parse_eml_bytes(
+            sent_raw,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "m_sent_local".into(),
+                account_id: &acct1.id,
+                folder_id: "f_sent",
+                imap_uid: None,
+                eml_rel_path: sent_rel,
+                content_sha256: sent_sha,
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        sent_detail.header.date_ts = sent_ts;
+        store.insert_message(&sent_detail).unwrap();
+
+        let remind_ts = sent_ts + 3 * 86400;
+        let rem = store
+            .upsert_followup_reminder_at(
+                &crate::UpsertFollowupInput {
+                    account_id: acct1.id.clone(),
+                    rfc_message_id: "Sent-Contract-01@Example.COM".into(),
+                    message_id: Some("m_sent_local".into()),
+                    subject: "2027年合同条款确认".into(),
+                    to_addrs: "张明 <zhang@example.net>".into(),
+                    sent_at: sent_ts,
+                    remind_at: remind_ts,
+                },
+                sent_ts,
+            )
+            .unwrap();
+        assert_eq!(rem.status, crate::FollowupStatus::Pending);
+
+        let insert_reply = |id: &str, folder_id: &str, raw: &[u8], in_reply_to: Option<&str>, refs: Vec<String>| {
+            let (rel, sha) = eml_store.write_eml(&acct1.id, folder_id, sent_ts + 100, id, raw).unwrap();
+            let mut d = rustyfox_core::eml::parse_eml_bytes(
+                raw,
+                rustyfox_core::eml::ParseEmlParams {
+                    id: id.into(),
+                    account_id: &acct1.id,
+                    folder_id,
+                    imap_uid: None,
+                    eml_rel_path: rel,
+                    content_sha256: sha,
+                    is_read: false,
+                    is_starred: false,
+                },
+            );
+            d.header.date_ts = sent_ts + 100;
+            if let Some(irt) = in_reply_to {
+                d.header.in_reply_to = Some(irt.to_string());
+            }
+            if !refs.is_empty() {
+                d.header.references = refs;
+            }
+            store.insert_message(&d).unwrap();
+        };
+
+        insert_reply(
+            "m_self1",
+            "f_sent",
+            b"From: alice@example.com\r\nMessage-ID: <self1@example.com>\r\nIn-Reply-To: <Sent-Contract-01@Example.COM>\r\nSubject: Re: Follow\r\n\r\nSelf follow",
+            Some("<Sent-Contract-01@Example.COM>"),
+            vec![],
+        );
+        insert_reply(
+            "m_self2",
+            "f_inbox",
+            b"From: Alice Alt <alice.alt@example.org>\r\nMessage-ID: <self2@example.org>\r\nIn-Reply-To: <Sent-Contract-01@Example.COM>\r\nSubject: Re: Follow\r\n\r\nOther self",
+            Some("<Sent-Contract-01@Example.COM>"),
+            vec![],
+        );
+        insert_reply(
+            "m_ooo",
+            "f_inbox",
+            b"From: zhang@example.net\r\nAuto-Submitted: auto-replied\r\nMessage-ID: <ooo@example.net>\r\nIn-Reply-To: <Sent-Contract-01@Example.COM>\r\nSubject: Automatic reply\r\n\r\nOut of office",
+            Some("<Sent-Contract-01@Example.COM>"),
+            vec![],
+        );
+        insert_reply(
+            "m_bounce",
+            "f_inbox",
+            b"Return-Path: <>\r\nFrom: MAILER-DAEMON@example.net\r\nMessage-ID: <dsn@example.net>\r\nIn-Reply-To: <Sent-Contract-01@Example.COM>\r\nSubject: Undeliverable\r\n\r\n550",
+            Some("<Sent-Contract-01@Example.COM>"),
+            vec![],
+        );
+
+        let eval1 = store
+            .evaluate_followup_reminders_at(Some(&acct1.id), sent_ts + 3600)
+            .unwrap();
+        assert!(eval1.replied_ids.is_empty(), "self/OOO/bounce must NOT cancel reminder");
+        assert!(eval1.newly_due.is_empty());
+
+        let eval_due = store
+            .evaluate_followup_reminders_at(Some(&acct1.id), remind_ts)
+            .unwrap();
+        assert_eq!(eval_due.newly_due.len(), 1);
+        assert!(store.mark_followup_notified(&rem.id, remind_ts).unwrap());
+        assert!(!store.mark_followup_notified(&rem.id, remind_ts + 15).unwrap());
+
+        assert!(
+            store
+                .rebind_imap_uid_if_duplicate(
+                    "f_sent",
+                    Some("<Sent-Contract-01@Example.COM>"),
+                    None,
+                    99,
+                    true,
+                    false
+                )
+                .unwrap()
+        );
+        crate::rebuild_index(&store, &eml_store, 100).unwrap();
+        let after_rebuild = store.get_followup_reminder(&rem.id).unwrap().unwrap();
+        assert_eq!(after_rebuild.status, crate::FollowupStatus::Due);
+        let loc = store
+            .resolve_followup_message_location(&after_rebuild)
+            .unwrap()
+            .expect("rebuild_index must preserve location resolution by rfc_message_id");
+        assert_eq!(loc.account_id, acct1.id);
+
+        insert_reply(
+            "m_real_reply",
+            "f_proj",
+            b"From: \xe5\xbc\xa0\xe6\x98\x8e <zhang@example.net>\r\nAuto-Submitted: no\r\nMessage-ID: <reply-real@example.net>\r\nReferences: <other@example.net> <Sent-Contract-01@Example.COM>\r\nSubject: Re: 2027\r\n\r\nConfirmed!",
+            None,
+            vec!["other@example.net".into(), "sent-contract-01@example.com".into()],
+        );
+        let eval_replied = store
+            .evaluate_followup_reminders_at(Some(&acct1.id), remind_ts + 60)
+            .unwrap();
+        assert_eq!(eval_replied.replied_ids, vec![rem.id.clone()]);
+        let final_rem = store.get_followup_reminder(&rem.id).unwrap().unwrap();
+        assert_eq!(final_rem.status, crate::FollowupStatus::Replied);
+        assert_eq!(final_rem.replied_msg_id.as_deref(), Some("m_real_reply"));
+
+        let already = store
+            .upsert_followup_reminder_at(
+                &crate::UpsertFollowupInput {
+                    account_id: acct1.id.clone(),
+                    rfc_message_id: "<Sent-Contract-01@Example.COM>".into(),
+                    message_id: None,
+                    subject: "2027年合同条款确认".into(),
+                    to_addrs: "zhang@example.net".into(),
+                    sent_at: sent_ts,
+                    remind_at: remind_ts + 86400,
+                },
+                remind_ts + 120,
+            )
+            .unwrap();
+        assert_eq!(already.status, crate::FollowupStatus::Replied);
+        assert!(
+            store
+                .list_followup_reminders(
+                    Some(&acct1.id),
+                    Some(&[crate::FollowupStatus::Pending, crate::FollowupStatus::Due])
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(store.delete_account(&acct1.id, true).unwrap());
+        assert!(
+            store
+                .list_followup_reminders(Some(&acct1.id), None)
+                .unwrap()
+                .is_empty()
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }

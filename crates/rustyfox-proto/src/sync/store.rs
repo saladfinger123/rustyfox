@@ -225,6 +225,7 @@ where
     struct PartialResolvedItem {
         uid: u32,
         detail: MessageDetail,
+        is_auto_reply: bool,
     }
 
     let mut filter_writebacks_enqueued = false;
@@ -362,8 +363,13 @@ where
                     detail.header.sync_state = MessageSyncState::BodyOnly;
                 }
 
+                let is_auto_reply = rustyfox_core::eml::is_auto_reply_or_bounce_headers(raw_hdr);
                 had_partial_items = true;
-                partial_items.push(PartialResolvedItem { uid, detail });
+                partial_items.push(PartialResolvedItem {
+                    uid,
+                    detail,
+                    is_auto_reply,
+                });
             }
         }
 
@@ -509,7 +515,12 @@ where
                 summary.messages_fetched += 1;
             }
 
-            for PartialResolvedItem { uid, detail } in partial_items {
+            for PartialResolvedItem {
+                uid,
+                detail,
+                is_auto_reply,
+            } in partial_items
+            {
                 if store
                     .rebind_imap_uid_if_duplicate(
                         &folder.id,
@@ -526,6 +537,9 @@ where
                 store
                     .insert_message(&detail)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                if is_auto_reply {
+                    let _ = store.set_message_auto_reply(&detail.header.id, true);
+                }
                 if mark_manually_fetched {
                     store
                         .mark_message_manually_fetched(&detail.header.id)

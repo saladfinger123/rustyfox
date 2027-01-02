@@ -3,7 +3,10 @@ use rustyfox_core::{
     eml::{ParseEmlParams, parse_eml_bytes},
     model::{Account, AccountKind, FolderRole},
 };
-use rustyfox_storage::{EmlStore, NewOutboxMessage, OutboxMessage, OutboxStatus, StorageStore};
+use rustyfox_storage::{
+    EmlStore, NewOutboxMessage, OutboxMessage, OutboxScheduleKind, OutboxStatus, StorageStore,
+    UpsertFollowupInput,
+};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite};
 use uuid::Uuid;
@@ -82,9 +85,40 @@ pub fn generate_rfc_message_id(account: &Account, msg_id: &str) -> String {
     format!("<{msg_id}@{domain}>")
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OutboxEnqueueOptions {
+    pub schedule_kind: OutboxScheduleKind,
+    /// Explicit UTC epoch seconds for `user_scheduled`; when `None`, uses `now + delay_secs`.
+    pub not_before_ts: Option<i64>,
+    pub followup_delay_secs: Option<i64>,
+    pub followup_remind_at: Option<i64>,
+}
+
 /// Build the RFC 5322 `.eml`, persist it atomically under `<data_dir>/Outbox/`, and enqueue a
-/// `scheduled` row in SQLite with `not_before = now + delay_secs`.
+/// `scheduled` row in SQLite with `not_before = now + delay_secs` (undo-send mode).
 pub fn enqueue_outgoing_to_outbox(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    outgoing: OutgoingEmail,
+    draft_id: Option<String>,
+    delay_secs: i64,
+    is_zh: bool,
+) -> Result<OutboxMessage, OutboxError> {
+    enqueue_outgoing_to_outbox_with_options(
+        store,
+        eml_store,
+        account,
+        outgoing,
+        draft_id,
+        delay_secs,
+        is_zh,
+        &OutboxEnqueueOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_outgoing_to_outbox_with_options(
     store: &StorageStore,
     eml_store: &EmlStore,
     account: &Account,
@@ -92,6 +126,7 @@ pub fn enqueue_outgoing_to_outbox(
     draft_id: Option<String>,
     delay_secs: i64,
     is_zh: bool,
+    opts: &OutboxEnqueueOptions,
 ) -> Result<OutboxMessage, OutboxError> {
     let now_ts = Utc::now().timestamp();
     let outbox_id = format!("out_{}", Uuid::new_v4().simple());
@@ -115,7 +150,9 @@ pub fn enqueue_outgoing_to_outbox(
         .map(|f| f.imap_name)
         .unwrap_or_else(|_| "Sent".to_string());
 
-    let not_before = now_ts.saturating_add(delay_secs.max(0));
+    let not_before = opts
+        .not_before_ts
+        .unwrap_or_else(|| now_ts.saturating_add(delay_secs.max(0)));
     let new_row = NewOutboxMessage {
         id: outbox_id,
         account_id: account.id.clone(),
@@ -129,6 +166,9 @@ pub fn enqueue_outgoing_to_outbox(
         not_before,
         draft_id,
         sent_folder_imap: Some(sent_folder_imap),
+        schedule_kind: opts.schedule_kind,
+        followup_delay_secs: opts.followup_delay_secs.filter(|&d| d > 0),
+        followup_remind_at: opts.followup_remind_at.filter(|&ts| ts > 0),
     };
     match store.enqueue_outbox_message(&new_row) {
         Ok(row) => Ok(row),
@@ -271,6 +311,26 @@ pub fn prepare_outbox_send(
     eml_store: &EmlStore,
     outbox_id: &str,
 ) -> Result<PreparedOutboxSend, OutboxError> {
+    prepare_outbox_send_inner(store, eml_store, outbox_id, None)
+}
+
+/// Phase 1 for the periodic scheduler: atomically claim a due `user_scheduled` row only if
+/// `not_before <= now_ts` and within the 10-minute grace window.
+pub fn prepare_due_user_scheduled_outbox_send(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    outbox_id: &str,
+    now_ts: i64,
+) -> Result<PreparedOutboxSend, OutboxError> {
+    prepare_outbox_send_inner(store, eml_store, outbox_id, Some(now_ts))
+}
+
+fn prepare_outbox_send_inner(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    outbox_id: &str,
+    due_user_scheduled_now: Option<i64>,
+) -> Result<PreparedOutboxSend, OutboxError> {
     let outbox = store
         .get_outbox_message(outbox_id)
         .map_err(|e| OutboxError::Prepare(e.to_string()))?
@@ -278,9 +338,14 @@ pub fn prepare_outbox_send(
 
     // On DB error (e.g. SQLITE_BUSY), NEVER mark the row `failed`: another worker may have
     // concurrently claimed it into `sending`.
-    let claimed = store
-        .claim_outbox_for_sending(outbox_id)
-        .map_err(|e| OutboxError::Prepare(e.to_string()))?;
+    let claimed = match due_user_scheduled_now {
+        Some(now_ts) => store
+            .claim_due_user_scheduled_for_sending(outbox_id, now_ts)
+            .map_err(|e| OutboxError::Prepare(e.to_string()))?,
+        None => store
+            .claim_outbox_for_sending(outbox_id)
+            .map_err(|e| OutboxError::Prepare(e.to_string()))?,
+    };
     if !claimed {
         return Err(OutboxError::NotScheduled(outbox_id.to_string()));
     }
@@ -347,6 +412,33 @@ pub fn finalize_outbox_smtp_outcome(
     has_password: bool,
     demo_mode: bool,
     is_zh: bool,
+) -> Result<OutboxDeliveryReport, OutboxError> {
+    finalize_outbox_smtp_outcome_at(
+        store,
+        eml_store,
+        account,
+        prepared,
+        mode,
+        outcome,
+        has_password,
+        demo_mode,
+        is_zh,
+        Utc::now().timestamp(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_outbox_smtp_outcome_at(
+    store: &StorageStore,
+    eml_store: &EmlStore,
+    account: &Account,
+    prepared: &PreparedOutboxSend,
+    mode: &'static str,
+    outcome: SmtpDeliveryOutcome,
+    has_password: bool,
+    demo_mode: bool,
+    is_zh: bool,
+    actual_sent_at: i64,
 ) -> Result<OutboxDeliveryReport, OutboxError> {
     let outbox_id = &prepared.outbox.id;
     match outcome {
@@ -439,6 +531,36 @@ pub fn finalize_outbox_smtp_outcome(
             )
         }
     };
+
+    // Create optional follow-up reminder ONLY after SMTP acceptance (never on failure/cancel/unknown).
+    // Relative delays start counting from the actual send timestamp (crucial for scheduled sends).
+    let computed_remind_at = prepared
+        .outbox
+        .followup_delay_secs
+        .filter(|&d| d > 0)
+        .map(|delay| actual_sent_at.saturating_add(delay))
+        .or_else(|| {
+            prepared
+                .outbox
+                .followup_remind_at
+                .filter(|&ts| ts > 0)
+                .map(|abs_ts| abs_ts.max(actual_sent_at.saturating_add(60)))
+        });
+    if let Some(remind_at) = computed_remind_at {
+        let to_summary = decode_addr_list(&prepared.outbox.to_addrs).join(", ");
+        let _ = store.upsert_followup_reminder_at(
+            &UpsertFollowupInput {
+                account_id: account.id.clone(),
+                rfc_message_id: prepared.outbox.rfc_message_id.clone(),
+                message_id: sent_msg_id.clone(),
+                subject: prepared.outbox.subject.clone(),
+                to_addrs: to_summary,
+                sent_at: actual_sent_at,
+                remind_at,
+            },
+            actual_sent_at,
+        );
+    }
 
     let needs_append = should_imap_append_sent(
         account,
@@ -1467,6 +1589,135 @@ mod tests {
         assert!(report.sent_message_id.is_none());
         assert!(!dir.join("Mail").join(&acct.id).exists(), "deleted account Mail dir must not be recreated");
         assert!(store.list_folders(&acct.id).unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_followup_starts_from_actual_send_time_and_skips_failed_or_cancelled() {
+        let dir = std::env::temp_dir().join(format!("rf_outbox_flw_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = test_account(false);
+        store.upsert_account(&acct).unwrap();
+
+        let planned_ts = 1_900_000_000i64;
+        let actual_sent_ts = 1_900_000_120i64;
+        let three_days = 3 * 86400i64;
+
+        // 1) Accepted scheduled send -> reminder starts from actual_sent_ts
+        let row_ok = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "Alice <alice@example.com>".into(),
+                to: vec!["李华 <lihua@example.com>".into()],
+                subject: "定时发信后自动跟进测试".into(),
+                text_body: "请查收".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &OutboxEnqueueOptions {
+                schedule_kind: OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(planned_ts),
+                followup_delay_secs: Some(three_days),
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+        let prep_ok =
+            prepare_due_user_scheduled_outbox_send(&store, &eml_store, &row_ok.id, actual_sent_ts)
+                .unwrap();
+        finalize_outbox_smtp_outcome_at(
+            &store,
+            &eml_store,
+            &acct,
+            &prep_ok,
+            "demo-local",
+            SmtpDeliveryOutcome::Accepted,
+            false,
+            true,
+            true,
+            actual_sent_ts,
+        )
+        .unwrap();
+        let flw = store
+            .get_followup_by_rfc_id(&acct.id, &row_ok.rfc_message_id)
+            .unwrap()
+            .expect("accepted scheduled email must create follow-up reminder");
+        assert_eq!(flw.sent_at, actual_sent_ts);
+        assert_eq!(flw.remind_at, actual_sent_ts + three_days);
+
+        // 2) Failed (Rejected) & Indeterminate (Unknown) & Cancelled sends MUST NOT create reminders
+        for (idx, outcome_opt) in [
+            (1, Some(SmtpDeliveryOutcome::Rejected("550 nope".into()))),
+            (2, Some(SmtpDeliveryOutcome::Indeterminate("eof".into()))),
+            (3, None),
+        ] {
+            let row = enqueue_outgoing_to_outbox_with_options(
+                &store,
+                &eml_store,
+                &acct,
+                OutgoingEmail {
+                    from: "Alice <alice@example.com>".into(),
+                    to: vec!["bob@example.com".into()],
+                    subject: format!("No Followup Case {idx}"),
+                    text_body: "body".into(),
+                    ..OutgoingEmail::default()
+                },
+                None,
+                0,
+                false,
+                &OutboxEnqueueOptions {
+                    schedule_kind: OutboxScheduleKind::UserScheduled,
+                    not_before_ts: Some(planned_ts),
+                    followup_delay_secs: Some(three_days),
+                    followup_remind_at: None,
+                },
+            )
+            .unwrap();
+            match outcome_opt {
+                Some(outcome) => {
+                    let prep = prepare_due_user_scheduled_outbox_send(
+                        &store,
+                        &eml_store,
+                        &row.id,
+                        actual_sent_ts,
+                    )
+                    .unwrap();
+                    assert!(
+                        finalize_outbox_smtp_outcome_at(
+                            &store,
+                            &eml_store,
+                            &acct,
+                            &prep,
+                            "smtp-live",
+                            outcome,
+                            true,
+                            false,
+                            false,
+                            actual_sent_ts,
+                        )
+                        .is_err()
+                    );
+                }
+                None => {
+                    assert!(store.cancel_scheduled_outbox(&row.id).unwrap());
+                }
+            }
+            assert!(
+                store
+                    .get_followup_by_rfc_id(&acct.id, &row.rfc_message_id)
+                    .unwrap()
+                    .is_none(),
+                "failed/unknown/cancelled send must never produce a follow-up reminder"
+            );
+        }
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

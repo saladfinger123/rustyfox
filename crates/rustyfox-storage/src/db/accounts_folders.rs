@@ -270,6 +270,8 @@ impl StorageStore {
             self.conn
                 .execute("DELETE FROM outbox_messages WHERE account_id = ?1", params![account_id])?;
             self.conn
+                .execute("DELETE FROM followup_reminders WHERE account_id = ?1", params![account_id])?;
+            self.conn
                 .execute("DELETE FROM maintenance_tasks WHERE account_id = ?1", params![account_id])?;
             let n = self
                 .conn

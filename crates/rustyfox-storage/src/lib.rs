@@ -30,11 +30,12 @@ pub use db::{
     AuditLogEntry, ContactMergeStats, DIVERGENCE_MASS_MISSING_MIN_COUNT,
     DIVERGENCE_MASS_MISSING_MIN_PERCENT, DIVERGENCE_SERVER_EMPTY_MIN_LOCAL,
     DivergenceUploadCandidate, ExpungedClassification, FilterMatchPreview, FilterRunReport,
-    FolderIdRedirect, FolderStats, FolderSyncSnapshot, GhostFolderMergeItem,
-    GhostFolderReconcileReport, ListedServerFolder, McpAuditRecord, NewOutboxMessage,
-    OutboxMessage, OutboxStatus, PRESERVED_LOCAL_ARCHIVE_ACCOUNT_ID, PendingEmlMove,
-    PendingImapOp, ResolvedRoleFolder, RolledBackMoveOp, SendSlotReservation, StorageError,
-    StorageStore, evaluate_mass_disappearance_trigger,
+    FolderIdRedirect, FolderStats, FolderSyncSnapshot, FollowupReconcileReport, FollowupReminder,
+    FollowupStatus, FollowupTargetLocation, GhostFolderMergeItem, GhostFolderReconcileReport,
+    ListedServerFolder, MISSED_SCHEDULE_GRACE_SECS, McpAuditRecord, NewOutboxMessage,
+    OutboxMessage, OutboxScheduleKind, OutboxStatus, PRESERVED_LOCAL_ARCHIVE_ACCOUNT_ID,
+    PendingEmlMove, PendingImapOp, ResolvedRoleFolder, RolledBackMoveOp, SendSlotReservation,
+    StorageError, StorageStore, UpsertFollowupInput, evaluate_mass_disappearance_trigger,
 };
 pub use eml_store::EmlStore;
 pub use mbox::{

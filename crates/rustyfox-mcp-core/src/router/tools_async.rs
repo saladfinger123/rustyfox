@@ -1895,12 +1895,16 @@ mod tests {
                 eml_rel_path: "Outbox/acc_m1/ob_m1.eml".into(),
                 content_sha256: "abc".into(),
                 status: OutboxStatus::Sending,
+                schedule_kind: rustyfox_storage::OutboxScheduleKind::Undo,
+                interrupted_reason: String::new(),
                 not_before: 0,
                 draft_id: None,
                 sent_message_id: None,
                 sent_folder_imap: None,
                 append_claimed_by: None,
                 append_claimed_at: None,
+                followup_delay_secs: None,
+                followup_remind_at: None,
                 attempts: 1,
                 last_error: String::new(),
                 created_at: 0,
@@ -1946,5 +1950,119 @@ mod tests {
             true,
         );
         assert!(rej_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn mcp_standalone_never_sends_or_modifies_user_scheduled_outbox_or_followups() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_mcp_sched_guard_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = rustyfox_storage::StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = rustyfox_storage::EmlStore::new(&dir).unwrap();
+        let acct = rustyfox_core::model::Account {
+            id: "acc_guard".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "user@example.com".into(),
+            display_name: "User".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            username: "user@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let past_due = chrono::Utc::now().timestamp() - 60;
+        let sched = rustyfox_proto::outbox::enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: "User <user@example.com>".into(),
+                to: vec!["partner@example.org".into()],
+                subject: "用户定时邮件保护测试".into(),
+                text_body: "不得由独立 MCP 误发或修改".into(),
+                ..rustyfox_proto::smtp::OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &rustyfox_proto::outbox::OutboxEnqueueOptions {
+                schedule_kind: rustyfox_storage::OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(past_due),
+                followup_delay_secs: Some(3 * 86400),
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+        let flw = store
+            .upsert_followup_reminder_at(
+                &rustyfox_storage::UpsertFollowupInput {
+                    account_id: acct.id.clone(),
+                    rfc_message_id: "<guard-sent@example.com>".into(),
+                    message_id: None,
+                    subject: "跟进保护测试".into(),
+                    to_addrs: "partner@example.org".into(),
+                    sent_at: past_due - 1000,
+                    remind_at: past_due + 86400,
+                },
+                past_due,
+            )
+            .unwrap();
+        drop(store);
+
+        let policy_path = dir.join("mcp_policy.toml");
+        std::fs::write(
+            &policy_path,
+            "[permissions]\nallow_read = true\nallow_draft = true\n",
+        )
+        .unwrap();
+        let ctx = crate::McpContext::new(dir.clone(), policy_path, "stdio");
+
+        // Run MCP draft & read tool calls in standalone mode.
+        let list_res = crate::router::dispatch_tool_call(
+            &ctx,
+            serde_json::json!({ "name": "list_drafts", "arguments": {} }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(list_res["isError"], true);
+        let create_res = crate::router::dispatch_tool_call(
+            &ctx,
+            serde_json::json!({
+                "name": "create_draft",
+                "arguments": {
+                    "account_id": "acc_guard",
+                    "to": "peer@example.com",
+                    "subject": "MCP Draft",
+                    "text_body": "Hello"
+                }
+            }),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_ne!(create_res["isError"], true);
+
+        // Verify user_scheduled outbox row & follow-up reminder remain completely untouched.
+        let store2 = rustyfox_storage::StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let sched_after = store2.get_outbox_message(&sched.id).unwrap().unwrap();
+        assert_eq!(sched_after.status, rustyfox_storage::OutboxStatus::Scheduled);
+        assert_eq!(sched_after.schedule_kind, rustyfox_storage::OutboxScheduleKind::UserScheduled);
+        assert_eq!(sched_after.not_before, past_due);
+        assert_eq!(sched_after.attempts, 0);
+        let flw_after = store2.get_followup_reminder(&flw.id).unwrap().unwrap();
+        assert_eq!(flw_after.status, rustyfox_storage::FollowupStatus::Pending);
+        assert_eq!(flw_after.remind_at, past_due + 86400);
+
+        drop(store2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

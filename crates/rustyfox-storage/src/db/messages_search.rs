@@ -703,6 +703,18 @@ impl StorageStore {
         Ok(total_changed)
     }
 
+    pub fn set_message_auto_reply(
+        &self,
+        message_id: &str,
+        is_auto_reply: bool,
+    ) -> Result<(), StorageError> {
+        self.conn.execute(
+            "UPDATE messages SET is_auto_reply = ?1 WHERE id = ?2",
+            params![i32::from(is_auto_reply), message_id],
+        )?;
+        Ok(())
+    }
+
     pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
         let own_tx = self.conn.is_autocommit();
         if own_tx {
@@ -792,6 +804,15 @@ impl StorageStore {
             del_fts.execute(params![old_rowid])?;
         }
 
+        let is_auto_reply = rustyfox_core::eml::is_bounce_sender_addr(&h.from_addr)
+            || rustyfox_core::eml::is_postmaster_bounce(&h.from_addr, &h.subject)
+            || (!h.eml_rel_path.trim().is_empty()
+                && self
+                    .read_eml_bytes(&h.eml_rel_path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|raw| rustyfox_core::eml::is_auto_reply_or_bounce_headers(&raw)));
+
         // Use ON CONFLICT(id) DO UPDATE (never INSERT OR REPLACE) so existing rowid & message_labels are preserved.
         {
             let mut ins_msg = self.conn.prepare_cached(
@@ -800,11 +821,11 @@ impl StorageStore {
                     references_json, thread_id, subject, from_name, from_addr, to_addrs,
                     cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
                     size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject,
-                    subject_is_reply, sender_auth
+                    subject_is_reply, sender_auth, is_auto_reply
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26
+                    ?25, ?26, ?27
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     account_id = excluded.account_id,
@@ -831,7 +852,8 @@ impl StorageStore {
                     search_norm = excluded.search_norm,
                     norm_subject = excluded.norm_subject,
                     subject_is_reply = excluded.subject_is_reply,
-                    sender_auth = excluded.sender_auth",
+                    sender_auth = excluded.sender_auth,
+                    is_auto_reply = MAX(messages.is_auto_reply, excluded.is_auto_reply)",
             )?;
             ins_msg.execute(params![
                 h.id,
@@ -860,6 +882,7 @@ impl StorageStore {
                 norm_subject,
                 i32::from(subject_is_reply),
                 sender_auth_to_str(h.sender_auth),
+                i32::from(is_auto_reply),
             ])?;
         }
         let msg_rowid: i64 = match existing_rowid {

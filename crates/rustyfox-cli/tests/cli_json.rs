@@ -211,3 +211,123 @@ fn cli_json_emits_structured_error_envelopes_for_runtime_and_arg_errors() {
 
     let _ = std::fs::remove_dir_all(&data_dir);
 }
+
+#[test]
+fn cli_never_modifies_user_scheduled_outbox_and_rebuild_index_preserves_followups() {
+    let data_dir = temp_dir("cli_sched_guard");
+    let store = rustyfox_storage::StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let eml_store = rustyfox_storage::EmlStore::new(&data_dir).unwrap();
+
+    let acct = rustyfox_core::model::Account {
+        id: "acc_cli_guard".into(),
+        kind: rustyfox_core::model::AccountKind::Imap,
+        email: "owner@example.com".into(),
+        display_name: "Owner".into(),
+        imap_host: "imap.example.com".into(),
+        imap_port: 993,
+        imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+        smtp_host: "smtp.example.com".into(),
+        smtp_port: 465,
+        smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+        username: "owner@example.com".into(),
+        send_imap_id: false,
+        auto_append_sent: false,
+    };
+    store.upsert_account(&acct).unwrap();
+
+    let sent_raw = b"From: owner@example.com\r\nTo: peer@example.org\r\nSubject: CLI Rebuild Guard\r\nMessage-ID: <cli-sent-1@example.com>\r\nDate: Sat, 02 Jan 2027 09:00:00 +0000\r\n\r\nBody";
+    let (sent_rel, sent_sha) = eml_store
+        .write_eml(&acct.id, "Sent", 1_800_000_000, "m_cli_sent_1", sent_raw)
+        .unwrap();
+    let sent_detail = rustyfox_core::eml::parse_eml_bytes(
+        sent_raw,
+        rustyfox_core::eml::ParseEmlParams {
+            id: "m_cli_sent_1".into(),
+            account_id: &acct.id,
+            folder_id: "fld_cli_sent",
+            imap_uid: None,
+            eml_rel_path: sent_rel,
+            content_sha256: sent_sha,
+            is_read: true,
+            is_starred: false,
+        },
+    );
+    store
+        .upsert_folder(&rustyfox_core::model::Folder {
+            id: "fld_cli_sent".into(),
+            account_id: acct.id.clone(),
+            imap_name: "Sent".into(),
+            display_name: "Sent".into(),
+            role: rustyfox_core::model::FolderRole::Sent,
+            uid_validity: Some(1),
+            last_uid: 0,
+            unread_count: 0,
+        })
+        .unwrap();
+    store.insert_message(&sent_detail).unwrap();
+
+    let past_due = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        - 60;
+    let (out_rel, out_sha) = eml_store
+        .write_outbox_eml(&acct.id, "ob_cli_sched", sent_raw)
+        .unwrap();
+    store
+        .enqueue_outbox_message(&rustyfox_storage::NewOutboxMessage {
+            id: "ob_cli_sched".into(),
+            account_id: acct.id.clone(),
+            rfc_message_id: "<cli-sched-1@example.com>".into(),
+            subject: "CLI 定时邮件隔离测试".into(),
+            to_addrs: "[\"peer@example.org\"]".into(),
+            cc_addrs: "[]".into(),
+            bcc_addrs: "[]".into(),
+            eml_rel_path: out_rel,
+            content_sha256: out_sha,
+            not_before: past_due,
+            draft_id: None,
+            sent_folder_imap: Some("Sent".into()),
+            schedule_kind: rustyfox_storage::OutboxScheduleKind::UserScheduled,
+            followup_delay_secs: Some(3 * 86400),
+            followup_remind_at: None,
+        })
+        .unwrap();
+    let flw = store
+        .upsert_followup_reminder_at(
+            &rustyfox_storage::UpsertFollowupInput {
+                account_id: acct.id.clone(),
+                rfc_message_id: "<cli-sent-1@example.com>".into(),
+                message_id: Some("m_cli_sent_1".into()),
+                subject: "CLI Rebuild Guard".into(),
+                to_addrs: "peer@example.org".into(),
+                sent_at: 1_800_000_000,
+                remind_at: 1_800_259_200,
+            },
+            1_800_000_000,
+        )
+        .unwrap();
+    drop(store);
+
+    let out = run_cli(&data_dir, &["--json", "rebuild-index"]);
+    assert!(out.status.success(), "rebuild-index failed: {:?}", String::from_utf8_lossy(&out.stderr));
+
+    let store2 = rustyfox_storage::StorageStore::open_file(&data_dir.join("rustyfox.db")).unwrap();
+    let sched_after = store2.get_outbox_message("ob_cli_sched").unwrap().unwrap();
+    assert_eq!(sched_after.status, rustyfox_storage::OutboxStatus::Scheduled);
+    assert_eq!(sched_after.attempts, 0);
+    assert_eq!(sched_after.not_before, past_due);
+
+    let flw_after = store2.get_followup_reminder(&flw.id).unwrap().unwrap();
+    assert_eq!(flw_after.status, rustyfox_storage::FollowupStatus::Pending);
+    assert!(
+        store2
+            .resolve_followup_message_location(&flw_after)
+            .unwrap()
+            .is_some(),
+        "follow-up reminder must still resolve its message after CLI rebuild-index"
+    );
+
+    drop(store2);
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
