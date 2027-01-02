@@ -7843,13 +7843,13 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
             seed_msg("m_old_otp", "登录验证码", "旧验证码 112233 已过期。", old_ts);
         }
 
-        // Opening upgrades v21 -> v22 and backfills ONLY recent 30 days
+        // Opening upgrades v21 -> latest and backfills ONLY recent 30 days for v22
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 22);
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
 
         let flag = |id: &str| -> i32 {
             store

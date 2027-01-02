@@ -16,6 +16,7 @@ import {
 } from "../utils/emailHtml";
 import { formatFullDateTime, formatShortDate } from "../utils/mail";
 import { AttachmentStrip } from "./AttachmentStrip";
+import { MeetingInviteCard } from "./MeetingInviteCard";
 import { MessageHeaderMeta } from "./MessageHeaderMeta";
 import { SenderAvatar } from "./SenderAvatar";
 
@@ -54,6 +55,7 @@ export interface StackedThreadCardProps {
   onExportEml: (messageId: string, subject: string) => void;
   onPreviewAttachment: (messageId: string, att: AttachmentMeta, tnefInner?: TnefAttachmentInfo) => void;
   onBindIframeEvents: (iframe: HTMLIFrameElement | null, autoResize: boolean) => void;
+  onSelectMessage?: (messageId: string) => void;
 }
 
 export function StackedThreadCard({
@@ -91,6 +93,7 @@ export function StackedThreadCard({
   onExportEml,
   onPreviewAttachment,
   onBindIframeEvents,
+  onSelectMessage,
 }: StackedThreadCardProps) {
   const { t, lang } = useI18n();
   const cardIframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -254,6 +257,19 @@ export function StackedThreadCard({
                 htmlBody={item.sanitized_html}
                 strokeW={strokeW}
                 onPreview={onPreviewAttachment}
+              />
+            </div>
+          )}
+
+          {item.calendar_invite && (
+            <div className="rf-conv-card-meeting">
+              <MeetingInviteCard
+                messageId={item.header.id}
+                senderDisplay={item.header.from_name || item.header.from_addr}
+                inviteState={item.calendar_invite}
+                strokeW={strokeW}
+                compact
+                onSelectMessage={onSelectMessage}
               />
             </div>
           )}

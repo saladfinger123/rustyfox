@@ -11,6 +11,19 @@ import type {
   AttachmentPreviewPayload_Serialize,
   AuditLogEntry_Serialize,
   BulkQueryActionResult,
+  CalendarAttendeeRole,
+  CalendarDateTimeValue_Serialize,
+  CalendarEvent_Serialize,
+  CalendarInviteCardState_Serialize,
+  CalendarJoinLink_Serialize,
+  CalendarMethod,
+  CalendarPartStat,
+  CalendarPerson_Serialize,
+  CalendarRecurrenceFreq,
+  CalendarRecurrence_Serialize,
+  CalendarStatus,
+  CalendarSupersedingInfo,
+  CalendarSupersedingKind,
   ClientImportProgress,
   ClientImportResult_Serialize,
   ClientImportSelection,
@@ -115,6 +128,13 @@ export type {
   AccountKind,
   ApprovalKind,
   BulkQueryActionResult,
+  CalendarAttendeeRole,
+  CalendarMethod,
+  CalendarPartStat,
+  CalendarRecurrenceFreq,
+  CalendarStatus,
+  CalendarSupersedingInfo,
+  CalendarSupersedingKind,
   ClientImportProgress,
   ClientImportSelection,
   ClientKind,
@@ -219,7 +239,14 @@ export type SearchWarning = SearchWarning_Serialize;
 export type OutboxMessage = OutboxMessage_Serialize;
 export type FollowupReminder = FollowupReminder_Serialize;
 export type FollowupReminderView = FollowupReminderView_Serialize;
+export type CalendarDateTimeValue = CalendarDateTimeValue_Serialize;
+export type CalendarEvent = CalendarEvent_Serialize;
+export type CalendarInviteCardState = CalendarInviteCardState_Serialize;
+export type CalendarJoinLink = CalendarJoinLink_Serialize;
+export type CalendarPerson = CalendarPerson_Serialize;
+export type CalendarRecurrence = CalendarRecurrence_Serialize;
 export type PendingImapOp = PendingImapOp_Serialize;
+export type ThreadItem = ThreadItem_Serialize;
 export type RenderedMessage = RenderedMessage_Serialize;
 
 export interface OutboxSendEvent {
@@ -262,7 +289,6 @@ export interface SignatureFocusTarget {
   nonce: number;
 }
 export type SyncSummary = SyncSummary_Serialize;
-export type ThreadItem = ThreadItem_Serialize;
 export type ThreadSummary = ThreadSummary_Serialize;
 export type UpdateCheckResult = UpdateCheckResult_Serialize;
 

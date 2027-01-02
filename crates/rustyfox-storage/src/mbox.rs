@@ -994,6 +994,12 @@ fn flush_imported_message(
     tx_guard.ensure_tx()?;
     let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(raw_eml);
     store.insert_message_with_auto_reply(&detail, is_auto)?;
+    let _ = store.index_calendar_event_from_raw_eml(
+        &detail.header.id,
+        &detail.header.account_id,
+        &detail.header.from_addr,
+        raw_eml,
+    );
     tx_guard.pending_imported += 1;
     tx_guard.pending += 1;
     if tx_guard.pending >= batch_size {
@@ -1488,6 +1494,12 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
         tx_guard.ensure_tx()?;
         let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(&raw_eml);
         store.insert_message_with_auto_reply(&detail, is_auto)?;
+        let _ = store.index_calendar_event_from_raw_eml(
+            &detail.header.id,
+            &detail.header.account_id,
+            &detail.header.from_addr,
+            &raw_eml,
+        );
         tx_guard.pending_imported += 1;
         tx_guard.pending += 1;
         if tx_guard.pending >= batch_size {
@@ -1819,6 +1831,12 @@ pub fn rebuild_index(
 
                 let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(&raw_eml);
                 store.insert_message_with_auto_reply(&detail, is_auto)?;
+                let _ = store.index_calendar_event_from_raw_eml(
+                    &detail.header.id,
+                    &detail.header.account_id,
+                    &detail.header.from_addr,
+                    &raw_eml,
+                );
                 seen_full_paths.insert(eml_path_key.clone());
 
                 if let Some(lbls) = labels_by_path.get(&eml_path_key) {

@@ -992,6 +992,20 @@ pub(crate) struct UpdateProgressEvent {
     pub(crate) total: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize, specta::Type)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum CalendarInviteCardState {
+    Ready {
+        event: Box<rustyfox_core::calendar::CalendarEvent>,
+        blocked_auth_failed: bool,
+        blocked_junk_folder: bool,
+    },
+    PendingFetch {
+        part_index: usize,
+        filename: String,
+    },
+}
+
 #[derive(Debug, Serialize, specta::Type)]
 pub(crate) struct ThreadItem {
     pub(crate) header: MessageHeader,
@@ -1001,6 +1015,8 @@ pub(crate) struct ThreadItem {
     pub(crate) body_loaded: bool,
     pub(crate) reply_to: Option<String>,
     pub(crate) warnings: Vec<rustyfox_core::sender_warnings::MessageWarning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) calendar_invite: Option<CalendarInviteCardState>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]
@@ -1015,6 +1031,8 @@ pub(crate) struct RenderedMessage {
     pub(crate) one_click_unsubscribe_url: Option<String>,
     pub(crate) auth_info: Option<DetectedAuthInfo>,
     pub(crate) warnings: Vec<rustyfox_core::sender_warnings::MessageWarning>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) calendar_invite: Option<CalendarInviteCardState>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

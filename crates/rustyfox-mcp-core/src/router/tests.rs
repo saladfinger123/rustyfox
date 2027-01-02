@@ -3533,6 +3533,175 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn get_message_exposes_untrusted_calendar_event_and_preserves_auth_hiding_and_account_limits() {
+        let dir = std::env::temp_dir().join(format!("rf_mcp_cal_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = rustyfox_storage::EmlStore::new(&dir).unwrap();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        for (aid, email) in [("acc_cal_1", "u1@example.org"), ("acc_cal_2", "u2@example.org")] {
+            store
+                .upsert_account(&Account {
+                    id: aid.into(),
+                    kind: AccountKind::LocalArchive,
+                    email: email.into(),
+                    display_name: aid.into(),
+                    imap_host: String::new(),
+                    imap_port: 993,
+                    imap_tls: TlsMode::ImplicitTls,
+                    smtp_host: String::new(),
+                    smtp_port: 465,
+                    smtp_tls: TlsMode::ImplicitTls,
+                    username: email.into(),
+                    send_imap_id: false,
+                    auto_append_sent: true,
+                })
+                .unwrap();
+            store
+                .upsert_folder(&Folder {
+                    id: format!("fld_{aid}"),
+                    account_id: aid.into(),
+                    imap_name: "INBOX".into(),
+                    display_name: "INBOX".into(),
+                    role: FolderRole::Inbox,
+                    uid_validity: None,
+                    last_uid: 0,
+                    unread_count: 0,
+                })
+                .unwrap();
+        }
+
+        let invite_eml = concat!(
+            "From: Organizer <org@example.org>\r\n",
+            "To: u1@example.org\r\n",
+            "Subject: Project Sync\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"B_CAL\"\r\n\r\n",
+            "--B_CAL\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "See you at the sync.\r\n",
+            "--B_CAL\r\n",
+            "Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n",
+            "UID:mcp-cal-001@example.org\r\nSEQUENCE:0\r\nDTSTAMP:20260105T080000Z\r\n",
+            "DTSTART;TZID=Asia/Shanghai:20260120T140000\r\nDTEND;TZID=Asia/Shanghai:20260120T150000\r\n",
+            "SUMMARY:Project Sync\r\n",
+            "X-GOOGLE-CONFERENCE:https://meet.google.com/abc-defg-hij\r\n",
+            "ORGANIZER;CN=Organizer:mailto:org@example.org\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n",
+            "--B_CAL--\r\n"
+        )
+        .as_bytes();
+
+        let (rel1, sha1) = eml_store
+            .write_eml("acc_cal_1", "INBOX", now_ts, "m_cal_ok", invite_eml)
+            .unwrap();
+        let d1 = rustyfox_core::eml::parse_eml_bytes(
+            invite_eml,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "m_cal_ok".into(),
+                account_id: "acc_cal_1",
+                folder_id: "fld_acc_cal_1",
+                imap_uid: None,
+                eml_rel_path: rel1,
+                content_sha256: sha1,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d1).unwrap();
+
+        // Recent OTP message that ALSO carries an .ics part MUST still be denied when hide_auth_messages=true!
+        let otp_invite_eml = concat!(
+            "From: Security <sec@example.org>\r\n",
+            "To: u1@example.org\r\n",
+            "Subject: 您的登录验证码 842916\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/alternative; boundary=\"B_OTP\"\r\n\r\n",
+            "--B_OTP\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "您的登录验证码是 842916，5分钟内有效。\r\n",
+            "--B_OTP\r\n",
+            "Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n",
+            "UID:mcp-cal-otp@example.org\r\nDTSTART:20260120T140000Z\r\n",
+            "SUMMARY:OTP Sneak\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "--B_OTP--\r\n"
+        )
+        .as_bytes();
+        let (rel_otp, sha_otp) = eml_store
+            .write_eml("acc_cal_1", "INBOX", now_ts, "m_cal_otp", otp_invite_eml)
+            .unwrap();
+        let mut d_otp = rustyfox_core::eml::parse_eml_bytes(
+            otp_invite_eml,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "m_cal_otp".into(),
+                account_id: "acc_cal_1",
+                folder_id: "fld_acc_cal_1",
+                imap_uid: None,
+                eml_rel_path: rel_otp,
+                content_sha256: sha_otp,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        d_otp.header.date_ts = now_ts - 60;
+        store.insert_message(&d_otp).unwrap();
+
+        // Message in disallowed account acc_cal_2
+        let (rel2, sha2) = eml_store
+            .write_eml("acc_cal_2", "INBOX", now_ts, "m_cal_denied", invite_eml)
+            .unwrap();
+        let d2 = rustyfox_core::eml::parse_eml_bytes(
+            invite_eml,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "m_cal_denied".into(),
+                account_id: "acc_cal_2",
+                folder_id: "fld_acc_cal_2",
+                imap_uid: None,
+                eml_rel_path: rel2,
+                content_sha256: sha2,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&d2).unwrap();
+
+        let policy_path = dir.join("mcp_policy.toml");
+        std::fs::write(
+            &policy_path,
+            "[server]\nhttp_enabled = true\nhttp_bind = \"127.0.0.1:47291\"\nrequire_bearer_token = true\n\
+             [permissions]\nallow_read = true\nhide_auth_messages = true\n\
+             [limits]\nallowed_accounts = [\"acc_cal_1\"]\n",
+        )
+        .unwrap();
+
+        let ctx = McpContext::new(dir.clone(), policy_path, "stdio");
+        let resp = call_tool(&ctx, 1, "get_message", json!({ "message_id": "m_cal_ok" })).await;
+        assert_ne!(resp["result"]["isError"], true);
+        let payload: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["untrusted_content"], true);
+        assert!(payload["security_notice"].as_str().unwrap().contains("calendar_event"));
+        let cal = &payload["calendar_event"];
+        assert_eq!(cal["summary"], "Project Sync");
+        assert_eq!(cal["method"], "request");
+        assert_eq!(cal["join_link"]["provider"], "meet");
+
+        // OTP message with calendar invite must remain hidden
+        let resp_otp = call_tool(&ctx, 2, "get_message", json!({ "message_id": "m_cal_otp" })).await;
+        assert_eq!(resp_otp["result"]["isError"], true);
+
+        // Disallowed account must remain denied
+        let resp_acc = call_tool(&ctx, 3, "get_message", json!({ "message_id": "m_cal_denied" })).await;
+        assert_eq!(resp_acc["result"]["isError"], true);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 
 

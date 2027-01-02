@@ -284,6 +284,12 @@ where
         let _ = eml_store.delete_eml(&parsed.header.eml_rel_path);
         return Err(ImapError::Protocol(e.to_string()));
     }
+    let _ = store.index_calendar_event_from_raw_eml(
+        message_id,
+        &parsed.header.account_id,
+        &parsed.header.from_addr,
+        raw_eml,
+    );
     store
         .get_message_detail(message_id)
         .map_err(|e| ImapError::Protocol(e.to_string()))?

@@ -162,6 +162,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::attachments::extract_attachment_to_path,
             commands::attachments::extract_all_attachments_to_dir,
             commands::attachments::open_attachment_with_system_app,
+            commands::attachments::fetch_message_calendar_invite,
+            commands::attachments::open_calendar_invite_with_system_app,
             commands::attachments::read_attachment_preview,
             commands::attachments::read_attachment_binary,
             commands::attachments::list_tnef_attachments,

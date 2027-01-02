@@ -3778,3 +3778,201 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn calendar_invite_card_respects_sync_state_auth_fail_junk_and_superseding() {
+        use rustyfox_core::model::{
+            Account, AttachmentMeta, Folder, FolderRole, MessageDetail, MessageSyncState,
+            SenderAuthStatus,
+        };
+        use rustyfox_storage::{EmlStore, StorageStore};
+        use crate::commands::messages::build_rendered_message_sync;
+        use crate::state::CalendarInviteCardState;
+
+        let root = std::env::temp_dir().join(format!("rf_desktop_cal_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = StorageStore::open_file(&root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&root).unwrap();
+
+        store
+            .upsert_account(&Account::new_local_archive("acc_c", "CalTest"))
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_inbox".into(),
+                account_id: "acc_c".into(),
+                imap_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                role: FolderRole::Inbox,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_junk".into(),
+                account_id: "acc_c".into(),
+                imap_name: "Junk".into(),
+                display_name: "Junk".into(),
+                role: FolderRole::Junk,
+                uid_validity: None,
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let raw_invite = concat!(
+            "From: Alice <alice@example.org>\r\nTo: me@example.org\r\nSubject: Sync\r\n",
+            "MIME-Version: 1.0\r\nContent-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n",
+            "UID:desk-1@example.org\r\nSEQUENCE:0\r\nDTSTAMP:20260105T080000Z\r\n",
+            "DTSTART:20260110T090000Z\r\nDTEND:20260110T100000Z\r\n",
+            "ORGANIZER:mailto:alice@example.org\r\nSUMMARY:Desk Sync\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+        .as_bytes();
+
+        // 1. Auth-failed message in Junk -> card renders, BOTH action-block flags true
+        let (rel_j, sha_j) = eml_store
+            .write_eml("acc_c", "Junk", 1_767_600_000, "m_junk_fail", raw_invite)
+            .unwrap();
+        let mut d_junk = rustyfox_core::eml::parse_eml_bytes(
+            raw_invite,
+            rustyfox_core::eml::ParseEmlParams {
+                id: "m_junk_fail".into(),
+                account_id: "acc_c",
+                folder_id: "fld_junk",
+                imap_uid: None,
+                eml_rel_path: rel_j,
+                content_sha256: sha_j,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        d_junk.header.sender_auth = SenderAuthStatus::Fail;
+        store.insert_message(&d_junk).unwrap();
+
+        let rendered_j = build_rendered_message_sync(&store, Some(&eml_store), "m_junk_fail")
+            .unwrap()
+            .unwrap();
+        match rendered_j.calendar_invite {
+            Some(CalendarInviteCardState::Ready {
+                event,
+                blocked_auth_failed,
+                blocked_junk_folder,
+            }) => {
+                assert_eq!(event.summary, "Desk Sync");
+                assert!(blocked_auth_failed);
+                assert!(blocked_junk_folder);
+            }
+            other => panic!("expected Ready card, got {other:?}"),
+        }
+
+        // 2. BodyOnly with uncached .ics attachment -> PendingFetch
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_body_only".into(),
+                    account_id: "acc_c".into(),
+                    folder_id: "fld_inbox".into(),
+                    imap_uid: Some(55),
+                    rfc_message_id: None,
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_bo".into(),
+                    subject: "BodyOnly Invite".into(),
+                    from_name: None,
+                    from_addr: "alice@example.org".into(),
+                    to_addrs: "me@example.org".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_767_600_100,
+                    snippet: String::new(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: true,
+                    size_bytes: 1024,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                    sync_state: MessageSyncState::BodyOnly,
+                    sender_auth: SenderAuthStatus::Pass,
+                },
+                text_body: "See attached invite".into(),
+                html_body: None,
+                attachments: vec![AttachmentMeta {
+                    id: "att_cal".into(),
+                    message_id: "m_body_only".into(),
+                    filename: "attachment_0.calendar".into(),
+                    content_type: "text/calendar".into(),
+                    size_bytes: 400,
+                    content_id: None,
+                    part_index: 0,
+                    imap_section: Some("1.3".into()),
+                    is_cached: false,
+                    is_inline: false,
+                }],
+            })
+            .unwrap();
+        let rendered_bo = build_rendered_message_sync(&store, Some(&eml_store), "m_body_only")
+            .unwrap()
+            .unwrap();
+        match rendered_bo.calendar_invite {
+            Some(CalendarInviteCardState::PendingFetch { part_index, filename }) => {
+                assert_eq!(part_index, 0);
+                assert_eq!(filename, "invite.ics");
+            }
+            other => panic!("expected PendingFetch, got {other:?}"),
+        }
+
+        // 3. HeadersOnly with .ics metadata -> None (never shown)
+        store
+            .insert_message(&MessageDetail {
+                header: MessageHeader {
+                    id: "m_hdr_only".into(),
+                    account_id: "acc_c".into(),
+                    folder_id: "fld_inbox".into(),
+                    imap_uid: Some(56),
+                    rfc_message_id: None,
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_ho".into(),
+                    subject: "HeadersOnly Invite".into(),
+                    from_name: None,
+                    from_addr: "alice@example.org".into(),
+                    to_addrs: "me@example.org".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_767_600_200,
+                    snippet: String::new(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: true,
+                    size_bytes: 1024,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                    sync_state: MessageSyncState::HeadersOnly,
+                    sender_auth: SenderAuthStatus::Pass,
+                },
+                text_body: String::new(),
+                html_body: None,
+                attachments: vec![AttachmentMeta {
+                    id: "att_cal_h".into(),
+                    message_id: "m_hdr_only".into(),
+                    filename: "invite.ics".into(),
+                    content_type: "text/calendar".into(),
+                    size_bytes: 400,
+                    content_id: None,
+                    part_index: 0,
+                    imap_section: Some("2".into()),
+                    is_cached: false,
+                    is_inline: false,
+                }],
+            })
+            .unwrap();
+        let rendered_ho = build_rendered_message_sync(&store, Some(&eml_store), "m_hdr_only")
+            .unwrap()
+            .unwrap();
+        assert!(rendered_ho.calendar_invite.is_none());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }

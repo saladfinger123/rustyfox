@@ -743,7 +743,7 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_content_only::<GetMessageInput>(
             "get_message",
-            "Read a single message's headers, untrusted display body (aligned with the reading pane; HTML takes precedence when present, with explicit inline hidden CSS stripped—does not claim to catch visual tricks like white-on-white text), optional sanitized HTML, and attachment metadata. Denied when hide_auth_messages=true (default) for recent (30-day) verification code, login link, or password-reset messages; ask the user to check RustyFox directly.",
+            "Read a single message's headers, untrusted display body (aligned with the reading pane; HTML takes precedence when present, with explicit inline hidden CSS stripped—does not claim to catch visual tricks like white-on-white text), optional sanitized HTML, attachment metadata, and optional read-only structured calendar_event parsed strictly from the local .eml (also untrusted external data; never triggers network fetches). Denied when hide_auth_messages=true (default) for recent (30-day) verification code, login link, or password-reset messages; ask the user to check RustyFox directly.",
             read_only.clone(),
         ),
         tool_content_only::<GetThreadInput>(

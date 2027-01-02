@@ -10,6 +10,7 @@ use thiserror::Error;
 use crate::eml_store::EmlStore;
 
 mod accounts_folders;
+mod calendar;
 mod contacts_signatures;
 mod divergence;
 mod drafts_imap;
@@ -67,7 +68,8 @@ const MIGRATION_0019: &str = include_str!("../../migrations/0019_sync_divergence
 const MIGRATION_0020: &str = include_str!("../../migrations/0020_signature_separator.sql");
 const MIGRATION_0021: &str = include_str!("../../migrations/0021_scheduled_send_and_followup.sql");
 const MIGRATION_0022: &str = include_str!("../../migrations/0022_auth_message_privacy.sql");
-const LATEST_SCHEMA_VERSION: i64 = 22;
+const MIGRATION_0023: &str = include_str!("../../migrations/0023_calendar_events.sql");
+const LATEST_SCHEMA_VERSION: i64 = 23;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -548,6 +550,10 @@ impl StorageStore {
                         }
                     }
                     conn.execute_batch("PRAGMA user_version = 22;")?;
+                }
+                if cur < 23 {
+                    conn.execute_batch(MIGRATION_0023)?;
+                    conn.execute_batch("PRAGMA user_version = 23;")?;
                 }
                 Ok(())
             })();

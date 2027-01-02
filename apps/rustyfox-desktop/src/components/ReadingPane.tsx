@@ -179,6 +179,7 @@ import {
   safeEmlFilename,
 } from "../utils/emailHtml";
 import { AttachmentStrip } from "./AttachmentStrip";
+import { MeetingInviteCard } from "./MeetingInviteCard";
 import { StackedThreadCard } from "./StackedThreadCard";
 
 export {
@@ -2700,6 +2701,20 @@ export function ReadingPane({
         </div>
       )}
 
+      {!isStackedConv && detail.calendar_invite && (
+        <div className="rf-reading-meeting-wrap">
+          <div className="rf-reading-measure">
+            <MeetingInviteCard
+              messageId={detail.header.id}
+              senderDisplay={detail.header.from_name || detail.header.from_addr}
+              inviteState={detail.calendar_invite}
+              strokeW={strokeW}
+              onSelectMessage={(mid) => onSelectMessage(mid)}
+            />
+          </div>
+        </div>
+      )}
+
       {detail.header.sync_state === "headers_only" && (
         <div role="status" className="rf-headers-only-banner">
           <div className="rf-reading-measure rf-headers-only-banner-inner">
@@ -3015,6 +3030,7 @@ export function ReadingPane({
                 })
               }
               onBindIframeEvents={bindIframeEvents}
+              onSelectMessage={(mid) => onSelectMessage(mid)}
             />
           ))}
         </div>

@@ -455,6 +455,12 @@ where
                 store
                     .insert_message_with_auto_reply(&detail, is_auto)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
+                let _ = store.index_calendar_event_from_raw_eml(
+                    &detail.header.id,
+                    &detail.header.account_id,
+                    &detail.header.from_addr,
+                    raw_eml,
+                );
                 if mark_manually_fetched {
                     store
                         .mark_message_manually_fetched(&detail.header.id)

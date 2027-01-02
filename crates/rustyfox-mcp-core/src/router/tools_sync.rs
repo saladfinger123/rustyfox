@@ -310,6 +310,21 @@ pub(super) fn dispatch_sync_tool(
                 &known_contacts,
                 &own_accounts,
             );
+            if detail.header.sync_state == rustyfox_core::model::MessageSyncState::Full
+                && !detail.header.eml_rel_path.is_empty()
+                && let Ok(raw) = eml_store.read_eml(&detail.header.eml_rel_path)
+                && let Some(mut cal) = rustyfox_core::calendar::extract_calendar_from_eml(&raw)
+            {
+                if let Ok(sup) = store.find_superseding_calendar_event(
+                    &detail.header.account_id,
+                    &detail.header.id,
+                    &detail.header.from_addr,
+                    &cal,
+                ) {
+                    cal.superseded_by = sup;
+                }
+                framed.calendar_event = Some(cal);
+            }
             Ok(ok(to_tool_payload(framed)?))
         }
         "get_thread" => {

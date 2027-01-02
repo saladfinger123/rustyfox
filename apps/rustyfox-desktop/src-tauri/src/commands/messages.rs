@@ -2,6 +2,10 @@ use std::collections::HashMap;
 
 use base64::Engine;
 use rustyfox_core::{
+    calendar::{
+        MAX_ICS_BYTES, extract_calendar_from_eml, is_calendar_attachment_meta,
+        normalize_calendar_open_filename, parse_ics_bytes,
+    },
     eml::{
         ParseEmlParams, extract_attachments_by_indices, extract_one_click_unsubscribe_url,
         extract_reply_to, parse_eml_bytes,
@@ -9,7 +13,7 @@ use rustyfox_core::{
     html::{build_reply_quote, percent_decode_cid, resolve_cid_images, sanitize_email_html},
     model::{
         Account, AccountKind, AttachmentCenterPage, AttachmentMeta, FolderRole, MessageDetail,
-        MessageHeader, MessageSortBy, MessageSyncState, ResetRoleOverride,
+        MessageHeader, MessageSortBy, MessageSyncState, ResetRoleOverride, SenderAuthStatus,
     },
     otp::detect_auth_info,
     search::{
@@ -27,12 +31,14 @@ use rustyfox_proto::{
     sync::hydrate_message_from_imap_cancellable,
     unsubscribe::{extract_https_domain, send_one_click_unsubscribe},
 };
-use rustyfox_storage::{EmlStore, RolledBackMoveOp, WindowsCredentialStore};
+use rustyfox_storage::{
+    EmlStore, RolledBackMoveOp, WindowsCredentialStore, eml_store::safe_id_dir_segment,
+};
 use tauri::{Emitter, State};
 
 use crate::state::{
-    AppState, BulkQueryActionResult, MessageListPage, RenderedMessage, RestoreFolderItem,
-    ThreadItem, UnsubscribeInfo, UnsubscribeResult,
+    AppState, BulkQueryActionResult, CalendarInviteCardState, MessageListPage, RenderedMessage,
+    RestoreFolderItem, ThreadItem, UnsubscribeInfo, UnsubscribeResult,
 };
 
 fn local_today_bounds_ts() -> Option<(i64, i64)> {
@@ -626,6 +632,105 @@ fn load_known_contacts_and_accounts(
     (known_contacts, own_accounts)
 }
 
+pub(crate) fn calendar_action_blocks(
+    store: &rustyfox_storage::StorageStore,
+    header: &MessageHeader,
+) -> (bool, bool) {
+    let blocked_auth_failed = header.sender_auth == SenderAuthStatus::Fail;
+    let blocked_junk_folder = store
+        .get_folder(&header.folder_id)
+        .ok()
+        .flatten()
+        .and_then(|f| store.effective_folder_role(&f).ok())
+        == Some(FolderRole::Junk);
+    (blocked_auth_failed, blocked_junk_folder)
+}
+
+pub(crate) fn build_ready_calendar_state(
+    store: &rustyfox_storage::StorageStore,
+    header: &MessageHeader,
+    mut event: rustyfox_core::calendar::CalendarEvent,
+) -> CalendarInviteCardState {
+    let _ = store.upsert_message_calendar_event(
+        &header.id,
+        &header.account_id,
+        &header.from_addr,
+        &event,
+    );
+    event.superseded_by = store
+        .find_superseding_calendar_event(
+            &header.account_id,
+            &header.id,
+            &header.from_addr,
+            &event,
+        )
+        .ok()
+        .flatten();
+    let (blocked_auth_failed, blocked_junk_folder) = calendar_action_blocks(store, header);
+    CalendarInviteCardState::Ready {
+        event: Box::new(event),
+        blocked_auth_failed,
+        blocked_junk_folder,
+    }
+}
+
+fn resolve_calendar_invite_card_sync(
+    store: &rustyfox_storage::StorageStore,
+    eml_store: Option<&EmlStore>,
+    detail: &MessageDetail,
+    raw_eml: Option<&[u8]>,
+) -> Option<CalendarInviteCardState> {
+    if detail.header.sync_state == MessageSyncState::HeadersOnly {
+        return None;
+    }
+
+    if let Some(raw) = raw_eml {
+        let ev = extract_calendar_from_eml(raw)?;
+        return Some(build_ready_calendar_state(store, &detail.header, ev));
+    }
+
+    if detail.header.sync_state == MessageSyncState::BodyOnly
+        && let Some(cal_att) = detail
+            .attachments
+            .iter()
+            .find(|a| is_calendar_attachment_meta(a))
+    {
+        let open_name = normalize_calendar_open_filename(Some(&cal_att.filename));
+        // If we already fetched and cached this calendar section on disk, parse locally with zero network.
+        if let Some(es) = eml_store {
+            let cached_path = es
+                .data_root()
+                .join("AttachmentCache")
+                .join(safe_id_dir_segment(&detail.header.id))
+                .join(format!("cal_p{}", cal_att.part_index))
+                .join(&open_name);
+            if let Ok(meta) = std::fs::metadata(&cached_path)
+                && meta.is_file()
+            {
+                if meta.len() as usize > MAX_ICS_BYTES {
+                    return None;
+                }
+                if let Ok(bytes) = std::fs::read(&cached_path) {
+                    let ev = parse_ics_bytes(
+                        &bytes,
+                        None,
+                        None,
+                        Some(&open_name),
+                        Some(cal_att.part_index),
+                    )?;
+                    return Some(build_ready_calendar_state(store, &detail.header, ev));
+                }
+            }
+        }
+        return Some(CalendarInviteCardState::PendingFetch {
+            part_index: cal_att.part_index,
+            filename: open_name,
+        });
+    }
+
+    None
+}
+
 pub(crate) fn build_thread_item_sync(
     store: &rustyfox_storage::StorageStore,
     eml_store: Option<&EmlStore>,
@@ -652,6 +757,8 @@ pub(crate) fn build_thread_item_sync(
         &known_contacts,
         &own_accounts,
     );
+    let calendar_invite =
+        resolve_calendar_invite_card_sync(store, eml_store, &detail, raw_item.as_deref());
     let (sanitized_html, visible_attachments) =
         render_html_and_visible_attachments(eml_store, &detail, raw_item.as_deref());
     Ok(Some(ThreadItem {
@@ -662,6 +769,7 @@ pub(crate) fn build_thread_item_sync(
         body_loaded: true,
         reply_to,
         warnings,
+        calendar_invite,
     }))
 }
 
@@ -707,6 +815,8 @@ pub(crate) fn build_rendered_message_sync(
         &own_accounts,
     );
 
+    let calendar_invite =
+        resolve_calendar_invite_card_sync(store, eml_store, &detail, raw_main.as_deref());
     let (sanitized_html, visible_attachments) =
         render_html_and_visible_attachments(eml_store, &detail, raw_main.as_deref());
     let headers = store
@@ -721,6 +831,7 @@ pub(crate) fn build_rendered_message_sync(
             body_loaded: true,
             reply_to: reply_to.clone(),
             warnings: warnings.clone(),
+            calendar_invite: calendar_invite.clone(),
         }]
     } else {
         headers
@@ -735,6 +846,7 @@ pub(crate) fn build_rendered_message_sync(
                         body_loaded: true,
                         reply_to: reply_to.clone(),
                         warnings: warnings.clone(),
+                        calendar_invite: calendar_invite.clone(),
                     }
                 } else {
                     let item_warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
@@ -753,6 +865,7 @@ pub(crate) fn build_rendered_message_sync(
                         body_loaded: false,
                         reply_to: None,
                         warnings: item_warnings,
+                        calendar_invite: None,
                     }
                 }
             })
@@ -770,6 +883,7 @@ pub(crate) fn build_rendered_message_sync(
         one_click_unsubscribe_url,
         auth_info,
         warnings,
+        calendar_invite,
     }))
 }
 

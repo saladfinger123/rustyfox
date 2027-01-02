@@ -1263,6 +1263,10 @@ export const api = {
 
   openAttachmentWithSystemApp: bridge("openAttachmentWithSystemApp"),
 
+  fetchMessageCalendarInvite: bridge("fetchMessageCalendarInvite"),
+
+  openCalendarInviteWithSystemApp: bridge("openCalendarInviteWithSystemApp"),
+
   getMessageUnsubscribeInfo: bridge("getMessageUnsubscribeInfo"),
 
   unsubscribeOneClick: bridge("unsubscribeOneClick"),

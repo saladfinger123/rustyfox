@@ -42,6 +42,7 @@ import type {
   OutboxSendEvent,
   ParsedSearchQueryResult,
   ProviderPreset,
+  CalendarInviteCardState,
   RenderedMessage,
   SavedSearch,
   SavedSearchScopeStatus,
@@ -1170,8 +1171,8 @@ const TS_LAST_YEAR = Math.floor(new Date(new Date().getFullYear() - 1, 5, 15, 10
 
 const previewDetails: Record<
   string,
-  Omit<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings"> &
-    Partial<Pick<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings">>
+  Omit<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings" | "calendar_invite"> &
+    Partial<Pick<RenderedMessage, "one_click_unsubscribe_url" | "auth_info" | "warnings" | "calendar_invite">>
 > = {
   demo_m1: {
     header: {
@@ -2506,6 +2507,7 @@ export const previewApi = {
     if (!rawItem) return null;
     const attachScenario = getPreviewQueryParam("attachScenario");
     const remoteScenario = getPreviewQueryParam("remoteScenario");
+    const calScenario = getPreviewQueryParam("calScenario");
     let item =
       attachScenario === "multi"
         ? {
@@ -2609,23 +2611,82 @@ export const previewApi = {
           `<img src="https://u123.ct.sendgrid.net/wf/open?upn=xyz" style="opacity:0" alt="" />`,
       };
     }
-    const thread: ThreadItem[] = Object.values(previewDetails)
-      .filter((d) => d.header.thread_id === item.header.thread_id)
-      .sort((a, b) => a.header.date_ts - b.header.date_ts)
-      .map((d) => {
-        const isSelected = d.header.id === item.header.id;
-        return {
-          header: d.header,
-          text_body: isSelected ? item.text_body : "",
-          sanitized_html: isSelected ? item.sanitized_html : null,
-          attachments: isSelected ? item.attachments : [],
-          body_loaded: isSelected,
-          reply_to: isSelected ? (item.reply_to ?? null) : null,
-          warnings: isSelected
-            ? (item.warnings ?? [])
-            : (d.warnings ?? []).filter((w) => w.kind !== "reply_to_mismatch"),
-        };
-      });
+    const calPatch = buildPreviewCalendarScenario(calScenario);
+    if (calPatch) {
+      item = {
+        ...item,
+        header: {
+          ...item.header,
+          subject: calPatch.subject,
+          from_name: calPatch.fromName,
+          from_addr: calPatch.fromAddr,
+          sender_auth: calPatch.senderAuth,
+          has_attachment: false,
+        },
+        attachments: [],
+        text_body: calPatch.bodyText,
+        sanitized_html: calPatch.bodyHtml,
+        calendar_invite: calPatch.invite,
+      };
+    }
+    const thread: ThreadItem[] =
+      calScenario === "stacked" && calPatch
+        ? [
+            {
+              header: {
+                ...item.header,
+                id: `${messageId}_stack_0`,
+                subject: calPatch.subject,
+                from_name: "陈工",
+                from_addr: "chen@team.example.org",
+                date_ts: item.header.date_ts - 7200,
+                snippet: "建议周二下午组织一次 Q1 客户端架构评审，确认会议时间后发日程。",
+              },
+              text_body: "建议周二下午组织一次 Q1 客户端架构评审，确认会议时间后发日程。",
+              sanitized_html: "<p>建议周二下午组织一次 Q1 客户端架构评审，确认会议时间后发日程。</p>",
+              attachments: [],
+              body_loaded: true,
+              reply_to: null,
+              warnings: [],
+              calendar_invite: undefined,
+            },
+            {
+              header: {
+                ...item.header,
+                id: messageId,
+                subject: `Re: ${calPatch.subject}`,
+                from_name: "林薇 · 产品组",
+                from_addr: "lin.wei@team.example.org",
+                date_ts: item.header.date_ts,
+                snippet: "已发送 Q1 客户端架构评审会邀请，请查收日程卡片。",
+              },
+              text_body: calPatch.bodyText,
+              sanitized_html: calPatch.bodyHtml,
+              attachments: [],
+              body_loaded: true,
+              reply_to: null,
+              warnings: [],
+              calendar_invite: calPatch.invite,
+            },
+          ]
+        : Object.values(previewDetails)
+            .filter((d) => d.header.thread_id === item.header.thread_id)
+            .sort((a, b) => a.header.date_ts - b.header.date_ts)
+            .map((d) => {
+              const isSelected = d.header.id === item.header.id;
+              return {
+                header: d.header,
+                text_body: isSelected ? item.text_body : "",
+                sanitized_html: isSelected ? item.sanitized_html : null,
+                attachments: isSelected ? item.attachments : [],
+                body_loaded: isSelected,
+                reply_to: isSelected ? (item.reply_to ?? null) : null,
+                warnings: isSelected
+                  ? (item.warnings ?? [])
+                  : (d.warnings ?? []).filter((w) => w.kind !== "reply_to_mismatch"),
+                calendar_invite: isSelected ? item.calendar_invite : undefined,
+              };
+            });
     return {
       ...item,
       labels: previewLabelsFor(messageId),
@@ -2633,6 +2694,7 @@ export const previewApi = {
       one_click_unsubscribe_url: item.one_click_unsubscribe_url ?? null,
       auth_info: item.auth_info ?? null,
       warnings: item.warnings ?? [],
+      calendar_invite: item.calendar_invite,
     };
   },
 
@@ -4767,6 +4829,18 @@ export const previewApi = {
     return `%LOCALAPPDATA%\\RustyFox\\AttachmentCache\\${messageId}\\${filename}`;
   },
 
+  async fetchMessageCalendarInvite(
+    messageId: string,
+    _partIndex: number,
+  ): Promise<CalendarInviteCardState | null> {
+    const item = previewDetails[messageId];
+    return item?.calendar_invite ?? null;
+  },
+
+  async openCalendarInviteWithSystemApp(messageId: string): Promise<string> {
+    return `%LOCALAPPDATA%\\RustyFox\\AttachmentCache\\${messageId}\\cal\\invite.ics`;
+  },
+
   async getMessageUnsubscribeInfo(messageId: string): Promise<{ url: string; domain: string } | null> {
     const item = previewDetails[messageId];
     if (!item?.one_click_unsubscribe_url) return null;
@@ -4785,6 +4859,237 @@ export const previewApi = {
     return { status: 200, domain: info.domain };
   },
 };
+
+function buildPreviewCalendarScenario(scenario: string | null): {
+  subject: string;
+  fromName: string;
+  fromAddr: string;
+  senderAuth: "pass" | "fail" | "unverifiable";
+  bodyText: string;
+  bodyHtml: string;
+  invite: CalendarInviteCardState;
+} | null {
+  if (!scenario) return null;
+  const baseAttendees = [
+    { name: "Sam", email: "demo@rustyfox.local", role: "required" as const, partstat: "accepted" as const },
+    { name: "陈工", email: "chen@team.example.org", role: "required" as const, partstat: "needs_action" as const },
+    { name: "赵明", email: "zhao@team.example.org", role: "optional" as const, partstat: "tentative" as const },
+    { name: "王敏", email: "wang@team.example.org", role: "required" as const, partstat: "accepted" as const },
+    { name: "李强", email: "li@team.example.org", role: "optional" as const, partstat: "needs_action" as const },
+    { name: "周洁", email: "zhou@team.example.org", role: "optional" as const, partstat: "accepted" as const },
+  ];
+  const baseEvent = {
+    uid: "preview-cal-01@team.example.org",
+    method: "request" as const,
+    status: "confirmed" as const,
+    sequence: 0,
+    dtstamp_ts: 1_798_880_000,
+    summary: "Q1 客户端架构与阅读体验评审",
+    start: {
+      wall: "2027-01-12T14:00:00",
+      is_date: false,
+      is_floating: false,
+      is_utc: false,
+      tzid: "Asia/Shanghai",
+      resolved_iana: "Asia/Shanghai",
+      utc_offset_secs: 8 * 3600,
+      utc_ts: 1_799_733_600,
+      timezone_unrecognized: false,
+    },
+    end: {
+      wall: "2027-01-12T15:00:00",
+      is_date: false,
+      is_floating: false,
+      is_utc: false,
+      tzid: "Asia/Shanghai",
+      resolved_iana: "Asia/Shanghai",
+      utc_offset_secs: 8 * 3600,
+      utc_ts: 1_799_737_200,
+      timezone_unrecognized: false,
+    },
+    location: "线上会议室 · Microsoft Teams",
+    join_link: {
+      url: "https://teams.microsoft.com/l/meetup-join/example-preview-sync",
+      domain: "teams.microsoft.com",
+      is_known_provider: true,
+      provider: "teams",
+    },
+    organizer: { name: "林薇", email: "lin.wei@team.example.org" },
+    attendees: baseAttendees,
+    total_attendees: baseAttendees.length,
+    additional_events_count: 0,
+    open_filename: "invite.ics",
+  };
+
+  switch (scenario) {
+    case "invite":
+    case "stacked":
+      return {
+        subject: "邀请：Q1 客户端架构与阅读体验评审",
+        fromName: "林薇 · 产品组",
+        fromAddr: "lin.wei@team.example.org",
+        senderAuth: "pass",
+        bodyText: "各位好，请准时参加周二下午的架构评审会，议程详见邮件正文。",
+        bodyHtml: "<p>各位好，</p><p>请准时参加周二下午的 <strong>Q1 客户端架构与阅读体验评审</strong>，主要议题包括阅读窗格布局、本地搜索性能与 MCP 权限模型。</p>",
+        invite: {
+          state: "ready",
+          event: baseEvent,
+          blocked_auth_failed: false,
+          blocked_junk_folder: false,
+        },
+      };
+    case "recurring":
+      return {
+        subject: "邀请：研发周例会（每周二、四）",
+        fromName: "林薇 · 产品组",
+        fromAddr: "lin.wei@team.example.org",
+        senderAuth: "pass",
+        bodyText: "研发双周同步例会，每周二与周四上午同步进展与阻塞项。",
+        bodyHtml: "<p>研发例会固定在每周二、周四召开，持续 12 次。请会前更新各自模块的进度看板。</p>",
+        invite: {
+          state: "ready",
+          event: {
+            ...baseEvent,
+            summary: "研发周例会 · 进度与阻塞同步",
+            location: "飞书视频会议",
+            join_link: {
+              url: "https://vc.feishu.cn/j/100200300",
+              domain: "vc.feishu.cn",
+              is_known_provider: true,
+              provider: "feishu",
+            },
+            recurrence: {
+              freq: "weekly",
+              interval: 1,
+              by_day: ["TU", "TH"],
+              by_month_day: [],
+              by_month: [],
+              count: 12,
+              is_complex: false,
+            },
+          },
+          blocked_auth_failed: false,
+          blocked_junk_folder: false,
+        },
+      };
+    case "allday":
+      return {
+        subject: "日程：2027 年度技术峰会（全天）",
+        fromName: "会务组",
+        fromAddr: "events@conf.example.org",
+        senderAuth: "pass",
+        bodyText: "年度技术峰会连续三天全天举办，日程表见正文。",
+        bodyHtml: "<p>欢迎参加 <strong>2027 年度技术峰会</strong>，签到将于首日 08:30 开始。</p>",
+        invite: {
+          state: "ready",
+          event: {
+            ...baseEvent,
+            method: "publish",
+            summary: "2027 年度技术峰会",
+            start: {
+              wall: "2027-01-18",
+              is_date: true,
+              is_floating: false,
+              is_utc: false,
+              timezone_unrecognized: false,
+            },
+            end: {
+              wall: "2027-01-21",
+              is_date: true,
+              is_floating: false,
+              is_utc: false,
+              timezone_unrecognized: false,
+            },
+            all_day_inclusive_end_date: "2027-01-20",
+            location: "示例国际会议中心 A 厅",
+            join_link: {
+              url: "https://portal.conf.example.org/schedule",
+              domain: "portal.conf.example.org",
+              is_known_provider: false,
+            },
+            organizer: { name: "会务组", email: "events@conf.example.org" },
+            attendees: baseAttendees.slice(0, 2),
+            total_attendees: 2,
+          },
+          blocked_auth_failed: false,
+          blocked_junk_folder: false,
+        },
+      };
+    case "cancelled":
+      return {
+        subject: "已取消：供应商接口联调会",
+        fromName: "林薇 · 产品组",
+        fromAddr: "lin.wei@team.example.org",
+        senderAuth: "pass",
+        bodyText: "因测试环境维护，本次联调会已取消，改期后另行发送邀请。",
+        bodyHtml: "<p>因测试环境临时维护，本次供应商接口联调会已取消，改期后将重新发送日程邀请。</p>",
+        invite: {
+          state: "ready",
+          event: {
+            ...baseEvent,
+            method: "cancel",
+            status: "cancelled",
+            sequence: 2,
+            summary: "供应商接口联调会",
+            recurrence_id: "utc:1799733600",
+          },
+          blocked_auth_failed: false,
+          blocked_junk_folder: false,
+        },
+      };
+    case "updated":
+      return {
+        subject: "邀请：Q1 客户端架构与阅读体验评审（旧版本）",
+        fromName: "林薇 · 产品组",
+        fromAddr: "lin.wei@team.example.org",
+        senderAuth: "pass",
+        bodyText: "原定周二下午的架构评审会邀请（后续已发送改期邮件）。",
+        bodyHtml: "<p>原定周二下午的架构评审会，若时间有调整请以最新邮件为准。</p>",
+        invite: {
+          state: "ready",
+          event: {
+            ...baseEvent,
+            additional_events_count: 2,
+            superseded_by: {
+              message_id: "demo_m2",
+              kind: "updated",
+              subject: "已更新：Q1 客户端架构与阅读体验评审（改至周三）",
+              date_ts: 1_798_900_000,
+            },
+          },
+          blocked_auth_failed: false,
+          blocked_junk_folder: false,
+        },
+      };
+    case "auth_failed":
+      return {
+        subject: "邀请：紧急财务对账线上会议",
+        fromName: "财务审核",
+        fromAddr: "billing@unverified.example.org",
+        senderAuth: "fail",
+        bodyText: "请立即点击会议链接加入对账会议。",
+        bodyHtml: "<p>请尽快加入线上会议核对账户信息。</p>",
+        invite: {
+          state: "ready",
+          event: {
+            ...baseEvent,
+            summary: "紧急财务对账线上会议",
+            organizer: { name: "财务审核", email: "billing@unverified.example.org" },
+            join_link: {
+              url: "https://zoom.us/j/999000111",
+              domain: "zoom.us",
+              is_known_provider: true,
+              provider: "zoom",
+            },
+          },
+          blocked_auth_failed: true,
+          blocked_junk_folder: false,
+        },
+      };
+    default:
+      return null;
+  }
+}
 
 function evalPreviewCond(
   c: FilterCondition,

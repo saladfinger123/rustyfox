@@ -11,6 +11,53 @@ use rustyfox_storage::{EmlStore, McpAuditRecord, StorageStore};
 
 use crate::state::prepare_demo_dir;
 
+fn build_demo_meeting_invite_eml() -> Vec<u8> {
+    concat!(
+        "From: 林薇 · 产品组 <lin.wei@team.example.org>\r\n",
+        "To: demo@rustyfox.local\r\n",
+        "Subject: 邀请：Q1 客户端迭代路线图评审会\r\n",
+        "Message-ID: <demo8-invite@team.example.org>\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: multipart/alternative; boundary=\"----=_RustyFox_Demo_Cal_001\"\r\n",
+        "\r\n",
+        "------=_RustyFox_Demo_Cal_001\r\n",
+        "Content-Type: text/plain; charset=\"utf-8\"\r\n",
+        "\r\n",
+        "各位好，请准时参加下周二的 Q1 客户端迭代路线图评审会，议程包括离线同步、搜索体验与安全策略复盘。\r\n",
+        "------=_RustyFox_Demo_Cal_001\r\n",
+        "Content-Type: text/html; charset=\"utf-8\"\r\n",
+        "\r\n",
+        "<div><p>各位好，</p><p>请准时参加下周二的 <strong>Q1 客户端迭代路线图评审会</strong>，重点讨论以下三项议题：</p><ul><li>阅读区交互与会议日程展示细节</li><li>大归档本地索引性能基线</li><li>MCP 只读扩展与隐私边界复查</li></ul></div>\r\n",
+        "------=_RustyFox_Demo_Cal_001\r\n",
+        "Content-Type: text/calendar; method=REQUEST; charset=\"utf-8\"\r\n",
+        "\r\n",
+        "BEGIN:VCALENDAR\r\n",
+        "PRODID:-//Example Org//Calendar Demo//EN\r\n",
+        "VERSION:2.0\r\n",
+        "METHOD:REQUEST\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:demo-roadmap-review-2027@team.example.org\r\n",
+        "SEQUENCE:0\r\n",
+        "DTSTAMP:20270102T060000Z\r\n",
+        "DTSTART;TZID=Asia/Shanghai:20270112T140000\r\n",
+        "DTEND;TZID=Asia/Shanghai:20270112T150000\r\n",
+        "RRULE:FREQ=WEEKLY;BYDAY=TU;COUNT=6\r\n",
+        "SUMMARY:Q1 客户端迭代路线图评审会\r\n",
+        "LOCATION:线上会议室 · Teams\r\n",
+        "X-MICROSOFT-SKYPETEAMSMEETINGURL:https://teams.microsoft.com/l/meetup-join/example-roadmap-review\r\n",
+        "ORGANIZER;CN=\"林薇\":mailto:lin.wei@team.example.org\r\n",
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=\"Sam\":mailto:demo@rustyfox.local\r\n",
+        "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;CN=\"陈工\":mailto:chen@team.example.org\r\n",
+        "ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=TENTATIVE;CN=\"赵明\":mailto:zhao@team.example.org\r\n",
+        "STATUS:CONFIRMED\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n",
+        "------=_RustyFox_Demo_Cal_001--\r\n"
+    )
+    .as_bytes()
+    .to_vec()
+}
+
 fn build_demo_multipart_invoice_eml(text_body: &str) -> Vec<u8> {
     // Real RFC 5322 multipart/mixed payload so clicking attachment chips in Demo Mode
     // extracts genuine bytes on-demand via `extract_attachment_bytes`.
@@ -326,6 +373,43 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
             "2025/项目合同",
             None,
         ),
+        (
+            MessageDetail {
+                header: MessageHeader {
+                    id: "demo_m8".into(),
+                    account_id: "demo_acc_1".into(),
+                    folder_id: "demo_inbox".into(),
+                    imap_uid: Some(108),
+                    rfc_message_id: Some("<demo8-invite@team.example.org>".into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: "thr_demo_8".into(),
+                    subject: "邀请：Q1 客户端迭代路线图评审会".into(),
+                    from_name: Some("林薇 · 产品组".into()),
+                    from_addr: "lin.wei@team.example.org".into(),
+                    to_addrs: "demo@rustyfox.local".into(),
+                    cc_addrs: String::new(),
+                    date_ts: 1_798_880_000,
+                    snippet: "请准时参加下周二的 Q1 客户端迭代路线图评审会（含日历邀请）。".into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 2_400,
+                    eml_rel_path: String::new(),
+                    content_sha256: String::new(),
+                    sync_state: MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Pass,
+                },
+                text_body: "各位好，请准时参加下周二的 Q1 客户端迭代路线图评审会，议程包括离线同步、搜索体验与安全策略复盘。".into(),
+                html_body: Some(
+                    "<div><p>各位好，</p><p>请准时参加下周二的 <strong>Q1 客户端迭代路线图评审会</strong>，重点讨论以下三项议题：</p><ul><li>阅读区交互与会议日程展示细节</li><li>大归档本地索引性能基线</li><li>MCP 只读扩展与隐私边界复查</li></ul></div>"
+                        .into(),
+                ),
+                attachments: vec![],
+            },
+            "INBOX",
+            Some(build_demo_meeting_invite_eml()),
+        ),
     ];
 
     for (mut detail, folder_seg, custom_raw) in demo_specs {
@@ -353,6 +437,12 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
         detail.header.eml_rel_path = rel_path;
         detail.header.content_sha256 = sha256;
         store.insert_message(&detail).map_err(|e| e.to_string())?;
+        let _ = store.index_calendar_event_from_raw_eml(
+            &detail.header.id,
+            &detail.header.account_id,
+            &detail.header.from_addr,
+            &raw_bytes,
+        );
     }
 
     // Seed partial-sync demo messages (BodyOnly and HeadersOnly) without writing partial .eml files

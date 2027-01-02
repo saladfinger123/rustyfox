@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_results;
+pub mod calendar;
 pub mod display;
 pub mod eml;
 pub mod filters;

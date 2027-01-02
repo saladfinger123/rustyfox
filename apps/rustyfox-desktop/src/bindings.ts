@@ -123,6 +123,18 @@ export const commands = {
 	extractAttachmentToPath: (messageId: string, partIndex: number, destPath: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("extract_attachment_to_path", { messageId, partIndex, destPath }, options),
 	extractAllAttachmentsToDir: (messageId: string, destDir: string, options?: InvokeOptions) => __TAURI_INVOKE<string[]>("extract_all_attachments_to_dir", { messageId, destDir }, options),
 	openAttachmentWithSystemApp: (messageId: string, partIndex: number, filename: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_attachment_with_system_app", { messageId, partIndex, filename }, options),
+	/**
+	 * On-demand fetch & parse of an uncached calendar part (`.ics` / `text/calendar`) for a
+	 * `body_only` message. Never blocks the message body; caches fetched `.ics` bytes with MOTW
+	 * so subsequent opens and system calendar launch stay local.
+	 */
+	fetchMessageCalendarInvite: (messageId: string, partIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<CalendarInviteCardState_Serialize | null>("fetch_message_calendar_invite", { messageId, partIndex }, options),
+	/**
+	 * Open a message's calendar invite (either an `.ics` attachment or an unnamed
+	 * `multipart/alternative` `text/calendar` part) in the system default calendar application.
+	 * Reuses MOTW (`:Zone.Identifier`) marking and refuses auth-failed or junk-folder messages.
+	 */
+	openCalendarInviteWithSystemApp: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("open_calendar_invite_with_system_app", { messageId }, options),
 	readAttachmentPreview: (messageId: string, partIndex: number, binaryTransfer: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<AttachmentPreviewPayload_Serialize>("read_attachment_preview", { messageId, partIndex, binaryTransfer }, options),
 	readAttachmentBinary: (messageId: string, partIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<unknown>("read_attachment_binary", { messageId, partIndex }, options),
 	listTnefAttachments: (messageId: string, partIndex: number, options?: InvokeOptions) => __TAURI_INVOKE<TnefListing>("list_tnef_attachments", { messageId, partIndex }, options),
@@ -509,6 +521,167 @@ export type BulkQueryActionResult = {
 	affected: number,
 	moved_items: RestoreFolderItem[],
 };
+
+export type CalendarAttendeeRole = "chair" | "required" | "optional" | "non_participant";
+
+export type CalendarDateTimeValue = CalendarDateTimeValue_Serialize | CalendarDateTimeValue_Deserialize;
+
+export type CalendarDateTimeValue_Deserialize = {
+	/**  Original wall-clock value (`"YYYY-MM-DD"` when `is_date`, else `"YYYY-MM-DDTHH:MM:SS"`). */
+	wall: string,
+	is_date: boolean,
+	is_floating: boolean,
+	is_utc: boolean,
+	tzid?: string | null,
+	resolved_iana?: string | null,
+	utc_offset_secs?: number | null,
+	utc_ts?: number | null,
+	timezone_unrecognized: boolean,
+};
+
+export type CalendarDateTimeValue_Serialize = {
+	/**  Original wall-clock value (`"YYYY-MM-DD"` when `is_date`, else `"YYYY-MM-DDTHH:MM:SS"`). */
+	wall: string,
+	is_date: boolean,
+	is_floating: boolean,
+	is_utc: boolean,
+	tzid?: string,
+	resolved_iana?: string,
+	utc_offset_secs?: number,
+	utc_ts?: number,
+	timezone_unrecognized: boolean,
+};
+
+export type CalendarEvent = CalendarEvent_Serialize | CalendarEvent_Deserialize;
+
+export type CalendarEvent_Deserialize = {
+	uid?: string | null,
+	method: CalendarMethod,
+	status?: CalendarStatus | null,
+	sequence: number,
+	dtstamp_ts?: number | null,
+	summary: string,
+	start: CalendarDateTimeValue_Deserialize,
+	end?: CalendarDateTimeValue_Deserialize | null,
+	all_day_inclusive_end_date?: string | null,
+	location?: string | null,
+	join_link?: CalendarJoinLink_Deserialize | null,
+	organizer?: CalendarPerson_Deserialize | null,
+	attendees?: CalendarPerson_Deserialize[],
+	total_attendees: number,
+	recurrence?: CalendarRecurrence_Deserialize | null,
+	recurrence_id?: string | null,
+	additional_events_count: number,
+	open_filename: string,
+	attachment_part_index?: number | null,
+	mime_part_index?: number | null,
+	superseded_by?: CalendarSupersedingInfo | null,
+};
+
+export type CalendarEvent_Serialize = {
+	uid?: string,
+	method: CalendarMethod,
+	status?: CalendarStatus,
+	sequence: number,
+	dtstamp_ts?: number,
+	summary: string,
+	start: CalendarDateTimeValue_Serialize,
+	end?: CalendarDateTimeValue_Serialize,
+	all_day_inclusive_end_date?: string,
+	location?: string,
+	join_link?: CalendarJoinLink_Serialize,
+	organizer?: CalendarPerson_Serialize,
+	attendees: CalendarPerson_Serialize[],
+	total_attendees: number,
+	recurrence?: CalendarRecurrence_Serialize,
+	recurrence_id?: string,
+	additional_events_count: number,
+	open_filename: string,
+	attachment_part_index?: number,
+	mime_part_index?: number,
+	superseded_by?: CalendarSupersedingInfo,
+};
+
+export type CalendarInviteCardState = CalendarInviteCardState_Serialize | CalendarInviteCardState_Deserialize;
+
+export type CalendarInviteCardState_Deserialize = { state: "ready"; event: CalendarEvent_Deserialize; blocked_auth_failed: boolean; blocked_junk_folder: boolean } | { state: "pending_fetch"; part_index: number; filename: string };
+
+export type CalendarInviteCardState_Serialize = { state: "ready"; event: CalendarEvent_Serialize; blocked_auth_failed: boolean; blocked_junk_folder: boolean } | { state: "pending_fetch"; part_index: number; filename: string };
+
+export type CalendarJoinLink = CalendarJoinLink_Serialize | CalendarJoinLink_Deserialize;
+
+export type CalendarJoinLink_Deserialize = {
+	url: string,
+	domain: string,
+	is_known_provider: boolean,
+	provider?: string | null,
+};
+
+export type CalendarJoinLink_Serialize = {
+	url: string,
+	domain: string,
+	is_known_provider: boolean,
+	provider?: string,
+};
+
+export type CalendarMethod = "request" | "cancel" | "reply" | "publish" | "other";
+
+export type CalendarPartStat = "accepted" | "declined" | "tentative" | "needs_action" | "delegated" | "unknown";
+
+export type CalendarPerson = CalendarPerson_Serialize | CalendarPerson_Deserialize;
+
+export type CalendarPerson_Deserialize = {
+	name?: string | null,
+	email?: string | null,
+	role?: CalendarAttendeeRole | null,
+	partstat?: CalendarPartStat | null,
+};
+
+export type CalendarPerson_Serialize = {
+	name: string | null,
+	email: string | null,
+	role?: CalendarAttendeeRole,
+	partstat?: CalendarPartStat,
+};
+
+export type CalendarRecurrence = CalendarRecurrence_Serialize | CalendarRecurrence_Deserialize;
+
+export type CalendarRecurrenceFreq = "daily" | "weekly" | "monthly" | "yearly" | "other";
+
+export type CalendarRecurrence_Deserialize = {
+	freq: CalendarRecurrenceFreq,
+	interval: number,
+	by_day?: string[],
+	by_month_day?: number[],
+	by_month?: number[],
+	count?: number | null,
+	until_date?: string | null,
+	until_utc_ts?: number | null,
+	is_complex: boolean,
+};
+
+export type CalendarRecurrence_Serialize = {
+	freq: CalendarRecurrenceFreq,
+	interval: number,
+	by_day: string[],
+	by_month_day: number[],
+	by_month: number[],
+	count?: number,
+	until_date?: string,
+	until_utc_ts?: number,
+	is_complex: boolean,
+};
+
+export type CalendarStatus = "confirmed" | "tentative" | "cancelled";
+
+export type CalendarSupersedingInfo = {
+	message_id: string,
+	kind: CalendarSupersedingKind,
+	subject: string,
+	date_ts: number,
+};
+
+export type CalendarSupersedingKind = "updated" | "cancelled";
 
 export type ClientImportProgress = {
 	phase: string,
@@ -1784,6 +1957,7 @@ export type RenderedMessage_Deserialize = {
 	one_click_unsubscribe_url?: string | null,
 	auth_info?: DetectedAuthInfo_Deserialize | null,
 	warnings: MessageWarning_Deserialize[],
+	calendar_invite?: CalendarInviteCardState_Deserialize | null,
 };
 
 export type RenderedMessage_Serialize = {
@@ -1797,6 +1971,7 @@ export type RenderedMessage_Serialize = {
 	one_click_unsubscribe_url: string | null,
 	auth_info: DetectedAuthInfo_Serialize | null,
 	warnings: MessageWarning_Serialize[],
+	calendar_invite?: CalendarInviteCardState_Serialize,
 };
 
 export type ResetRoleOverride = {
@@ -2277,6 +2452,7 @@ export type ThreadItem_Deserialize = {
 	body_loaded: boolean,
 	reply_to?: string | null,
 	warnings: MessageWarning_Deserialize[],
+	calendar_invite?: CalendarInviteCardState_Deserialize | null,
 };
 
 export type ThreadItem_Serialize = {
@@ -2287,6 +2463,7 @@ export type ThreadItem_Serialize = {
 	body_loaded: boolean,
 	reply_to: string | null,
 	warnings: MessageWarning_Serialize[],
+	calendar_invite?: CalendarInviteCardState_Serialize,
 };
 
 export type ThreadSummary = ThreadSummary_Serialize | ThreadSummary_Deserialize;

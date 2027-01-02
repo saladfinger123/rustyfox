@@ -6,21 +6,25 @@ use std::{
 
 use base64::Engine;
 use rustyfox_core::{
+    calendar::{
+        MAX_ICS_BYTES, extract_calendar_part_bytes_from_eml, is_calendar_attachment_meta,
+        normalize_calendar_open_filename, parse_ics_bytes,
+    },
     eml::extract_attachment_bytes,
     mime::{decode_bytes_with_charset, sanitize_windows_filename},
-    model::{AccountKind, AttachmentMeta},
+    model::{AccountKind, AttachmentMeta, MessageSyncState},
     tnef::{
         TnefExtractedFile, TnefListing, extract_tnef_file_by_index, has_tnef_signature,
         is_tnef_attachment, list_tnef_attachments as parse_tnef_listing,
     },
 };
 use rustyfox_proto::sync::fetch_imap_attachment_section_cancellable;
-use rustyfox_storage::{WindowsCredentialStore, eml_store::safe_id_dir_segment};
+use rustyfox_storage::{EmlStore, WindowsCredentialStore, eml_store::safe_id_dir_segment};
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
-use crate::state::{AppState, AttachmentPreviewPayload};
+use crate::state::{AppState, AttachmentPreviewPayload, CalendarInviteCardState};
 
 #[cfg(target_os = "windows")]
 fn write_motw_ads(dest: &Path) {
@@ -1063,4 +1067,191 @@ pub(crate) async fn read_tnef_attachment_binary(
         is_zh,
     )?;
     Ok(tauri::ipc::Response::new(inner.bytes))
+}
+
+/// On-demand fetch & parse of an uncached calendar part (`.ics` / `text/calendar`) for a
+/// `body_only` message. Never blocks the message body; caches fetched `.ics` bytes with MOTW
+/// so subsequent opens and system calendar launch stay local.
+#[tauri::command]
+pub(crate) async fn fetch_message_calendar_invite(
+    state: State<'_, AppState>,
+    message_id: String,
+    part_index: usize,
+) -> Result<Option<CalendarInviteCardState>, String> {
+    let (resolved_name, _ct, bytes) =
+        resolve_attachment_bytes(&state, &message_id, part_index).await?;
+    if bytes.len() > MAX_ICS_BYTES {
+        return Ok(None);
+    }
+    let safe_name = normalize_calendar_open_filename(Some(&resolved_name));
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let mid = message_id.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<Option<CalendarInviteCardState>, String> {
+        let cache_dir = data_dir
+            .join("AttachmentCache")
+            .join(safe_id_dir_segment(&mid))
+            .join(format!("cal_p{part_index}"));
+        let dest_path = cache_dir.join(&safe_name);
+        let _ = write_bytes_with_motw(&dest_path, &bytes);
+
+        let Some(event) = parse_ics_bytes(&bytes, None, None, Some(&safe_name), Some(part_index))
+        else {
+            return Ok(None);
+        };
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let Some(detail) = store.get_message_detail(&mid).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if detail.header.sync_state == MessageSyncState::HeadersOnly {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::commands::messages::build_ready_calendar_state(&store, &detail.header, event),
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Open a message's calendar invite (either an `.ics` attachment or an unnamed
+/// `multipart/alternative` `text/calendar` part) in the system default calendar application.
+/// Reuses MOTW (`:Zone.Identifier`) marking and refuses auth-failed or junk-folder messages.
+#[tauri::command]
+pub(crate) async fn open_calendar_invite_with_system_app(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    message_id: String,
+) -> Result<String, String> {
+    let is_zh = state.is_zh();
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let mid = message_id.clone();
+
+    enum CalOpenSource {
+        LocalBytes(String, Vec<u8>),
+        FetchAttachment(usize, String),
+    }
+
+    let source = tokio::task::spawn_blocking(move || -> Result<CalOpenSource, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let detail = store
+            .get_message_detail(&mid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| if is_zh { "找不到该邮件" } else { "Message not found" }.to_string())?;
+
+        if detail.header.sync_state == MessageSyncState::HeadersOnly {
+            return Err(if is_zh {
+                "该邮件仅同步了邮件头，无法打开日程"
+            } else {
+                "Message only synced headers; calendar invite is unavailable"
+            }
+            .to_string());
+        }
+
+        let (blocked_auth, blocked_junk) =
+            crate::commands::messages::calendar_action_blocks(&store, &detail.header);
+        if blocked_auth || blocked_junk {
+            return Err(if is_zh {
+                "出于安全考虑，认证失败或位于垃圾邮件中的日程不能直接用系统日历打开"
+            } else {
+                "For security, calendar invites from unauthenticated senders or the Junk folder cannot be opened directly"
+            }
+            .to_string());
+        }
+
+        if !detail.header.eml_rel_path.is_empty()
+            && let Ok(eml_store) = EmlStore::new(&data_dir)
+            && let Ok(raw) = eml_store.read_eml(&detail.header.eml_rel_path)
+            && let Some((open_name, bytes)) = extract_calendar_part_bytes_from_eml(&raw)
+        {
+            return Ok(CalOpenSource::LocalBytes(open_name, bytes));
+        }
+
+        if let Some(cal_att) = detail
+            .attachments
+            .iter()
+            .find(|a| is_calendar_attachment_meta(a))
+        {
+            let open_name = normalize_calendar_open_filename(Some(&cal_att.filename));
+            let cached_path = data_dir
+                .join("AttachmentCache")
+                .join(safe_id_dir_segment(&mid))
+                .join(format!("cal_p{}", cal_att.part_index))
+                .join(&open_name);
+            if let Ok(bytes) = std::fs::read(&cached_path)
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_ICS_BYTES
+            {
+                return Ok(CalOpenSource::LocalBytes(open_name, bytes));
+            }
+            return Ok(CalOpenSource::FetchAttachment(cal_att.part_index, open_name));
+        }
+
+        Err(if is_zh {
+            "未在该邮件中找到有效的日程文件"
+        } else {
+            "No valid calendar invite found in this message"
+        }
+        .to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let (open_name, bytes) = match source {
+        CalOpenSource::LocalBytes(name, bytes) => (name, bytes),
+        CalOpenSource::FetchAttachment(part_index, fallback_name) => {
+            let (resolved_name, _ct, bytes) =
+                resolve_attachment_bytes(&state, &message_id, part_index).await?;
+            let chosen = if resolved_name.trim().is_empty() {
+                fallback_name
+            } else {
+                normalize_calendar_open_filename(Some(&resolved_name))
+            };
+            (chosen, bytes)
+        }
+    };
+
+    if bytes.is_empty() || bytes.len() > MAX_ICS_BYTES {
+        return Err(if is_zh {
+            "日程文件为空或超过 256 KiB 安全上限"
+        } else {
+            "Calendar file is empty or exceeds the 256 KiB safety limit"
+        }
+        .to_string());
+    }
+
+    let safe_name = normalize_calendar_open_filename(Some(&open_name));
+    if is_blocked_executable_attachment(&safe_name) {
+        return Err(if is_zh {
+            format!("禁止直接打开不安全的日程文件名（{safe_name}）")
+        } else {
+            format!("Blocked unsafe calendar filename ({safe_name})")
+        });
+    }
+
+    let cache_dir = state
+        .data_dir
+        .join("AttachmentCache")
+        .join(safe_id_dir_segment(&message_id))
+        .join("cal");
+    let dest_path = cache_dir.join(&safe_name);
+    let written = tokio::task::spawn_blocking(move || write_bytes_with_motw(&dest_path, &bytes))
+        .await
+        .map_err(|e| e.to_string())??;
+    let written_str = written.to_string_lossy().to_string();
+    app.opener()
+        .open_path(&written_str, None::<&str>)
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                if is_zh {
+                    "无法调用系统日历打开日程"
+                } else {
+                    "Failed to open calendar invite with system default app"
+                }
+            )
+        })?;
+    Ok(written_str)
 }
