@@ -93,14 +93,33 @@ fn strip_nested_at_rule_blocks(css: &str) -> String {
     out
 }
 
+const MAX_PREHEADER_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PREHEADER_STYLE_BYTES: usize = 64 * 1024;
+const MAX_PREHEADER_CSS_RULES: usize = 512;
+const MAX_PREHEADER_HIDDEN_CLASSES: usize = 64;
+const MAX_PREHEADER_INLINE_MATCHES: usize = 256;
+const MAX_PREHEADER_OUTPUT_EXTRA_BYTES: usize = 16 * 1024;
+
 fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
+    if raw_html.len() > MAX_PREHEADER_INPUT_BYTES {
+        return Cow::Borrowed(raw_html);
+    }
     let lower = raw_html.to_ascii_lowercase();
     if !lower.contains("<style") || !lower.contains("display") {
         return Cow::Borrowed(raw_html);
     }
-    let mut hidden_classes: Vec<String> = Vec::new();
+    let mut hidden_classes: HashSet<String> = HashSet::new();
+    let mut max_cls_len = 0usize;
+    let mut style_bytes_scanned = 0usize;
+    let mut rules_scanned = 0usize;
     let mut cursor = 0usize;
     while let Some(rel_start) = lower[cursor..].find("<style") {
+        if style_bytes_scanned >= MAX_PREHEADER_STYLE_BYTES
+            || rules_scanned >= MAX_PREHEADER_CSS_RULES
+            || hidden_classes.len() >= MAX_PREHEADER_HIDDEN_CLASSES
+        {
+            break;
+        }
         let start = cursor + rel_start;
         let Some(rel_gt) = lower[start..].find('>') else {
             break;
@@ -109,8 +128,20 @@ fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
         let Some(rel_end) = lower[body_start..].find("</style>") else {
             break;
         };
-        let css_block = strip_nested_at_rule_blocks(&raw_html[body_start..body_start + rel_end]);
+        let remaining_bytes = MAX_PREHEADER_STYLE_BYTES - style_bytes_scanned;
+        let mut slice_len = rel_end.min(remaining_bytes);
+        while slice_len > 0 && !raw_html.is_char_boundary(body_start + slice_len) {
+            slice_len -= 1;
+        }
+        style_bytes_scanned += slice_len;
+        let css_block = strip_nested_at_rule_blocks(&raw_html[body_start..body_start + slice_len]);
         for rule in css_block.split('}') {
+            if rules_scanned >= MAX_PREHEADER_CSS_RULES
+                || hidden_classes.len() >= MAX_PREHEADER_HIDDEN_CLASSES
+            {
+                break;
+            }
+            rules_scanned += 1;
             let Some((sel, body)) = rule.split_once('{') else {
                 continue;
             };
@@ -119,12 +150,17 @@ fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
                 continue;
             }
             for part in sel.split(',') {
+                if hidden_classes.len() >= MAX_PREHEADER_HIDDEN_CLASSES {
+                    break;
+                }
                 let s = part.trim();
                 if let Some(cls) = s.strip_prefix('.')
                     && !cls.is_empty()
+                    && cls.len() <= 128
                     && cls.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
                 {
-                    hidden_classes.push(cls.to_string());
+                    max_cls_len = max_cls_len.max(cls.len());
+                    hidden_classes.insert(cls.to_string());
                 }
             }
         }
@@ -133,15 +169,50 @@ fn inline_hidden_preheader_classes(raw_html: &str) -> Cow<'_, str> {
     if hidden_classes.is_empty() {
         return Cow::Borrowed(raw_html);
     }
-    let mut out = raw_html.to_string();
-    for cls in hidden_classes {
-        for quote in ['"', '\''] {
-            let exact = format!("class={quote}{cls}{quote}");
-            if out.contains(&exact) {
-                out = out.replace(&exact, &format!("{exact} style=\"display:none\""));
+
+    const INJECT: &str = " style=\"display:none\"";
+    let bytes = raw_html.as_bytes();
+    let mut out = String::with_capacity(raw_html.len());
+    let mut pos_cursor = 0usize;
+    let mut matches = 0usize;
+    let mut extra_bytes = 0usize;
+
+    while let Some(rel) = raw_html[pos_cursor..].find("class=") {
+        if matches >= MAX_PREHEADER_INLINE_MATCHES
+            || extra_bytes + INJECT.len() > MAX_PREHEADER_OUTPUT_EXTRA_BYTES
+        {
+            break;
+        }
+        let pos = pos_cursor + rel;
+        let after_eq = pos + "class=".len();
+        let Some(&quote) = bytes.get(after_eq).filter(|&&b| b == b'"' || b == b'\'') else {
+            out.push_str(&raw_html[pos_cursor..after_eq]);
+            pos_cursor = after_eq;
+            continue;
+        };
+        let val_start = after_eq + 1;
+        let max_end = (val_start + max_cls_len + 1).min(bytes.len());
+        if let Some(close_rel) = bytes[val_start..max_end].iter().position(|&b| b == quote) {
+            let val_end = val_start + close_rel;
+            let cls_name = &raw_html[val_start..val_end];
+            if hidden_classes.contains(cls_name) {
+                let attr_end = val_end + 1;
+                out.push_str(&raw_html[pos_cursor..attr_end]);
+                out.push_str(INJECT);
+                pos_cursor = attr_end;
+                matches += 1;
+                extra_bytes += INJECT.len();
+                continue;
             }
         }
+        out.push_str(&raw_html[pos_cursor..after_eq]);
+        pos_cursor = after_eq;
     }
+
+    if matches == 0 {
+        return Cow::Borrowed(raw_html);
+    }
+    out.push_str(&raw_html[pos_cursor..]);
     Cow::Owned(out)
 }
 
@@ -618,6 +689,66 @@ mod tests {
         assert!(clean.contains("padding:6px") || clean.contains("padding: 6px"));
         assert!(!clean.contains("position"));
         assert!(!clean.contains("<script"));
+    }
+
+    #[test]
+    fn preheader_inlining_scales_linearly_and_degrades_safely_on_many_rules_and_elements() {
+        // Part A: repeated rules must be deduplicated and never multiply `style="display:none"`.
+        let repeated_rules = ".ph{display:none;}".repeat(200);
+        let repeated_elems = r#"<span class="ph">x</span>"#.repeat(200);
+        let dup_html = format!(
+            "<style>{repeated_rules}</style>{repeated_elems}<p>Readable body</p><script>removed()</script>"
+        );
+        let dup_pre = inline_hidden_preheader_classes(&dup_html);
+        assert!(
+            dup_pre.len() <= dup_html.len() + MAX_PREHEADER_OUTPUT_EXTRA_BYTES,
+            "preheader pass amplified intermediate HTML: input={} pre={}",
+            dup_html.len(),
+            dup_pre.len()
+        );
+        let dup_clean = sanitize_email_html(&dup_html);
+        assert!(dup_clean.contains("Readable body"));
+        assert!(!dup_clean.to_ascii_lowercase().contains("<script"));
+        assert!(
+            dup_clean.len() <= dup_html.len() + 32 * 1024,
+            "duplicate hidden rules amplified output: input={} output={}",
+            dup_html.len(),
+            dup_clean.len()
+        );
+
+        // Part B: scaling both distinct rule count and matching element count must avoid
+        // R * M quadratic blowup while preserving readability and sanitization on degradation.
+        let scales = [100usize, 300, 900];
+        let mut durations = Vec::with_capacity(scales.len());
+        for &n in &scales {
+            let mut css = String::with_capacity(n * 24);
+            let mut body = String::with_capacity(n * 32);
+            for i in 0..n {
+                css.push_str(&format!(".h{i}{{display:none;}}"));
+                body.push_str(&format!(r#"<span class="h{i}">p</span>"#));
+            }
+            let html = format!(
+                "<style>{css}</style>{body}<p>Keep visible {n}</p><script>removed()</script>"
+            );
+            let start = std::time::Instant::now();
+            let clean = sanitize_email_html(&html);
+            let elapsed = start.elapsed();
+            assert!(clean.contains(&format!("Keep visible {n}")));
+            assert!(!clean.to_ascii_lowercase().contains("<script"));
+            assert!(
+                clean.len() <= html.len() + 32 * 1024,
+                "output exceeded bounded growth at scale {n}: input={} output={}",
+                html.len(),
+                clean.len()
+            );
+            durations.push(elapsed);
+        }
+        let t_small = durations[0].as_secs_f64().max(0.01);
+        let t_large = durations[2].as_secs_f64();
+        assert!(
+            durations[2] < std::time::Duration::from_millis(500) && (t_large / t_small) < 15.0,
+            "preheader inlining scaling exceeded linear bound: scales={scales:?}, durations={durations:?}"
+        );
     }
 
     proptest::proptest! {
