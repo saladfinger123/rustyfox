@@ -107,12 +107,14 @@ import {
 } from "./utils/mail";
 import { countStructuredFilters } from "./utils/searchUi";
 import {
-  SIG_SEPARATOR_HTML,
   applySignatureToHtml,
   buildSignatureBlockText,
+  buildSignatureMarkerHtml,
   extractSignatureIdFromHtml,
+  hasSignatureBlock,
   hydrateDraftInlineImages,
-  resolveDefaultSignature,
+  resolveEffectiveSignature,
+  signatureToBlockAttrs,
   splitQuotedHtmlFromDraft,
 } from "./utils/signatures";
 
@@ -126,6 +128,25 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
   const tabParam = getPreviewQueryParam("tab");
   if (tabParam === "compose") {
     const title = translate(lang, "tab.previewComposeTitle");
+    const kindParam = getPreviewQueryParam("composeKind");
+    const composeKind: "new" | "reply" =
+      kindParam === "new" || getPreviewQueryParam("dropdown") === "1" ? "new" : "reply";
+    const sigPreview = getPreviewQueryParam("sigPreview") === "1";
+    const previewLogoPng =
+      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAAoCAYAAAA16j4lAAAA40lEQVR42u3b3QnCMBSA0T67gBO4hHM4giO4heu4X0REKCK1f9F703Phey89LQk07UopndrNTQAswIoPvD+cSo1ux93ogCQEnoIMJCnwWGQgiYHHIANJDvwNGUgDwEPIQAIDP2Yp8tCF/vIBzN7qwP1Zggw4IPCnmYsMuEHgPjLgRoFfyIAbBn6/MAXZRQMGDDgD8BoDOCjwmjMXeMpnx2z9FbjGAA4E7A3eAHCENRiwXbQAAwYMGDDgCsDny7XoGWDAMU50AE4CPOdMljW44VOVgAELsAALMGDA/vAXYAFWDeA79G8kAxU3nIgAAAAASUVORK5CYII=";
+    const previewBusinessSig = `<table cellpadding="0" cellspacing="0" border="0" width="520" bgcolor="#ffffff" style="border-collapse: collapse; font-family: 'Segoe UI', Arial, 'Microsoft YaHei', sans-serif; color: #1f2937;"><tbody><tr><td width="136" valign="top" align="left" style="padding: 4px 14px 4px 0; border-right: 2px solid #b43a0a;"><img src="${previewLogoPng}" width="120" height="40" alt="Northstar Process Ltd." style="display: block; border: 0;"></td><td valign="top" style="padding-left: 14px;"><table cellpadding="0" cellspacing="0" border="0" width="100%"><tbody><tr><td style="font-size: 15px; font-weight: bold; color: #172554; padding-bottom: 2px;">Lin Chen · 林晨</td></tr><tr><td style="font-size: 12px; color: #475569; padding-bottom: 6px;">Principal Systems Engineer · Northstar Process Ltd.</td></tr><tr><td style="font-size: 12px; color: #334155;">Tel: +1 555-0142 &nbsp;|&nbsp; <a href="https://northstar.example.com" rel="noopener noreferrer" style="color: #0b63a8; text-decoration: none;">northstar.example.com</a></td></tr></tbody></table></td></tr></tbody></table>`;
+    const baseHtml = translate(lang, "tab.previewComposeHtml");
+    const previewHtml = sigPreview
+      ? `${baseHtml}${buildSignatureMarkerHtml({
+          sigId: "sig_demo_formal",
+          rawHtml: previewBusinessSig,
+          includeSeparator: false,
+        })}`
+      : baseHtml;
+    const previewQuoted =
+      sigPreview && composeKind === "reply"
+        ? `<div class="rf-quote-wrap" data-rf-preview-expanded="1"><div class="rf-quote-divider">------------------ 原始邮件 ------------------</div><blockquote class="rf-quote" style="margin:8px 0 0 0;padding-left:10px;border-left:2px solid #d6d3cd;"><div class="rf-quote-meta" style="font-size:12px;margin-bottom:8px;"><div><b>发件人:</b> Alex Rivera &lt;alex@beacon.example.com&gt;</div><div><b>发送时间:</b> 2026-12-20 09:30</div><div><b>主题:</b> Q2 Engineering Schedule</div></div><p>请确认本周五前发出最终排期与接口清单，谢谢！</p></blockquote></div>`
+        : undefined;
     base.push({
       id: "cmp_preview",
       kind: "compose",
@@ -133,15 +154,17 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
       closable: true,
       compose: {
         accountId: "demo_acc_1",
-        to: "finance@partner.cn",
-        cc: "ops@partner.cn",
+        to: "alex@beacon.example.com",
+        cc: "ops@northstar.example.com",
         bcc: "",
-        subject: title,
-        htmlBody: translate(lang, "tab.previewComposeHtml"),
+        subject: composeKind === "reply" && sigPreview ? "Re: Q2 Engineering Schedule" : title,
+        htmlBody: previewHtml,
         textBody: translate(lang, "tab.previewComposeText"),
+        quotedHtml: previewQuoted,
+        signatureId: sigPreview ? "sig_demo_formal" : null,
         references: [],
         attachments: [],
-        composeKind: getPreviewQueryParam("dropdown") === "1" ? "new" : "reply",
+        composeKind,
         dirty: true,
       },
     });
@@ -783,24 +806,41 @@ export function App() {
     [lang],
   );
 
-  const openSettingsTab = useCallback((section?: SettingsSection) => {
-    setTabs((prev) => {
-      const exists = prev.find((t) => t.id === "tab_settings");
-      if (exists) {
-        if (section) {
-          return prev.map((t) =>
-            t.id === "tab_settings" && t.kind === "settings" ? { ...t, section } : t,
-          );
-        }
-        return prev;
+  const [signatureFocusTarget, setSignatureFocusTarget] = useState<
+    import("./types").SignatureFocusTarget | null
+  >(null);
+
+  const openSettingsTab = useCallback(
+    (
+      section?: SettingsSection,
+      sigFocus?: { signatureId?: string | null; createForAccountId?: string | null },
+    ) => {
+      if (sigFocus) {
+        setSignatureFocusTarget({
+          signatureId: sigFocus.signatureId ?? null,
+          createForAccountId: sigFocus.createForAccountId ?? null,
+          nonce: Date.now(),
+        });
       }
-      return [
-        ...prev,
-        { id: "tab_settings", kind: "settings", title: localizedSingletonTitle("settings", lang), closable: true, section: section ?? "general" },
-      ];
-    });
-    setActiveTabId("tab_settings");
-  }, [lang]);
+      setTabs((prev) => {
+        const exists = prev.find((t) => t.id === "tab_settings");
+        if (exists) {
+          if (section) {
+            return prev.map((t) =>
+              t.id === "tab_settings" && t.kind === "settings" ? { ...t, section } : t,
+            );
+          }
+          return prev;
+        }
+        return [
+          ...prev,
+          { id: "tab_settings", kind: "settings", title: localizedSingletonTitle("settings", lang), closable: true, section: section ?? "general" },
+        ];
+      });
+      setActiveTabId("tab_settings");
+    },
+    [lang],
+  );
 
   const openComposeTab = useCallback(
     (init?: Partial<ComposeData> & { title?: string }) => {
@@ -823,35 +863,25 @@ export function App() {
       const quotedHtml = init?.quotedHtml ?? "";
       let signatureId: string | null = init?.signatureId ?? null;
 
-      if (!init?.draftId) {
-        const defaultNamedSig = resolveDefaultSignature(mailbox.signatures, chosenAcct, composeKind);
-        if (defaultNamedSig) {
-          signatureId = defaultNamedSig.id;
-          htmlBody = applySignatureToHtml(htmlBody, defaultNamedSig);
-          const sigText = buildSignatureBlockText(defaultNamedSig);
+      if (!init?.draftId && composeKind !== "draft" && !hasSignatureBlock(htmlBody)) {
+        const effectiveSig = resolveEffectiveSignature(
+          mailbox.signatures,
+          mailbox.signaturesByAccount,
+          chosenAcct,
+          composeKind,
+        );
+        if (effectiveSig) {
+          signatureId = effectiveSig.kind === "named" ? effectiveSig.signature.id : null;
+          htmlBody = applySignatureToHtml(htmlBody, signatureToBlockAttrs(effectiveSig));
+          const sigText =
+            effectiveSig.kind === "named"
+              ? buildSignatureBlockText(effectiveSig.signature)
+              : `\r\n\r\n--------------\r\n${effectiveSig.text}`;
           if (sigText) {
             if (composeKind === "new") {
               textBody = textBody ? `${textBody}${sigText}` : sigText;
             } else {
               textBody = `${sigText}${textBody}`;
-            }
-          }
-        } else {
-          const legacySig = mailbox.signaturesByAccount[chosenAcct]?.trim() ?? "";
-          if (legacySig) {
-            const sigHtml = `<div data-rf-signature="1">${SIG_SEPARATOR_HTML}<p>${escapeHtmlInline(legacySig).replace(/\r?\n/g, "<br/>")}</p></div>`;
-            const sigText = `\r\n\r\n--------------\r\n${legacySig}`;
-            if (!init?.htmlBody && !init?.textBody && !quotedHtml) {
-              htmlBody = `<p></p>${sigHtml}`;
-              textBody = sigText;
-            } else if (composeKind !== "new") {
-              htmlBody = htmlBody.startsWith("<p></p>")
-                ? `<p></p>${sigHtml}${htmlBody.slice("<p></p>".length)}`
-                : `${htmlBody}${sigHtml}`;
-              textBody = `${sigText}${textBody}`;
-            } else {
-              htmlBody = `${htmlBody}${sigHtml}`;
-              textBody = `${textBody}${sigText}`;
             }
           }
         }
@@ -2062,6 +2092,7 @@ export function App() {
                 data={ctab.compose}
                 accounts={mailbox.accounts}
                 signatures={mailbox.signatures}
+                legacySignatures={mailbox.signaturesByAccount}
                 confirmShortcutSend={settings.confirmShortcutSend}
                 autoSaveSecs={settings.composeAutoSaveSecs}
                 undoSendSecs={settings.undoSendSecs}
@@ -2170,12 +2201,14 @@ export function App() {
             accounts={mailbox.accounts}
             folders={mailbox.allFolders}
             signatures={mailbox.signaturesByAccount}
+            namedSignatures={mailbox.signatures}
             syncPolicies={mailbox.syncPolicies}
             onChangeSection={(sec) =>
               setTabs((prev) =>
                 prev.map((t) => (t.id === activeTab.id && t.kind === "accounts_archive" ? { ...t, section: sec } : t)),
               )
             }
+            onOpenSignatureSettings={(opts) => openSettingsTab("signatures", opts)}
             onDataChanged={() => {
               void mailbox.refreshShellAndAccounts();
               void mailbox.refreshMessages();
@@ -2220,6 +2253,7 @@ export function App() {
             folders={mailbox.allFolders}
             hiddenFolderIds={settings.hiddenFolderIds}
             signatures={mailbox.signatures}
+            signatureFocusTarget={signatureFocusTarget}
             labels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
             remoteImagePolicy={settings.remoteImagePolicy}

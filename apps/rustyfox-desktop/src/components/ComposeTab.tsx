@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Node as TiptapNode, mergeAttributes } from "@tiptap/core";
-import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
+import { Node as TiptapNode, mergeAttributes, type Editor } from "@tiptap/core";
+import {
+  EditorContent,
+  NodeViewWrapper,
+  ReactNodeViewRenderer,
+  useEditor,
+  useEditorState,
+  type NodeViewProps,
+} from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import DOMPurify from "dompurify";
 import {
@@ -49,12 +56,18 @@ import type {
   UndoSendSecs,
 } from "../types";
 import {
-  applySignatureToHtml,
-  collectPresentCids,
-  prepareHtmlForCidSend,
-  resolveDefaultSignature,
+  buildSignatureBlockTextFromAttrs,
+  buildSignatureIframeSrcDoc,
+  countMissingSignatureImages,
+  encodeSignatureAttrHtml,
+  extractSignatureAttrsFromElement,
+  prepareComposeHtmlAndAttachments,
+  resolveEffectiveSignature,
+  signatureToBlockAttrs,
+  type SignatureBlockAttrs,
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { RichSignatureEditor } from "./RichSignatureEditor";
 import { adaptHtmlForDarkPaper } from "../utils/emailHtml";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
 import {
@@ -70,6 +83,7 @@ interface ComposeTabProps {
   data: ComposeData;
   accounts: Account[];
   signatures: Signature[];
+  legacySignatures?: Record<string, string>;
   confirmShortcutSend?: boolean;
   autoSaveSecs?: ComposeAutoSaveSecs;
   undoSendSecs?: UndoSendSecs;
@@ -112,24 +126,262 @@ const InlineImage = TiptapNode.create({
   },
 });
 
+interface SignatureBlockStorage {
+  getSignatureLabel?: (sigId: string, customized: boolean) => string;
+  onEditForThisEmail?: (attrs: SignatureBlockAttrs) => void;
+}
+
+function SignatureBlockNodeView({
+  node,
+  deleteNode,
+  editor,
+  selected,
+}: NodeViewProps) {
+  const { t } = useI18n();
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [frameHeight, setFrameHeight] = useState(96);
+
+  const sigId = String(node.attrs.sigId ?? "");
+  const rawHtml = String(node.attrs.rawHtml ?? "");
+  const includeSeparator = Boolean(node.attrs.includeSeparator);
+  const customized = Boolean(node.attrs.customized);
+  const editable = editor.isEditable;
+  const missingCount = useMemo(() => countMissingSignatureImages(rawHtml), [rawHtml]);
+
+  const storage = (
+    editor.storage as unknown as { signatureBlock?: SignatureBlockStorage }
+  ).signatureBlock;
+  const label = storage?.getSignatureLabel
+    ? storage.getSignatureLabel(sigId, customized)
+    : customized
+      ? t("compose.sigCustomBadge")
+      : t("compose.sigBlockLabel");
+
+  const srcDoc = useMemo(
+    () =>
+      buildSignatureIframeSrcDoc(rawHtml, {
+        includeSeparator,
+        editable: false,
+        minHeightPx: 44,
+        padding: "8px 10px",
+      }),
+    [rawHtml, includeSeparator],
+  );
+
+  const syncFrameHeight = useCallback(() => {
+    const doc = iframeRef.current?.contentDocument;
+    if (!doc) return;
+    const h = Math.max(
+      doc.body?.scrollHeight ?? 0,
+      doc.documentElement?.scrollHeight ?? 0,
+    );
+    if (h > 0) {
+      setFrameHeight(Math.max(48, Math.min(440, h + 4)));
+    }
+  }, []);
+
+  return (
+    <NodeViewWrapper
+      className={`rf-compose-sig-atomic${selected ? " is-selected" : ""}`}
+      data-rf-sig-node="1"
+      contentEditable={false}
+    >
+      <div className="rf-compose-sig-bar">
+        <span className="rf-compose-sig-title">
+          <PenLine size={11} aria-hidden="true" />
+          <span>{label}</span>
+          {missingCount > 0 && (
+            <span className="rf-compose-sig-warn-badge">
+              {t("sig.missingShortBadge", { count: missingCount })}
+            </span>
+          )}
+        </span>
+        <div className="rf-compose-sig-actions">
+          <button
+            type="button"
+            className="rf-btn-secondary rf-compose-sig-btn"
+            disabled={!editable}
+            onClick={() =>
+              storage?.onEditForThisEmail?.({
+                sigId,
+                rawHtml,
+                includeSeparator,
+                customized,
+              })
+            }
+          >
+            <span>{t("compose.editThisEmailSigBtn")}</span>
+          </button>
+          <button
+            type="button"
+            className="rf-icon-btn"
+            style={{ width: 22, height: 22 }}
+            disabled={!editable}
+            title={t("compose.removeSigBtn")}
+            aria-label={t("compose.removeSigBtn")}
+            onClick={() => deleteNode()}
+          >
+            <Trash2 size={11} />
+          </button>
+        </div>
+      </div>
+      <div className="rf-compose-sig-paper">
+        <iframe
+          ref={iframeRef}
+          className="rf-compose-sig-frame"
+          style={{ height: frameHeight }}
+          title={label}
+          sandbox="allow-same-origin"
+          srcDoc={srcDoc}
+          onLoad={() => {
+            syncFrameHeight();
+            const imgs = iframeRef.current?.contentDocument?.querySelectorAll("img");
+            imgs?.forEach((img) => {
+              img.addEventListener("load", syncFrameHeight, { once: true });
+            });
+          }}
+        />
+      </div>
+    </NodeViewWrapper>
+  );
+}
+
 const SignatureBlock = TiptapNode.create({
   name: "signatureBlock",
   group: "block",
-  content: "block+",
+  atom: true,
+  selectable: true,
+  draggable: false,
   defining: true,
+  isolating: true,
+  addStorage(): SignatureBlockStorage {
+    return {};
+  },
   addAttributes() {
     return {
-      "data-rf-signature": { default: "1" },
-      "data-rf-sig-id": { default: "" },
+      sigId: { default: "" },
+      rawHtml: { default: "" },
+      includeSeparator: { default: false },
+      customized: { default: false },
     };
   },
   parseHTML() {
-    return [{ tag: 'div[data-rf-signature="1"]' }];
+    return [
+      {
+        tag: 'div[data-rf-signature="1"]',
+        getAttrs: (el) => {
+          if (typeof el === "string") return false;
+          const attrs = extractSignatureAttrsFromElement(el);
+          return {
+            sigId: attrs.sigId,
+            rawHtml: attrs.rawHtml,
+            includeSeparator: attrs.includeSeparator,
+            customized: Boolean(attrs.customized),
+          };
+        },
+      },
+    ];
   },
-  renderHTML({ HTMLAttributes }) {
-    return ["div", mergeAttributes(HTMLAttributes, { class: "rf-sig-block" }), 0];
+  renderHTML({ node }) {
+    const attrs: Record<string, string> = {
+      "data-rf-signature": "1",
+      "data-rf-sig-id": String(node.attrs.sigId ?? ""),
+      "data-rf-sig-sep": node.attrs.includeSeparator ? "1" : "0",
+      "data-rf-sig-html": encodeSignatureAttrHtml(String(node.attrs.rawHtml ?? "")),
+    };
+    if (node.attrs.customized) {
+      attrs["data-rf-sig-custom"] = "1";
+    }
+    return ["div", attrs];
+  },
+  renderText({ node }) {
+    return buildSignatureBlockTextFromAttrs({
+      sigId: String(node.attrs.sigId ?? ""),
+      rawHtml: String(node.attrs.rawHtml ?? ""),
+      includeSeparator: Boolean(node.attrs.includeSeparator),
+      customized: Boolean(node.attrs.customized),
+    });
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(SignatureBlockNodeView);
   },
 });
+
+function replaceSignatureNodeInEditor(
+  editor: Editor,
+  attrs: SignatureBlockAttrs | null,
+): void {
+  const { state, view } = editor;
+  const sigType = state.schema.nodes.signatureBlock;
+  if (!sigType) return;
+  let tr = state.tr;
+  const found: Array<{ from: number; to: number }> = [];
+  state.doc.descendants((node, pos) => {
+    if (node.type.name === "signatureBlock") {
+      found.push({ from: pos, to: pos + node.nodeSize });
+    }
+  });
+  if (attrs) {
+    const nextNode = sigType.create({
+      sigId: attrs.sigId,
+      rawHtml: attrs.rawHtml,
+      includeSeparator: attrs.includeSeparator,
+      customized: Boolean(attrs.customized),
+    });
+    if (found.length > 0) {
+      for (let i = found.length - 1; i >= 1; i--) {
+        tr = tr.delete(found[i].from, found[i].to);
+      }
+      tr = tr.replaceWith(found[0].from, found[0].to, nextNode);
+    } else {
+      tr = tr.insert(tr.doc.content.size, nextNode);
+    }
+  } else {
+    for (let i = found.length - 1; i >= 0; i--) {
+      tr = tr.delete(found[i].from, found[i].to);
+    }
+  }
+  view.dispatch(tr);
+}
+
+function readActiveSignatureIdFromEditor(editor: Editor): string | null {
+  let foundId: string | null = null;
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === "signatureBlock" && foundId === null) {
+      const id = String(node.attrs.sigId ?? "").trim();
+      foundId = id && id !== "__legacy__" ? id : null;
+    }
+  });
+  return foundId;
+}
+
+function collectSignatureOnlyInlineCids(editor: Editor | null): Set<string> {
+  const sigCids = new Set<string>();
+  const bodyCids = new Set<string>();
+  if (!editor || typeof DOMParser === "undefined") return sigCids;
+  editor.state.doc.descendants((node) => {
+    if (node.type.name === "inlineImage") {
+      const cid = String(node.attrs["data-cid"] ?? "").trim().replace(/^<|>$/g, "").trim();
+      if (cid) bodyCids.add(cid);
+    } else if (node.type.name === "signatureBlock") {
+      const rawHtml = String(node.attrs.rawHtml ?? "");
+      if (rawHtml) {
+        const doc = new DOMParser().parseFromString(rawHtml, "text/html");
+        doc.querySelectorAll("img").forEach((img) => {
+          const cidAttr = img.getAttribute("data-cid")?.trim();
+          const src = img.getAttribute("src")?.trim() ?? "";
+          const cidFromSrc = src.toLowerCase().startsWith("cid:") ? src.slice(4).trim() : "";
+          const cid = (cidAttr || cidFromSrc).replace(/^<|>$/g, "").trim();
+          if (cid) sigCids.add(cid);
+        });
+      }
+    }
+  });
+  for (const cid of bodyCids) {
+    sigCids.delete(cid);
+  }
+  return sigCids;
+}
 
 function formatAttachSize(bytes?: number): string {
   if (!bytes || bytes <= 0) return "";
@@ -171,17 +423,6 @@ function toDraftAttachmentPayload(attachments: ComposeAttachment[]) {
   }));
 }
 
-function hashInlineData(input: string): string {
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  for (let i = 0; i < input.length; i++) {
-    const c = input.charCodeAt(i);
-    h1 = Math.imul(h1 ^ c, 0x01000193);
-    h2 = Math.imul(h2 ^ c, 0x85ebca6b);
-  }
-  return `${(h1 >>> 0).toString(36)}${(h2 >>> 0).toString(36)}_${input.length.toString(36)}`;
-}
-
 const RASTER_IMAGE_TYPES = new Set([
   "image/png",
   "image/jpeg",
@@ -191,66 +432,13 @@ const RASTER_IMAGE_TYPES = new Set([
   "image/bmp",
 ]);
 
-function convertRawDataImagesAndPrune(
-  html: string,
-  attachments: ComposeAttachment[],
-): { html: string; attachments: ComposeAttachment[] } {
-  if (typeof DOMParser === "undefined") {
-    return { html, attachments };
-  }
-  if (!html && !attachments.some((a) => a.is_inline)) {
-    return { html, attachments };
-  }
-  const doc = new DOMParser().parseFromString(html || "<p></p>", "text/html");
-  const nextAttachments = [...attachments];
-
-  doc.querySelectorAll("img[src]").forEach((img) => {
-    const src = (img.getAttribute("src") ?? "").trim();
-    const existingCid = img.getAttribute("data-cid")?.trim();
-    if (!existingCid && /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,/i.test(src)) {
-      const match = src.match(/^data:(image\/[a-z0-9]+);base64,(.+)$/i);
-      if (match) {
-        const mime = match[1].toLowerCase();
-        const b64 = match[2];
-        const ext = mime.split("/")[1] === "jpeg" ? "jpg" : mime.split("/")[1] || "png";
-        const cid = `inline_${hashInlineData(b64)}@rustyfox.local`;
-        img.setAttribute("data-cid", cid);
-        const alreadyExists = nextAttachments.some(
-          (a) => a.content_id?.trim().replace(/^<|>$/g, "").trim() === cid,
-        );
-        if (!alreadyExists) {
-          nextAttachments.push({
-            id: `att_${hashInlineData(b64)}`,
-            filename: (img.getAttribute("alt")?.trim() || `image.${ext}`),
-            content_type: mime,
-            size_bytes: Math.floor((b64.length * 3) / 4),
-            base64: b64,
-            content_id: cid,
-            is_inline: true,
-            data_uri: src,
-          });
-        }
-      }
-    }
-  });
-
-  const normalizedHtml = doc.body.innerHTML;
-  const presentCids = collectPresentCids(normalizedHtml);
-  const prunedAttachments = nextAttachments.filter((att) => {
-    if (!att.is_inline) return true;
-    const cid = att.content_id?.trim().replace(/^<|>$/g, "").trim();
-    return Boolean(cid && presentCids.has(cid));
-  });
-
-  return { html: normalizedHtml, attachments: prunedAttachments };
-}
-
 export function ComposeTab({
   tabId,
   isActive = true,
   data,
   accounts,
   signatures,
+  legacySignatures,
   confirmShortcutSend = false,
   autoSaveSecs = 30,
   undoSendSecs = 5,
@@ -282,7 +470,15 @@ export function ComposeTab({
   const [attachmentHintDismissed, setAttachmentHintDismissed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [lastAutoSavedAt, setLastAutoSavedAt] = useState<string | null>(null);
-  const [quoteExpanded, setQuoteExpanded] = useState(false);
+  const [quoteExpanded, setQuoteExpanded] = useState(
+    () => Boolean(data.quotedHtml && data.quotedHtml.includes('data-rf-preview-expanded="1"')),
+  );
+  const [sigEditModal, setSigEditModal] = useState<{
+    sigId: string;
+    rawHtml: string;
+    includeSeparator: boolean;
+    sessionKey: string;
+  } | null>(null);
   const [linkPopoverOpen, setLinkPopoverOpen] = useState(false);
   const [linkUrlInput, setLinkUrlInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -359,14 +555,39 @@ export function ComposeTab({
     onUpdate: ({ editor: ed }) => {
       const htmlBody = ed.getHTML();
       const textBody = ed.getText();
+      const activeSigId = readActiveSignatureIdFromEditor(ed);
       emitDirtyChange((prev) => ({
         ...prev,
         htmlBody,
         textBody,
+        signatureId: activeSigId,
         dirty: true,
       }));
     },
   });
+
+  useEffect(() => {
+    if (!editor) return;
+    const storage = (
+      editor.storage as unknown as { signatureBlock?: SignatureBlockStorage }
+    ).signatureBlock;
+    if (!storage) return;
+    storage.getSignatureLabel = (sigId: string, customized: boolean) => {
+      if (customized) return t("compose.sigCustomBadge");
+      const matched = signatures.find((s) => s.id === sigId);
+      if (matched) return t("compose.sigOption", { name: matched.name });
+      return t("compose.sigBlockLabel");
+    };
+    storage.onEditForThisEmail = (attrs: SignatureBlockAttrs) => {
+      if (isLocked) return;
+      setSigEditModal({
+        sigId: attrs.sigId,
+        rawHtml: attrs.rawHtml,
+        includeSeparator: attrs.includeSeparator,
+        sessionKey: `cmp_sig_edit_${Date.now()}`,
+      });
+    };
+  }, [editor, signatures, isLocked, t]);
 
   const editorState = useEditorState({
     editor,
@@ -493,23 +714,21 @@ export function ComposeTab({
     (sigId: string | null) => {
       if (!editor || isLocked) return;
       const sig = sigId ? signatures.find((s) => s.id === sigId) ?? null : null;
-      const nextHtml = applySignatureToHtml(editor.getHTML(), sig);
-      editor.commands.setContent(nextHtml, { emitUpdate: false });
-      const nextText = editor.getText();
-      emitDirtyChange((prev) => ({
-        ...prev,
-        signatureId: sig?.id ?? null,
-        htmlBody: editor.getHTML(),
-        textBody: nextText,
-        dirty: true,
-      }));
+      const attrs = sig ? signatureToBlockAttrs(sig) : null;
+      replaceSignatureNodeInEditor(editor, attrs);
     },
-    [editor, signatures, emitDirtyChange, isLocked],
+    [editor, signatures, isLocked],
   );
 
   const handleSwitchAccount = (nextAccountId: string) => {
     if (isLocked) return;
-    const defSig = resolveDefaultSignature(signatures, nextAccountId, data.composeKind ?? "new");
+    const effSig = resolveEffectiveSignature(
+      signatures,
+      legacySignatures,
+      nextAccountId,
+      data.composeKind ?? "new",
+    );
+    const nextSigId = effSig?.kind === "named" ? effSig.signature.id : null;
     const hasUserContent =
       Boolean(data.to.trim()) ||
       Boolean(data.cc.trim()) ||
@@ -517,22 +736,18 @@ export function ComposeTab({
       Boolean(data.subject.trim()) ||
       data.attachments.length > 0;
     if (editor) {
-      const nextHtml = applySignatureToHtml(editor.getHTML(), defSig);
-      editor.commands.setContent(nextHtml, { emitUpdate: false });
-      const nextText = editor.getText();
+      replaceSignatureNodeInEditor(editor, effSig ? signatureToBlockAttrs(effSig) : null);
       emitDirtyChange((prev) => ({
         ...prev,
         accountId: nextAccountId,
-        signatureId: defSig?.id ?? null,
-        htmlBody: editor.getHTML(),
-        textBody: nextText,
+        signatureId: nextSigId,
         dirty: prev.dirty || hasUserContent,
       }));
     } else {
       emitDirtyChange((prev) => ({
         ...prev,
         accountId: nextAccountId,
-        signatureId: defSig?.id ?? null,
+        signatureId: nextSigId,
         dirty: prev.dirty || hasUserContent,
       }));
     }
@@ -592,12 +807,11 @@ export function ComposeTab({
           return null;
         }
         const capturedSeq = editSeqRef.current;
-        const combinedRaw = snap.quotedHtml ? `${snap.htmlBody}${snap.quotedHtml}` : snap.htmlBody;
-        const { html: normalizedHtml, attachments: cleanAttachments } = convertRawDataImagesAndPrune(
-          combinedRaw,
-          snap.attachments,
-        );
-        const htmlToSave = prepareHtmlForCidSend(normalizedHtml, cleanAttachments);
+        const liveHtml = editor && !editor.isDestroyed ? editor.getHTML() : snap.htmlBody;
+        const liveText = editor && !editor.isDestroyed ? editor.getText() : snap.textBody;
+        const combinedRaw = snap.quotedHtml ? `${liveHtml}${snap.quotedHtml}` : liveHtml;
+        const { html: htmlToSave, attachments: cleanAttachments } =
+          prepareComposeHtmlAndAttachments(combinedRaw, snap.attachments, "draft");
         const saved = await api.saveDraft({
           id: snap.draftId ?? null,
           account_id: snap.accountId,
@@ -606,7 +820,7 @@ export function ComposeTab({
           bcc_addrs: snap.bcc,
           subject: snap.subject,
           html_body: htmlToSave,
-          text_body: snap.textBody,
+          text_body: liveText,
           in_reply_to: snap.inReplyTo ?? null,
           attachments: toDraftAttachmentPayload(cleanAttachments),
         });
@@ -651,7 +865,7 @@ export function ComposeTab({
         }
       }
     },
-    [flushPendingRecipients, sendableAccounts, syncStagedAttachments, t],
+    [editor, flushPendingRecipients, sendableAccounts, syncStagedAttachments, t],
   );
 
   useEffect(() => {
@@ -802,19 +1016,18 @@ export function ComposeTab({
 
   const buildSendPayload = useCallback(
     (snap: ComposeData, validated: { toList: string[]; ccList: string[]; bccList: string[] }) => {
-      const combinedRaw = snap.quotedHtml ? `${snap.htmlBody}${snap.quotedHtml}` : snap.htmlBody;
-      const { html: normalizedHtml, attachments: cleanAttachments } = convertRawDataImagesAndPrune(
-        combinedRaw,
-        snap.attachments,
-      );
-      const htmlForSend = prepareHtmlForCidSend(normalizedHtml, cleanAttachments);
+      const liveHtml = editor && !editor.isDestroyed ? editor.getHTML() : snap.htmlBody;
+      const liveText = editor && !editor.isDestroyed ? editor.getText() : snap.textBody;
+      const combinedRaw = snap.quotedHtml ? `${liveHtml}${snap.quotedHtml}` : liveHtml;
+      const { html: htmlForSend, attachments: cleanAttachments } =
+        prepareComposeHtmlAndAttachments(combinedRaw, snap.attachments, "send");
       return {
         account_id: snap.accountId,
         to: validated.toList,
         cc: validated.ccList,
         bcc: validated.bccList,
         subject: snap.subject || t("common.noSubject"),
-        text_body: snap.textBody,
+        text_body: liveText,
         html_body: htmlForSend,
         in_reply_to: snap.inReplyTo ?? null,
         references: snap.references,
@@ -831,7 +1044,7 @@ export function ComposeTab({
         draft_id: dataRef.current.draftId ?? snap.draftId ?? null,
       };
     },
-    [t],
+    [editor, t],
   );
 
   const handleOutboxSendEvent = useCallback(
@@ -1217,7 +1430,16 @@ export function ComposeTab({
   }, [quoteExpanded, data.quotedHtml, quoteThemeDark]);
 
   const regularAttachments = data.attachments.filter((a) => !a.is_inline);
-  const inlineAttachments = data.attachments.filter((a) => a.is_inline);
+  const sigOnlyInlineCids = useMemo(
+    () => collectSignatureOnlyInlineCids(editor),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [editor, data.htmlBody],
+  );
+  const inlineAttachments = data.attachments.filter((a) => {
+    if (!a.is_inline) return false;
+    const cid = a.content_id?.trim().replace(/^<|>$/g, "").trim();
+    return !(cid && sigOnlyInlineCids.has(cid));
+  });
   const missingAttachmentHint = useMemo(
     () =>
       regularAttachments.length === 0 &&
@@ -1992,6 +2214,92 @@ export function ComposeTab({
           handleSend(true);
         }}
       />
+
+      {sigEditModal && (
+        <div
+          className="rf-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={t("compose.editThisEmailSigTitle")}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setSigEditModal(null);
+          }}
+        >
+          <div className="rf-modal rf-sig-override-modal">
+            <div className="rf-modal-header">
+              <div>
+                <h3 style={{ margin: 0, fontSize: 15, fontWeight: 600 }}>
+                  {t("compose.editThisEmailSigTitle")}
+                </h3>
+                <div style={{ fontSize: 12, color: "var(--ink-tertiary)", marginTop: 2 }}>
+                  {t("compose.editThisEmailSigDesc")}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="rf-icon-btn"
+                aria-label={t("common.close")}
+                onClick={() => setSigEditModal(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="rf-modal-body" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <label className="rf-inline-check">
+                <input
+                  type="checkbox"
+                  checked={sigEditModal.includeSeparator}
+                  onChange={(e) =>
+                    setSigEditModal((prev) =>
+                      prev ? { ...prev, includeSeparator: e.target.checked } : null,
+                    )
+                  }
+                />
+                <span>{t("sig.includeSeparatorCheck")}</span>
+              </label>
+              <RichSignatureEditor
+                value={sigEditModal.rawHtml}
+                sessionKey={sigEditModal.sessionKey}
+                includeSeparator={sigEditModal.includeSeparator}
+                minHeightPx={180}
+                onChangeHtml={(next) =>
+                  setSigEditModal((prev) => (prev ? { ...prev, rawHtml: next } : null))
+                }
+              />
+            </div>
+            <div className="rf-modal-footer">
+              <button
+                type="button"
+                className="rf-btn-secondary"
+                onClick={() => setSigEditModal(null)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                className="rf-btn-primary"
+                onClick={() => {
+                  if (!editor || !sigEditModal) return;
+                  void api
+                    .sanitizeSignatureHtml(sigEditModal.rawHtml)
+                    .then((res) => {
+                      replaceSignatureNodeInEditor(editor, {
+                        sigId: sigEditModal.sigId,
+                        rawHtml: res.html_body,
+                        includeSeparator: sigEditModal.includeSeparator,
+                        customized: true,
+                      });
+                      setSigEditModal(null);
+                    })
+                    .catch((err) => toast.error(String(err)));
+                }}
+              >
+                {t("compose.applyThisEmailSigBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ConfirmDialog
         open={Boolean(outgoingWarnDialog)}

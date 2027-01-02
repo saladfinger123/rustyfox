@@ -46,6 +46,7 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 1. Prefer `create_reply_draft` (`message_id`, `text_body`, optional `reply_all`, `cc`) — it automatically follows `Reply-To` (falling back to `From`), builds `Re:` subject and `In-Reply-To`, excludes the user's own address, and deduplicates recipients.
 2. Inspect or revise saved drafts with `list_drafts`, `get_draft`, and `update_draft`. Use `create_draft` for brand-new emails (`to`/`cc` accept a comma-separated string or string array; `in_reply_to` takes RFC 5322 `header.rfc_message_id`, not internal `message_id`).
 3. Call `reply_email` / `send_email` / `forward_email` **only** when the user explicitly asks to send. Keep `reply_all: false` unless the user asks to reply all.
+4. **Signatures**: MCP draft and send tools preserve the exact caller-supplied `text_body` / `html_body` and do **not** auto-append desktop HTML signatures (keeping approval content hashes deterministic). If the user needs their desktop business HTML signature attached, create a draft via `create_draft` / `create_reply_draft` and let them apply the signature and send from RustyFox Desktop.
 
 ### D. Batch Triage
 1. Search the target set with `search_messages` and verify sender/subject before mutating.

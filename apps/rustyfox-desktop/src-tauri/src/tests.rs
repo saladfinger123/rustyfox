@@ -2016,3 +2016,206 @@ use crate::{
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rich_signature_full_lifecycle_store_resave_draft_reopen_mime_parse() {
+        use rustyfox_core::{
+            eml::{ParseEmlParams, extract_attachment_bytes, parse_eml_bytes},
+            model::{Account, Draft, DraftAttachmentMeta, Signature, TlsMode},
+            signature::{sanitize_signature_html_detailed, validate_raster_image_bytes},
+        };
+        use rustyfox_proto::smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message};
+        use rustyfox_storage::{EmlStore, StorageStore};
+
+        let dir = std::env::temp_dir().join(format!(
+            "rf_sig_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        store
+            .upsert_account(&Account {
+                id: "acc_e2e".into(),
+                kind: rustyfox_core::model::AccountKind::Imap,
+                email: "lin@northstar.example.com".into(),
+                display_name: "Lin Chen".into(),
+                imap_host: "imap.example.com".into(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.example.com".into(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                username: "lin@northstar.example.com".into(),
+                send_imap_id: false,
+                auto_append_sent: true,
+            })
+            .unwrap();
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&120u32.to_be_bytes());
+        png.extend_from_slice(&40u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        let logo_uri = validate_raster_image_bytes(&png).unwrap().data_uri;
+
+        // 1. Store business nested-table HTML signature in SQLite
+        let raw_sig = format!(
+            r##"<table cellpadding="0" cellspacing="0" border="0" width="520" bgcolor="#ffffff" style="border-collapse: collapse; font-family: Arial, sans-serif; color: #222222;"><tr><td width="136" valign="top" align="left" style="padding: 4px 14px 4px 0; border-right: 2px solid #b43a0a;"><img src="{logo_uri}" width="120" height="40" alt="Northstar" style="display: block; border: 0;"></td><td valign="top" style="padding-left: 14px;"><table cellpadding="0" cellspacing="0" border="0"><tr><td style="font-size: 15px; font-weight: bold; color: #172554;">Lin Chen</td></tr><tr><td style="font-size: 12px; color: #475569;">Tel: +1 555-0142</td><td style="font-size: 12px;"><a href="https://northstar.example.com" style="color: #0b63a8;">northstar.example.com</a></td></tr></table></td></tr></table>"##
+        );
+        let san1 = sanitize_signature_html_detailed(&raw_sig);
+        let saved1 = store
+            .upsert_signature(&Signature {
+                id: String::new(),
+                name: "Northstar Business".into(),
+                account_id: Some("acc_e2e".into()),
+                html_body: san1.html_body.clone(),
+                text_body: san1.text_body.clone(),
+                is_default_new: true,
+                is_default_reply: true,
+                include_separator: false,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        // 2. Reopen from DB and re-save (editor open -> save without edit) => byte-identical HTML
+        let loaded1 = store.get_signature(&saved1.id).unwrap().unwrap();
+        let san2 = sanitize_signature_html_detailed(&loaded1.html_body);
+        assert_eq!(san2.html_body, loaded1.html_body);
+        let saved2 = store
+            .upsert_signature(&Signature {
+                html_body: san2.html_body,
+                text_body: san2.text_body,
+                ..loaded1
+            })
+            .unwrap();
+        assert_eq!(saved2.html_body, saved1.html_body);
+        assert!(!saved2.include_separator);
+
+        // 3. Insert into compose draft, swap data: -> cid:, stage draft attachment
+        let cid = "sig_logo_e2e@rustyfox.local";
+        let draft_html = format!(
+            "<p>Please review the proposal.</p><div>{}</div>",
+            saved2.html_body.replace(&logo_uri, &format!("cid:{cid}"))
+        );
+        let draft_text = format!("Please review the proposal.\n\n{}", saved2.text_body);
+        let draft_id = "drf_sig_e2e".to_string();
+        store
+            .save_draft(&Draft {
+                id: draft_id.clone(),
+                account_id: "acc_e2e".into(),
+                to_addrs: "alex@beacon.example.com".into(),
+                cc_addrs: String::new(),
+                bcc_addrs: String::new(),
+                subject: "Proposal Review".into(),
+                html_body: draft_html,
+                text_body: draft_text,
+                in_reply_to: None,
+                updated_at: 1700000000,
+            })
+            .unwrap();
+        let rel = eml_store
+            .write_draft_attachment(&draft_id, "da_logo", "logo.png", &png)
+            .unwrap();
+        store
+            .replace_draft_attachments(
+                &draft_id,
+                &[DraftAttachmentMeta {
+                    id: "da_logo".into(),
+                    draft_id: draft_id.clone(),
+                    filename: "logo.png".into(),
+                    content_type: "image/png".into(),
+                    size_bytes: png.len() as u64,
+                    staging_rel_path: rel,
+                    content_id: Some(cid.into()),
+                    is_inline: true,
+                }],
+            )
+            .unwrap();
+
+        // 4. Reopen draft & read staged inline logo
+        let reopened_draft = store.get_draft(&draft_id).unwrap().unwrap();
+        let reopened_atts = store.list_draft_attachments(&draft_id).unwrap();
+        assert_eq!(reopened_atts.len(), 1);
+        let staged_bytes = eml_store
+            .read_draft_attachment(&reopened_atts[0].staging_rel_path)
+            .unwrap();
+        assert_eq!(staged_bytes, png);
+
+        // 5. Generate MIME (with intentional duplicate CID attachment to verify dedup)
+        let mime_msg = build_mime_message(&OutgoingEmail {
+            from: "Lin Chen <lin@northstar.example.com>".into(),
+            to: vec!["Alex Rivera <alex@beacon.example.com>".into()],
+            subject: reopened_draft.subject.clone(),
+            text_body: reopened_draft.text_body.clone(),
+            html_body: Some(reopened_draft.html_body.clone()),
+            attachments: vec![
+                OutgoingAttachment {
+                    filename: reopened_atts[0].filename.clone(),
+                    content_type: reopened_atts[0].content_type.clone(),
+                    bytes: staged_bytes.clone(),
+                    content_id: reopened_atts[0].content_id.clone(),
+                    is_inline: true,
+                },
+                OutgoingAttachment {
+                    filename: "logo_dup.png".into(),
+                    content_type: "image/png".into(),
+                    bytes: staged_bytes,
+                    content_id: Some(format!("<{cid}>")),
+                    is_inline: true,
+                },
+            ],
+            ..OutgoingEmail::default()
+        })
+        .unwrap();
+        let raw_mime = mime_msg.formatted();
+
+        // 6. Parse MIME and assert full fidelity + single matching inline CID
+        let parsed = parse_eml_bytes(
+            &raw_mime,
+            ParseEmlParams {
+                id: "m_parsed_e2e".into(),
+                account_id: "acc_e2e",
+                folder_id: "sent",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc_e2e/Sent/2026-12/m_parsed_e2e.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        assert!(!parsed.header.has_attachment);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert!(parsed.attachments[0].is_inline);
+        assert_eq!(
+            parsed.attachments[0]
+                .content_id
+                .as_deref()
+                .map(|c| c.trim_matches(['<', '>'])),
+            Some(cid)
+        );
+        let (_, mime_png) = extract_attachment_bytes(&raw_mime, parsed.attachments[0].part_index).unwrap();
+        assert_eq!(mime_png, png);
+
+        let parsed_html = parsed.html_body.as_deref().unwrap();
+        assert!(parsed_html.contains(r#"cellpadding="0""#));
+        assert!(parsed_html.contains(r#"cellspacing="0""#));
+        assert!(parsed_html.contains(r##"bgcolor="#ffffff""##));
+        assert!(parsed_html.contains(r#"width="120""#));
+        assert!(parsed_html.contains(r#"height="40""#));
+        assert!(parsed_html.contains("padding-left:14px") || parsed_html.contains("padding-left: 14px"));
+        assert!(parsed_html.contains("https://northstar.example.com"));
+        assert!(parsed_html.contains(&format!("cid:{cid}")));
+        assert!(!parsed_html.contains("FMSigSeperator"));
+        assert!(!parsed_html.contains("data-rf-"));
+        assert!(parsed.text_body.contains("Tel: +1 555-0142 | northstar.example.com"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }

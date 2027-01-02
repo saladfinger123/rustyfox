@@ -39,6 +39,10 @@ import { UNDO_TOAST_DURATION_MS, UndoStack, type UndoEntry } from "./undoStack";
 import { PAGE_SIZE, buildReplySubject, getPreviewQueryParam } from "../utils/mail";
 import { applyFolderIdRedirectsToLocalStorage, remapFolderId } from "../utils/folderRedirects";
 import { EMPTY_SEARCH_FILTER_DRAFT } from "../utils/searchUi";
+import {
+  buildQuickReplyWithSignature,
+  resolveEffectiveSignature,
+} from "../utils/signatures";
 
 export function mergeHeadMessages(prev: MessageHeader[], incoming: MessageHeader[]): MessageHeader[] {
   if (prev.length === 0) return incoming;
@@ -1956,11 +1960,29 @@ export function useMailbox({
           ...(msg.header.rfc_message_id ? [msg.header.rfc_message_id] : []),
         ]),
       );
+      const effectiveSig = resolveEffectiveSignature(
+        signatures,
+        signaturesByAccount,
+        imapAcct.id,
+        "reply",
+      );
+      const quickPayload = buildQuickReplyWithSignature(text, effectiveSig);
       const res = await api.sendEmail({
         account_id: imapAcct.id,
         to: [msg.reply_to?.trim() || msg.header.from_addr],
         subject: buildReplySubject(msg.header.subject, "reply", langRef.current),
-        text_body: text,
+        text_body: quickPayload.text_body,
+        html_body: quickPayload.html_body,
+        attachments:
+          quickPayload.attachments.length > 0
+            ? quickPayload.attachments.map((att) => ({
+                filename: att.filename,
+                content_type: att.content_type,
+                base64: att.base64,
+                content_id: att.content_id,
+                is_inline: att.is_inline,
+              }))
+            : undefined,
         in_reply_to: msg.header.rfc_message_id,
         references,
         draft_id: `qr_${msg.header.id}`,
@@ -1971,7 +1993,7 @@ export function useMailbox({
       }
       await refreshMessages();
     },
-    [accounts, refreshMessages, t],
+    [accounts, signatures, signaturesByAccount, refreshMessages, t],
   );
 
   const markAccountSyncStart = useCallback((accountId: string) => {

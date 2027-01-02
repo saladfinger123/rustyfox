@@ -872,9 +872,11 @@ describe("Import from other email clients UI & prefill flow", () => {
     expect(smtpNotice.textContent).toContain("different_smtp_user");
     expect(smtpNotice.textContent).toContain("legacy_imap_user");
 
-    // 12.1: Edit signature text -> must override sigHtmlDraft!
-    const sigBox = screen.getByLabelText(/将随账户保存的签名/) as HTMLTextAreaElement;
-    fireEvent.change(sigBox, { target: { value: "Edited Plain Signature" } });
+    // 12.1: Prefill shows rich HTML preview iframe & import checkbox (no plaintext textarea mangling HTML!)
+    const sigCheck = screen.getByLabelText(/导入此签名/) as HTMLInputElement;
+    expect(sigCheck.checked).toBe(true);
+    const sigPreview = screen.getByTitle(/将随账户保存的签名/);
+    expect(sigPreview.getAttribute("srcdoc")).toContain("Original <b>HTML</b>");
 
     // Enter password and submit immediately (without waiting for preset lookup)
     const pwInput = screen.getByLabelText(/授权码|密码/, {
@@ -889,10 +891,10 @@ describe("Import from other email clients UI & prefill flow", () => {
     // 12.5: send_imap_id inferred synchronously from imap.163.com even without preset!
     expect(captured.testConn?.send_imap_id).toBe(true);
     expect(captured.addAcct?.send_imap_id).toBe(true);
-    // 12.1: Edited text used instead of stale Original HTML Sig!
-    expect(captured.upsertSig?.text_body).toBe("Edited Plain Signature");
-    expect(String(captured.upsertSig?.html_body)).toContain("Edited Plain Signature");
-    expect(String(captured.upsertSig?.html_body)).not.toContain("Original <b>HTML</b>");
+    // 12.1: Imported HTML signature preserved verbatim with include_separator: false!
+    expect(captured.upsertSig?.text_body).toBe("Original Sig");
+    expect(String(captured.upsertSig?.html_body)).toContain("Original <b>HTML</b>");
+    expect(captured.upsertSig?.include_separator).toBe(false);
     // 12.2: Signature save failure surfaced as warning toast (not swallowed!)
     expect(warnSpy).toHaveBeenCalled();
     expect(String(warnSpy.mock.calls[0]?.[0] ?? "")).toContain("签名未保存");

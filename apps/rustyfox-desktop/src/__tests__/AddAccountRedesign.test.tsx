@@ -1021,10 +1021,25 @@ describe("Add Account Redesign & ProviderLogo", () => {
         savedSigs.push(args as { accountId: string; signatureText: string });
         return null;
       }
+      if (cmd === "upsert_signature") {
+        const input = (args as { input: Record<string, unknown> }).input;
+        return {
+          id: "sig_converted",
+          name: input.name,
+          account_id: input.account_id ?? null,
+          html_body: input.html_body,
+          text_body: input.text_body,
+          is_default_new: Boolean(input.is_default_new),
+          is_default_reply: Boolean(input.is_default_reply),
+          include_separator: Boolean(input.include_separator),
+          updated_at: 1,
+        };
+      }
       return null;
     });
 
     const onSignatureSaved = vi.fn();
+    const onOpenSig = vi.fn();
     render(
       <I18nProvider locale="zh-CN">
         <AccountsAndArchiveTab
@@ -1033,26 +1048,28 @@ describe("Add Account Redesign & ProviderLogo", () => {
           folders={SAMPLE_FOLDERS}
           signatures={{ acc_qq: "Best regards,\nAlice" }}
           onChangeSection={vi.fn()}
+          onOpenSignatureSettings={onOpenSig}
           onDataChanged={vi.fn()}
           onSignatureSaved={onSignatureSaved}
         />
       </I18nProvider>,
     );
 
-    expect(screen.queryByLabelText("发件签名")).toBeNull();
+    expect(screen.queryByTitle("当前账户签名预览")).toBeNull();
     expect(screen.queryByText(/IMAP imap\.qq\.com/)).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "编辑" }));
-    const sigArea = (await screen.findByLabelText("发件签名")) as HTMLTextAreaElement;
-    expect(sigArea.value).toBe("Best regards,\nAlice");
+    const previewFrame = await screen.findByTitle("当前账户签名预览");
+    expect(previewFrame.getAttribute("srcdoc")).toContain("Best regards,");
+    expect(previewFrame.getAttribute("srcdoc")).toContain("Alice");
 
-    fireEvent.change(sigArea, { target: { value: "Updated signature" } });
-    fireEvent.click(screen.getByRole("button", { name: "保存签名" }));
+    fireEvent.click(screen.getByRole("button", { name: "转为富文本签名" }));
 
     await waitFor(() =>
-      expect(savedSigs).toEqual([{ accountId: "acc_qq", signatureText: "Updated signature" }]),
+      expect(savedSigs).toEqual([{ accountId: "acc_qq", signatureText: "" }]),
     );
     expect(onSignatureSaved).toHaveBeenCalledTimes(1);
+    expect(onOpenSig).toHaveBeenCalledWith({ signatureId: "sig_converted" });
   });
 
   it("maps all 17 built-in presets to official/open-source logos, neutral fallbacks, decorative a11y, and Sidebar integration", () => {
