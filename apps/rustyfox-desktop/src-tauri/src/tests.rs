@@ -2915,3 +2915,297 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn move_outbox_to_draft_is_lossless_atomic_and_crash_recoverable() {
+        let root = std::env::temp_dir().join(format!(
+            "rustyfox_outbox_draft_lossless_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_app_state(&root);
+        state.demo_mode = true;
+
+        let store = state.db_pool.get().unwrap();
+        let eml_store = rustyfox_storage::EmlStore::new(&root).unwrap();
+        let acct = rustyfox_core::model::Account {
+            id: "acc_lossless".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "alice@corp.example".into(),
+            display_name: "Alice".into(),
+            imap_host: "imap.corp.example".into(),
+            imap_port: 993,
+            imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            smtp_host: "smtp.corp.example".into(),
+            smtp_port: 465,
+            smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            username: "alice@corp.example".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        let make_outbox = |email: rustyfox_proto::smtp::OutgoingEmail, draft_id: Option<String>| {
+            let row = rustyfox_proto::outbox::enqueue_outgoing_to_outbox(
+                &store,
+                &eml_store,
+                &acct,
+                email,
+                draft_id,
+                0,
+                true,
+            )
+            .unwrap();
+            assert_eq!(store.recover_interrupted_scheduled_outbox().unwrap(), 1);
+            row
+        };
+
+        // Case 1: Missing/unreadable .eml MUST fail, restore status, keep outbox row, and create 0 drafts.
+        let out_missing = make_outbox(
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["bob@corp.example".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Missing EML Case".into(),
+                text_body: "Important text".into(),
+                html_body: None,
+                in_reply_to: None,
+                references: vec![],
+                message_id: None,
+                attachments: vec![],
+            },
+            None,
+        );
+        assert!(eml_store.delete_outbox_eml(&out_missing.eml_rel_path).unwrap());
+        let missing_res = crate::commands::compose_sync::move_outbox_to_draft_inner(
+            None,
+            &state,
+            out_missing.id.clone(),
+        )
+        .await;
+        assert!(missing_res.is_err(), "missing .eml must fail instead of saving empty draft");
+        assert_eq!(
+            store.get_outbox_message(&out_missing.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::InterruptedScheduled
+        );
+        assert!(store.list_drafts(None).unwrap().is_empty());
+        assert!(store.delete_outbox_message(&out_missing.id).unwrap());
+
+        // Case 2: Existing draft with stale body & stale attachment vs outbox .eml with new Chinese
+        // body + Chinese attachment + inline signature logo + quoted inline image.
+        let old_draft = rustyfox_core::model::Draft {
+            id: "dft_existing_1".into(),
+            account_id: acct.id.clone(),
+            to_addrs: "bob@corp.example".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "旧草稿标题".into(),
+            html_body: "<p>旧正文</p>".into(),
+            text_body: "旧正文".into(),
+            in_reply_to: None,
+            updated_at: 1_700_000_000,
+        };
+        store.save_draft(&old_draft).unwrap();
+        let old_att_rel = eml_store
+            .write_draft_attachment(&old_draft.id, "datt_old", "stale_old.txt", b"old bytes")
+            .unwrap();
+        store
+            .replace_draft_attachments(
+                &old_draft.id,
+                &[rustyfox_core::model::DraftAttachmentMeta {
+                    id: "datt_old".into(),
+                    draft_id: old_draft.id.clone(),
+                    filename: "stale_old.txt".into(),
+                    content_type: "text/plain".into(),
+                    size_bytes: 9,
+                    staging_rel_path: old_att_rel.clone(),
+                    content_id: None,
+                    is_inline: false,
+                }],
+            )
+            .unwrap();
+
+        let tiny_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let html_with_sig_and_quote = concat!(
+            "<p>您好，附件为最新季度报价单，请查收。</p>",
+            "<div data-rf-signature=\"1\"><table><tr><td><img src=\"cid:sig_logo@rf\" alt=\"Logo\"></td><td>林晨 · 工程部</td></tr></table></div>",
+            "<div class=\"rf-quote-wrap\"><blockquote class=\"rf-quote\"><p>原始引用附图：<img src=\"cid:quote_chart@rf\" alt=\"Chart\"></p></blockquote></div>"
+        );
+        let out_rich = make_outbox(
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["partner@corp.example".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "季度报价单与合同附件".into(),
+                text_body: "您好，附件为最新季度报价单，请查收。".into(),
+                html_body: Some(html_with_sig_and_quote.into()),
+                in_reply_to: Some("<thread-root@corp.example>".into()),
+                references: vec![],
+                message_id: None,
+                attachments: vec![
+                    rustyfox_proto::smtp::OutgoingAttachment {
+                        filename: "sig_logo.png".into(),
+                        content_type: "image/png".into(),
+                        bytes: tiny_png.clone(),
+                        content_id: Some("sig_logo@rf".into()),
+                        is_inline: true,
+                    },
+                    rustyfox_proto::smtp::OutgoingAttachment {
+                        filename: "quote_chart.png".into(),
+                        content_type: "image/png".into(),
+                        bytes: tiny_png.clone(),
+                        content_id: Some("quote_chart@rf".into()),
+                        is_inline: true,
+                    },
+                    rustyfox_proto::smtp::OutgoingAttachment {
+                        filename: "季度报价单_2026.txt".into(),
+                        content_type: "text/plain".into(),
+                        bytes: "中文合同明细内容".as_bytes().to_vec(),
+                        content_id: None,
+                        is_inline: false,
+                    },
+                ],
+            },
+            Some(old_draft.id.clone()),
+        );
+
+        // Case 2a: Attachment staging failure must leave outbox, .eml, old draft, and old attachment intact.
+        let staging_dir = root.join("DraftStaging").join("dft_block_fail");
+        std::fs::create_dir_all(staging_dir.parent().unwrap()).unwrap();
+        std::fs::write(&staging_dir, b"block dir creation").unwrap();
+        let blocked_draft = rustyfox_core::model::Draft {
+            id: "dft_block_fail".into(),
+            account_id: acct.id.clone(),
+            to_addrs: "bob@corp.example".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "受保护旧草稿".into(),
+            html_body: "<p>受保护旧正文</p>".into(),
+            text_body: "受保护旧正文".into(),
+            in_reply_to: None,
+            updated_at: 1_700_000_000,
+        };
+        store.save_draft(&blocked_draft).unwrap();
+        let out_write_fail = make_outbox(
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["bob@corp.example".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Write Fail Case".into(),
+                text_body: "Body with attachment".into(),
+                html_body: None,
+                in_reply_to: None,
+                references: vec![],
+                message_id: None,
+                attachments: vec![rustyfox_proto::smtp::OutgoingAttachment {
+                    filename: "报告.txt".into(),
+                    content_type: "text/plain".into(),
+                    bytes: b"hello".to_vec(),
+                    content_id: None,
+                    is_inline: false,
+                }],
+            },
+            Some(blocked_draft.id.clone()),
+        );
+        let write_fail_res = crate::commands::compose_sync::move_outbox_to_draft_inner(
+            None,
+            &state,
+            out_write_fail.id.clone(),
+        )
+        .await;
+        assert!(write_fail_res.is_err(), "attachment write failure must fail and roll back");
+        assert_eq!(
+            store.get_outbox_message(&out_write_fail.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::InterruptedScheduled
+        );
+        assert!(eml_store.read_outbox_eml(&out_write_fail.eml_rel_path).is_ok());
+        assert_eq!(
+            store.get_draft(&blocked_draft.id).unwrap().unwrap().subject,
+            "受保护旧草稿",
+            "failed restore must not overwrite existing draft"
+        );
+        assert!(store.delete_outbox_message(&out_write_fail.id).unwrap());
+
+        // Case 2b: Successful restore into existing draft replaces BOTH body AND full attachment set
+        // (removing stale_old.txt, keeping inline signature + quote CIDs and Chinese filename).
+        let restored = crate::commands::compose_sync::move_outbox_to_draft_inner(
+            None,
+            &state,
+            out_rich.id.clone(),
+        )
+        .await
+        .expect("restore rich outbox into existing draft");
+        assert_eq!(restored.id, old_draft.id);
+        assert_eq!(restored.subject, "季度报价单与合同附件");
+        assert!(restored.text_body.contains("最新季度报价单"));
+        assert!(restored.html_body.contains("cid:sig_logo@rf"));
+        assert!(restored.html_body.contains("cid:quote_chart@rf"));
+        let atts = store.list_draft_attachments(&restored.id).unwrap();
+        assert_eq!(atts.len(), 3, "must replace old draft attachments with exact .eml attachment set");
+        assert!(!atts.iter().any(|a| a.filename == "stale_old.txt"));
+        assert!(atts.iter().any(|a| a.filename == "季度报价单_2026.txt" && !a.is_inline));
+        let sig_att = atts
+            .iter()
+            .find(|a| a.content_id.as_deref() == Some("sig_logo@rf"))
+            .expect("signature inline CID preserved");
+        assert!(sig_att.is_inline);
+        let quote_att = atts
+            .iter()
+            .find(|a| a.content_id.as_deref() == Some("quote_chart@rf"))
+            .expect("quote inline CID preserved");
+        assert!(quote_att.is_inline);
+        assert!(eml_store.read_draft_attachment(&old_att_rel).is_err());
+        assert!(store.get_outbox_message(&out_rich.id).unwrap().is_none());
+        assert!(eml_store.read_outbox_eml(&out_rich.eml_rel_path).is_err());
+
+        // Case 3: Crash right after claim_outbox_for_move_to_draft -> startup recovery makes row visible again.
+        let out_crash = make_outbox(
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["crash@corp.example".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "崩溃恢复测试".into(),
+                text_body: "崩溃前正文".into(),
+                html_body: None,
+                in_reply_to: None,
+                references: vec![],
+                message_id: None,
+                attachments: vec![],
+            },
+            None,
+        );
+        assert_eq!(
+            store.claim_outbox_for_move_to_draft(&out_crash.id).unwrap(),
+            Some(rustyfox_storage::OutboxStatus::InterruptedScheduled)
+        );
+        // Simulate process restart right after claim: startup recovery MUST surface it back to InterruptedScheduled.
+        let (_sending, paused) =
+            crate::commands::compose_sync::recover_outbox_on_startup_sync(&store);
+        assert_eq!(paused, 1, "claimed move-to-draft row left by crash must recover on startup");
+        assert_eq!(
+            store.get_outbox_message(&out_crash.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::InterruptedScheduled
+        );
+        let after_crash = crate::commands::compose_sync::move_outbox_to_draft_inner(
+            None,
+            &state,
+            out_crash.id.clone(),
+        )
+        .await
+        .expect("retry after crash recovery should succeed");
+        assert_eq!(after_crash.subject, "崩溃恢复测试");
+        assert!(after_crash.text_body.contains("崩溃前正文"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }

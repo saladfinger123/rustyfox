@@ -4,7 +4,8 @@ import { api } from "../api";
 import { ComposeTab } from "../components/ComposeTab";
 import { InterruptedOutboxBanner } from "../components/InterruptedOutboxBanner";
 import { I18nProvider } from "../i18n";
-import type { Account, ComposeData, OutboxMessage, OutboxSendEvent } from "../types";
+import type { Account, ComposeAttachment, ComposeData, OutboxMessage, OutboxSendEvent } from "../types";
+import { hydrateDraftInlineImages } from "../utils/signatures";
 
 const SAMPLE_ACCOUNT: Account = {
   id: "acc1",
@@ -543,5 +544,50 @@ describe("A2 Persistent Outbox backend Undo-Send", () => {
     fireEvent.click(draftBtns[1]);
     await waitFor(() => expect(onMoveToDraft).toHaveBeenCalledTimes(1));
     expect(onMoveToDraft).toHaveBeenCalledWith("out_p2");
+  });
+
+  it("hydrateDraftInlineImages resolves all signature logo and quoted original CIDs on restored outbox draft", () => {
+    const restoredHtml = [
+      "<p>您好，附件为最新季度报价单，请查收。</p>",
+      '<div data-rf-signature="1"><table><tr><td><img src="cid:sig_logo@rf" alt="Logo"></td><td>林晨 · 工程部</td></tr></table></div>',
+      '<div class="rf-quote-wrap"><blockquote class="rf-quote"><p>原始引用附图：<img src="cid:quote_chart@rf" alt="Chart"></p></blockquote></div>',
+    ].join("");
+    const restoredAtts: ComposeAttachment[] = [
+      {
+        id: "datt_1",
+        draft_attachment_id: "datt_1",
+        filename: "sig_logo.png",
+        content_type: "image/png",
+        size_bytes: 67,
+        content_id: "sig_logo@rf",
+        is_inline: true,
+        data_uri: "data:image/png;base64,SIGLOGO==",
+      },
+      {
+        id: "datt_2",
+        draft_attachment_id: "datt_2",
+        filename: "quote_chart.png",
+        content_type: "image/png",
+        size_bytes: 67,
+        content_id: "quote_chart@rf",
+        is_inline: true,
+        data_uri: "data:image/png;base64,QUOTECHART==",
+      },
+      {
+        id: "datt_3",
+        draft_attachment_id: "datt_3",
+        filename: "季度报价单_2026.txt",
+        content_type: "text/plain",
+        size_bytes: 24,
+        is_inline: false,
+      },
+    ];
+
+    const hydrated = hydrateDraftInlineImages(restoredHtml, restoredAtts);
+    expect(hydrated).toContain('src="data:image/png;base64,SIGLOGO=="');
+    expect(hydrated).toContain('data-cid="sig_logo@rf"');
+    expect(hydrated).toContain('src="data:image/png;base64,QUOTECHART=="');
+    expect(hydrated).toContain('data-cid="quote_chart@rf"');
+    expect(hydrated).not.toContain('src="cid:');
   });
 });

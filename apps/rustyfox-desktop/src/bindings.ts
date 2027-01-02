@@ -1518,7 +1518,7 @@ export type OutboxMessage_Serialize = {
 	updated_at: number,
 };
 
-export type OutboxStatus = "scheduled" | "interrupted_scheduled" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
+export type OutboxStatus = "scheduled" | "interrupted_scheduled" | "restoring_draft" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
 
 export type OutgoingWarning = OutgoingWarning_Serialize | OutgoingWarning_Deserialize;
 

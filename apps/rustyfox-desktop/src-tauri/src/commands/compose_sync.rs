@@ -1088,27 +1088,54 @@ pub(crate) async fn move_outbox_to_draft_inner(
             .into());
         };
 
-        let result = (|| -> Result<Draft, String> {
-            let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
-            let raw_eml = (!row.eml_rel_path.trim().is_empty())
-                .then(|| eml_store.read_outbox_eml(&row.eml_rel_path).ok())
-                .flatten();
+        let eml_store = match EmlStore::new(&data_dir) {
+            Ok(es) => es,
+            Err(e) => {
+                let _ = store.restore_claimed_outbox_status(&outbox_id, prev_status);
+                return Err(e.to_string());
+            }
+        };
+        let mut newly_written_staging_paths: Vec<String> = Vec::new();
 
-            let parsed = raw_eml.as_deref().map(|bytes| {
-                parse_eml_bytes(
-                    bytes,
-                    ParseEmlParams {
-                        id: format!("draft_restore_{}", Uuid::new_v4().simple()),
-                        account_id: &row.account_id,
-                        folder_id: "drafts",
-                        imap_uid: None,
-                        eml_rel_path: String::new(),
-                        content_sha256: row.content_sha256.clone(),
-                        is_read: true,
-                        is_starred: false,
-                    },
-                )
-            });
+        let result = (|| -> Result<(Draft, Vec<String>), String> {
+            let rel_path = row.eml_rel_path.trim();
+            if rel_path.is_empty() {
+                return Err(if is_zh {
+                    "待发邮件原文路径缺失，已保留原记录以避免内容丢失"
+                } else {
+                    "Staged outgoing .eml path is missing; kept outbox entry to prevent data loss"
+                }
+                .into());
+            }
+            let raw_eml = eml_store.read_outbox_eml(rel_path).map_err(|e| {
+                if is_zh {
+                    format!("无法读取待发邮件原文，已保留原记录以便稍后重试：{e}")
+                } else {
+                    format!("Unable to read staged outgoing .eml; kept outbox entry for retry: {e}")
+                }
+            })?;
+            if raw_eml.is_empty() {
+                return Err(if is_zh {
+                    "待发邮件原文为空，已保留原记录以避免生成空白草稿"
+                } else {
+                    "Staged outgoing .eml is empty; kept outbox entry to avoid saving a blank draft"
+                }
+                .into());
+            }
+
+            let parsed = parse_eml_bytes(
+                &raw_eml,
+                ParseEmlParams {
+                    id: format!("draft_restore_{}", Uuid::new_v4().simple()),
+                    account_id: &row.account_id,
+                    folder_id: "drafts",
+                    imap_uid: None,
+                    eml_rel_path: String::new(),
+                    content_sha256: row.content_sha256.clone(),
+                    is_read: true,
+                    is_starred: false,
+                },
+            );
 
             let existing_draft = row
                 .draft_id
@@ -1121,80 +1148,101 @@ pub(crate) async fn move_outbox_to_draft_inner(
                 .map(|d| d.id.clone())
                 .unwrap_or_else(|| format!("dft_{}", Uuid::new_v4().simple()));
 
+            // Stage ALL attachments (regular + inline body/signature/quote images) from the
+            // staged .eml BEFORE touching SQLite. Fresh `datt_*` IDs ensure existing draft
+            // attachment files are never overwritten before the transaction commits.
+            let mut staged_metas = Vec::with_capacity(parsed.attachments.len());
+            for att in &parsed.attachments {
+                let Some((extracted_name, bytes)) =
+                    extract_attachment_bytes(&raw_eml, att.part_index)
+                else {
+                    return Err(if is_zh {
+                        format!(
+                            "无法从待发邮件中提取附件「{}」，已保留原记录以避免丢失附件",
+                            att.filename
+                        )
+                    } else {
+                        format!(
+                            "Failed to extract attachment '{}' from staged .eml; kept outbox entry",
+                            att.filename
+                        )
+                    });
+                };
+                let att_id = format!("datt_{}", Uuid::new_v4().simple());
+                let preferred_name = if !att.filename.trim().is_empty() {
+                    att.filename.as_str()
+                } else {
+                    extracted_name.as_str()
+                };
+                let safe_name = sanitize_windows_filename(preferred_name);
+                let rel = eml_store
+                    .write_draft_attachment(&draft_id, &att_id, &safe_name, &bytes)
+                    .map_err(|e| {
+                        if is_zh {
+                            format!("暂存恢复附件「{safe_name}」失败，已保留原记录：{e}")
+                        } else {
+                            format!("Failed to stage restored attachment '{safe_name}': {e}")
+                        }
+                    })?;
+                newly_written_staging_paths.push(rel.clone());
+                staged_metas.push(DraftAttachmentMeta {
+                    id: att_id,
+                    draft_id: draft_id.clone(),
+                    filename: safe_name,
+                    content_type: att.content_type.clone(),
+                    size_bytes: bytes.len() as u64,
+                    staging_rel_path: rel,
+                    content_id: att.content_id.clone(),
+                    is_inline: att.is_inline,
+                });
+            }
+
             let to_addrs = decode_outbox_addr_field(&row.to_addrs);
             let cc_addrs = decode_outbox_addr_field(&row.cc_addrs);
             let bcc_addrs = decode_outbox_addr_field(&row.bcc_addrs);
-            let text_body = parsed
-                .as_ref()
-                .map(|p| p.text_body.clone())
-                .or_else(|| existing_draft.as_ref().map(|d| d.text_body.clone()))
-                .unwrap_or_default();
-            let html_body = parsed
-                .as_ref()
-                .and_then(|p| p.html_body.clone())
-                .or_else(|| existing_draft.as_ref().map(|d| d.html_body.clone()))
-                .unwrap_or_else(|| text_body.clone());
-            let in_reply_to = parsed
-                .as_ref()
-                .and_then(|p| p.header.in_reply_to.clone())
-                .or_else(|| existing_draft.as_ref().and_then(|d| d.in_reply_to.clone()));
-
             let restored = Draft {
                 id: draft_id.clone(),
                 account_id: row.account_id.clone(),
                 to_addrs,
                 cc_addrs,
                 bcc_addrs,
-                subject: row.subject.clone(),
-                html_body,
-                text_body,
-                in_reply_to,
+                subject: if !row.subject.is_empty() {
+                    row.subject.clone()
+                } else {
+                    parsed.header.subject.clone()
+                },
+                html_body: parsed.html_body.unwrap_or_default(),
+                text_body: parsed.text_body,
+                in_reply_to: parsed.header.in_reply_to,
                 updated_at: Utc::now().timestamp(),
             };
-            store.save_draft(&restored).map_err(|e| e.to_string())?;
 
-            // Re-stage attachments from the staged outbox .eml when creating a new draft
-            // (existing drafts keep their already-staged attachments if present).
-            if existing_draft.is_none()
-                && let (Some(raw), Some(p)) = (raw_eml.as_deref(), parsed.as_ref())
-                && !p.attachments.is_empty()
-            {
-                let mut staged_metas = Vec::new();
-                for att in &p.attachments {
-                    if let Some((fname, bytes)) = extract_attachment_bytes(raw, att.part_index) {
-                        let att_id = format!("datt_{}", Uuid::new_v4().simple());
-                        let safe_name = sanitize_windows_filename(&fname);
-                        let rel = eml_store
-                            .write_draft_attachment(&draft_id, &att_id, &safe_name, &bytes)
-                            .map_err(|e| e.to_string())?;
-                        staged_metas.push(DraftAttachmentMeta {
-                            id: att_id,
-                            draft_id: draft_id.clone(),
-                            filename: safe_name,
-                            content_type: att.content_type.clone(),
-                            size_bytes: bytes.len() as u64,
-                            staging_rel_path: rel,
-                            content_id: att.content_id.clone(),
-                            is_inline: att.is_inline,
-                        });
-                    }
-                }
-                if !staged_metas.is_empty() {
-                    let _ = store.replace_draft_attachments(&draft_id, &staged_metas);
-                }
-            }
-
-            let _ = store.delete_outbox_message(&outbox_id);
-            if !row.eml_rel_path.trim().is_empty() {
-                let _ = eml_store.delete_outbox_eml(&row.eml_rel_path);
-            }
-            Ok(restored)
+            let obsolete_old_paths = store
+                .commit_outbox_move_to_draft(&outbox_id, &restored, &staged_metas)
+                .map_err(|e| e.to_string())?;
+            Ok((restored, obsolete_old_paths))
         })();
 
-        if result.is_err() {
-            let _ = store.restore_claimed_outbox_status(&outbox_id, prev_status);
+        match result {
+            Ok((restored, obsolete_old_paths)) => {
+                // Only clean up replaced old draft attachment files and the staged outbox .eml
+                // AFTER the SQLite transaction has durably committed the draft and attachments.
+                for old_rel in obsolete_old_paths {
+                    let _ = eml_store.delete_draft_attachment(&old_rel);
+                }
+                if !row.eml_rel_path.trim().is_empty() {
+                    let _ = eml_store.delete_outbox_eml(&row.eml_rel_path);
+                }
+                Ok(restored)
+            }
+            Err(err) => {
+                for rel in newly_written_staging_paths {
+                    let _ = eml_store.delete_draft_attachment(&rel);
+                }
+                let _ = store.restore_claimed_outbox_status(&outbox_id, prev_status);
+                Err(err)
+            }
         }
-        result
     })
     .await
     .map_err(|e| e.to_string())??;

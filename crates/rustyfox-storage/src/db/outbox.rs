@@ -1,5 +1,6 @@
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
+use rustyfox_core::model::{Draft, DraftAttachmentMeta};
 
 use super::{StorageError, StorageStore};
 
@@ -8,6 +9,7 @@ use super::{StorageError, StorageStore};
 pub enum OutboxStatus {
     Scheduled,
     InterruptedScheduled,
+    RestoringDraft,
     Sending,
     Sent,
     SentCopySaved,
@@ -21,6 +23,7 @@ impl OutboxStatus {
         match self {
             Self::Scheduled => "scheduled",
             Self::InterruptedScheduled => "interrupted_scheduled",
+            Self::RestoringDraft => "restoring_draft",
             Self::Sending => "sending",
             Self::Sent => "sent",
             Self::SentCopySaved => "sent_copy_saved",
@@ -34,6 +37,7 @@ impl OutboxStatus {
         match s {
             "scheduled" => Self::Scheduled,
             "interrupted_scheduled" => Self::InterruptedScheduled,
+            "restoring_draft" => Self::RestoringDraft,
             "sending" => Self::Sending,
             "sent" => Self::Sent,
             "sent_copy_saved" => Self::SentCopySaved,
@@ -272,8 +276,9 @@ impl StorageStore {
         Ok(n > 0)
     }
 
-    /// Atomically claim a paused/failed/unknown outbox row so it can be moved back to Drafts
-    /// without racing a concurrent "Send now" action. Returns the previous status when claimed.
+    /// Atomically claim a paused/failed/unknown outbox row into transient `restoring_draft`
+    /// state so it cannot race a concurrent "Send now" action AND remains crash-recoverable on
+    /// startup if the process terminates before draft commit.
     pub fn claim_outbox_for_move_to_draft(
         &self,
         id: &str,
@@ -290,14 +295,14 @@ impl StorageStore {
         let now = Utc::now().timestamp();
         let n = self.conn.execute(
             "UPDATE outbox_messages
-             SET status = 'cancelled', updated_at = ?1
+             SET status = 'restoring_draft', updated_at = ?1
              WHERE id = ?2 AND status = ?3",
             params![now, id, row.status.as_str()],
         )?;
         if n > 0 { Ok(Some(row.status)) } else { Ok(None) }
     }
 
-    /// Restore an outbox row's status if moving back to Drafts fails mid-flight.
+    /// Restore a claimed `restoring_draft` outbox row back to its prior status on failure.
     pub fn restore_claimed_outbox_status(
         &self,
         id: &str,
@@ -307,10 +312,105 @@ impl StorageStore {
         let n = self.conn.execute(
             "UPDATE outbox_messages
              SET status = ?1, updated_at = ?2
-             WHERE id = ?3 AND status = 'cancelled'",
+             WHERE id = ?3 AND status = 'restoring_draft'",
             params![prev_status.as_str(), now, id],
         )?;
         Ok(n > 0)
+    }
+
+    /// Atomically persist the restored draft, replace its full `draft_attachments` set, and
+    /// delete the claimed `restoring_draft` outbox row in a single SQLite transaction.
+    ///
+    /// Returns obsolete previous draft attachment `staging_rel_path`s to clean up only after
+    /// commit succeeds. Any failure rolls back the entire transaction without disturbing either
+    /// the outbox row or any pre-existing draft and its attachments.
+    pub fn commit_outbox_move_to_draft(
+        &self,
+        outbox_id: &str,
+        draft: &Draft,
+        attachments: &[DraftAttachmentMeta],
+    ) -> Result<Vec<String>, StorageError> {
+        let old_atts = self.list_draft_attachments(&draft.id)?;
+        let keep_paths: std::collections::HashSet<&str> = attachments
+            .iter()
+            .map(|a| a.staging_rel_path.as_str())
+            .collect();
+
+        self.begin_tx()?;
+        let op = (|| -> Result<(), StorageError> {
+            self.conn.execute(
+                "INSERT INTO drafts (id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET
+                    account_id = excluded.account_id,
+                    to_addrs = excluded.to_addrs,
+                    cc_addrs = excluded.cc_addrs,
+                    bcc_addrs = excluded.bcc_addrs,
+                    subject = excluded.subject,
+                    html_body = excluded.html_body,
+                    text_body = excluded.text_body,
+                    in_reply_to = excluded.in_reply_to,
+                    updated_at = excluded.updated_at",
+                params![
+                    draft.id,
+                    draft.account_id,
+                    draft.to_addrs,
+                    draft.cc_addrs,
+                    draft.bcc_addrs,
+                    draft.subject,
+                    draft.html_body,
+                    draft.text_body,
+                    draft.in_reply_to,
+                    draft.updated_at,
+                ],
+            )?;
+            self.conn.execute(
+                "DELETE FROM draft_attachments WHERE draft_id = ?1",
+                params![draft.id],
+            )?;
+            for att in attachments {
+                self.conn.execute(
+                    "INSERT INTO draft_attachments (
+                        id, draft_id, filename, content_type, size_bytes, staging_rel_path, content_id, is_inline
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        att.id,
+                        draft.id,
+                        att.filename,
+                        att.content_type,
+                        att.size_bytes as i64,
+                        att.staging_rel_path,
+                        att.content_id,
+                        i32::from(att.is_inline),
+                    ],
+                )?;
+            }
+            let deleted = self.conn.execute(
+                "DELETE FROM outbox_messages WHERE id = ?1 AND status = 'restoring_draft'",
+                params![outbox_id],
+            )?;
+            if deleted == 0 {
+                return Err(StorageError::InvalidInput(
+                    "outbox row no longer in restoring_draft state".into(),
+                ));
+            }
+            Ok(())
+        })();
+
+        match op {
+            Ok(()) => self.commit_tx()?,
+            Err(e) => {
+                let _ = self.rollback_tx();
+                return Err(e);
+            }
+        }
+
+        let obsolete_paths = old_atts
+            .into_iter()
+            .filter(|item| !keep_paths.contains(item.staging_rel_path.as_str()))
+            .map(|item| item.staging_rel_path)
+            .collect();
+        Ok(obsolete_paths)
     }
 
     /// Mark an outbox message as accepted by SMTP (`sending -> sent`).
@@ -471,8 +571,9 @@ impl StorageStore {
     }
 
     /// Crash-recovery on startup: transition any leftover `scheduled` outbox rows (currently
-    /// representing interrupted undo-send windows) into `interrupted_scheduled` so they are
-    /// NEVER auto-sent after restart. Users must explicitly choose "Send now" or "Move to drafts".
+    /// representing interrupted undo-send windows) and any crash-interrupted `restoring_draft`
+    /// rows into `interrupted_scheduled` so they are NEVER auto-sent and NEVER disappear after
+    /// restart. Users must explicitly choose "Send now" or "Move to drafts".
     ///
     /// Future user-scheduled send support will add a `schedule_kind` discriminator so only
     /// undo-send windows pause here while deliberate future-dated sends can follow their own rule.
@@ -481,7 +582,7 @@ impl StorageStore {
         let n = self.conn.execute(
             "UPDATE outbox_messages
              SET status = 'interrupted_scheduled', updated_at = ?1
-             WHERE status = 'scheduled'",
+             WHERE status IN ('scheduled', 'restoring_draft')",
             params![now],
         )?;
         Ok(n)
