@@ -7,7 +7,7 @@ use std::{
 use rustyfox_core::{
     display::{BodySource, display_text},
     html::sanitize_email_html,
-    mime::is_reserved_windows_device_name,
+    mime::{is_bidi_control, is_reserved_windows_device_name},
     model::{AccountKind, AttachmentMeta, Folder, MessageDetail, MessageHeader, MessageSyncState},
     sender_warnings::MessageWarning,
 };
@@ -184,7 +184,7 @@ pub(super) fn validate_mcp_export_filename(raw: &str) -> Result<String, String> 
     }
     for ch in raw.chars() {
         let code = ch as u32;
-        if code < 0x20 || code == 0x7f || "<>\"|?*".contains(ch) {
+        if code < 0x20 || code == 0x7f || is_bidi_control(ch) || "<>\"|?*".contains(ch) {
             return Err("filename contains invalid Windows or control characters".to_string());
         }
     }

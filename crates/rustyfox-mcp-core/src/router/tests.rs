@@ -2943,5 +2943,18 @@ use uuid::Uuid;
         );
     }
 
+    #[test]
+    fn mcp_export_filename_rejects_bidi_controls_and_preserves_emoji_zwnj() {
+        assert!(super::authz::validate_mcp_export_filename("invoice\u{202E}fdp.txt").is_err());
+        assert!(super::authz::validate_mcp_export_filename("doc\u{2067}a\u{2069}.pdf").is_err());
+        assert!(
+            super::authz::validate_mcp_export_filename("گزارش_می\u{200C}خواهم.pdf").is_ok()
+        );
+        assert!(
+            super::authz::validate_mcp_export_filename("note_\u{1F469}\u{200D}\u{1F4BB}.png")
+                .is_ok()
+        );
+    }
+
 
 

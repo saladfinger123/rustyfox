@@ -294,10 +294,28 @@ pub fn decode_rfc2047_header(raw: &str) -> String {
     out
 }
 
+/// Returns `true` for Unicode bidirectional directional-formatting control characters
+/// (`ALM`, `LRM`, `RLM`, `LRE`..`RLO`, `LRI`..`PDI`). Intentionally excludes `ZWNJ` (`U+200C`),
+/// `ZWJ` (`U+200D`), and emoji variation selectors so legitimate Persian/Arabic half-spaces
+/// and compound emoji filenames remain intact.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 pub fn sanitize_windows_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let mut cleaned = String::with_capacity(base.len());
     for ch in base.chars() {
+        if is_bidi_control(ch) {
+            continue;
+        }
         let code = ch as u32;
         if code < 0x20 || code == 0x7f || "<>:\"/\\|?*".contains(ch) {
             cleaned.push('_');
@@ -793,5 +811,24 @@ mod tests {
         }
         assert_eq!(sanitize_windows_filename("console.txt"), "console.txt");
         assert_eq!(sanitize_windows_filename("COM10.txt"), "COM10.txt");
+    }
+
+    #[test]
+    fn sanitize_windows_filename_strips_bidi_controls_but_preserves_emoji_and_persian_arabic() {
+        let with_rlo = "invoice\u{202E}fdp.txt";
+        assert_eq!(sanitize_windows_filename(with_rlo), "invoicefdp.txt");
+
+        let all_bidi = "a\u{061C}\u{200E}\u{200F}\u{202A}\u{202B}\u{202C}\u{202D}\u{202E}\u{2066}\u{2067}\u{2068}\u{2069}b.pdf";
+        assert_eq!(sanitize_windows_filename(all_bidi), "ab.pdf");
+
+        // Compound ZWJ emoji (U+200D + U+FE0F) must remain intact.
+        let emoji_name = "team_\u{1F469}\u{200D}\u{1F4BB}_\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}.png";
+        assert_eq!(sanitize_windows_filename(emoji_name), emoji_name);
+
+        // Persian half-space (ZWNJ U+200C) and Arabic filenames must remain intact.
+        let persian = "گزارش_می\u{200C}خواهم.pdf";
+        assert_eq!(sanitize_windows_filename(persian), persian);
+        let arabic = "فاتورة_المشروع.pdf";
+        assert_eq!(sanitize_windows_filename(arabic), arabic);
     }
 }
