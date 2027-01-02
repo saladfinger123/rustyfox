@@ -1512,6 +1512,7 @@ export const previewApi = {
         send_imap_id: preset.send_imap_id,
         auto_append_sent: preset.auto_append_sent,
         requires_oauth: preset.requires_oauth,
+        requires_host_confirmation: false,
         auth_hint: preset.auth_hint,
       };
     }
@@ -1529,6 +1530,7 @@ export const previewApi = {
       send_imap_id: false,
       auto_append_sent: true,
       requires_oauth: false,
+      requires_host_confirmation: false,
       auth_hint: null,
     };
   },

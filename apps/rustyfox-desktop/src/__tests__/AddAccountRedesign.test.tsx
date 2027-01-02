@@ -1176,4 +1176,82 @@ describe("Add Account Redesign & ProviderLogo", () => {
     );
     expect(sidebarContainer.querySelector(".rf-rail-acct-toggle")).toBeNull();
   });
+
+  it("blocks sending password to cross-domain unknown auto-discovered servers until user explicitly confirms hostnames", async () => {
+    const testInputs: Array<Record<string, unknown>> = [];
+    const addedInputs: Array<Record<string, unknown>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "lookup_preset") return null;
+      if (cmd === "discover_mail_config") {
+        return {
+          email: "alice@corp.example",
+          domain: "corp.example",
+          source: "autoconfig_domain",
+          provider_label: "External Relay",
+          imap_host: "imap.other-relay.example",
+          imap_port: 993,
+          imap_tls: "implicit_tls",
+          smtp_host: "smtp.other-relay.example",
+          smtp_port: 465,
+          smtp_tls: "implicit_tls",
+          send_imap_id: false,
+          auto_append_sent: true,
+          requires_oauth: false,
+          requires_host_confirmation: true,
+          auth_hint: null,
+        };
+      }
+      if (cmd === "test_imap_connection") {
+        testInputs.push((args as { input: Record<string, unknown> }).input);
+        return OK_VERIFY_RESULT;
+      }
+      if (cmd === "add_imap_account") {
+        const inp = (args as { input: Record<string, unknown> }).input;
+        addedInputs.push(inp);
+        return { ...SAMPLE_ACCOUNTS[0], id: "acc_cross", email: String(inp.email) };
+      }
+      return null;
+    });
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("邮箱地址"), {
+      target: { value: "alice@corp.example" },
+    });
+    const pwInput = await screen.findByLabelText("密码 / 客户端授权码");
+    fireEvent.change(pwInput, { target: { value: "secret-app-pw" } });
+
+    // First click discovers cross-domain hosts -> MUST stop before calling test_imap_connection or add_imap_account
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+    const confirmBox = await screen.findByTestId("cross-domain-host-confirm");
+    expect(confirmBox.textContent).toContain("imap.other-relay.example");
+    expect(confirmBox.textContent).toContain("smtp.other-relay.example");
+    expect(testInputs.length).toBe(0);
+    expect(addedInputs.length).toBe(0);
+
+    // Explicit checkbox confirmation unlocks test & save with confirm_cross_domain_hosts: true
+    const checkbox = screen.getByTestId("cross-domain-host-confirm-checkbox") as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    fireEvent.click(checkbox);
+    expect(checkbox.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole("button", { name: "添加账户" }));
+    await waitFor(() => expect(addedInputs.length).toBe(1));
+    expect(testInputs.length).toBe(1);
+    expect(testInputs[0].confirm_cross_domain_hosts).toBe(true);
+    expect(addedInputs[0].confirm_cross_domain_hosts).toBe(true);
+  });
 });

@@ -2587,3 +2587,141 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[tokio::test]
+    async fn backend_blocks_unconfirmed_cross_domain_hosts_before_sending_credentials() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let root = std::env::temp_dir().join(format!(
+            "rustyfox_rf04_gate_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_app_state(&root);
+
+        // Bind an ephemeral local TCP listener to prove zero packets are sent before confirmation.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        // 1. Unconfirmed cross-domain test_imap_connection must reject BEFORE connecting.
+        let test_err = crate::commands::accounts_folders::test_imap_connection_inner(
+            &state,
+            crate::state::TestImapConnectionInput {
+                account_id: None,
+                email: "alice@corp.example".into(),
+                username: None,
+                password: Some("do-not-leak".into()),
+                imap_host: Some("127.0.0.1".into()),
+                imap_port: Some(port),
+                imap_tls: Some("implicit_tls".into()),
+                send_imap_id: Some(false),
+                smtp_host: Some("127.0.0.1".into()),
+                smtp_port: Some(port),
+                smtp_tls: Some("implicit_tls".into()),
+                try_smtp_fallback: Some(false),
+                confirm_cross_domain_hosts: false,
+            },
+        )
+        .await
+        .expect_err("unconfirmed cross-domain test must fail");
+        assert!(
+            test_err.contains("CROSS_DOMAIN_HOST_CONFIRM_REQUIRED"),
+            "unexpected error: {test_err}"
+        );
+
+        // 2. Unconfirmed cross-domain add_imap_account must reject BEFORE connecting or saving.
+        let add_err = crate::commands::accounts_folders::add_imap_account_inner(
+            None,
+            &state,
+            crate::state::AddImapAccountInput {
+                email: "alice@corp.example".into(),
+                display_name: "Alice".into(),
+                password: "do-not-leak".into(),
+                username: None,
+                imap_host: Some("127.0.0.1".into()),
+                imap_port: Some(port),
+                imap_tls: Some("implicit_tls".into()),
+                smtp_host: Some("127.0.0.1".into()),
+                smtp_port: Some(port),
+                smtp_tls: Some("implicit_tls".into()),
+                send_imap_id: Some(false),
+                auto_append_sent: Some(true),
+                sync_policy: None,
+                confirm_cross_domain_hosts: false,
+            },
+        )
+        .await
+        .expect_err("unconfirmed cross-domain add must fail");
+        assert!(
+            add_err.contains("CROSS_DOMAIN_HOST_CONFIRM_REQUIRED"),
+            "unexpected error: {add_err}"
+        );
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "zero TCP connections may occur before cross-domain host confirmation"
+        );
+        assert!(
+            state.db_pool.get().unwrap().list_accounts().unwrap().is_empty(),
+            "rejected account must not be persisted"
+        );
+        accept_task.abort();
+
+        // 3. Same-domain and built-in preset hosts pass without extra confirmation; confirmed
+        // cross-domain hosts pass when confirm_cross_domain_hosts=true (demo_mode avoids OS cred store).
+        state.demo_mode = true;
+        assert!(
+            crate::commands::accounts_folders::test_imap_connection_inner(
+                &state,
+                crate::state::TestImapConnectionInput {
+                    account_id: None,
+                    email: "alice@corp.example".into(),
+                    username: None,
+                    password: Some("pw".into()),
+                    imap_host: Some("imap.corp.example".into()),
+                    imap_port: Some(993),
+                    imap_tls: Some("implicit_tls".into()),
+                    send_imap_id: Some(false),
+                    smtp_host: Some("smtp.corp.example".into()),
+                    smtp_port: Some(465),
+                    smtp_tls: Some("implicit_tls".into()),
+                    try_smtp_fallback: Some(false),
+                    confirm_cross_domain_hosts: false,
+                },
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            crate::commands::accounts_folders::test_imap_connection_inner(
+                &state,
+                crate::state::TestImapConnectionInput {
+                    account_id: None,
+                    email: "alice@corp.example".into(),
+                    username: None,
+                    password: Some("pw".into()),
+                    imap_host: Some("imap.other-relay.example".into()),
+                    imap_port: Some(993),
+                    imap_tls: Some("implicit_tls".into()),
+                    send_imap_id: Some(false),
+                    smtp_host: Some("smtp.other-relay.example".into()),
+                    smtp_port: Some(465),
+                    smtp_tls: Some("implicit_tls".into()),
+                    try_smtp_fallback: Some(false),
+                    confirm_cross_domain_hosts: true,
+                },
+            )
+            .await
+            .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }

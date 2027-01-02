@@ -1022,6 +1022,8 @@ pub(crate) struct AddImapAccountInput {
     pub(crate) auto_append_sent: Option<bool>,
     #[serde(default)]
     pub(crate) sync_policy: Option<AccountSyncPolicy>,
+    #[serde(default)]
+    pub(crate) confirm_cross_domain_hosts: bool,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]
@@ -1039,6 +1041,8 @@ pub(crate) struct TestImapConnectionInput {
     pub(crate) smtp_port: Option<u16>,
     pub(crate) smtp_tls: Option<String>,
     pub(crate) try_smtp_fallback: Option<bool>,
+    #[serde(default)]
+    pub(crate) confirm_cross_domain_hosts: bool,
 }
 
 #[derive(Debug, Serialize, specta::Type)]
@@ -1073,6 +1077,8 @@ pub(crate) struct UpdateImapAccountInput {
     pub(crate) auto_append_sent: Option<bool>,
     #[serde(default)]
     pub(crate) sync_policy: Option<AccountSyncPolicy>,
+    #[serde(default)]
+    pub(crate) confirm_cross_domain_hosts: bool,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]

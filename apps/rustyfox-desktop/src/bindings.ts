@@ -283,6 +283,7 @@ export type AddImapAccountInput_Deserialize = {
 	send_imap_id?: boolean | null,
 	auto_append_sent?: boolean | null,
 	sync_policy?: AccountSyncPolicy_Deserialize | null,
+	confirm_cross_domain_hosts?: boolean,
 };
 
 export type AddImapAccountInput_Serialize = {
@@ -299,6 +300,7 @@ export type AddImapAccountInput_Serialize = {
 	send_imap_id: boolean | null,
 	auto_append_sent: boolean | null,
 	sync_policy: AccountSyncPolicy_Serialize | null,
+	confirm_cross_domain_hosts: boolean,
 };
 
 export type ApprovalKind = "send_email" | "delete_message" | "delete_message_permanently" | "resolve_sync_divergence";
@@ -736,6 +738,7 @@ export type DiscoveredMailConfig_Deserialize = {
 	send_imap_id: boolean,
 	auto_append_sent: boolean,
 	requires_oauth?: boolean,
+	requires_host_confirmation?: boolean,
 	auth_hint?: string | null,
 };
 
@@ -753,6 +756,7 @@ export type DiscoveredMailConfig_Serialize = {
 	send_imap_id: boolean,
 	auto_append_sent: boolean,
 	requires_oauth: boolean,
+	requires_host_confirmation: boolean,
 	auth_hint: string | null,
 };
 
@@ -2114,6 +2118,7 @@ export type TestImapConnectionInput_Deserialize = {
 	smtp_port?: number | null,
 	smtp_tls?: string | null,
 	try_smtp_fallback?: boolean | null,
+	confirm_cross_domain_hosts?: boolean,
 };
 
 export type TestImapConnectionInput_Serialize = {
@@ -2129,6 +2134,7 @@ export type TestImapConnectionInput_Serialize = {
 	smtp_port: number | null,
 	smtp_tls: string | null,
 	try_smtp_fallback: boolean | null,
+	confirm_cross_domain_hosts: boolean,
 };
 
 export type ThreadItem = ThreadItem_Serialize | ThreadItem_Deserialize;
@@ -2238,6 +2244,7 @@ export type UpdateImapAccountInput_Deserialize = {
 	send_imap_id?: boolean | null,
 	auto_append_sent?: boolean | null,
 	sync_policy?: AccountSyncPolicy_Deserialize | null,
+	confirm_cross_domain_hosts?: boolean,
 };
 
 export type UpdateImapAccountInput_Serialize = {
@@ -2254,6 +2261,7 @@ export type UpdateImapAccountInput_Serialize = {
 	send_imap_id: boolean | null,
 	auto_append_sent: boolean | null,
 	sync_policy: AccountSyncPolicy_Serialize | null,
+	confirm_cross_domain_hosts: boolean,
 };
 
 export type VcardImportResult = {

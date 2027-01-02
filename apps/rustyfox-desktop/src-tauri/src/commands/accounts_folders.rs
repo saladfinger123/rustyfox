@@ -14,6 +14,7 @@ use rustyfox_proto::{
     autoconfig::{
         DiscoveredMailConfig, DiscoverySource, apply_provider_heuristics,
         discover_mail_config as run_mail_discovery, extract_email_domain,
+        hosts_require_cross_domain_confirmation,
     },
     idle::is_auth_error_msg,
     imap::{
@@ -82,6 +83,7 @@ pub(crate) async fn discover_mail_config(
                 send_imap_id: preset.send_imap_id,
                 auto_append_sent: preset.auto_append_sent,
                 requires_oauth: preset.requires_oauth,
+                requires_host_confirmation: false,
                 auth_hint: Some(preset.auth_hint.to_string()),
             });
         }
@@ -101,6 +103,7 @@ pub(crate) async fn discover_mail_config(
             send_imap_id,
             auto_append_sent,
             requires_oauth: false,
+            requires_host_confirmation: false,
             auth_hint: None,
         });
     }
@@ -220,9 +223,36 @@ pub(crate) fn validate_folder_leaf_name_with_locale(raw: &str, is_zh: bool) -> R
     Ok(trimmed.to_string())
 }
 
-#[tauri::command]
-pub(crate) async fn test_imap_connection(
-    state: State<'_, AppState>,
+pub(crate) fn enforce_cross_domain_host_confirmation(
+    email: &str,
+    imap_host: &str,
+    smtp_host: Option<&str>,
+    confirmed: bool,
+    is_zh: bool,
+) -> Result<(), String> {
+    if confirmed {
+        return Ok(());
+    }
+    if hosts_require_cross_domain_confirmation(email, imap_host, smtp_host) {
+        let smtp_label = smtp_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+        return Err(if is_zh {
+            format!(
+                "[CROSS_DOMAIN_HOST_CONFIRM_REQUIRED] 服务器主机（IMAP: {imap_host}, SMTP: {smtp_label}）与邮箱域名不同且不属于内置或已知服务商，请先明确确认主机名后再发送密码。"
+            )
+        } else {
+            format!(
+                "[CROSS_DOMAIN_HOST_CONFIRM_REQUIRED] Server host(s) (IMAP: {imap_host}, SMTP: {smtp_label}) differ from the email domain and are not a built-in/known provider. Explicitly confirm the hostnames before sending credentials."
+            )
+        });
+    }
+    Ok(())
+}
+
+pub(crate) async fn test_imap_connection_inner(
+    state: &AppState,
     input: TestImapConnectionInput,
 ) -> Result<ImapConnectionTestResult, String> {
     let is_zh = state.is_zh();
@@ -267,6 +297,34 @@ pub(crate) async fn test_imap_connection(
         is_zh,
     )?;
     let try_smtp_fallback = input.try_smtp_fallback.unwrap_or(false);
+
+    // Existing saved accounts whose hosts have not changed were already confirmed when saved.
+    let existing_hosts_unchanged = if let Some(ref aid) = input.account_id {
+        let pool = state.db_pool.clone();
+        let aid_owned = aid.clone();
+        let ih = imap_host.clone();
+        let sh = smtp_host.clone();
+        tokio::task::spawn_blocking(move || {
+            pool.get()
+                .ok()
+                .and_then(|s| s.get_account(&aid_owned).ok().flatten())
+                .is_some_and(|existing| {
+                    existing.imap_host.eq_ignore_ascii_case(&ih)
+                        && (sh.is_empty() || existing.smtp_host.eq_ignore_ascii_case(&sh))
+                })
+        })
+        .await
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    enforce_cross_domain_host_confirmation(
+        &email,
+        &imap_host,
+        (!smtp_host.is_empty()).then_some(smtp_host.as_str()),
+        input.confirm_cross_domain_hosts || existing_hosts_unchanged,
+        is_zh,
+    )?;
 
     if state.demo_mode {
         let sample_folders = if is_zh {
@@ -423,9 +481,16 @@ pub(crate) async fn test_imap_connection(
 }
 
 #[tauri::command]
-pub(crate) async fn add_imap_account(
-    app: tauri::AppHandle,
+pub(crate) async fn test_imap_connection(
     state: State<'_, AppState>,
+    input: TestImapConnectionInput,
+) -> Result<ImapConnectionTestResult, String> {
+    test_imap_connection_inner(&state, input).await
+}
+
+pub(crate) async fn add_imap_account_inner(
+    app: Option<tauri::AppHandle>,
+    state: &AppState,
     input: AddImapAccountInput,
 ) -> Result<Account, String> {
     let is_zh = state.is_zh();
@@ -444,6 +509,13 @@ pub(crate) async fn add_imap_account(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| preset.map(|p| p.smtp_host.to_string()))
         .ok_or_else(|| state.tr("请填写 SMTP 服务器地址", "Please enter the SMTP server host").to_string())?;
+    enforce_cross_domain_host_confirmation(
+        &email,
+        &imap_host,
+        Some(&smtp_host),
+        input.confirm_cross_domain_hosts,
+        is_zh,
+    )?;
     let imap_port = input
         .imap_port
         .or_else(|| preset.map(|p| p.imap_port))
@@ -603,9 +675,13 @@ pub(crate) async fn add_imap_account(
     .await
     .map_err(|e| e.to_string())??;
 
-    if has_password && !state.demo_mode && saved_policy.auto_sync_enabled {
+    if has_password
+        && !state.demo_mode
+        && saved_policy.auto_sync_enabled
+        && let Some(app_handle) = app
+    {
         crate::tray_idle::spawn_idle_for_account(
-            app,
+            app_handle,
             state.data_dir.clone(),
             &state.idle_handles,
             account.clone(),
@@ -613,6 +689,15 @@ pub(crate) async fn add_imap_account(
     }
 
     Ok(account)
+}
+
+#[tauri::command]
+pub(crate) async fn add_imap_account(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: AddImapAccountInput,
+) -> Result<Account, String> {
+    add_imap_account_inner(Some(app), &state, input).await
 }
 
 #[tauri::command]
@@ -642,6 +727,8 @@ pub(crate) async fn update_imap_account(
         }
 
         if acct.kind == AccountKind::Imap {
+            let prev_imap_host = acct.imap_host.clone();
+            let prev_smtp_host = acct.smtp_host.clone();
             if let Some(ref uname) = input.username
                 && !uname.trim().is_empty()
             {
@@ -666,6 +753,18 @@ pub(crate) async fn update_imap_account(
                 acct.smtp_port = port;
             }
             acct.smtp_tls = parse_tls_mode_opt(input.smtp_tls.as_deref(), acct.smtp_tls, is_zh)?;
+
+            let hosts_changed = !acct.imap_host.eq_ignore_ascii_case(&prev_imap_host)
+                || !acct.smtp_host.eq_ignore_ascii_case(&prev_smtp_host);
+            if hosts_changed {
+                enforce_cross_domain_host_confirmation(
+                    &acct.email,
+                    &acct.imap_host,
+                    (!acct.smtp_host.is_empty()).then_some(acct.smtp_host.as_str()),
+                    input.confirm_cross_domain_hosts,
+                    is_zh,
+                )?;
+            }
 
             if let Some(v) = input.send_imap_id {
                 acct.send_imap_id = v;

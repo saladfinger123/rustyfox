@@ -148,6 +148,7 @@ export const api = {
     smtp_port?: number;
     smtp_tls?: string;
     try_smtp_fallback?: boolean;
+    confirm_cross_domain_hosts?: boolean;
   }): Promise<ImapConnectionTestResult> {
     if (isTauriRuntime()) return commands.testImapConnection(input);
     return (await getPreviewApi()).testImapConnection(input);
@@ -167,6 +168,7 @@ export const api = {
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
     sync_policy?: AccountSyncPolicy | null;
+    confirm_cross_domain_hosts?: boolean;
   }): Promise<Account> {
     if (isTauriRuntime()) return commands.addImapAccount(input);
     return (await getPreviewApi()).addImapAccount(input);
@@ -186,6 +188,7 @@ export const api = {
     send_imap_id?: boolean;
     auto_append_sent?: boolean;
     sync_policy?: AccountSyncPolicy | null;
+    confirm_cross_domain_hosts?: boolean;
   }): Promise<Account> {
     if (isTauriRuntime()) return commands.updateImapAccount(input);
     return (await getPreviewApi()).updateImapAccount(input);

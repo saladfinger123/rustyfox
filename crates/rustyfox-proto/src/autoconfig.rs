@@ -2,7 +2,10 @@ use std::{cmp::Reverse, future::Future, time::Duration};
 
 use futures_util::future::join_all;
 use rustls::pki_types::ServerName;
-use rustyfox_core::{model::TlsMode, presets::lookup_preset_by_email};
+use rustyfox_core::{
+    model::TlsMode,
+    presets::{PROVIDER_PRESETS, lookup_preset_by_email},
+};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -42,6 +45,8 @@ pub struct DiscoveredMailConfig {
     pub auto_append_sent: bool,
     #[serde(default)]
     pub requires_oauth: bool,
+    #[serde(default)]
+    pub requires_host_confirmation: bool,
     pub auth_hint: Option<String>,
 }
 
@@ -120,6 +125,102 @@ pub fn apply_provider_heuristics(imap_host: &str) -> (bool, bool) {
         || lower == "imaphz.qiye.163.com";
     let auto_append_sent = !(lower.ends_with(".gmail.com") || lower.ends_with(".googlemail.com"));
     (send_imap_id, auto_append_sent)
+}
+
+const KNOWN_HOSTED_PROVIDER_HOSTS: &[&str] = &[
+    "imap.gmail.com",
+    "smtp.gmail.com",
+    "outlook.office365.com",
+    "smtp.office365.com",
+    "imap.qiye.aliyun.com",
+    "smtp.qiye.aliyun.com",
+    "imap.qiye.163.com",
+    "smtp.qiye.163.com",
+    "imaphz.qiye.163.com",
+    "smtphz.qiye.163.com",
+    "imap.zoho.com",
+    "smtp.zoho.com",
+    "imap.zoho.eu",
+    "smtp.zoho.eu",
+    "imap.zoho.com.cn",
+    "smtp.zoho.com.cn",
+    "imap.fastmail.com",
+    "smtp.fastmail.com",
+    "imap.feishu.cn",
+    "smtp.feishu.cn",
+    "imap.larksuite.com",
+    "smtp.larksuite.com",
+    "imap.mail.me.com",
+    "smtp.mail.me.com",
+    "imap.yandex.com",
+    "smtp.yandex.com",
+    "imap.mail.yahoo.com",
+    "smtp.mail.yahoo.com",
+];
+
+/// Returns `true` if `host` belongs to a built-in provider preset or a known hosted mail provider
+/// mapped by RustyFox (never matching Tencent Exmail).
+pub fn is_known_mail_provider_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.is_empty() || is_excluded_exmail_mx(&lower) {
+        return false;
+    }
+    if KNOWN_HOSTED_PROVIDER_HOSTS.contains(&lower.as_str()) {
+        return true;
+    }
+    PROVIDER_PRESETS.iter().any(|p| {
+        p.imap_host.eq_ignore_ascii_case(&lower) || p.smtp_host.eq_ignore_ascii_case(&lower)
+    })
+}
+
+/// Returns `true` when either `imap_host` or (if provided and non-empty) `smtp_host` is on a
+/// different registrable domain than `email` AND is not a built-in preset or known hosted provider.
+///
+/// Any path about to send credentials to such a server must display the exact hostnames and
+/// require explicit user confirmation first.
+pub fn hosts_require_cross_domain_confirmation(
+    email: &str,
+    imap_host: &str,
+    smtp_host: Option<&str>,
+) -> bool {
+    let Ok(email_domain) = extract_email_domain(email) else {
+        return true;
+    };
+    let email_reg = extract_registrable_base_domain(&email_domain);
+    let preset = lookup_preset_by_email(email);
+
+    let host_is_trusted = |raw_host: &str| -> bool {
+        let lower = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            return true;
+        }
+        if is_known_mail_provider_host(&lower) {
+            return true;
+        }
+        if let Some(p) = preset
+            && (p.imap_host.eq_ignore_ascii_case(&lower)
+                || p.smtp_host.eq_ignore_ascii_case(&lower))
+        {
+            return true;
+        }
+        if let (Some(e_reg), Some(h_reg)) = (&email_reg, extract_registrable_base_domain(&lower))
+            && e_reg == &h_reg
+        {
+            return true;
+        }
+        false
+    };
+
+    if imap_host.trim().is_empty() || !host_is_trusted(imap_host) {
+        return true;
+    }
+    if let Some(smtp) = smtp_host
+        && !smtp.trim().is_empty()
+        && !host_is_trusted(smtp)
+    {
+        return true;
+    }
+    false
 }
 
 fn unescape_xml_text(raw: &str) -> String {
@@ -342,6 +443,9 @@ pub fn parse_autoconfig_xml(
     let (send_imap_id, auto_append_sent) = apply_provider_heuristics(&imap.host);
     let requires_oauth = imap.host.eq_ignore_ascii_case("outlook.office365.com");
 
+    let requires_host_confirmation =
+        hosts_require_cross_domain_confirmation(email, &imap.host, Some(&smtp.host));
+
     Some(DiscoveredMailConfig {
         email: email.trim().to_string(),
         domain: domain.to_string(),
@@ -356,6 +460,7 @@ pub fn parse_autoconfig_xml(
         send_imap_id,
         auto_append_sent,
         requires_oauth,
+        requires_host_confirmation,
         auth_hint: None,
     })
 }
@@ -870,6 +975,7 @@ where
             send_imap_id: preset.send_imap_id,
             auto_append_sent: preset.auto_append_sent,
             requires_oauth: preset.requires_oauth,
+            requires_host_confirmation: false,
             auth_hint: Some(preset.auth_hint.to_string()),
         });
     }
@@ -962,6 +1068,8 @@ where
     if let (Some(imap), Some(smtp)) = (srv_imap, srv_smtp) {
         let (send_imap_id, auto_append_sent) = apply_provider_heuristics(&imap.host);
         let requires_oauth = imap.host.eq_ignore_ascii_case("outlook.office365.com");
+        let requires_host_confirmation =
+            hosts_require_cross_domain_confirmation(clean_email, &imap.host, Some(&smtp.host));
         return Ok(DiscoveredMailConfig {
             email: clean_email.to_string(),
             domain,
@@ -976,6 +1084,7 @@ where
             send_imap_id,
             auto_append_sent,
             requires_oauth,
+            requires_host_confirmation,
             auth_hint: None,
         });
     }
@@ -1000,6 +1109,7 @@ where
                 send_imap_id: matched.send_imap_id,
                 auto_append_sent: matched.auto_append_sent,
                 requires_oauth: matched.requires_oauth,
+                requires_host_confirmation: false,
                 auth_hint: matched.auth_hint.map(str::to_string),
             });
         }
@@ -1089,6 +1199,7 @@ where
             send_imap_id,
             auto_append_sent,
             requires_oauth: false,
+            requires_host_confirmation: false,
             auth_hint: None,
         });
     }
@@ -1383,5 +1494,91 @@ mod tests {
             extract_registrable_base_domain("mail.aramco.com.sa").as_deref(),
             Some("aramco.com.sa")
         );
+    }
+
+    #[tokio::test]
+    async fn cross_domain_confirmation_policy_flags_unknown_external_hosts_only() {
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@qq.com",
+            "imap.qq.com",
+            Some("smtp.qq.com")
+        ));
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@sub.acme.co.uk",
+            "imap.acme.co.uk",
+            Some("smtp.acme.co.uk")
+        ));
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.gmail.com",
+            Some("smtp.gmail.com")
+        ));
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.qiye.aliyun.com",
+            Some("smtp.qiye.aliyun.com")
+        ));
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.qiye.163.com",
+            Some("smtp.qiye.163.com")
+        ));
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.fastmail.com",
+            Some("smtp.fastmail.com")
+        ));
+
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.other-relay.example",
+            Some("smtp.corp.example")
+        ));
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.corp.example",
+            Some("smtp.other-relay.example")
+        ));
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@qq.com",
+            "imap.other-relay.example",
+            Some("smtp.qq.com")
+        ));
+
+        let cross_cfg = discover_mail_config_with(
+            "alice@corp.example",
+            |url| async move {
+                if url == "https://corp.example/.well-known/autoconfig/mail/config-v1.1.xml" {
+                    Some(
+                        r#"<clientConfig><emailProvider><displayName>External</displayName><incomingServer type="imap"><hostname>imap.other-relay.example</hostname><port>993</port><socketType>SSL</socketType></incomingServer><outgoingServer type="smtp"><hostname>smtp.other-relay.example</hostname><port>465</port><socketType>SSL</socketType></outgoingServer></emailProvider></clientConfig>"#
+                            .into(),
+                    )
+                } else {
+                    None
+                }
+            },
+            |_, _, _, _| async { false },
+        )
+        .await
+        .expect("cross-domain autoconfig");
+        assert!(cross_cfg.requires_host_confirmation);
+
+        let same_cfg = discover_mail_config_with(
+            "alice@corp.example",
+            |url| async move {
+                if url == "https://corp.example/.well-known/autoconfig/mail/config-v1.1.xml" {
+                    Some(
+                        r#"<clientConfig><emailProvider><displayName>Corp</displayName><incomingServer type="imap"><hostname>imap.corp.example</hostname><port>993</port><socketType>SSL</socketType></incomingServer><outgoingServer type="smtp"><hostname>smtp.corp.example</hostname><port>465</port><socketType>SSL</socketType></outgoingServer></emailProvider></clientConfig>"#
+                            .into(),
+                    )
+                } else {
+                    None
+                }
+            },
+            |_, _, _, _| async { false },
+        )
+        .await
+        .expect("same-domain autoconfig");
+        assert!(!same_cfg.requires_host_confirmation);
     }
 }
