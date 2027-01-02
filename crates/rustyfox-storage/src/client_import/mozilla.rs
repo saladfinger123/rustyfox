@@ -1926,7 +1926,11 @@ pub(crate) fn extract_mork_folder_name(bytes: &[u8]) -> Option<String> {
                 }
                 i += 1;
             }
-            let dict_slice: String = chars[start..i.saturating_sub(1)].iter().collect();
+            let end = if depth == 0 { i.saturating_sub(1) } else { i };
+            let dict_slice: String = chars
+                .get(start..end)
+                .map(|s| s.iter().collect())
+                .unwrap_or_default();
             let is_col_dict = dict_slice.contains("(a=c)");
             for (k, v) in parse_mork_pairs(&dict_slice) {
                 if is_col_dict {

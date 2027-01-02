@@ -1808,3 +1808,34 @@ fn discovery_and_import_share_relaxed_first_line_mbox_rule() {
     assert_eq!(res.failed_folders[0].folder_name, "StillBad");
     assert_eq!(res.failed_folders[0].reason, "invalid_mbox_header");
 }
+
+#[test]
+fn mork_folder_name_parser_handles_truncated_delimiters_without_panic() {
+    let malformed_cases: &[&[u8]] = &[
+        b"<",
+        b"abc<",
+        b"<<",
+        b"<(a=c)(80=folderName)",
+        b"<\\",
+        b"(",
+        b"(\\",
+        b"<(a=c)(80=folderName)>(^80=OK)<",
+    ];
+    for case in malformed_cases {
+        let _ = extract_mork_folder_name(case);
+    }
+    assert_eq!(
+        extract_mork_folder_name(b"<(a=c)(80=folderName)>(^80=OK)<").as_deref(),
+        Some("OK")
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+    #[test]
+    fn prop_extract_mork_folder_name_never_panics_on_arbitrary_bytes(
+        raw in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512)
+    ) {
+        let _ = extract_mork_folder_name(&raw);
+    }
+}
