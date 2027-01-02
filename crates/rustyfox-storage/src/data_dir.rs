@@ -36,7 +36,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "filters",
     "contacts",
     "signatures",
-    "outbox",
+    "outbox_messages",
     "saved_searches",
 ];
 
@@ -52,15 +52,14 @@ const USER_DATA_TABLES: &[&str] = &[
 ///   backup tools that do not preserve file timestamps.
 const ACTIVITY_TIMESTAMP_COLUMNS: &[(&str, &str)] = &[
     ("drafts", "updated_at"),
-    ("outbox", "updated_at"),
+    ("outbox_messages", "updated_at"),
     ("accounts", "created_at"),
     ("filters", "updated_at"),
     ("signatures", "updated_at"),
     ("contacts", "created_at"),
     ("saved_searches", "updated_at"),
-    ("account_sync_policy", "updated_at"),
+    ("account_sync_policies", "updated_at"),
     ("maintenance_tasks", "updated_at"),
-    ("thread_rules", "updated_at"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,22 +272,53 @@ fn latest_eml_mtime_secs(root: &Path, max_depth: usize, remaining_budget: &mut u
 
 fn encode_sqlite_uri_path(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let mut out = String::with_capacity(raw.len() + 16);
-    if raw.starts_with('/') {
-        out.push_str("file://");
+    let (prefix, body) = if let Some(rest) = raw
+        .strip_prefix("//?/UNC/")
+        .or_else(|| raw.strip_prefix("//?/unc/"))
+    {
+        // SQLite URI parser rejects non-empty/non-localhost authority, so Windows UNC paths
+        // must use an empty authority followed by `//server/share/...`: `file:////server/share/...`.
+        ("file:////", rest)
+    } else if let Some(rest) = raw.strip_prefix("//?/") {
+        // Verbatim local drive path `\\?\C:\...` -> `file:///C:/...`
+        if rest.starts_with('/') {
+            ("file://", rest)
+        } else {
+            ("file:///", rest)
+        }
+    } else if let Some(rest) = raw.strip_prefix("//") {
+        // Standard Windows UNC path `\\server\share\...` -> `file:////server/share/...`
+        ("file:////", rest)
+    } else if raw.starts_with('/') {
+        ("file://", raw.as_str())
     } else {
         // Windows drive paths like `C:/Users/...` require a leading slash after `file://`.
-        out.push_str("file:///");
-    }
-    for byte in raw.as_bytes() {
-        match byte {
-            b'?' => out.push_str("%3F"),
-            b'#' => out.push_str("%23"),
-            b'%' => out.push_str("%25"),
-            _ => out.push(*byte as char),
+        ("file:///", raw.as_str())
+    };
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(prefix.len() + body.len() * 3 / 2);
+    out.push_str(prefix);
+    for &b in body.as_bytes() {
+        let is_unreserved_or_path = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b':' | b'-' | b'_' | b'.' | b'~');
+        if is_unreserved_or_path {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
+}
+
+fn open_db_immutable_readonly(db_path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let uri = format!("{}?mode=ro&immutable=1", encode_sqlite_uri_path(db_path));
+    Connection::open_with_flags(&uri, flags)
 }
 
 fn open_db_strictly_readonly(db_path: &Path) -> Result<Connection, rusqlite::Error> {
@@ -297,15 +327,10 @@ fn open_db_strictly_readonly(db_path: &Path) -> Result<Connection, rusqlite::Err
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_URI;
-
     if !has_nonempty_wal {
         // When no active WAL exists, open with `immutable=1` so SQLite never creates `-shm`/`-wal`
         // sidecar files during read-only probing.
-        let uri = format!("{}?mode=ro&immutable=1", encode_sqlite_uri_path(db_path));
-        if let Ok(conn) = Connection::open_with_flags(&uri, flags) {
+        if let Ok(conn) = open_db_immutable_readonly(db_path) {
             return Ok(conn);
         }
     }
@@ -1070,6 +1095,189 @@ mod tests {
         let res = resolve_data_dir_with(None, root.to_str());
         assert_eq!(res.path, legacy_dir);
         assert_eq!(res.source, DataDirSource::LegacyWithData);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_table_and_column_constants_match_migrated_schema() {
+        let root = temp_root("schema_constants_match");
+        let db_path = root.join("rustyfox.db");
+        let _store = StorageStore::open_file(&db_path).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+
+        for &table in USER_DATA_TABLES {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .ok();
+            assert!(
+                exists.is_some(),
+                "USER_DATA_TABLES entry `{table}` does not exist in migrated schema"
+            );
+        }
+
+        for &(table, col) in ACTIVITY_TIMESTAMP_COLUMNS {
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .ok();
+            assert!(
+                exists.is_some(),
+                "ACTIVITY_TIMESTAMP_COLUMNS table `{table}` does not exist in migrated schema"
+            );
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert!(
+                cols.iter().any(|c| c == col),
+                "ACTIVITY_TIMESTAMP_COLUMNS column `{table}.{col}` missing; actual columns: {cols:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn encode_sqlite_uri_handles_unicode_spaces_specials_and_unc_and_keeps_probe_readonly() {
+        // 1. URI encoding matrix: Chinese, space, #, ?, %, drive path, verbatim path, UNC path
+        let cjk_uri = encode_sqlite_uri_path(Path::new(r"C:\Users\测试 用户\a#b?c%d\rustyfox.db"));
+        assert!(cjk_uri.starts_with("file:///C:/Users/"), "cjk_uri={cjk_uri}");
+        assert!(cjk_uri.contains("%20"), "space must be percent-encoded: {cjk_uri}");
+        assert!(cjk_uri.contains("%23"), "# must be percent-encoded: {cjk_uri}");
+        assert!(cjk_uri.contains("%3F"), "? must be percent-encoded: {cjk_uri}");
+        assert!(cjk_uri.contains("%25"), "% must be percent-encoded: {cjk_uri}");
+        assert!(
+            cjk_uri.contains("%E6%B5%8B%E8%AF%95"),
+            "UTF-8 bytes for 测试 must be percent-encoded cleanly: {cjk_uri}"
+        );
+        assert!(cjk_uri.is_ascii(), "encoded SQLite URI must be valid ASCII: {cjk_uri}");
+
+        let unc_uri = encode_sqlite_uri_path(Path::new(r"\\fileserver\mail share\测试\rustyfox.db"));
+        assert_eq!(
+            unc_uri,
+            "file:////fileserver/mail%20share/%E6%B5%8B%E8%AF%95/rustyfox.db"
+        );
+        let verbatim_unc =
+            encode_sqlite_uri_path(Path::new(r"\\?\UNC\fileserver\mail share\rustyfox.db"));
+        assert_eq!(
+            verbatim_unc,
+            "file:////fileserver/mail%20share/rustyfox.db"
+        );
+
+        // 2. Real read-only probe on a directory containing Chinese, space, `#`, and `%`
+        //    must open directly via immutable=1 URI (not fallback) without creating `-shm`/`-wal`.
+        let root = temp_root("uri_readonly_cjk");
+        let dir = root.join("中文 空格 #hash %25 目录");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        {
+            let _store = StorageStore::open_file(&db_path).unwrap();
+        }
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.to_string_lossy()));
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        assert!(!shm_path.exists() && !wal_path.exists());
+
+        let imm_conn = open_db_immutable_readonly(&db_path)
+            .expect("immutable=1 URI open itself must succeed on Unicode/#/% path");
+        let count: i64 = imm_conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(imm_conn);
+
+        let probe = probe_data_dir(&dir);
+        assert!(probe.db_readable, "probe must read DB in Unicode/#/% dir: {probe:?}");
+        assert!(
+            !shm_path.exists() && !wal_path.exists(),
+            "immutable=1 probe must not create sidecars: shm={}, wal={}",
+            shm_path.exists(),
+            wal_path.exists()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_db_immutable_readonly_supports_windows_unc_path() {
+        let root = temp_root("uri_readonly_unc");
+        let dir = root.join("中文 #1 %25");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        {
+            let _store = StorageStore::open_file(&db_path).unwrap();
+        }
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.to_string_lossy()));
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        assert!(!shm_path.exists() && !wal_path.exists());
+
+        let raw = db_path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        let unc_path = if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            PathBuf::from(format!(r"\\127.0.0.1\{drive}$\{}", &raw[3..]))
+        } else {
+            eprintln!("[skip] temp path is not drive-rooted, skipping live UNC SQLite test: {raw}");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+
+        if let Err(err) = std::fs::metadata(&unc_path) {
+            eprintln!(
+                "[skip] Windows admin share unavailable for live UNC SQLite open ({}): {err}",
+                unc_path.display()
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let imm_conn = open_db_immutable_readonly(&unc_path).unwrap_or_else(|e| {
+            panic!(
+                "immutable=1 URI open failed on UNC path {} (uri={}): {e}",
+                unc_path.display(),
+                encode_sqlite_uri_path(&unc_path)
+            )
+        });
+        let count: i64 = imm_conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(imm_conn);
+
+        // Also verify verbatim UNC `\\?\UNC\127.0.0.1\<drive>$\...` opens via immutable=1 URI.
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let verbatim_unc = PathBuf::from(format!(r"\\?\UNC\127.0.0.1\{drive}$\{}", &raw[3..]));
+        let imm_conn2 = open_db_immutable_readonly(&verbatim_unc).unwrap_or_else(|e| {
+            panic!(
+                "immutable=1 URI open failed on verbatim UNC path {} (uri={}): {e}",
+                verbatim_unc.display(),
+                encode_sqlite_uri_path(&verbatim_unc)
+            )
+        });
+        let count2: i64 = imm_conn2
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count2, 0);
+        drop(imm_conn2);
+
+        assert!(
+            !shm_path.exists() && !wal_path.exists(),
+            "immutable=1 UNC open must not create sidecars: shm={}, wal={}",
+            shm_path.exists(),
+            wal_path.exists()
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

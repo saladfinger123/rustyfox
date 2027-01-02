@@ -304,7 +304,14 @@ where
                     match policy.download_scope {
                         SyncDownloadScope::HeadersOnly => false,
                         // Conservative: if server omitted BODYSTRUCTURE, stay headers_only instead of downloading full .eml.
-                        SyncDownloadScope::BodyOnly => has_bs && parsed_bs.attachments.is_empty(),
+                        // If BODYSTRUCTURE exceeded our safe nesting limit, degrade to full .eml when within size cap.
+                        SyncDownloadScope::BodyOnly => {
+                            has_bs
+                                && ((parsed_bs.depth_limit_exceeded
+                                    && (max_bytes_cap == 0 || size_bytes <= max_bytes_cap))
+                                    || (!parsed_bs.depth_limit_exceeded
+                                        && parsed_bs.attachments.is_empty()))
+                        }
                         SyncDownloadScope::Full => max_bytes_cap == 0 || size_bytes <= max_bytes_cap,
                     }
                 };
@@ -338,6 +345,7 @@ where
                 );
 
                 if has_bs
+                    && !parsed_bs.depth_limit_exceeded
                     && policy.download_scope != SyncDownloadScope::HeadersOnly
                     && let Some((text_body, html_body, snippet)) = fetch_body_sections_on_session(
                         session,

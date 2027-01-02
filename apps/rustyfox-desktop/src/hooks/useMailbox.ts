@@ -2121,7 +2121,16 @@ export function useMailbox({
   const handleRebuildIndex = useCallback(async () => {
     try {
       const st = await api.rebuildIndex();
-      toast.success(t("mailbox.indexRebuilt", { count: st.imported }));
+      if (st.errors > 0) {
+        toast.warning(
+          t("mailbox.indexRebuiltWithErrors", {
+            count: st.imported,
+            errors: st.errors,
+          }),
+        );
+      } else {
+        toast.success(t("mailbox.indexRebuilt", { count: st.imported }));
+      }
       await Promise.all([refreshMessages(), refreshShellAndAccounts()]);
     } catch (err) {
       toast.error(t("mailbox.indexRebuildFailed", { err: String(err) }));

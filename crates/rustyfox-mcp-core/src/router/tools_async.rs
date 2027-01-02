@@ -1705,7 +1705,93 @@ pub(super) async fn handle_resolve_sync_divergence(
     let exp_missing = plan.missing_count;
 
     let report_res = tokio::task::spawn_blocking(move || -> Result<Result<rustyfox_core::model::DivergenceResolutionReport, Value>, (i32, String)> {
+        let policy = ctx_2.load_policy();
         let (store, eml_store) = ctx_2.open_stores().map_err(|e| (-32000, e))?;
+
+        // Re-verify live policy switches and account/folder authorization after approval returns.
+        match action {
+            DivergenceResolutionAction::AcceptServer => {
+                if policy.permissions.allow_delete.is_denied() {
+                    super::audit(
+                        &store,
+                        &ctx_2,
+                        "resolve_sync_divergence",
+                        Some(&aid_2),
+                        &args_2,
+                        false,
+                        "denied",
+                        "policy_changed_during_approval",
+                    )?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: allow_delete was disabled before approval completed.",
+                    )));
+                }
+            }
+            DivergenceResolutionAction::KeepLocalArchive
+            | DivergenceResolutionAction::MergeUpload => {
+                if !policy.permissions.allow_move_archive_label {
+                    super::audit(
+                        &store,
+                        &ctx_2,
+                        "resolve_sync_divergence",
+                        Some(&aid_2),
+                        &args_2,
+                        false,
+                        "denied",
+                        "policy_changed_during_approval",
+                    )?;
+                    return Ok(Err(super::tool_err(
+                        "Policy denied: allow_move_archive_label was disabled before approval completed.",
+                    )));
+                }
+            }
+        }
+        let folder_recheck = match super::authz::authorize_folder(&store, &policy, &fid_2) {
+            Ok(f) => f,
+            Err(AuthzError::NotFound(msg)) => {
+                super::audit(
+                    &store,
+                    &ctx_2,
+                    "resolve_sync_divergence",
+                    Some(&aid_2),
+                    &args_2,
+                    false,
+                    "stale",
+                    "folder_not_found_after_approval",
+                )?;
+                return Ok(Err(super::tool_err(msg)));
+            }
+            Err(AuthzError::Denied { account_id, message }) => {
+                super::audit(
+                    &store,
+                    &ctx_2,
+                    "resolve_sync_divergence",
+                    Some(&account_id),
+                    &args_2,
+                    false,
+                    "denied",
+                    "account_disallowed_during_approval",
+                )?;
+                return Ok(Err(super::tool_err(message)));
+            }
+            Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
+        };
+        if folder_recheck.account_id != aid_2 {
+            super::audit(
+                &store,
+                &ctx_2,
+                "resolve_sync_divergence",
+                Some(&aid_2),
+                &args_2,
+                false,
+                "stale",
+                "folder_account_changed_during_approval",
+            )?;
+            return Ok(Err(super::tool_err(
+                "Approval invalidated: folder ownership changed before execution.",
+            )));
+        }
+
         let Some(cur_div) = store
             .get_folder_sync_divergence(&fid_2)
             .map_err(|e| (-32000, e.to_string()))?

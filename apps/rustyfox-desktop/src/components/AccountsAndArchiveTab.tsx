@@ -303,7 +303,16 @@ export function AccountsAndArchiveTab({
     try {
       const stats = await api.rebuildIndex();
       setLastStats(stats);
-      toast.success(t("acct.rebuildDone", { imported: stats.imported }));
+      if (stats.errors > 0) {
+        toast.warning(
+          t("acct.rebuildDoneWithErrors", {
+            imported: stats.imported,
+            errors: stats.errors,
+          }),
+        );
+      } else {
+        toast.success(t("acct.rebuildDone", { imported: stats.imported }));
+      }
       onDataChanged();
     } catch (err) {
       toast.error(t("mailbox.indexRebuildFailed", { err: String(err) }));

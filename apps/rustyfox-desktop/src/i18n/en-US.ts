@@ -501,6 +501,7 @@ export const enUS: Record<I18nKey, string> = {
   "mailbox.draftDeleted": "Draft deleted",
   "mailbox.draftDeleteFailed": "Failed to delete draft: {err}",
   "mailbox.indexRebuilt": "Search index rebuilt ({count} messages)",
+  "mailbox.indexRebuiltWithErrors": "Search index rebuilt ({count} messages, {errors} skipped/failed)",
   "mailbox.indexRebuildFailed": "Failed to rebuild index: {err}",
 
   // Mail List
@@ -1425,6 +1426,7 @@ export const enUS: Record<I18nKey, string> = {
   "acct.importEmlDone": "Imported {imported} message(s)",
   "acct.importEmlFailed": "Failed to import mail folder: {err}",
   "acct.rebuildDone": "Rebuilt search index ({imported} message(s))",
+  "acct.rebuildDoneWithErrors": "Rebuilt search index ({imported} message(s), {errors} skipped/failed)",
   "acct.needExportTarget": "Select a folder and destination mbox path",
   "acct.exportMboxDone": "Exported {count} message(s) losslessly to {path}",
   "acct.exportMboxFailed": "Failed to export mbox: {err}",

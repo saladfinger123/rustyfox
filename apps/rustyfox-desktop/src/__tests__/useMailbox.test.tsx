@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 import { mergeHeadMessages, mergeHeadThreads, useMailbox } from "../hooks/useMailbox";
 import type { MessageHeader, ThreadSummary } from "../types";
 
@@ -213,5 +214,70 @@ describe("useMailbox refresh preservation & tabDetails eviction", () => {
       result.current.setSpecialView("unread");
     });
     await waitFor(() => expect(result.current.checkedIds.size).toBe(0));
+  });
+
+  it("surfaces skipped/failed error count via warning toast when rebuildIndex reports errors", async () => {
+    const warnSpy = vi.spyOn(toast, "warning").mockImplementation(() => "");
+    const okSpy = vi.spyOn(toast, "success").mockImplementation(() => "");
+
+    mockIPC((cmd) => {
+      switch (cmd) {
+        case "get_shell_status":
+          return {
+            app_name: "RustyFox",
+            app_version: "0.4.4",
+            arch: "aarch64",
+            demo_mode: false,
+            data_dir: "C:\\data",
+            mica_applied: false,
+            mica_status: "solid",
+            decorum_status: "ok",
+            mcp_endpoint: "127.0.0.1:47291",
+            mcp_running: false,
+            mcp_mode: "RO",
+            policy_path: "C:\\data\\mcp_policy.toml",
+          };
+        case "list_accounts":
+        case "list_labels":
+        case "list_trusted_remote_senders":
+        case "list_signatures":
+        case "list_folders":
+          return [];
+        case "list_account_signatures":
+          return {};
+        case "search_messages":
+          return { items: [], threads: [], total: 0, offset: 0, has_more: false };
+        case "rebuild_index_ui":
+          return {
+            account_id: "",
+            folders_touched: 1,
+            imported: 5,
+            skipped_expunged: 0,
+            skipped_duplicates: 0,
+            errors: 2,
+          };
+        default:
+          return null;
+      }
+    });
+
+    const { result } = renderHook(() =>
+      useMailbox({
+        activeMessageTabId: null,
+        conversationMode: false,
+        mailSort: "date_desc",
+      }),
+    );
+
+    await act(async () => {
+      await result.current.handleRebuildIndex();
+    });
+
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(String(warnSpy.mock.calls[0]?.[0])).toContain("2");
+    expect(okSpy).not.toHaveBeenCalled();
+
+    warnSpy.mockRestore();
+    okSpy.mockRestore();
   });
 });

@@ -22,6 +22,12 @@ use crate::{
 
 pub const DEFAULT_MAX_MBOX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EML_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_IMPORT_DIR_DEPTH: usize = 32;
+/// Maximum directory depth scanned under `Mail/` during `rebuild_index`.
+/// Strictly above `EmlStore` paths produced by `MAX_IMPORT_DIR_DEPTH` imports
+/// (`1 account + 33 folder segments + 1 YYYY-MM = 35`) and non-extended Win32 `MAX_PATH` trees,
+/// while still bounding pathological directory nesting and counting any skipped subtree in `errors`.
+const MAX_REBUILD_EML_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DedupScope {
@@ -243,14 +249,28 @@ fn ensure_target_account(store: &StorageStore, opts: &ImportOptions) -> Result<S
     Ok(acct_id)
 }
 
-#[cfg(windows)]
-pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
+/// Pure Windows reparse-point classifier matching Win32 `IsReparseTagNameSurrogate`
+/// (`reparse_tag & 0x2000_0000 != 0`) and Rust stdlib's `FileType::new` in
+/// `library/std/src/sys/fs/windows.rs`.
+///
+/// Only name-surrogate reparse points (symlinks `0xA000_000C`, directory junctions/mount points
+/// `0xA000_0003`) redirect traversal to another target. Non-name-surrogate reparse points such as
+/// OneDrive cloud placeholders (`0x9000_*01A`), WOF compression (`0x8000_0017`), and NTFS
+/// deduplication (`0x8000_0013`) stay inside the current tree and must not be skipped.
+#[cfg(test)]
+pub(crate) fn is_name_surrogate_reparse_point(file_attributes: u32, reparse_tag: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && (reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
 }
 
-#[cfg(not(windows))]
+/// Returns `true` for symbolic links and (on Windows) name-surrogate reparse points such as
+/// NTFS directory junctions, while permitting non-name-surrogate reparse points (OneDrive cloud
+/// files/folders, WOF compression, deduplication).
+///
+/// On Windows, Rust's `std::fs::FileType::is_symlink()` evaluates
+/// `FILE_ATTRIBUTE_REPARSE_POINT && (reparse_tag & 0x2000_0000 != 0)`.
 pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
@@ -305,6 +325,7 @@ pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
     let account_id = ensure_target_account(store, opts)?;
 
     let mut targets: Vec<(PathBuf, String)> = Vec::new();
+    let mut skipped_entries = 0usize;
     if source_path.is_file() {
         let fname = source_path
             .file_name()
@@ -313,7 +334,10 @@ pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
             .to_string();
         targets.push((source_path.to_path_buf(), fname));
     } else if source_path.is_dir() {
-        collect_thunderbird_mbox_files(source_path, "", &mut targets)?;
+        // Explicitly selected root directory (including a user-chosen junction root) is allowed,
+        // while all nested symlinks/reparse points and over-depth `.sbd` folders are skipped and
+        // surfaced via `stats.errors`.
+        collect_thunderbird_mbox_files(source_path, "", 0, &mut targets, &mut skipped_entries)?;
     } else {
         return Err(StorageError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
@@ -345,6 +369,7 @@ pub fn import_mbox_path_with_progress<F: FnMut(&ImportProgress)>(
         opts.continue_on_folder_error,
         batch_size,
         max_msg_bytes,
+        skipped_entries,
         None,
         &mut on_progress,
     )?;
@@ -377,6 +402,7 @@ pub fn import_folder_targets_controlled<F: FnMut(&ImportProgress)>(
         opts.continue_on_folder_error,
         batch_size,
         max_msg_bytes,
+        0,
         cancel,
         &mut on_progress,
     )
@@ -392,11 +418,13 @@ fn import_folder_targets_inner(
     continue_on_folder_error: bool,
     batch_size: usize,
     max_msg_bytes: usize,
+    initial_errors: usize,
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(&ImportProgress),
 ) -> Result<ControlledImportOutcome, StorageError> {
     let mut stats = ImportStats {
         account_id: account_id.to_string(),
+        errors: initial_errors,
         ..ImportStats::default()
     };
     let mut failed_folders = Vec::new();
@@ -538,7 +566,9 @@ fn import_folder_targets_inner(
 fn collect_thunderbird_mbox_files(
     dir: &Path,
     prefix: &str,
+    depth: usize,
     out: &mut Vec<(PathBuf, String)>,
+    skipped_entries: &mut usize,
 ) -> Result<(), StorageError> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
@@ -546,18 +576,30 @@ fn collect_thunderbird_mbox_files(
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            *skipped_entries += 1;
+            continue;
+        };
+        if is_symlink_or_reparse(&meta) {
+            *skipped_entries += 1;
+            continue;
+        }
+        if meta.is_dir() {
             if let Some(base) = name.strip_suffix(".sbd") {
+                if depth >= MAX_IMPORT_DIR_DEPTH {
+                    *skipped_entries += 1;
+                    continue;
+                }
                 let next_prefix = if prefix.is_empty() {
                     base.to_string()
                 } else {
                     format!("{prefix}/{base}")
                 };
-                collect_thunderbird_mbox_files(&path, &next_prefix, out)?;
+                collect_thunderbird_mbox_files(&path, &next_prefix, depth + 1, out, skipped_entries)?;
             }
             continue;
         }
-        if !path.is_file() {
+        if !meta.is_file() {
             continue;
         }
         if let Some(ext) = path.extension().and_then(|e| e.to_str())
@@ -568,7 +610,6 @@ fn collect_thunderbird_mbox_files(
             continue;
         }
         // Quick magic check: empty mbox files are skipped; non-empty mbox starts with "From "
-        let meta = entry.metadata()?;
         if meta.len() == 0 {
             continue;
         }
@@ -907,35 +948,32 @@ fn flush_imported_message(
         },
     );
 
+    let needs_sha = detail
+        .header
+        .rfc_message_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let pre_sha = if needs_sha {
+        hex_sha256(raw_eml)
+    } else {
+        String::new()
+    };
     let is_dup = match dedup_scope {
         DedupScope::Account => store.is_duplicate_message(
             account_id,
             folder_id,
             detail.header.rfc_message_id.as_deref(),
+            &pre_sha,
+        )?,
+        DedupScope::Folder => store.is_duplicate_message_in_folder(
+            folder_id,
+            detail.header.rfc_message_id.as_deref(),
+            &detail.header.from_addr,
             &detail.header.subject,
             detail.header.date_ts,
+            &pre_sha,
         )?,
-        DedupScope::Folder => {
-            let needs_sha = detail
-                .header
-                .rfc_message_id
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty);
-            let pre_sha = if needs_sha {
-                hex_sha256(raw_eml)
-            } else {
-                String::new()
-            };
-            store.is_duplicate_message_in_folder(
-                folder_id,
-                detail.header.rfc_message_id.as_deref(),
-                &detail.header.from_addr,
-                &detail.header.subject,
-                detail.header.date_ts,
-                &pre_sha,
-            )?
-        }
     };
     if is_dup {
         stats.skipped_duplicates += 1;
@@ -1374,7 +1412,9 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
         ..ImportStats::default()
     };
     let mut files: Vec<(PathBuf, String)> = Vec::new();
-    collect_eml_files(source_dir, source_dir, &mut files)?;
+    let mut skipped_entries = 0usize;
+    collect_eml_files(source_dir, source_dir, 0, &mut files, &mut skipped_entries)?;
+    stats.errors = skipped_entries;
 
     let batch_size = opts.batch_size.clamp(1, 5_000);
     let mut tx_guard = BatchTxGuard::new(store, Some(eml_store));
@@ -1413,12 +1453,22 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
                 is_starred,
             },
         );
+        let needs_sha = detail
+            .header
+            .rfc_message_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        let pre_sha = if needs_sha {
+            hex_sha256(&raw_eml)
+        } else {
+            String::new()
+        };
         if store.is_duplicate_message(
             &account_id,
             &folder.id,
             detail.header.rfc_message_id.as_deref(),
-            &detail.header.subject,
-            detail.header.date_ts,
+            &pre_sha,
         )? {
             stats.skipped_duplicates += 1;
             continue;
@@ -1456,21 +1506,29 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
 fn collect_eml_files(
     root: &Path,
     dir: &Path,
+    depth: usize,
     out: &mut Vec<(PathBuf, String)>,
+    skipped_entries: &mut usize,
 ) -> Result<(), StorageError> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let Ok(ft) = entry.file_type() else {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            *skipped_entries += 1;
             continue;
         };
-        if ft.is_symlink() {
+        if is_symlink_or_reparse(&meta) {
+            *skipped_entries += 1;
             continue;
         }
-        let path = entry.path();
-        if ft.is_dir() {
-            collect_eml_files(root, &path, out)?;
-        } else if ft.is_file()
+        if meta.is_dir() {
+            if depth >= MAX_IMPORT_DIR_DEPTH {
+                *skipped_entries += 1;
+                continue;
+            }
+            collect_eml_files(root, &path, depth + 1, out, skipped_entries)?;
+        } else if meta.is_file()
             && path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -1519,8 +1577,9 @@ pub fn rebuild_index(
 ) -> Result<ImportStats, StorageError> {
     let mail_root = eml_store.mail_root();
     let mut all_emls: Vec<PathBuf> = Vec::new();
+    let mut walk_skipped = 0usize;
     if mail_root.exists() {
-        walk_all_emls(&mail_root, &mut all_emls)?;
+        walk_all_emls(&mail_root, 0, &mut all_emls, &mut walk_skipped)?;
     }
 
     let existing_accounts = store.list_accounts()?;
@@ -1620,7 +1679,10 @@ pub fn rebuild_index(
     }
 
     let chunk_size = batch_size.max(1);
-    let mut stats = ImportStats::default();
+    let mut stats = ImportStats {
+        errors: walk_skipped,
+        ..ImportStats::default()
+    };
     let mut seen_folders = std::collections::HashSet::new();
     let mut seen_accounts = std::collections::HashSet::new();
     let mut seen_full_paths = std::collections::HashSet::new();
@@ -1816,20 +1878,45 @@ pub fn rebuild_index(
     Ok(stats)
 }
 
-fn walk_all_emls(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), StorageError> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+fn walk_all_emls(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    skipped_entries: &mut usize,
+) -> Result<(), StorageError> {
+    if depth >= MAX_REBUILD_EML_DEPTH {
+        *skipped_entries += 1;
+        return Ok(());
+    }
+    let read = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) if depth > 0 => {
+            *skipped_entries += 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut entries = Vec::new();
+    for item in read {
+        match item {
+            Ok(e) => entries.push(e),
+            Err(_) => *skipped_entries += 1,
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let Ok(ft) = entry.file_type() else {
+        let p = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            *skipped_entries += 1;
             continue;
         };
-        if ft.is_symlink() {
+        if is_symlink_or_reparse(&meta) {
+            *skipped_entries += 1;
             continue;
         }
-        let p = entry.path();
-        if ft.is_dir() {
-            walk_all_emls(&p, out)?;
-        } else if ft.is_file()
+        if meta.is_dir() {
+            walk_all_emls(&p, depth + 1, out, skipped_entries)?;
+        } else if meta.is_file()
             && p.extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("eml"))
@@ -2629,7 +2716,9 @@ mod tests {
 
         // Count `.eml` files on disk
         let mut eml_files = Vec::new();
-        walk_all_emls(&eml_store.mail_root(), &mut eml_files).unwrap();
+        let mut walk_skipped = 0usize;
+        walk_all_emls(&eml_store.mail_root(), 0, &mut eml_files, &mut walk_skipped).unwrap();
+        assert_eq!(walk_skipped, 0);
         let db_rows = store.search_messages("", 100).unwrap().len();
 
         // All three MUST agree strictly: 2 completely read messages committed, 0 inflated, 0 orphans!
@@ -2789,5 +2878,382 @@ mod tests {
             proptest::prop_assert!(res.is_ok());
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn import_mbox_dedup_strict_message_id_and_content_hash() {
+        let root = make_temp_dir("mbox_dedup_strict");
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        // 1. Two distinct Message-IDs sharing exact Subject + Date must both import,
+        //    plus two messages without Message-ID sharing Subject + Date but different bodies.
+        let mbox_file = root.join("Inbox");
+        let raw_mbox = concat!(
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: Daily Report\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n",
+            "Message-ID: <report-1@example.test>\r\n\r\n",
+            "Report body #1\r\n",
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: Daily Report\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n",
+            "Message-ID: <report-2@example.test>\r\n\r\n",
+            "Report body #2\r\n",
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: NoId Alert\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n",
+            "Alert payload alpha\r\n",
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: NoId Alert\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n",
+            "Alert payload beta\r\n",
+        );
+        std::fs::write(&mbox_file, raw_mbox).unwrap();
+
+        let opts = ImportOptions {
+            archive_name: "StrictDedupMbox".into(),
+            ..ImportOptions::default()
+        };
+        let first = import_mbox_path(&store, &eml_store, &mbox_file, &opts).unwrap();
+        assert_eq!(first.imported, 4, "all 4 distinct messages must import: {first:?}");
+        assert_eq!(first.skipped_duplicates, 0);
+
+        // 2. Re-importing the exact same mbox must deduplicate all 4 (2 by Message-ID, 2 by sha256).
+        let second = import_mbox_path(&store, &eml_store, &mbox_file, &opts).unwrap();
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.skipped_duplicates, 4);
+
+        // 3. Legacy DB row with empty content_sha256 and no Message-ID must not cause a distinct
+        //    incoming message with the same Subject + Date to be dropped.
+        let conn = rusqlite::Connection::open(data_root.join("rustyfox.db")).unwrap();
+        conn.execute(
+            "UPDATE messages SET content_sha256 = '' WHERE subject = 'NoId Alert'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let third_file = root.join("Inbox");
+        std::fs::write(
+            &third_file,
+            concat!(
+                "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+                "From: sender@example.test\r\n",
+                "To: user@example.test\r\n",
+                "Subject: NoId Alert\r\n",
+                "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n",
+                "Alert payload gamma\r\n",
+            ),
+        )
+        .unwrap();
+        let third = import_mbox_path(&store, &eml_store, &third_file, &opts).unwrap();
+        assert_eq!(third.imported, 1, "legacy empty sha256 row must not drop distinct mail");
+        assert_eq!(third.skipped_duplicates, 0);
+
+        // Re-importing the newly imported message now deduplicates cleanly via its stored sha256.
+        let fourth = import_mbox_path(&store, &eml_store, &third_file, &opts).unwrap();
+        assert_eq!(fourth.imported, 0);
+        assert_eq!(fourth.skipped_duplicates, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_eml_dir_dedup_strict_message_id_and_content_hash() {
+        let root = make_temp_dir("eml_dedup_strict");
+        let data_root = root.join("data");
+        let src = root.join("emls");
+        std::fs::create_dir_all(src.join("FolderA")).unwrap();
+        std::fs::create_dir_all(src.join("FolderB")).unwrap();
+
+        std::fs::write(
+            src.join("FolderA").join("a1.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameSubj\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <eml-1@example.test>\r\n\r\nBody 1\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("FolderA").join("a2.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameSubj\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <eml-2@example.test>\r\n\r\nBody 2\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("FolderA").join("n1.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameNoId\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\nNoId Body 1\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("FolderA").join("n2.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameNoId\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\nNoId Body 2\r\n",
+        )
+        .unwrap();
+        // Existing account-wide Message-ID dedup behavior across folders remains intact:
+        std::fs::write(
+            src.join("FolderB").join("dup_cross_folder.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameSubj\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <eml-1@example.test>\r\n\r\nBody 1\r\n",
+        )
+        .unwrap();
+
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+        let opts = ImportOptions {
+            archive_name: "StrictDedupEml".into(),
+            ..ImportOptions::default()
+        };
+
+        let first = import_eml_dir(&store, &eml_store, &src, &opts).unwrap();
+        assert_eq!(first.imported, 4, "4 distinct messages must import: {first:?}");
+        assert_eq!(first.skipped_duplicates, 1, "cross-folder duplicate Message-ID skipped");
+
+        let second = import_eml_dir(&store, &eml_store, &src, &opts).unwrap();
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.skipped_duplicates, 5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_mbox_enforces_sbd_recursion_depth_and_reports_skipped_dirs() {
+        let root = make_temp_dir("mbox_depth_limit");
+        let data_root = root.join("data");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+
+        // Top-level mbox imports cleanly.
+        std::fs::write(
+            src.join("TopBox"),
+            "From a@example.test Mon Jan  1 10:00:00 2024\r\nFrom: a@example.test\r\nSubject: Top\r\nMessage-ID: <top-1@example.test>\r\n\r\nhi\r\n",
+        )
+        .unwrap();
+
+        // Create 35 nested `.sbd` subdirectories (> 32 max depth) with an mbox at the bottom.
+        let mut deep = src.clone();
+        for i in 0..35 {
+            deep = deep.join(format!("d{i}.sbd"));
+            std::fs::create_dir(&deep).unwrap();
+        }
+        std::fs::write(
+            deep.join("TooDeep"),
+            "From a@example.test Mon Jan  1 10:00:00 2024\r\nFrom: a@example.test\r\nSubject: Deep\r\nMessage-ID: <deep-1@example.test>\r\n\r\ndeep\r\n",
+        )
+        .unwrap();
+
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+        let stats = import_mbox_path(
+            &store,
+            &eml_store,
+            &src,
+            &ImportOptions {
+                archive_name: "DepthGuard".into(),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.imported, 1, "only TopBox should import: {stats:?}");
+        assert!(
+            stats.errors >= 1,
+            "skipped over-depth directory must be visible in stats.errors: {stats:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn import_mbox_and_eml_skip_nested_junctions_with_visible_errors_and_allow_junction_root() {
+        use std::process::Command;
+
+        let root = make_temp_dir("mbox_junction_guard");
+        let data_root = root.join("data");
+        let picked_mbox = root.join("picked_mbox");
+        let outside_mbox = root.join("outside_mbox");
+        let picked_eml = root.join("picked_eml");
+        let outside_eml = root.join("outside_eml");
+        let direct_target = root.join("direct_target");
+        for d in [&picked_mbox, &outside_mbox, &picked_eml, &outside_eml, &direct_target] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        std::fs::write(
+            outside_mbox.join("OutsideBox"),
+            "From a@example.test Mon Jan  1 10:00:00 2024\r\nFrom: a@example.test\r\nSubject: Outside\r\nMessage-ID: <out-m1@example.test>\r\n\r\noutside\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside_eml.join("outside.eml"),
+            "From: a@example.test\r\nSubject: OutsideEml\r\nMessage-ID: <out-e1@example.test>\r\n\r\noutside\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            direct_target.join("DirectBox"),
+            "From a@example.test Mon Jan  1 10:00:00 2024\r\nFrom: a@example.test\r\nSubject: Direct\r\nMessage-ID: <dir-1@example.test>\r\n\r\ndirect\r\n",
+        )
+        .unwrap();
+
+        let mbox_junc = picked_mbox.join("linked.sbd");
+        let eml_junc = picked_eml.join("linked_sub");
+        let root_junc = root.join("user_selected_junction_root");
+        for (link, target) in [
+            (&mbox_junc, &outside_mbox),
+            (&eml_junc, &outside_eml),
+            (&root_junc, &direct_target),
+        ] {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+                .status()
+                .expect("mklink /J failed");
+            assert!(status.success());
+        }
+
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        // 1. Nested junction inside mbox tree: must be skipped AND counted in stats.errors + progress.
+        let mut last_mbox_prog = None;
+        let mbox_stats = import_mbox_path_with_progress(
+            &store,
+            &eml_store,
+            &picked_mbox,
+            &ImportOptions {
+                archive_name: "JuncMbox".into(),
+                ..ImportOptions::default()
+            },
+            |p| last_mbox_prog = Some(p.clone()),
+        )
+        .unwrap();
+        assert_eq!(mbox_stats.imported, 0, "nested junction must not be followed: {mbox_stats:?}");
+        assert_eq!(mbox_stats.errors, 1, "skipped nested junction must be reported: {mbox_stats:?}");
+        assert_eq!(last_mbox_prog.as_ref().map(|p| p.errors), Some(1));
+
+        // 2. Nested junction inside eml tree: must be skipped AND counted in stats.errors.
+        let eml_stats = import_eml_dir(
+            &store,
+            &eml_store,
+            &picked_eml,
+            &ImportOptions {
+                archive_name: "JuncEml".into(),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eml_stats.imported, 0);
+        assert_eq!(eml_stats.errors, 1, "skipped nested eml junction must be reported: {eml_stats:?}");
+
+        // 3. Directly selected root directory that is itself a junction imports its own files cleanly.
+        let root_stats = import_mbox_path(
+            &store,
+            &eml_store,
+            &root_junc,
+            &ImportOptions {
+                archive_name: "JuncRoot".into(),
+                ..ImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(root_stats.imported, 1, "explicitly selected junction root should work: {root_stats:?}");
+        assert_eq!(root_stats.errors, 0);
+
+        for link in [&mbox_junc, &eml_junc, &root_junc] {
+            let _ = std::fs::remove_dir(link);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reparse_tag_classifier_blocks_name_surrogates_and_allows_cloud_and_wof() {
+        const FILE_ATTR_DIR_REPARSE: u32 = 0x0010 | 0x0400;
+        const FILE_ATTR_FILE_REPARSE: u32 = 0x0020 | 0x0400;
+        const FILE_ATTR_REGULAR: u32 = 0x0020;
+
+        // Name-surrogate reparse tags (path redirects) must be blocked.
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003; // NTFS junction / volume mount
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        assert!(is_name_surrogate_reparse_point(FILE_ATTR_DIR_REPARSE, IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_name_surrogate_reparse_point(FILE_ATTR_DIR_REPARSE, IO_REPARSE_TAG_SYMLINK));
+        assert!(is_name_surrogate_reparse_point(FILE_ATTR_FILE_REPARSE, IO_REPARSE_TAG_SYMLINK));
+
+        // Non-name-surrogate tags (OneDrive cloud placeholders, WOF, Dedup, custom non-surrogate)
+        // must NOT be treated as redirects.
+        for non_surrogate_tag in [
+            0x9000_001A, // IO_REPARSE_TAG_CLOUD
+            0x9000_101A, // IO_REPARSE_TAG_CLOUD_1
+            0x9000_601A, // IO_REPARSE_TAG_CLOUD_6
+            0x8000_0017, // IO_REPARSE_TAG_WOF
+            0x8000_0013, // IO_REPARSE_TAG_DEDUP
+            0x8000_001B, // IO_REPARSE_TAG_APPEXECLINK
+            0x0000_0042, // Custom non-Microsoft non-surrogate tag
+        ] {
+            assert!(
+                !is_name_surrogate_reparse_point(FILE_ATTR_DIR_REPARSE, non_surrogate_tag),
+                "non-surrogate dir reparse tag 0x{non_surrogate_tag:08X} must be allowed"
+            );
+            assert!(
+                !is_name_surrogate_reparse_point(FILE_ATTR_FILE_REPARSE, non_surrogate_tag),
+                "non-surrogate file reparse tag 0x{non_surrogate_tag:08X} must be allowed"
+            );
+        }
+
+        // Regular files without FILE_ATTRIBUTE_REPARSE_POINT are never treated as reparse links.
+        assert!(!is_name_surrogate_reparse_point(FILE_ATTR_REGULAR, IO_REPARSE_TAG_SYMLINK));
+    }
+
+    #[test]
+    fn rebuild_index_preserves_deep_legitimate_folders_and_reports_skipped_entries() {
+        let root = make_temp_dir("rebuild_depth_and_errors");
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        // 1. Legitimate deep folder path (33 folder segments -> 35 directory levels under Mail/:
+        //    <account> + 33 folder segments + <YYYY-MM>), exceeding MAX_IMPORT_DIR_DEPTH (32).
+        let deep_folder = (0..33)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let raw_eml = b"From: deep@example.test\r\nTo: u@example.test\r\nSubject: DeepLegit\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <deep-legit-1@example.test>\r\n\r\nLegit deep mail.\r\n";
+        let (rel, _) = eml_store
+            .write_eml("acc_deep", &deep_folder, 1_704_103_200, "m_deep_1", raw_eml)
+            .unwrap();
+        assert!(eml_store.resolve_rel_path(&rel).unwrap().is_file());
+
+        let stats_clean = rebuild_index(&store, &eml_store, 100).unwrap();
+        assert_eq!(
+            stats_clean.imported, 1,
+            "legitimate deep folder written by EmlStore must not be dropped during rebuild: {stats_clean:?}"
+        );
+        assert_eq!(stats_clean.errors, 0, "clean deep tree should have 0 errors: {stats_clean:?}");
+
+        // 2. Create a directory nesting past MAX_REBUILD_EML_DEPTH (130 levels under Mail/)
+        //    so walk_all_emls hits its depth guard and reports skipped count in stats.errors.
+        let mail_root = eml_store.mail_root();
+        let over_deep = {
+            let base = std::fs::canonicalize(&mail_root).unwrap_or_else(|_| mail_root.clone());
+            let mut p = base;
+            for _ in 0..130 {
+                p.push("x");
+            }
+            p
+        };
+        std::fs::create_dir_all(&over_deep).unwrap();
+        std::fs::write(over_deep.join("1_too_deep.eml"), raw_eml).unwrap();
+
+        let stats_over = rebuild_index(&store, &eml_store, 100).unwrap();
+        assert_eq!(stats_over.imported, 1, "legitimate deep message still rebuilt");
+        assert!(
+            stats_over.errors >= 1,
+            "exceeding rebuild depth limit must be reported in stats.errors: {stats_over:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

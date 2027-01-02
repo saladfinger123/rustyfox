@@ -20,12 +20,15 @@ pub struct MimePartSpec {
     pub is_inline: bool,
 }
 
+pub const MAX_BODYSTRUCTURE_DEPTH: usize = 32;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedBodyStructure {
     pub text_plain: Option<MimePartSpec>,
     pub text_html: Option<MimePartSpec>,
     pub inline_cids: Vec<MimePartSpec>,
     pub attachments: Vec<MimePartSpec>,
+    pub depth_limit_exceeded: bool,
 }
 
 fn find_param(params: &BodyParams<'_>, key: &str) -> Option<String> {
@@ -138,213 +141,222 @@ fn decode_quoted_printable_bytes(input: &[u8]) -> Vec<u8> {
 pub fn parse_bodystructure(bs: &BodyStructure<'_>) -> ParsedBodyStructure {
     let mut out = ParsedBodyStructure::default();
     let mut attach_counter = 0usize;
-    walk_bodystructure(bs, &[], false, &mut attach_counter, &mut out);
+    walk_bodystructure(bs, &mut attach_counter, &mut out);
     out
 }
 
 fn walk_bodystructure(
-    node: &BodyStructure<'_>,
-    prefix: &[u32],
-    in_related: bool,
+    root: &BodyStructure<'_>,
     attach_counter: &mut usize,
     out: &mut ParsedBodyStructure,
 ) {
-    match node {
-        BodyStructure::Multipart { common, bodies, .. } => {
-            let child_related =
-                in_related || common.ty.subtype.eq_ignore_ascii_case("related");
-            for (idx, child) in bodies.iter().enumerate() {
-                let mut child_path = prefix.to_vec();
-                child_path.push((idx + 1) as u32);
-                walk_bodystructure(child, &child_path, child_related, attach_counter, out);
-            }
-        }
-        BodyStructure::Text { common, other, .. } => {
-            let section_path = if prefix.is_empty() {
-                vec![1]
-            } else {
-                prefix.to_vec()
-            };
-            let section = section_string(&section_path);
-            let ty = common.ty.ty.to_ascii_lowercase();
-            let sub = common.ty.subtype.to_ascii_lowercase();
-            let content_type = format!("{ty}/{sub}");
-            let charset = find_param(&common.ty.params, "charset")
-                .unwrap_or_else(|| "utf-8".to_string());
-            let encoding = encoding_name(&other.transfer_encoding);
-            let octets = estimated_decoded_size(other.octets, &encoding);
-            let disp_ty = common
-                .disposition
-                .as_ref()
-                .map(|d| d.ty.to_ascii_lowercase())
-                .unwrap_or_default();
-            let disp_name = common
-                .disposition
-                .as_ref()
-                .and_then(|d| find_param(&d.params, "filename"));
-            let type_name = find_param(&common.ty.params, "name");
-            let raw_filename = disp_name.or(type_name);
-            let content_id = other
-                .id
-                .as_deref()
-                .map(|s| s.trim().trim_matches(['<', '>']).trim().to_string())
-                .filter(|s| !s.is_empty());
+    // Iterative heap-backed traversal with an explicit nesting cap avoids call-stack
+    // exhaustion on deeply nested multipart trees and signals callers to degrade gracefully.
+    let mut stack: Vec<(&BodyStructure<'_>, Vec<u32>, bool, usize)> =
+        vec![(root, Vec::new(), false, 0)];
 
-            let is_explicit_attachment = disp_ty == "attachment"
-                || (raw_filename.is_some() && sub != "plain" && sub != "html");
+    while let Some((node, prefix, in_related, depth)) = stack.pop() {
+        match node {
+            BodyStructure::Multipart { common, bodies, .. } => {
+                if depth >= MAX_BODYSTRUCTURE_DEPTH {
+                    out.depth_limit_exceeded = true;
+                    continue;
+                }
+                let child_related =
+                    in_related || common.ty.subtype.eq_ignore_ascii_case("related");
+                for (idx, child) in bodies.iter().enumerate().rev() {
+                    let mut child_path = prefix.clone();
+                    child_path.push((idx + 1) as u32);
+                    stack.push((child, child_path, child_related, depth + 1));
+                }
+            }
+            BodyStructure::Text { common, other, .. } => {
+                let section_path = if prefix.is_empty() {
+                    vec![1]
+                } else {
+                    prefix
+                };
+                let section = section_string(&section_path);
+                let ty = common.ty.ty.to_ascii_lowercase();
+                let sub = common.ty.subtype.to_ascii_lowercase();
+                let content_type = format!("{ty}/{sub}");
+                let charset = find_param(&common.ty.params, "charset")
+                    .unwrap_or_else(|| "utf-8".to_string());
+                let encoding = encoding_name(&other.transfer_encoding);
+                let octets = estimated_decoded_size(other.octets, &encoding);
+                let disp_ty = common
+                    .disposition
+                    .as_ref()
+                    .map(|d| d.ty.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let disp_name = common
+                    .disposition
+                    .as_ref()
+                    .and_then(|d| find_param(&d.params, "filename"));
+                let type_name = find_param(&common.ty.params, "name");
+                let raw_filename = disp_name.or(type_name);
+                let content_id = other
+                    .id
+                    .as_deref()
+                    .map(|s| s.trim().trim_matches(['<', '>']).trim().to_string())
+                    .filter(|s| !s.is_empty());
 
-            if !is_explicit_attachment && ty == "text" && sub == "plain" && out.text_plain.is_none() {
-                out.text_plain = Some(MimePartSpec {
-                    section,
-                    section_path,
-                    content_type,
-                    charset,
-                    encoding,
-                    octets,
-                    content_id,
-                    filename: String::new(),
-                    is_inline: false,
-                });
-                return;
+                let is_explicit_attachment = disp_ty == "attachment"
+                    || (raw_filename.is_some() && sub != "plain" && sub != "html");
+
+                if !is_explicit_attachment && ty == "text" && sub == "plain" && out.text_plain.is_none() {
+                    out.text_plain = Some(MimePartSpec {
+                        section,
+                        section_path,
+                        content_type,
+                        charset,
+                        encoding,
+                        octets,
+                        content_id,
+                        filename: String::new(),
+                        is_inline: false,
+                    });
+                    continue;
+                }
+                if !is_explicit_attachment && ty == "text" && sub == "html" && out.text_html.is_none() {
+                    out.text_html = Some(MimePartSpec {
+                        section,
+                        section_path,
+                        content_type,
+                        charset,
+                        encoding,
+                        octets,
+                        content_id,
+                        filename: String::new(),
+                        is_inline: false,
+                    });
+                    continue;
+                }
+                if is_explicit_attachment || raw_filename.is_some() || sub == "calendar" || sub == "csv" {
+                    let idx = *attach_counter;
+                    *attach_counter += 1;
+                    let fname = sanitize_windows_filename(
+                        &raw_filename
+                            .map(|n| decode_rfc2047_header(&n))
+                            .unwrap_or_else(|| format!("attachment_{idx}.{sub}")),
+                    );
+                    out.attachments.push(MimePartSpec {
+                        section,
+                        section_path,
+                        content_type,
+                        charset,
+                        encoding,
+                        octets,
+                        content_id,
+                        filename: fname,
+                        is_inline: false,
+                    });
+                }
             }
-            if !is_explicit_attachment && ty == "text" && sub == "html" && out.text_html.is_none() {
-                out.text_html = Some(MimePartSpec {
-                    section,
-                    section_path,
-                    content_type,
-                    charset,
-                    encoding,
-                    octets,
-                    content_id,
-                    filename: String::new(),
-                    is_inline: false,
-                });
-                return;
-            }
-            if is_explicit_attachment || raw_filename.is_some() || sub == "calendar" || sub == "csv" {
+            BodyStructure::Basic { common, other, .. } => {
+                let section_path = if prefix.is_empty() {
+                    vec![1]
+                } else {
+                    prefix
+                };
+                let section = section_string(&section_path);
+                let ty = common.ty.ty.to_ascii_lowercase();
+                let sub = common.ty.subtype.to_ascii_lowercase();
+                let content_type = format!("{ty}/{sub}");
+                let charset = find_param(&common.ty.params, "charset")
+                    .unwrap_or_else(|| "utf-8".to_string());
+                let encoding = encoding_name(&other.transfer_encoding);
+                let octets = estimated_decoded_size(other.octets, &encoding);
+                let disp_ty = common
+                    .disposition
+                    .as_ref()
+                    .map(|d| d.ty.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let disp_is_attachment = disp_ty == "attachment";
+                let disp_name = common
+                    .disposition
+                    .as_ref()
+                    .and_then(|d| find_param(&d.params, "filename"));
+                let type_name = find_param(&common.ty.params, "name");
+                let content_id = other
+                    .id
+                    .as_deref()
+                    .map(|s| s.trim().trim_matches(['<', '>']).trim().to_string())
+                    .filter(|s| !s.is_empty());
+
                 let idx = *attach_counter;
                 *attach_counter += 1;
-                let fname = sanitize_windows_filename(
-                    &raw_filename
-                        .map(|n| decode_rfc2047_header(&n))
-                        .unwrap_or_else(|| format!("attachment_{idx}.{sub}")),
-                );
+                let raw_name = disp_name
+                    .or(type_name)
+                    .map(|n| decode_rfc2047_header(&n))
+                    .unwrap_or_else(|| format!("attachment_{idx}"));
+                let filename = sanitize_windows_filename(&raw_name);
+                let is_img = is_image_attachment(&content_type, &filename);
+                let is_inline = is_img
+                    && ((in_related && (!disp_is_attachment || content_id.is_some()))
+                        || (content_id.is_some() && !disp_is_attachment));
+                let spec = MimePartSpec {
+                    section,
+                    section_path,
+                    content_type,
+                    charset,
+                    encoding,
+                    octets,
+                    content_id: content_id.clone(),
+                    filename,
+                    is_inline,
+                };
+                if content_id.is_some() && is_img {
+                    out.inline_cids.push(spec.clone());
+                }
+                out.attachments.push(spec);
+            }
+            BodyStructure::Message {
+                common,
+                other,
+                envelope,
+                ..
+            } => {
+                let section_path = if prefix.is_empty() {
+                    vec![1]
+                } else {
+                    prefix
+                };
+                let section = section_string(&section_path);
+                let encoding = encoding_name(&other.transfer_encoding);
+                let octets = estimated_decoded_size(other.octets, &encoding);
+                let disp_name = common
+                    .disposition
+                    .as_ref()
+                    .and_then(|d| find_param(&d.params, "filename"));
+                let type_name = find_param(&common.ty.params, "name");
+                let idx = *attach_counter;
+                *attach_counter += 1;
+                let subj_fallback = envelope
+                    .subject
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .map(decode_rfc2047_header)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("{s}.eml"));
+                let raw_name = disp_name
+                    .or(type_name)
+                    .map(|n| decode_rfc2047_header(&n))
+                    .or(subj_fallback)
+                    .unwrap_or_else(|| format!("message_{idx}.eml"));
+                let filename = sanitize_windows_filename(&raw_name);
                 out.attachments.push(MimePartSpec {
                     section,
                     section_path,
-                    content_type,
-                    charset,
+                    content_type: "message/rfc822".to_string(),
+                    charset: "utf-8".to_string(),
                     encoding,
                     octets,
-                    content_id,
-                    filename: fname,
+                    content_id: None,
+                    filename,
                     is_inline: false,
                 });
             }
-        }
-        BodyStructure::Basic { common, other, .. } => {
-            let section_path = if prefix.is_empty() {
-                vec![1]
-            } else {
-                prefix.to_vec()
-            };
-            let section = section_string(&section_path);
-            let ty = common.ty.ty.to_ascii_lowercase();
-            let sub = common.ty.subtype.to_ascii_lowercase();
-            let content_type = format!("{ty}/{sub}");
-            let charset = find_param(&common.ty.params, "charset")
-                .unwrap_or_else(|| "utf-8".to_string());
-            let encoding = encoding_name(&other.transfer_encoding);
-            let octets = estimated_decoded_size(other.octets, &encoding);
-            let disp_ty = common
-                .disposition
-                .as_ref()
-                .map(|d| d.ty.to_ascii_lowercase())
-                .unwrap_or_default();
-            let disp_is_attachment = disp_ty == "attachment";
-            let disp_name = common
-                .disposition
-                .as_ref()
-                .and_then(|d| find_param(&d.params, "filename"));
-            let type_name = find_param(&common.ty.params, "name");
-            let content_id = other
-                .id
-                .as_deref()
-                .map(|s| s.trim().trim_matches(['<', '>']).trim().to_string())
-                .filter(|s| !s.is_empty());
-
-            let idx = *attach_counter;
-            *attach_counter += 1;
-            let raw_name = disp_name
-                .or(type_name)
-                .map(|n| decode_rfc2047_header(&n))
-                .unwrap_or_else(|| format!("attachment_{idx}"));
-            let filename = sanitize_windows_filename(&raw_name);
-            let is_img = is_image_attachment(&content_type, &filename);
-            let is_inline = is_img
-                && ((in_related && (!disp_is_attachment || content_id.is_some()))
-                    || (content_id.is_some() && !disp_is_attachment));
-            let spec = MimePartSpec {
-                section,
-                section_path,
-                content_type,
-                charset,
-                encoding,
-                octets,
-                content_id: content_id.clone(),
-                filename,
-                is_inline,
-            };
-            if content_id.is_some() && is_img {
-                out.inline_cids.push(spec.clone());
-            }
-            out.attachments.push(spec);
-        }
-        BodyStructure::Message {
-            common,
-            other,
-            envelope,
-            ..
-        } => {
-            let section_path = if prefix.is_empty() {
-                vec![1]
-            } else {
-                prefix.to_vec()
-            };
-            let section = section_string(&section_path);
-            let encoding = encoding_name(&other.transfer_encoding);
-            let octets = estimated_decoded_size(other.octets, &encoding);
-            let disp_name = common
-                .disposition
-                .as_ref()
-                .and_then(|d| find_param(&d.params, "filename"));
-            let type_name = find_param(&common.ty.params, "name");
-            let idx = *attach_counter;
-            *attach_counter += 1;
-            let subj_fallback = envelope
-                .subject
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok())
-                .map(decode_rfc2047_header)
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| format!("{s}.eml"));
-            let raw_name = disp_name
-                .or(type_name)
-                .map(|n| decode_rfc2047_header(&n))
-                .or(subj_fallback)
-                .unwrap_or_else(|| format!("message_{idx}.eml"));
-            let filename = sanitize_windows_filename(&raw_name);
-            out.attachments.push(MimePartSpec {
-                section,
-                section_path,
-                content_type: "message/rfc822".to_string(),
-                charset: "utf-8".to_string(),
-                encoding,
-                octets,
-                content_id: None,
-                filename,
-                is_inline: false,
-            });
         }
     }
 }
@@ -642,5 +654,64 @@ mod tests {
         assert!(parsed.attachments[0].is_inline);
         assert!(parsed.attachments[1].is_inline);
         assert!(!parsed.attachments[2].is_inline);
+    }
+
+    #[test]
+    fn parse_bodystructure_enforces_depth_limit_on_constrained_stack() {
+        let mut node = BodyStructure::Text {
+            common: BodyContentCommon {
+                ty: ContentType {
+                    ty: Cow::Borrowed("TEXT"),
+                    subtype: Cow::Borrowed("PLAIN"),
+                    params: Some(vec![(Cow::Borrowed("CHARSET"), Cow::Borrowed("utf-8"))]),
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            other: BodyContentSinglePart {
+                id: None,
+                md5: None,
+                description: None,
+                transfer_encoding: ContentEncoding::SevenBit,
+                octets: 32,
+            },
+            lines: 1,
+            extension: None,
+        };
+        for _ in 0..40 {
+            node = BodyStructure::Multipart {
+                common: BodyContentCommon {
+                    ty: ContentType {
+                        ty: Cow::Borrowed("MULTIPART"),
+                        subtype: Cow::Borrowed("MIXED"),
+                        params: None,
+                    },
+                    disposition: None,
+                    language: None,
+                    location: None,
+                },
+                bodies: vec![node],
+                extension: None,
+            };
+        }
+
+        let parsed = std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .name("bs-depth-test".into())
+                .stack_size(128 * 1024)
+                .spawn_scoped(s, || parse_bodystructure(&node))
+                .expect("spawn constrained-stack thread")
+                .join()
+                .expect("thread must not panic or overflow")
+        });
+        assert!(
+            parsed.depth_limit_exceeded,
+            "exceeding MAX_BODYSTRUCTURE_DEPTH must set depth_limit_exceeded: {parsed:?}"
+        );
+        assert!(
+            parsed.text_plain.is_none(),
+            "leaf past max nesting depth must not be walked: {parsed:?}"
+        );
     }
 }
