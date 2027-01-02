@@ -2296,3 +2296,203 @@ p.MsoNormal { margin: 0cm; font-size: 10pt; color: #1f4e79; }
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn rich_signature_business_and_word_mime_roundtrip_fidelity() {
+        use base64::Engine as _;
+        use rustyfox_core::{
+            eml::{ParseEmlParams, extract_attachment_bytes, parse_eml_bytes},
+            html::resolve_cid_images,
+            signature::{sanitize_signature_html_detailed, validate_raster_image_bytes},
+        };
+        use rustyfox_proto::smtp::{OutgoingAttachment, OutgoingEmail, build_mime_message};
+        use std::collections::HashMap;
+
+        const LOGO_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAHgAAAAoCAYAAAA16j4lAAAA40lEQVR42u3b3QnCMBSA0T67gBO4hHM4giO4heu4X0REKCK1f9F703Phey89LQk07UopndrNTQAswIoPvD+cSo1ux93ogCQEnoIMJCnwWGQgiYHHIANJDvwNGUgDwEPIQAIDP2Yp8tCF/vIBzN7qwP1Zggw4IPCnmYsMuEHgPjLgRoFfyIAbBn6/MAXZRQMGDDgD8BoDOCjwmjMXeMpnx2z9FbjGAA4E7A3eAHCENRiwXbQAAwYMGDDgCsDny7XoGWDAMU50AE4CPOdMljW44VOVgAELsAALMGDA/vAXYAFWDeA79G8kAxU3nIgAAAAASUVORK5CYII=";
+        let logo_png = base64::engine::general_purpose::STANDARD
+            .decode(LOGO_B64)
+            .expect("decode fixture png");
+        let logo_uri = validate_raster_image_bytes(&logo_png).unwrap().data_uri;
+
+        let run_pipeline = |raw_sig: &str, cid: &str| -> (String, String, usize, bool) {
+            let san = sanitize_signature_html_detailed(raw_sig);
+            let email_html = san.html_body.replace(&logo_uri, &format!("cid:{cid}"));
+            let mime = build_mime_message(&OutgoingEmail {
+                from: "Lin Chen <lin@northstar.example.com>".into(),
+                to: vec!["Alex Rivera <alex@beacon.example.com>".into()],
+                subject: "Signature Fidelity Check".into(),
+                text_body: san.text_body.clone(),
+                html_body: Some(email_html),
+                attachments: vec![
+                    OutgoingAttachment {
+                        filename: "logo.png".into(),
+                        content_type: "image/png".into(),
+                        bytes: logo_png.clone(),
+                        content_id: Some(cid.into()),
+                        is_inline: true,
+                    },
+                    OutgoingAttachment {
+                        filename: "logo_dup.png".into(),
+                        content_type: "image/png".into(),
+                        bytes: logo_png.clone(),
+                        content_id: Some(format!("<{cid}>")),
+                        is_inline: true,
+                    },
+                ],
+                ..OutgoingEmail::default()
+            })
+            .expect("build mime");
+            let raw_mime = mime.formatted();
+            let parsed = parse_eml_bytes(
+                &raw_mime,
+                ParseEmlParams {
+                    id: "m_fidelity".into(),
+                    account_id: "acc_f",
+                    folder_id: "sent",
+                    imap_uid: None,
+                    eml_rel_path: "Mail/acc_f/Sent/2026-12/m_fidelity.eml".into(),
+                    content_sha256: "sha".into(),
+                    is_read: true,
+                    is_starred: false,
+                },
+            );
+            assert!(!parsed.header.has_attachment, "inline logo must not be regular attachment");
+            assert_eq!(parsed.attachments.len(), 1, "duplicate CID must be deduplicated");
+            assert!(parsed.attachments[0].is_inline);
+            let (_, extracted) =
+                extract_attachment_bytes(&raw_mime, parsed.attachments[0].part_index).unwrap();
+            assert_eq!(extracted, logo_png);
+            let mut cid_map = HashMap::new();
+            let norm_cid = parsed.attachments[0]
+                .content_id
+                .as_deref()
+                .unwrap()
+                .trim_matches(['<', '>'])
+                .to_string();
+            cid_map.insert(
+                norm_cid,
+                format!(
+                    "data:{};base64,{}",
+                    parsed.attachments[0].content_type,
+                    base64::engine::general_purpose::STANDARD.encode(&extracted)
+                ),
+            );
+            let parsed_html = parsed.html_body.unwrap_or_default();
+            let rendered_html = resolve_cid_images(&parsed_html, &cid_map);
+            (rendered_html, parsed.text_body, parsed.attachments.len(), parsed.header.has_attachment)
+        };
+
+        // 1. Fictional Northstar Business Nested-Table Signature
+        let biz_orig = format!(
+            r##"<table cellpadding="0" cellspacing="0" border="0" width="520" bgcolor="#ffffff" style="border-collapse: collapse; font-family: Arial, sans-serif; color: #222222;"><tr><td width="136" valign="top" align="left" style="padding: 4px 14px 4px 0; border-right: 2px solid #b43a0a;"><img src="{logo_uri}" width="120" height="40" alt="Northstar Process Ltd." style="display: block; border: 0;"></td><td valign="top" style="padding-left: 14px;"><table cellpadding="0" cellspacing="0" border="0" width="100%"><tr><td style="font-size: 15px; font-weight: bold; color: #172554; padding-bottom: 2px;">Lin Chen · 林晨</td></tr><tr><td style="font-size: 12px; color: #475569; padding-bottom: 4px;">Principal Systems Engineer · Northstar Process Ltd.</td></tr><tr><td style="font-size: 12px; color: #334155;">Tel: <a href="tel:+1 555-0142" style="color: #0b63a8; text-decoration: none;">+1 555-0142</a></td><td style="font-size: 12px;"><a href="https://northstar.example.com" style="color: #0b63a8;">northstar.example.com</a></td></tr></table></td></tr></table>"##
+        );
+        let (biz_rendered, biz_text, biz_inline_count, biz_has_att) =
+            run_pipeline(&biz_orig, "sig_biz_logo@rustyfox.local");
+        assert!(biz_rendered.contains("Lin Chen · 林晨"));
+        assert!(biz_rendered.contains(r#"width="120""#));
+        assert!(biz_rendered.contains(r#"height="40""#));
+        assert!(biz_rendered.contains(r#"cellpadding="0""#));
+        assert!(biz_rendered.contains(r#"href="tel:+1 555-0142""#));
+        assert!(biz_rendered.contains("https://northstar.example.com"));
+        assert!(biz_rendered.contains("data:image/png;base64,"));
+        assert!(biz_text.contains("Tel: +1 555-0142 | northstar.example.com"));
+
+        // 2. Fictional Word / Outlook <head><style> Signature
+        let word_orig = format!(
+            r##"<!doctype html><html><head><meta charset="utf-8"><style><!--
+p.MsoNormal {{ margin: 0cm; font-size: 10.5pt; font-family: Calibri, Arial, sans-serif; color: #334155; line-height: 1.45; }}
+p.SigName {{ font-size: 13pt; font-weight: bold; color: #1f4e79; }}
+p.SigMeta {{ font-size: 9.5pt; color: #64748b; }}
+--></style></head><body><!--[if gte mso 9]><xml><o:OfficeDocumentSettings/></xml><![endif]--><table cellpadding="0" cellspacing="0" border="0" width="520" style="border-collapse: collapse;"><tr><td width="136" valign="top" style="padding: 2px 14px 2px 0; border-right: 2px solid #1f4e79;"><img src="{logo_uri}" width="120" height="40" alt="Northstar Process Ltd." style="display: block; border: 0;"></td><td valign="top" style="padding-left: 14px;"><p class="MsoNormal SigName">Lin Chen · 林晨<o:p></o:p></p><p class="MsoNormal" style="color: #0f172a;">Principal Systems Engineer · Northstar Process Ltd.<o:p></o:p></p><p class="MsoNormal SigMeta">Tel: <a href="tel:+1 555-0142;ext=108" style="color: #1f4e79;">+1 555-0142 ext. 108</a> &nbsp;|&nbsp; Web: <a href="https://northstar.example.com" style="color: #0b63a8;">northstar.example.com</a><o:p></o:p></p></td></tr></table></body></html>"##
+        );
+        let (word_rendered, word_text, word_inline_count, word_has_att) =
+            run_pipeline(&word_orig, "sig_word_logo@rustyfox.local");
+        assert!(word_rendered.contains("Lin Chen · 林晨"), "got: {word_rendered}");
+        assert!(word_rendered.contains("margin:0cm"), "MsoNormal margin must be preserved: {word_rendered}");
+        assert!(word_rendered.contains("font-size:13pt"), "SigName 13pt must be preserved: {word_rendered}");
+        assert!(word_rendered.contains("font-size:10.5pt"), "MsoNormal 10.5pt must be preserved: {word_rendered}");
+        assert!(word_rendered.contains("#0f172a"), "inline color override must win: {word_rendered}");
+        assert!(word_rendered.contains(r#"href="tel:+1 555-0142;ext=108""#), "tel link preserved: {word_rendered}");
+        assert!(word_rendered.contains("https://northstar.example.com"));
+        assert!(word_rendered.contains("data:image/png;base64,"));
+        assert!(!word_rendered.contains("MsoNormal"));
+        assert!(!word_rendered.contains("<o:p"));
+        assert!(word_text.contains("Lin Chen · 林晨"));
+
+        // Optional comparison HTML dump for headless Edge visual verification (never runs in CI)
+        if let Ok(dump_dir) = std::env::var("RUSTYFOX_DUMP_SIG_COMPARE_DIR") {
+            let dir_path = std::path::Path::new(&dump_dir);
+            let _ = std::fs::create_dir_all(dir_path);
+            let wrap_compare = |title: &str, left_label: &str, left_html: &str, right_label: &str, right_html: &str, meta: &str| -> String {
+                format!(
+                    r##"<!doctype html><html><head><meta charset="utf-8"><title>{title}</title><style>
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; padding: 24px 28px; background: #f5f5f5; color: #171719; font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", Arial, sans-serif; }}
+h1 {{ margin: 0 0 6px; font-size: 16px; font-weight: 600; }}
+.sub {{ margin: 0 0 18px; font-size: 12px; color: #52525b; }}
+.grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }}
+.pane {{ background: #ffffff; border: 1px solid #d4d4d8; border-radius: 6px; overflow: hidden; }}
+.pane-hdr {{ padding: 9px 14px; background: #fafafa; border-bottom: 1px solid #e4e4e7; font-size: 12px; font-weight: 600; color: #27272a; }}
+.pane-body {{ padding: 18px 16px; background: #ffffff; }}
+iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
+.meta {{ margin-top: 14px; padding: 10px 14px; background: #ffffff; border: 1px solid #d4d4d8; border-radius: 6px; font-size: 12px; color: #3f3f46; font-family: Consolas, monospace; }}
+</style></head><body>
+<h1>{title}</h1>
+<p class="sub">Real Rust Pipeline Verification: sanitize_signature_html_detailed -&gt; build_mime_message -&gt; parse_eml_bytes -&gt; resolve_cid_images</p>
+<div class="grid">
+  <div class="pane">
+    <div class="pane-hdr">{left_label}</div>
+    <div class="pane-body"><iframe srcdoc="{}"></iframe></div>
+  </div>
+  <div class="pane">
+    <div class="pane-hdr">{right_label}</div>
+    <div class="pane-body"><iframe srcdoc="{}"></iframe></div>
+  </div>
+</div>
+<div class="meta">{meta}</div>
+</body></html>"##,
+                    left_html.replace('&', "&amp;").replace('"', "&quot;"),
+                    right_html.replace('&', "&amp;").replace('"', "&quot;"),
+                )
+            };
+
+            let left_biz_doc = format!(
+                "<!doctype html><html><head><meta charset='utf-8'><style>html,body{{margin:0;padding:8px;background:#fff;}}</style></head><body>{biz_orig}</body></html>"
+            );
+            let right_biz_doc = format!(
+                "<!doctype html><html><head><meta charset='utf-8'><style>html,body{{margin:0;padding:8px;background:#fff;}}</style></head><body>{biz_rendered}</body></html>"
+            );
+            let biz_meta = format!(
+                "MIME check: inline_cid_parts={biz_inline_count} (deduped from 2) | regular_has_attachment={biz_has_att} | tel_link=preserved | table_attrs=preserved"
+            );
+            let _ = std::fs::write(
+                dir_path.join("compare-09-business.html"),
+                wrap_compare(
+                    "Business Signature: Original HTML vs Real Sent MIME Rendered Output",
+                    "Original Signature HTML (Input)",
+                    &left_biz_doc,
+                    "Sent MIME -> Parsed -> CID Resolved -> Rendered Output",
+                    &right_biz_doc,
+                    &biz_meta,
+                ),
+            );
+
+            let right_word_doc = format!(
+                "<!doctype html><html><head><meta charset='utf-8'><style>html,body{{margin:0;padding:8px;background:#fff;}}</style></head><body>{word_rendered}</body></html>"
+            );
+            let word_meta = format!(
+                "Word &lt;head&gt;&lt;style&gt; inlined &amp; MIME check: inline_cid_parts={word_inline_count} (deduped from 2) | regular_has_attachment={word_has_att} | MsoNormal margin:0cm &amp; 10.5pt=preserved | SigName 13pt bold=preserved | tel:+1 555-0142;ext=108=preserved"
+            );
+            let _ = std::fs::write(
+                dir_path.join("compare-10-word.html"),
+                wrap_compare(
+                    "Word / Outlook Signature: Original HTML vs Real Sent MIME Rendered Output",
+                    "Original Word/Outlook HTML (&lt;head&gt;&lt;style&gt; MsoNormal + &lt;o:p&gt;)",
+                    &word_orig,
+                    "Sanitized (Inlined Styles) -&gt; Sent MIME -&gt; Parsed -&gt; Rendered Output",
+                    &right_word_doc,
+                    &word_meta,
+                ),
+            );
+        }
+    }
