@@ -393,8 +393,31 @@ fn is_safe_single_css_declaration(decl: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    // Reject any CSS backslash escape or inline comment before cssparser can unescape them.
-    if trimmed.contains('\\') || trimmed.contains("/*") || trimmed.contains("*/") {
+    // Reject any CSS backslash escape, inline comment, or bracket/brace block tokens before
+    // cssparser can unescape or drop unmatched delimiters.
+    if trimmed.contains('\\')
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+        || trimmed.bytes().any(|b| matches!(b, b'[' | b']' | b'{' | b'}'))
+    {
+        return false;
+    }
+    // Reject unbalanced or empty parentheses (prevents malformed CSS parser non-idempotency
+    // and function-token smuggling while keeping valid `rgb(...)` / `rgba(...)`).
+    let mut paren_depth: i32 = 0;
+    for b in trimmed.bytes() {
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if paren_depth != 0 {
         return false;
     }
     let compact: String = trimmed
@@ -402,7 +425,8 @@ fn is_safe_single_css_declaration(decl: &str) -> bool {
         .filter(|c| !c.is_ascii_whitespace() && !c.is_control())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if compact.contains("url(")
+    if compact.contains("()")
+        || compact.contains("url(")
         || compact.contains("expression(")
         || compact.contains("javascript:")
         || compact.contains("vbscript:")
@@ -1701,10 +1725,8 @@ pub fn parse_local_file_uri_path(raw: &str) -> Option<String> {
     let after_scheme = strip_prefix_ascii_ci(trimmed, "file://")?;
     let path_part = if let Some(rest) = after_scheme.strip_prefix('/') {
         rest
-    } else if let Some(rest) = strip_prefix_ascii_ci(after_scheme, "localhost/") {
-        rest
     } else {
-        return None;
+        strip_prefix_ascii_ci(after_scheme, "localhost/")?
     };
     let without_query = path_part.split(['?', '#']).next().unwrap_or("");
     let decoded = crate::html::percent_decode_cid(without_query);
