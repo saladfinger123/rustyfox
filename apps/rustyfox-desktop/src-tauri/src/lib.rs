@@ -421,6 +421,7 @@ pub fn run() {
                     state::ClientImportStateSnapshot::idle(),
                 )),
                 scheduler_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+                startup_recovery_tx: std::sync::Arc::new(tokio::sync::watch::channel(false).0),
             });
 
             let deep_link_handle = app.handle().clone();
@@ -531,9 +532,9 @@ pub fn run() {
             });
 
             // Recover any interrupted outbox deliveries (`sending -> unknown`), pause leftover
-            // undo windows / >10m missed scheduled sends, and start periodic scheduler + follow-up loop.
-            commands::compose_sync::recover_and_flush_outbox_on_startup(app.handle().clone());
-            commands::compose_sync::spawn_scheduled_and_followup_loop(app.handle().clone());
+            // undo windows / >10m missed scheduled sends, then release the startup gate and
+            // run the periodic scheduler + follow-up loop sequentially in one task.
+            commands::compose_sync::spawn_outbox_recovery_and_scheduler_loop(app.handle().clone());
 
             // Background v0.2.2 maintenance tasks (A1 rethread + A3 sender_auth backfill).
             // Runs off-thread per account under `account_sync_lock` so startup and UI stay responsive.

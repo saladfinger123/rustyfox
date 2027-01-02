@@ -449,6 +449,7 @@ use crate::{
                 crate::state::ClientImportStateSnapshot::idle(),
             )),
             scheduler_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            startup_recovery_tx: std::sync::Arc::new(tokio::sync::watch::channel(true).0),
         };
 
         // In-memory recent OTP cache: dedup, newest-first, capped at 3.
@@ -855,6 +856,8 @@ use crate::{
             text_body: "hi".into(),
             in_reply_to: None,
             updated_at: 100,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         };
         store.save_draft(&d).unwrap();
         d.account_id = "a2".into();
@@ -1094,6 +1097,7 @@ use crate::{
                 crate::state::ClientImportStateSnapshot::idle(),
             )),
             scheduler_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            startup_recovery_tx: std::sync::Arc::new(tokio::sync::watch::channel(true).0),
         }
     }
 
@@ -1496,6 +1500,8 @@ use crate::{
                             text_body: "ok".into(),
                             in_reply_to: None,
                             attachments: None,
+                            followup_delay_secs: None,
+                            followup_remind_at: None,
                         },
                     )
                     .await
@@ -2201,6 +2207,8 @@ p.MsoNormal { margin: 0cm; font-size: 10pt; color: #1f4e79; }
                 text_body: draft_text,
                 in_reply_to: None,
                 updated_at: 1700000000,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .unwrap();
         let rel = eml_store
@@ -2935,7 +2943,10 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         assert!(store.claim_outbox_for_sending(&out_sending.id).unwrap());
 
         let (sending_rec, scheduled_paused) =
-            crate::commands::compose_sync::recover_outbox_on_startup_sync(&store);
+            crate::commands::compose_sync::recover_outbox_on_startup_at(
+                &store,
+                chrono::Utc::now().timestamp(),
+            );
         assert_eq!(sending_rec, 1);
         assert_eq!(scheduled_paused, 2);
         assert_eq!(
@@ -3098,6 +3109,8 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
             text_body: "旧正文".into(),
             in_reply_to: None,
             updated_at: 1_700_000_000,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         };
         store.save_draft(&old_draft).unwrap();
         let old_att_rel = eml_store
@@ -3185,6 +3198,8 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
             text_body: "受保护旧正文".into(),
             in_reply_to: None,
             updated_at: 1_700_000_000,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         };
         store.save_draft(&blocked_draft).unwrap();
         let out_write_fail = make_outbox(
@@ -3282,8 +3297,10 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
             Some(rustyfox_storage::OutboxStatus::InterruptedScheduled)
         );
         // Simulate process restart right after claim: startup recovery MUST surface it back to InterruptedScheduled.
-        let (_sending, paused) =
-            crate::commands::compose_sync::recover_outbox_on_startup_sync(&store);
+        let (_sending, paused) = crate::commands::compose_sync::recover_outbox_on_startup_at(
+            &store,
+            chrono::Utc::now().timestamp(),
+        );
         assert_eq!(paused, 1, "claimed move-to-draft row left by crash must recover on startup");
         assert_eq!(
             store.get_outbox_message(&out_crash.id).unwrap().unwrap().status,
@@ -3361,6 +3378,8 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
                 text_body: "请查阅附件".into(),
                 in_reply_to: None,
                 updated_at: 1_800_000_000,
+                followup_delay_secs: Some(3 * 86_400),
+                followup_remind_at: None,
             })
             .unwrap();
 
@@ -3425,6 +3444,12 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         assert_eq!(restored.subject, "2027年季度预算审批与附件");
         assert!(restored.to_addrs.contains("finance@example.org"));
         assert!(restored.html_body.contains("cid:sig_cn_logo_1"));
+        assert_eq!(
+            restored.followup_delay_secs,
+            Some(3 * 86_400),
+            "moving scheduled email back to draft must preserve follow-up reminder setting"
+        );
+        assert_eq!(restored.followup_remind_at, None);
 
         let atts = store.list_draft_attachments(&restored.id).unwrap();
         assert_eq!(atts.len(), 2, "must preserve both Chinese attachment and inline signature image");
@@ -3598,6 +3623,149 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         let store = state.db_pool.get().unwrap();
         let flw_again = store.get_followup_reminder(&flw.id).unwrap().unwrap();
         assert_eq!(flw_again.notified_at, Some(first_notified));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_gate_blocks_concurrent_focus_tick_until_recovery_completes() {
+        use rustyfox_core::model::{Account, AccountKind, Folder, FolderRole, TlsMode};
+        use rustyfox_proto::outbox::{OutboxEnqueueOptions, enqueue_outgoing_to_outbox_with_options};
+        use rustyfox_proto::smtp::OutgoingEmail;
+        use rustyfox_storage::{EmlStore, OutboxScheduleKind, OutboxStatus};
+
+        let root = std::env::temp_dir().join(format!(
+            "rf_startup_gate_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_app_state(&root);
+        state.demo_mode = true;
+        // Simulate pre-recovery startup window where recovery has not finished yet.
+        state.startup_recovery_tx.send_replace(false);
+
+        let store = state.db_pool.get().unwrap();
+        let eml_store = EmlStore::new(&root).unwrap();
+        let acct = Account {
+            id: "acc_gate".into(),
+            kind: AccountKind::Imap,
+            email: "user@example.com".into(),
+            display_name: "User".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "user@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_gate_sent".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let now_ts = 1_900_020_000i64;
+        // A due scheduled row within grace window that MUST NOT be claimed before recovery runs.
+        let due_row = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "User <user@example.com>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "启动门禁保护测试".into(),
+                text_body: "body".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &OutboxEnqueueOptions {
+                schedule_kind: OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(now_ts - 60),
+                followup_delay_secs: None,
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+        // A previously crashed sending row that recovery MUST move to `unknown`.
+        let crashed_row = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "User <user@example.com>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "上次崩溃时发送中".into(),
+                text_body: "crashed".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &OutboxEnqueueOptions::default(),
+        )
+        .unwrap();
+        assert!(store.claim_outbox_for_sending(&crashed_row.id).unwrap());
+        drop(store);
+
+        let state = std::sync::Arc::new(state);
+        let state_tick = state.clone();
+        // Simulate a window-focus tick firing BEFORE startup recovery completes.
+        let tick_handle = tokio::spawn(async move {
+            crate::commands::compose_sync::run_scheduler_and_followup_tick(None, &state_tick, now_ts)
+                .await;
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !tick_handle.is_finished(),
+            "focus-triggered scheduler tick must block until startup recovery completes"
+        );
+        {
+            let store = state.db_pool.get().unwrap();
+            assert_eq!(
+                store.get_outbox_message(&due_row.id).unwrap().unwrap().status,
+                OutboxStatus::Scheduled,
+                "due row must remain Scheduled while startup recovery is pending"
+            );
+            // Run startup recovery while tick is gated: only the genuinely crashed row becomes Unknown.
+            let (sending_rec, paused) =
+                crate::commands::compose_sync::recover_outbox_on_startup_at(&store, now_ts);
+            assert_eq!(sending_rec, 1);
+            assert_eq!(paused, 0);
+            assert_eq!(
+                store.get_outbox_message(&crashed_row.id).unwrap().unwrap().status,
+                OutboxStatus::Unknown
+            );
+            assert_eq!(
+                store.get_outbox_message(&due_row.id).unwrap().unwrap().status,
+                OutboxStatus::Scheduled
+            );
+        }
+
+        // Release startup recovery latch: blocked tick unblocks and delivers due_row cleanly.
+        state.mark_startup_recovery_complete();
+        tick_handle.await.unwrap();
+
+        let store = state.db_pool.get().unwrap();
+        assert_eq!(
+            store.get_outbox_message(&due_row.id).unwrap().unwrap().status,
+            OutboxStatus::SentCopySaved,
+            "due row must deliver cleanly after recovery latch opens and never be misclassified as Unknown"
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&root);

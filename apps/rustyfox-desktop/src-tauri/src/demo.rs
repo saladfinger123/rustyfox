@@ -512,6 +512,8 @@ pub(crate) fn seed_demo_data(data_dir: &Path) -> Result<(), String> {
             text_body: "周明你好，两笔金额已核对无误，可安排开票。".into(),
             in_reply_to: Some("<demo1@partner.cn>".into()),
             updated_at: 1_797_759_000,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         })
         .map_err(|e| e.to_string())?;
 

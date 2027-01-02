@@ -75,6 +75,8 @@ pub(crate) async fn save_draft_inner(state: &AppState, input: DraftInput) -> Res
             text_body: input.text_body,
             in_reply_to: input.in_reply_to,
             updated_at: Utc::now().timestamp(),
+            followup_delay_secs: input.followup_delay_secs.filter(|&d| d > 0),
+            followup_remind_at: input.followup_remind_at.filter(|&ts| ts > 0),
         };
         store.save_draft(&draft).map_err(|e| e.to_string())?;
 
@@ -268,6 +270,7 @@ async fn prepare_and_enqueue_desktop_outbox(
     schedule_kind: OutboxScheduleKind,
     not_before_ts: Option<i64>,
 ) -> Result<(Account, OutboxMessage), String> {
+    state.wait_for_startup_recovery().await;
     if input.to.is_empty() {
         return Err(state.tr("请填写至少一个收件人", "Please enter at least one recipient").into());
     }
@@ -481,6 +484,7 @@ async fn deliver_outbox_id_desktop_inner(
     outbox_id: &str,
     due_user_scheduled_now: Option<i64>,
 ) -> Result<SendEmailOutput, DesktopOutboxError> {
+    state.wait_for_startup_recovery().await;
     let is_zh = state.is_zh();
     let demo_mode = state.demo_mode;
     let pool = state.db_pool.clone();
@@ -743,46 +747,6 @@ pub(crate) fn recover_outbox_on_startup_at(
     (sending_recovered, scheduled_paused)
 }
 
-#[allow(dead_code)]
-pub(crate) fn recover_outbox_on_startup_sync(
-    store: &rustyfox_storage::StorageStore,
-) -> (usize, usize) {
-    recover_outbox_on_startup_at(store, Utc::now().timestamp())
-}
-
-/// Startup recovery hook invoked on application launch.
-pub(crate) fn recover_and_flush_outbox_on_startup(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let st = app.state::<AppState>();
-        let pool = st.db_pool.clone();
-        let now_ts = Utc::now().timestamp();
-        let (sending_recovered, scheduled_paused) = tokio::task::spawn_blocking(move || {
-            let Ok(store) = pool.get() else {
-                return (0, 0);
-            };
-            recover_outbox_on_startup_at(&store, now_ts)
-        })
-        .await
-        .unwrap_or((0, 0));
-
-        if sending_recovered > 0 {
-            eprintln!("[outbox] recovered {sending_recovered} interrupted sending row(s) to unknown");
-        }
-        if scheduled_paused > 0 {
-            eprintln!(
-                "[outbox] paused {scheduled_paused} leftover/missed scheduled row(s) for explicit user confirmation"
-            );
-        }
-        if sending_recovered > 0 || scheduled_paused > 0 {
-            let _ = app.emit("outbox-recovered", scheduled_paused + sending_recovered);
-            let _ = app.emit("mailbox-updated", ());
-        }
-        // Wake the periodic scheduler immediately so any user-scheduled message due within
-        // the 10-minute grace window and any missed follow-up reminders evaluate promptly.
-        st.scheduler_notify.notify_one();
-    });
-}
-
 /// Run a single periodic check tick at `now_ts` for:
 /// 1) Missed user-scheduled sends (>10m overdue -> `interrupted_scheduled`),
 /// 2) Due user-scheduled sends (<=10m overdue -> atomic claim & deliver),
@@ -792,6 +756,7 @@ pub(crate) async fn run_scheduler_and_followup_tick(
     state: &AppState,
     now_ts: i64,
 ) {
+    state.wait_for_startup_recovery().await;
     let pool = state.db_pool.clone();
     let (missed_count, due_ids) = tokio::task::spawn_blocking(move || {
         let Ok(store) = pool.get() else {
@@ -957,14 +922,54 @@ pub(crate) async fn run_scheduler_and_followup_tick(
     }
 }
 
-/// Spawn persistent periodic scheduler + follow-up evaluator (15s poll + immediate wakeup
-/// notify; never uses a long single sleep so sleep/wake and clock/timezone shifts work cleanly).
-pub(crate) fn spawn_scheduled_and_followup_loop(app: tauri::AppHandle) {
+/// Single sequential startup task:
+/// 1) Runs crash/missed-schedule startup recovery BEFORE releasing `startup_recovery_tx`,
+///    preventing any concurrent send or window-focus check from transitioning a row to
+///    `sending` while recovery is still scanning for stale `sending` rows.
+/// 2) Immediately runs an initial scheduler + follow-up evaluation tick.
+/// 3) Loops on a 15-second poll interval plus `scheduler_notify` wakeups (never relies on
+///    a single long sleep, so OS sleep/wake and clock/timezone shifts work cleanly).
+pub(crate) fn spawn_outbox_recovery_and_scheduler_loop(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
+        {
+            let st = app.state::<AppState>();
+            let pool = st.db_pool.clone();
+            let now_ts = Utc::now().timestamp();
+            let (sending_recovered, scheduled_paused) = tokio::task::spawn_blocking(move || {
+                let Ok(store) = pool.get() else {
+                    return (0, 0);
+                };
+                recover_outbox_on_startup_at(&store, now_ts)
+            })
+            .await
+            .unwrap_or((0, 0));
+
+            if sending_recovered > 0 {
+                eprintln!(
+                    "[outbox] recovered {sending_recovered} interrupted sending row(s) to unknown"
+                );
+            }
+            if scheduled_paused > 0 {
+                eprintln!(
+                    "[outbox] paused {scheduled_paused} leftover/missed scheduled row(s) for explicit user confirmation"
+                );
+            }
+            if sending_recovered > 0 || scheduled_paused > 0 {
+                let _ = app.emit("outbox-recovered", scheduled_paused + sending_recovered);
+                let _ = app.emit("mailbox-updated", ());
+            }
+            // Always release the one-shot startup gate before starting the scheduler tick
+            // so pending send/focus requests proceed immediately and never hang.
+            st.mark_startup_recovery_complete();
+        }
+
+        {
+            let st = app.state::<AppState>();
+            run_scheduler_and_followup_tick(Some(&app), &st, Utc::now().timestamp()).await;
+        }
+
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick so startup recovery runs first; startup recovery
-        // triggers `scheduler_notify.notify_one()` right after finishing.
         interval.tick().await;
         loop {
             let notify = {
@@ -1816,6 +1821,8 @@ pub(crate) async fn move_outbox_to_draft_inner(
                 text_body: parsed.text_body,
                 in_reply_to: parsed.header.in_reply_to,
                 updated_at: Utc::now().timestamp(),
+                followup_delay_secs: row.followup_delay_secs,
+                followup_remind_at: row.followup_remind_at,
             };
 
             let obsolete_old_paths = store

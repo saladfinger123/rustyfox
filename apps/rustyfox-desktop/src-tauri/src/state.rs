@@ -170,6 +170,24 @@ pub(crate) struct AppState {
     pub(crate) client_import_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) client_import_runtime: Arc<Mutex<ClientImportStateSnapshot>>,
     pub(crate) scheduler_notify: Arc<tokio::sync::Notify>,
+    /// One-shot latch flipped to `true` once startup outbox recovery completes.
+    /// Send and scheduler paths wait on this latch before claiming any outbox row.
+    pub(crate) startup_recovery_tx: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl AppState {
+    pub(crate) fn mark_startup_recovery_complete(&self) {
+        self.startup_recovery_tx.send_replace(true);
+    }
+
+    pub(crate) async fn wait_for_startup_recovery(&self) {
+        let mut rx = self.startup_recovery_tx.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, specta::Type)]
@@ -1146,6 +1164,10 @@ pub(crate) struct DraftInput {
     pub(crate) text_body: String,
     pub(crate) in_reply_to: Option<String>,
     pub(crate) attachments: Option<Vec<DraftAttachmentInput>>,
+    #[serde(default)]
+    pub(crate) followup_delay_secs: Option<i64>,
+    #[serde(default)]
+    pub(crate) followup_remind_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, specta::Type)]

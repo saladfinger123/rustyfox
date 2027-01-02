@@ -922,6 +922,8 @@ export type DraftInput_Deserialize = {
 	text_body: string,
 	in_reply_to?: string | null,
 	attachments?: DraftAttachmentInput_Deserialize[] | null,
+	followup_delay_secs?: number | null,
+	followup_remind_at?: number | null,
 };
 
 export type DraftInput_Serialize = {
@@ -935,6 +937,8 @@ export type DraftInput_Serialize = {
 	text_body: string,
 	in_reply_to: string | null,
 	attachments: DraftAttachmentInput_Serialize[] | null,
+	followup_delay_secs: number | null,
+	followup_remind_at: number | null,
 };
 
 export type Draft_Deserialize = {
@@ -948,6 +952,8 @@ export type Draft_Deserialize = {
 	text_body: string,
 	in_reply_to?: string | null,
 	updated_at: number,
+	followup_delay_secs?: number | null,
+	followup_remind_at?: number | null,
 };
 
 export type Draft_Serialize = {
@@ -961,6 +967,8 @@ export type Draft_Serialize = {
 	text_body: string,
 	in_reply_to: string | null,
 	updated_at: number,
+	followup_delay_secs: number | null,
+	followup_remind_at: number | null,
 };
 
 export type FailedFolderImport = {
