@@ -1674,10 +1674,12 @@ fn decode_html_entities(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'&'
-            && let Some(rel_semi) = input.get(i..).and_then(|s| s.find(';'))
-            && rel_semi <= 12
-            && let Some(entity) = input.get(i + 1..i + rel_semi)
+            && let Some(offset) = bytes[i + 1..(i + 13).min(bytes.len())]
+                .iter()
+                .position(|&b| b == b';')
+            && let Some(entity) = input.get(i + 1..i + 1 + offset)
         {
+            let rel_semi = offset + 1;
             let replacement: Option<Cow<'static, str>> = match entity {
                 "nbsp" | "ensp" | "emsp" => Some(Cow::Borrowed(" ")),
                 "amp" => Some(Cow::Borrowed("&")),
@@ -2088,5 +2090,35 @@ table td.complex > p { color: #990000; }
                 proptest::prop_assert!(!local.starts_with("\\\\"));
             }
         }
+    }
+
+    #[test]
+    fn decode_html_entities_scales_linearly_on_unterminated_ampersands() {
+        // Verify entity boundary behavior first (max 12 bytes from `&` to `;` inclusive).
+        assert_eq!(decode_html_entities("&amp;&nbsp;&#x4e2d;&copy;"), "& \u{4e2d}©");
+        assert_eq!(decode_html_entities("a&b;c&12345678901;d&123456789012;e"), "a&b;c&12345678901;d&123456789012;e");
+        // UTF-8 multi-byte characters right after `&` must never split a codepoint boundary.
+        assert_eq!(decode_html_entities("&中文测试内容;"), "&中文测试内容;");
+        assert_eq!(decode_html_entities("&😀😀😀😀"), "&😀😀😀😀");
+
+        // Multi-scale timing check: scaling input 6x must remain linear and well bounded.
+        let sizes = [20_000usize, 60_000, 120_000];
+        let mut durations = Vec::with_capacity(sizes.len());
+        for &n in &sizes {
+            let input = "&".repeat(n);
+            let start = std::time::Instant::now();
+            let out = decode_html_entities(&input);
+            let elapsed = start.elapsed();
+            assert_eq!(out.len(), n);
+            durations.push(elapsed);
+        }
+        // Floor denominator at 5ms to avoid scheduler jitter when O(N) runs in <1ms;
+        // quadratic scanning on 120k `&` exceeds both the ratio and the 250ms budget.
+        let t_small = durations[0].as_secs_f64().max(0.005);
+        let t_large = durations[2].as_secs_f64();
+        assert!(
+            durations[2] < std::time::Duration::from_millis(250) && (t_large / t_small) < 10.0,
+            "decode_html_entities scaling exceeded linear bound: sizes={sizes:?}, durations={durations:?}"
+        );
     }
 }
