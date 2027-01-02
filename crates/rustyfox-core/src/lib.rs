@@ -11,6 +11,7 @@ pub mod otp;
 pub mod presets;
 pub mod search;
 pub mod sender_warnings;
+pub mod signature;
 pub mod threading;
 pub mod tnef;
 pub mod vcard;

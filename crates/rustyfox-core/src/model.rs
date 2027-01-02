@@ -437,6 +437,10 @@ pub struct LabelWithCounts {
     pub unread_count: u32,
 }
 
+fn default_signature_separator() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct Signature {
     pub id: String,
@@ -446,6 +450,8 @@ pub struct Signature {
     pub text_body: String,
     pub is_default_new: bool,
     pub is_default_reply: bool,
+    #[serde(default = "default_signature_separator")]
+    pub include_separator: bool,
     pub updated_at: i64,
 }
 
