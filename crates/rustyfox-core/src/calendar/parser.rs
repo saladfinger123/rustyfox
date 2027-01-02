@@ -864,6 +864,7 @@ fn build_event(
         total_attendees: raw.total_attendees,
         recurrence,
         recurrence_id,
+        override_occurrences_count: 0,
         additional_events_count: 0,
         open_filename,
         attachment_part_index,

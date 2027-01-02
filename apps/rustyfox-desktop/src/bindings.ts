@@ -571,6 +571,9 @@ export type CalendarEvent_Deserialize = {
 	total_attendees: number,
 	recurrence?: CalendarRecurrence_Deserialize | null,
 	recurrence_id?: string | null,
+	/**  Number of same-UID `RECURRENCE-ID` single-occurrence overrides accompanying the master event. */
+	override_occurrences_count?: number,
+	/**  Number of additional unrelated (different-UID) `VEVENT`s in the same message. */
 	additional_events_count: number,
 	open_filename: string,
 	attachment_part_index?: number | null,
@@ -595,6 +598,9 @@ export type CalendarEvent_Serialize = {
 	total_attendees: number,
 	recurrence?: CalendarRecurrence_Serialize,
 	recurrence_id?: string,
+	/**  Number of same-UID `RECURRENCE-ID` single-occurrence overrides accompanying the master event. */
+	override_occurrences_count: number,
+	/**  Number of additional unrelated (different-UID) `VEVENT`s in the same message. */
 	additional_events_count: number,
 	open_filename: string,
 	attachment_part_index?: number,

@@ -170,6 +170,233 @@ export interface FormattedCalendarTime {
   isPast: boolean;
 }
 
+const BYDAY_TO_JS_DOW: Record<string, number> = {
+  SU: 0,
+  MO: 1,
+  TU: 2,
+  WE: 3,
+  TH: 4,
+  FR: 5,
+  SA: 6,
+};
+
+function utcDayNumber(y: number, m: number, d: number): number {
+  return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
+}
+
+function fromUtcDayNumber(dayNum: number): { year: number; month: number; day: number; weekday: number } {
+  const dt = new Date(dayNum * 86_400_000);
+  return {
+    year: dt.getUTCFullYear(),
+    month: dt.getUTCMonth() + 1,
+    day: dt.getUTCDate(),
+    weekday: dt.getUTCDay(),
+  };
+}
+
+function formatYmdFromParts(y: number, m: number, d: number): string {
+  return `${y}-${pad2(m)}-${pad2(d)}`;
+}
+
+/**
+ * Compute the exact calendar date of the N-th (`COUNT`) occurrence when the RRULE can be
+ * evaluated reliably without guesswork. Returns `null` for complex/unbounded rules so callers
+ * conservatively avoid marking active recurring meetings as past.
+ */
+function computeLastCountStartDayNum(
+  start: WallParts,
+  rec: CalendarRecurrence,
+): number | null {
+  const count = rec.count;
+  if (count === null || count === undefined || count < 1) return null;
+  const startDay = utcDayNumber(start.year, start.month, start.day);
+  if (count === 1) return startDay;
+
+  const interval = Math.max(1, rec.interval || 1);
+  const byDay = rec.by_day ?? [];
+  const byMonthDay = rec.by_month_day ?? [];
+  const byMonth = rec.by_month ?? [];
+
+  if (byMonth.length > 0) return null;
+
+  switch (rec.freq) {
+    case "daily": {
+      if (byDay.length > 0 || byMonthDay.length > 0 || count > 10_000) return null;
+      return startDay + (count - 1) * interval;
+    }
+    case "weekly": {
+      if (byMonthDay.length > 0 || count > 2_000) return null;
+      if (byDay.length === 0) {
+        return startDay + (count - 1) * interval * 7;
+      }
+      // Only plain weekday tokens (MO..SU) without ordinal prefixes are valid for WEEKLY.
+      const allowedDows = new Set<number>();
+      for (const tok of byDay) {
+        const dow = BYDAY_TO_JS_DOW[tok.toUpperCase()];
+        if (dow === undefined) return null;
+        allowedDows.add(dow);
+      }
+      if (allowedDows.size === 0) return null;
+
+      // RFC 5545 defaults WKST to Monday: anchor week 0 at the Monday of DTSTART's week.
+      const startDow = fromUtcDayNumber(startDay).weekday; // 0=Sun..6=Sat
+      const mondayOffset = (startDow + 6) % 7;
+      const startWeekMonday = startDay - mondayOffset;
+
+      let seen = 1; // DTSTART is always occurrence #1
+      let cursor = startDay;
+      const maxSteps = count * interval * 7 + 14;
+      for (let step = 0; step < maxSteps && seen < count; step += 1) {
+        cursor += 1;
+        const weekIdx = Math.floor((cursor - startWeekMonday) / 7);
+        if (weekIdx % interval !== 0) continue;
+        const dow = fromUtcDayNumber(cursor).weekday;
+        if (allowedDows.has(dow)) {
+          seen += 1;
+        }
+      }
+      return seen === count ? cursor : null;
+    }
+    case "monthly": {
+      if (byDay.length > 0 || byMonthDay.length > 1 || count > 500) return null;
+      const targetDay = byMonthDay.length === 1 ? byMonthDay[0] : start.day;
+      // Days 29-31 skip shorter months in RFC 5545; only compute directly for 1..=28.
+      if (targetDay < 1 || targetDay > 28) return null;
+      const totalMonths = start.year * 12 + (start.month - 1) + (count - 1) * interval;
+      const year = Math.floor(totalMonths / 12);
+      const month = (totalMonths % 12) + 1;
+      return utcDayNumber(year, month, targetDay);
+    }
+    case "yearly": {
+      if (byDay.length > 0 || byMonthDay.length > 0 || count > 200) return null;
+      if (start.month === 2 && start.day === 29) return null;
+      return utcDayNumber(start.year + (count - 1) * interval, start.month, start.day);
+    }
+    default:
+      return null;
+  }
+}
+
+function evaluateIsPast(
+  event: CalendarEvent,
+  firstIsPast: boolean,
+  now: Date,
+): boolean {
+  // Single-occurrence override (`RECURRENCE-ID`) is judged strictly by that occurrence itself.
+  if (event.recurrence_id) {
+    return firstIsPast;
+  }
+  const rec = event.recurrence;
+  if (!rec) {
+    return firstIsPast;
+  }
+  // Complex or unrecognized recurrence rules are never marked past.
+  if (rec.is_complex || rec.freq === "other") {
+    return false;
+  }
+
+  const nowSec = Math.floor(now.getTime() / 1000);
+  const todayYmd = formatLocalYmd(now);
+  const start = event.start;
+  const end = event.end ?? null;
+
+  // Duration of one occurrence (in seconds for timed, or extra days for multi-day all-day).
+  const startWall = parseWallDate(start.wall);
+  let durationSecs = 0;
+  let allDayExtraDays = 0;
+  if (start.is_date) {
+    const inclEnd = parseWallDate(event.all_day_inclusive_end_date ?? start.wall);
+    if (startWall && inclEnd) {
+      allDayExtraDays = Math.max(
+        0,
+        utcDayNumber(inclEnd.year, inclEnd.month, inclEnd.day) -
+          utcDayNumber(startWall.year, startWall.month, startWall.day),
+      );
+    }
+  } else if (
+    start.utc_ts !== null &&
+    start.utc_ts !== undefined &&
+    end?.utc_ts !== null &&
+    end?.utc_ts !== undefined
+  ) {
+    durationSecs = Math.max(0, end.utc_ts - start.utc_ts);
+  } else if (startWall && end) {
+    const endWall = parseWallDate(end.wall);
+    if (endWall) {
+      const sMs = Date.UTC(
+        startWall.year,
+        startWall.month - 1,
+        startWall.day,
+        startWall.hour,
+        startWall.minute,
+      );
+      const eMs = Date.UTC(
+        endWall.year,
+        endWall.month - 1,
+        endWall.day,
+        endWall.hour,
+        endWall.minute,
+      );
+      durationSecs = Math.max(0, Math.floor((eMs - sMs) / 1000));
+    }
+  }
+
+  // 1. UNTIL present: past only after the UNTIL cutoff (+ single-event duration).
+  if (rec.until_utc_ts !== null && rec.until_utc_ts !== undefined) {
+    return rec.until_utc_ts + durationSecs < nowSec;
+  }
+  if (rec.until_date) {
+    const untilParts = parseWallDate(rec.until_date);
+    if (!untilParts) return false;
+    const endDay =
+      utcDayNumber(untilParts.year, untilParts.month, untilParts.day) + allDayExtraDays;
+    const endParts = fromUtcDayNumber(endDay);
+    return formatYmdFromParts(endParts.year, endParts.month, endParts.day) < todayYmd;
+  }
+
+  // 2. COUNT present: only mark past when the final occurrence can be computed reliably.
+  if (rec.count !== null && rec.count !== undefined && rec.count >= 1) {
+    if (!startWall) return false;
+    const lastStartDay = computeLastCountStartDayNum(startWall, rec);
+    if (lastStartDay === null) return false;
+
+    if (start.is_date) {
+      const lastEnd = fromUtcDayNumber(lastStartDay + allDayExtraDays);
+      return formatYmdFromParts(lastEnd.year, lastEnd.month, lastEnd.day) < todayYmd;
+    }
+
+    const startDay = utcDayNumber(startWall.year, startWall.month, startWall.day);
+    const elapsedDays = lastStartDay - startDay;
+
+    if (start.utc_ts !== null && start.utc_ts !== undefined) {
+      return start.utc_ts + elapsedDays * 86_400 + durationSecs < nowSec;
+    }
+
+    // Floating time: compare last occurrence end wall time against local now.
+    const lastStartMs =
+      Date.UTC(
+        startWall.year,
+        startWall.month - 1,
+        startWall.day,
+        startWall.hour,
+        startWall.minute,
+      ) +
+      elapsedDays * 86_400_000 +
+      durationSecs * 1000;
+    const ld = new Date(lastStartMs);
+    const lastEndIso = `${ld.getUTCFullYear()}-${pad2(ld.getUTCMonth() + 1)}-${pad2(ld.getUTCDate())}T${pad2(ld.getUTCHours())}:${pad2(ld.getUTCMinutes())}:${pad2(ld.getUTCSeconds())}`;
+    return lastEndIso < formatLocalIso(now);
+  }
+
+  // 3. No UNTIL and no COUNT -> infinite ongoing series, never past.
+  return false;
+}
+
+function prefixRecurringStart(primary: string, event: CalendarEvent, lang: Lang): string {
+  if (!event.recurrence || event.recurrence_id) return primary;
+  return lang === "zh-CN" ? `首次 ${primary}` : `Starts ${primary}`;
+}
+
 export function formatCalendarTimeSummary(
   event: CalendarEvent,
   lang: Lang,
@@ -193,13 +420,13 @@ export function formatCalendarTimeSummary(
     } else {
       primary = `${start.wall} · ${allDayLabel}`;
     }
-    const isPast = inclEndWall < formatLocalYmd(now);
+    const firstIsPast = inclEndWall < formatLocalYmd(now);
     return {
-      primary,
+      primary: prefixRecurringStart(primary, event, lang),
       organizerNote: null,
       timezoneUnrecognized: false,
       unrecognizedTzid: null,
-      isPast,
+      isPast: evaluateIsPast(event, firstIsPast, now),
     };
   }
 
@@ -209,7 +436,7 @@ export function formatCalendarTimeSummary(
     const ep = end ? parseWallDate(end.wall) : null;
     const primary = sp ? formatTimedRange(sp, ep, lang, refYear) : start.wall;
     return {
-      primary,
+      primary: prefixRecurringStart(primary, event, lang),
       organizerNote: null,
       timezoneUnrecognized: true,
       unrecognizedTzid: start.tzid ?? null,
@@ -245,13 +472,13 @@ export function formatCalendarTimeSummary(
     }
 
     const endCheckTs = end?.utc_ts ?? start.utc_ts;
-    const isPast = endCheckTs < Math.floor(now.getTime() / 1000);
+    const firstIsPast = endCheckTs < Math.floor(now.getTime() / 1000);
     return {
-      primary,
+      primary: prefixRecurringStart(primary, event, lang),
       organizerNote,
       timezoneUnrecognized: false,
       unrecognizedTzid: null,
-      isPast,
+      isPast: evaluateIsPast(event, firstIsPast, now),
     };
   }
 
@@ -259,13 +486,13 @@ export function formatCalendarTimeSummary(
   const sp = parseWallDate(start.wall);
   const ep = end ? parseWallDate(end.wall) : null;
   const primary = sp ? formatTimedRange(sp, ep, lang, refYear) : start.wall;
-  const isPast = (end?.wall ?? start.wall) < formatLocalIso(now);
+  const firstIsPast = (end?.wall ?? start.wall) < formatLocalIso(now);
   return {
-    primary,
+    primary: prefixRecurringStart(primary, event, lang),
     organizerNote: null,
     timezoneUnrecognized: false,
     unrecognizedTzid: null,
-    isPast,
+    isPast: evaluateIsPast(event, firstIsPast, now),
   };
 }
 

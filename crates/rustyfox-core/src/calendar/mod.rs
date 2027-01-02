@@ -10,7 +10,7 @@ mod parser;
 mod rrule;
 mod tz;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mail_parser::{Encoding, Message, MessageParser, MessagePart, MimeHeaders, PartType};
@@ -209,6 +209,10 @@ pub struct CalendarEvent {
     pub recurrence: Option<CalendarRecurrence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recurrence_id: Option<String>,
+    /// Number of same-UID `RECURRENCE-ID` single-occurrence overrides accompanying the master event.
+    #[serde(default)]
+    pub override_occurrences_count: u32,
+    /// Number of additional unrelated (different-UID) `VEVENT`s in the same message.
     pub additional_events_count: u32,
     pub open_filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -422,9 +426,82 @@ fn decode_quoted_printable(input: &[u8]) -> Vec<u8> {
     out
 }
 
+fn select_primary_and_count_related(
+    candidates: Vec<(CalendarEvent, bool)>,
+) -> Option<CalendarEvent> {
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Deduplicate identical events across parts/files while preserving encounter order
+    // and upgrading duplicates that carry an explicit `.ics` filename or richer metadata.
+    let mut deduped: Vec<(String, CalendarEvent, bool)> = Vec::new();
+    let mut key_to_idx: HashMap<String, usize> = HashMap::new();
+    for (ev, has_explicit_name) in candidates {
+        let key = parser::event_dedup_key(&ev);
+        if let Some(&existing_idx) = key_to_idx.get(&key) {
+            let (_, cur, cur_named) = &mut deduped[existing_idx];
+            let richer = (!*cur_named && has_explicit_name)
+                || (ev.attendees.len() > cur.attendees.len())
+                || (cur.join_link.is_none() && ev.join_link.is_some());
+            if richer {
+                *cur = ev;
+                *cur_named = has_explicit_name;
+            }
+        } else {
+            let idx = deduped.len();
+            key_to_idx.insert(key.clone(), idx);
+            deduped.push((key, ev, has_explicit_name));
+        }
+    }
+
+    if deduped.is_empty() {
+        return None;
+    }
+
+    // If the first event is a `RECURRENCE-ID` override and a master event (`recurrence_id: None`)
+    // sharing the same non-empty `UID` is present, display the master event as primary.
+    let mut primary_idx = 0usize;
+    if deduped[0].1.recurrence_id.is_some()
+        && let Some(first_uid) = deduped[0].1.uid.as_deref().filter(|s| !s.is_empty())
+        && let Some(master_idx) = deduped.iter().position(|(_, e, _)| {
+            e.recurrence_id.is_none() && e.uid.as_deref() == Some(first_uid)
+        })
+    {
+        primary_idx = master_idx;
+    }
+
+    let primary_uid = deduped[primary_idx]
+        .1
+        .uid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut override_occurrences_count = 0u32;
+    let mut additional_events_count = 0u32;
+    for (idx, (_, ev, _)) in deduped.iter().enumerate() {
+        if idx == primary_idx {
+            continue;
+        }
+        let same_uid = primary_uid.as_deref().is_some()
+            && ev.uid.as_deref().filter(|s| !s.is_empty()) == primary_uid.as_deref();
+        if same_uid {
+            override_occurrences_count += 1;
+        } else {
+            additional_events_count += 1;
+        }
+    }
+
+    let mut primary = deduped.swap_remove(primary_idx).1;
+    primary.override_occurrences_count = override_occurrences_count;
+    primary.additional_events_count = additional_events_count;
+    Some(primary)
+}
+
 /// Parse standalone `.ics` bytes (e.g. fetched on-demand for a `body_only` message) into
-/// a single primary `CalendarEvent` (with `additional_events_count` set if the file contains
-/// multiple distinct `VEVENT`s). Returns `None` on oversized (>256 KiB), malformed, or
+/// a single primary `CalendarEvent` (distinguishing same-UID `RECURRENCE-ID` overrides from
+/// unrelated different-UID `VEVENT`s). Returns `None` on oversized (>256 KiB), malformed, or
 /// DTSTART-less input.
 pub fn parse_ics_bytes(
     raw_ics: &[u8],
@@ -434,7 +511,9 @@ pub fn parse_ics_bytes(
     attachment_part_index: Option<usize>,
 ) -> Option<CalendarEvent> {
     let open_filename = normalize_calendar_open_filename(filename_hint);
-    let mut events = parser::parse_ics_all_events(
+    let has_explicit_name = filename_hint
+        .is_some_and(|n| n.trim().to_ascii_lowercase().ends_with(".ics"));
+    let events = parser::parse_ics_all_events(
         raw_ics,
         charset_hint,
         mime_method_hint,
@@ -442,13 +521,12 @@ pub fn parse_ics_bytes(
         attachment_part_index,
         None,
     );
-    if events.is_empty() {
-        return None;
-    }
-    let extra = events.len().saturating_sub(1) as u32;
-    let mut primary = events.remove(0);
-    primary.additional_events_count = extra;
-    Some(primary)
+    select_primary_and_count_related(
+        events
+            .into_iter()
+            .map(|ev| (ev, has_explicit_name))
+            .collect(),
+    )
 }
 
 struct CandidateCalendarPart {
@@ -557,10 +635,7 @@ pub fn extract_calendar_from_eml(raw_eml: &[u8]) -> Option<CalendarEvent> {
         return None;
     }
 
-    let mut primary: Option<(CalendarEvent, bool)> = None;
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut primary_key: Option<String> = None;
-
+    let mut candidates: Vec<(CalendarEvent, bool)> = Vec::new();
     for part in parts {
         let has_explicit_name = part
             .filename
@@ -575,32 +650,11 @@ pub fn extract_calendar_from_eml(raw_eml: &[u8]) -> Option<CalendarEvent> {
             Some(part.mime_part_index),
         );
         for ev in events {
-            let key = parser::event_dedup_key(&ev);
-            if primary.is_none() {
-                seen_keys.insert(key.clone());
-                primary_key = Some(key);
-                primary = Some((ev, has_explicit_name));
-            } else if primary_key.as_deref() == Some(key.as_str()) {
-                // Identical duplicate (e.g. inline text/calendar + invite.ics attachment):
-                // upgrade primary if this copy has an explicit `.ics` filename or richer fields.
-                if let Some((ref mut cur, ref mut cur_named)) = primary {
-                    let richer = (!*cur_named && has_explicit_name)
-                        || (ev.attendees.len() > cur.attendees.len())
-                        || (cur.join_link.is_none() && ev.join_link.is_some());
-                    if richer {
-                        *cur = ev;
-                        *cur_named = has_explicit_name;
-                    }
-                }
-            } else {
-                seen_keys.insert(key);
-            }
+            candidates.push((ev, has_explicit_name));
         }
     }
 
-    let (mut ev, _) = primary?;
-    ev.additional_events_count = seen_keys.len().saturating_sub(1) as u32;
-    Some(ev)
+    select_primary_and_count_related(candidates)
 }
 
 /// Extract the raw `.ics` bytes and safe `.ics` filename for opening a message's calendar invite
@@ -1165,5 +1219,71 @@ mod tests {
         let ev_ryd = parse_ics_bytes(riyadh.as_bytes(), None, None, None, None).unwrap();
         assert_eq!(ev_ryd.start.resolved_iana.as_deref(), Some("Asia/Riyadh"));
         assert_eq!(ev_ryd.start.utc_offset_secs, Some(3 * 3600));
+    }
+
+    #[test]
+    fn distinguishes_same_uid_recurrence_overrides_from_different_uid_events() {
+        // Master + 2 same-UID RECURRENCE-ID overrides + 1 unrelated UID event
+        let mixed = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:series-master@example.org\r\n",
+            "RECURRENCE-ID:20270119T090000Z\r\n",
+            "DTSTART:20270119T100000Z\r\nDTEND:20270119T110000Z\r\n",
+            "SUMMARY:Weekly Sync (Moved)\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:series-master@example.org\r\n",
+            "DTSTART:20270112T090000Z\r\nDTEND:20270112T100000Z\r\n",
+            "RRULE:FREQ=WEEKLY;BYDAY=TU\r\n",
+            "SUMMARY:Weekly Sync\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:series-master@example.org\r\n",
+            "RECURRENCE-ID:20270126T090000Z\r\n",
+            "DTSTART:20270126T090000Z\r\nSTATUS:CANCELLED\r\n",
+            "SUMMARY:Weekly Sync (Skipped)\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\n",
+            "UID:separate-meeting@example.org\r\n",
+            "DTSTART:20270120T140000Z\r\nDTEND:20270120T150000Z\r\n",
+            "SUMMARY:Separate Meeting\r\nEND:VEVENT\r\n",
+            "END:VCALENDAR\r\n"
+        );
+        let ev = parse_ics_bytes(mixed.as_bytes(), None, None, None, None).expect("mixed");
+        // Master event is promoted even when override appeared first in the file
+        assert_eq!(ev.summary, "Weekly Sync");
+        assert!(ev.recurrence_id.is_none());
+        assert_eq!(ev.override_occurrences_count, 2);
+        assert_eq!(ev.additional_events_count, 1);
+
+        // Same-UID master + 1 override ONLY -> additional_events_count MUST be 0!
+        let same_uid_only = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n",
+            "BEGIN:VEVENT\r\nUID:only-one@example.org\r\n",
+            "DTSTART:20270112T090000Z\r\nRRULE:FREQ=WEEKLY\r\n",
+            "SUMMARY:Team Standup\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:only-one@example.org\r\n",
+            "RECURRENCE-ID:20270119T090000Z\r\nDTSTART:20270119T110000Z\r\n",
+            "SUMMARY:Team Standup (Moved)\r\nEND:VEVENT\r\n",
+            "END:VCALENDAR\r\n"
+        );
+        let ev2 = parse_ics_bytes(same_uid_only.as_bytes(), None, None, None, None).unwrap();
+        assert_eq!(ev2.override_occurrences_count, 1);
+        assert_eq!(ev2.additional_events_count, 0);
+    }
+
+    #[test]
+    fn trims_many_trailing_parens_in_linear_time() {
+        let mut desc = String::from("Join here: (https://meet.google.com/abc-defg-hij");
+        desc.extend(std::iter::repeat_n(')', 250_000));
+        let t0 = Instant::now();
+        let link = links::extract_best_join_link(&[], &[], &[], &[], None, Some(&desc))
+            .expect("should recover valid meet url");
+        let elapsed = t0.elapsed();
+        assert_eq!(link.url, "https://meet.google.com/abc-defg-hij");
+        assert!(link.is_known_provider);
+        assert!(
+            elapsed.as_millis() < 50,
+            "250k trailing parens took {}ms (should be linear)",
+            elapsed.as_millis()
+        );
     }
 }

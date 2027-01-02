@@ -9714,9 +9714,9 @@ select option,
   flex-shrink: 0;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1080px) {
   .rf-reading-meeting-wrap {
-    padding: 8px 18px 2px;
+    padding: 10px 20px 2px;
   }
 }
 

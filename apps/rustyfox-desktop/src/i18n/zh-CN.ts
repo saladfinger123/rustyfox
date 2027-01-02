@@ -2330,6 +2330,8 @@ export const zhCN = {
   "cal.untitledEvent": "（无主题会议）",
   "cal.singleOccurrence": "仅此场次",
   "cal.singleOccurrenceCancelled": "仅取消此场次",
+  "cal.overrideOccurrencesSingle": "含 1 次单独调整",
+  "cal.overrideOccurrences": "含 {count} 次单独调整",
   "cal.additionalEvents": "另有 {count} 项日程",
   "cal.tzUnrecognized": "时区未识别",
   "cal.tzUnrecognizedWithId": "时区未识别（{tzid}）",

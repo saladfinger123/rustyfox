@@ -2332,6 +2332,8 @@ export const enUS: Record<I18nKey, string> = {
   "cal.untitledEvent": "(Untitled event)",
   "cal.singleOccurrence": "Single occurrence",
   "cal.singleOccurrenceCancelled": "This occurrence cancelled",
+  "cal.overrideOccurrencesSingle": "1 modified occurrence",
+  "cal.overrideOccurrences": "{count} modified occurrences",
   "cal.additionalEvents": "+{count} more",
   "cal.tzUnrecognized": "Unrecognized timezone",
   "cal.tzUnrecognizedWithId": "Unrecognized timezone ({tzid})",

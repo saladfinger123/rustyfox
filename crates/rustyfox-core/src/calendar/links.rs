@@ -206,19 +206,32 @@ fn scan_https_urls_in_text(text: &str) -> Vec<CalendarJoinLink> {
 }
 
 fn trim_trailing_url_punctuation(mut s: &str) -> &str {
+    // Count parentheses and brackets ONCE in O(N) so stripping many trailing `)` / `]`
+    // stays strictly linear instead of quadratic.
+    let mut open_paren = 0usize;
+    let mut close_paren = 0usize;
+    let mut open_bracket = 0usize;
+    let mut close_bracket = 0usize;
+    for &b in s.as_bytes() {
+        match b {
+            b'(' => open_paren += 1,
+            b')' => close_paren += 1,
+            b'[' => open_bracket += 1,
+            b']' => close_bracket += 1,
+            _ => {}
+        }
+    }
+
     while let Some(last) = s.chars().last() {
         let should_strip = match last {
             '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '"' => true,
-            ')' => {
-                // Only strip `)` when unmatched inside the URL.
-                let opens = s.bytes().filter(|&b| b == b'(').count();
-                let closes = s.bytes().filter(|&b| b == b')').count();
-                closes > opens
+            ')' if close_paren > open_paren => {
+                close_paren -= 1;
+                true
             }
-            ']' => {
-                let opens = s.bytes().filter(|&b| b == b'[').count();
-                let closes = s.bytes().filter(|&b| b == b']').count();
-                closes > opens
+            ']' if close_bracket > open_bracket => {
+                close_bracket -= 1;
+                true
             }
             _ => false,
         };

@@ -60,6 +60,7 @@ function sampleEvent(overrides: Partial<CalendarEvent> = {}): CalendarEvent {
       { name: "周洁", email: "zhou@example.org", role: "optional", partstat: "accepted" },
     ],
     total_attendees: 5,
+    override_occurrences_count: 0,
     additional_events_count: 0,
     open_filename: "invite.ics",
     ...overrides,
@@ -383,5 +384,167 @@ describe("MeetingInviteCard component", () => {
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(await screen.findByText("按需取回的线上会议")).toBeTruthy();
     expect(attempts).toBe(2);
+  });
+
+  it("evaluates recurring isPast accurately across ongoing, UNTIL, COUNT, complex, and RECURRENCE-ID cases", () => {
+    const now = new Date(2027, 0, 2, 12, 0, 0); // 2027-01-02 12:00 local
+    // Weekly Tuesday meeting started last month: 2026-12-08 14:00-15:00 +08:00 (UTC 06:00-07:00)
+    const oldWeeklyStart = {
+      wall: "2026-12-08T14:00:00",
+      is_date: false,
+      is_floating: false,
+      is_utc: false,
+      tzid: "Asia/Shanghai",
+      resolved_iana: "Asia/Shanghai",
+      utc_offset_secs: 8 * 3600,
+      utc_ts: 1_796_709_600,
+      timezone_unrecognized: false,
+    };
+    const oldWeeklyEnd = {
+      wall: "2026-12-08T15:00:00",
+      is_date: false,
+      is_floating: false,
+      is_utc: false,
+      tzid: "Asia/Shanghai",
+      resolved_iana: "Asia/Shanghai",
+      utc_offset_secs: 8 * 3600,
+      utc_ts: 1_796_713_200,
+      timezone_unrecognized: false,
+    };
+
+    // 1. No COUNT / UNTIL -> ongoing, NOT past, prefixed with "首次 " / "Starts "
+    const noBound = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: ["TU"],
+        by_month_day: [],
+        by_month: [],
+        is_complex: false,
+      },
+    });
+    const noBoundZh = formatCalendarTimeSummary(noBound, "zh-CN", now);
+    expect(noBoundZh.isPast).toBe(false);
+    expect(noBoundZh.primary.startsWith("首次 ")).toBe(true);
+    const noBoundEn = formatCalendarTimeSummary(noBound, "en-US", now);
+    expect(noBoundEn.isPast).toBe(false);
+    expect(noBoundEn.primary.startsWith("Starts ")).toBe(true);
+
+    // 2. UNTIL not yet reached (2027-03-31) -> NOT past
+    const untilFuture = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: ["TU"],
+        by_month_day: [],
+        by_month: [],
+        until_date: "2027-03-31",
+        until_utc_ts: 1_806_537_599,
+        is_complex: false,
+      },
+    });
+    expect(formatCalendarTimeSummary(untilFuture, "zh-CN", now).isPast).toBe(false);
+
+    // 3. UNTIL already passed (2026-12-29) -> past
+    const untilPast = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: ["TU"],
+        by_month_day: [],
+        by_month: [],
+        until_date: "2026-12-29",
+        until_utc_ts: 1_798_588_799,
+        is_complex: false,
+      },
+    });
+    expect(formatCalendarTimeSummary(untilPast, "zh-CN", now).isPast).toBe(true);
+
+    // 4. COUNT exhausted (3 Tuesdays: Dec 8, 15, 22 -> ended Dec 22 < Jan 2) -> past
+    const countExhausted = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: ["TU"],
+        by_month_day: [],
+        by_month: [],
+        count: 3,
+        is_complex: false,
+      },
+    });
+    expect(formatCalendarTimeSummary(countExhausted, "zh-CN", now).isPast).toBe(true);
+
+    // 5. COUNT not exhausted (10 Tuesdays from Dec 8 -> runs to Feb 9, 2027) -> NOT past
+    const countOngoing = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: ["TU"],
+        by_month_day: [],
+        by_month: [],
+        count: 10,
+        is_complex: false,
+      },
+    });
+    expect(formatCalendarTimeSummary(countOngoing, "zh-CN", now).isPast).toBe(false);
+
+    // 6. Complex rule or uncomputable COUNT -> conservatively NOT past
+    const complexRec = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence: {
+        freq: "monthly",
+        interval: 1,
+        by_day: ["2TU"],
+        by_month_day: [],
+        by_month: [],
+        count: 2,
+        is_complex: false,
+      },
+    });
+    expect(formatCalendarTimeSummary(complexRec, "zh-CN", now).isPast).toBe(false);
+
+    // 7. Single-occurrence RECURRENCE-ID override -> judged strictly by that occurrence, no "首次" prefix
+    const pastOverride = sampleEvent({
+      start: oldWeeklyStart,
+      end: oldWeeklyEnd,
+      recurrence_id: "utc:1796709600",
+    });
+    const pastOvFmt = formatCalendarTimeSummary(pastOverride, "zh-CN", now);
+    expect(pastOvFmt.isPast).toBe(true);
+    expect(pastOvFmt.primary.startsWith("首次 ")).toBe(false);
+
+    // 8. UI rendering: ongoing old weekly meeting is NOT muted / NOT "已结束", and separates same-UID overrides from different-UID events
+    const ongoingState: CalendarInviteCardState = {
+      state: "ready",
+      event: {
+        ...noBound,
+        override_occurrences_count: 2,
+        additional_events_count: 1,
+      },
+      blocked_auth_failed: false,
+      blocked_junk_folder: false,
+    };
+    const { container } = render(
+      <I18nProvider locale="zh-CN">
+        <MeetingInviteCard messageId="m_ongoing" inviteState={ongoingState} now={now} />
+      </I18nProvider>,
+    );
+    expect(container.querySelector(".rf-meeting-card.is-past")).toBeNull();
+    expect(screen.queryByText("已结束")).toBeNull();
+    expect(screen.getByText(/^首次 /)).toBeTruthy();
+    expect(screen.getByText("含 2 次单独调整")).toBeTruthy();
+    expect(screen.getByText("另有 1 项日程")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "加入会议" }).className).toContain("rf-btn-primary");
   });
 });

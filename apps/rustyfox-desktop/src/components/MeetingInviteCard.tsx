@@ -321,6 +321,13 @@ function ReadyMeetingInviteCard({
               </span>
             )}
             {isPast && <span className="rf-meeting-chip">{t("cal.badgePast")}</span>}
+            {(event.override_occurrences_count ?? 0) > 0 && (
+              <span className="rf-meeting-chip tabular">
+                {event.override_occurrences_count === 1
+                  ? t("cal.overrideOccurrencesSingle")
+                  : t("cal.overrideOccurrences", { count: event.override_occurrences_count })}
+              </span>
+            )}
             {event.additional_events_count > 0 && (
               <span className="rf-meeting-chip tabular">
                 {t("cal.additionalEvents", { count: event.additional_events_count })}
