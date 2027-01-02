@@ -1352,6 +1352,7 @@ use crate::{
             ("compose_sync::check_outgoing_recipients", fut_size(|| crate::commands::compose_sync::check_outgoing_recipients(val(), val(), val(), val(), val(), val()))),
             ("compose_sync::list_outbox_messages", fut_size(|| crate::commands::compose_sync::list_outbox_messages(val(), val()))),
             ("compose_sync::retry_outbox_message", fut_size(|| crate::commands::compose_sync::retry_outbox_message(val(), val(), val()))),
+            ("compose_sync::move_outbox_to_draft", fut_size(|| crate::commands::compose_sync::move_outbox_to_draft(val(), val(), val()))),
             ("compose_sync::discard_outbox_message", fut_size(|| crate::commands::compose_sync::discard_outbox_message(val(), val()))),
             ("compose_sync::sync_account_ui", fut_size(|| crate::commands::compose_sync::sync_account_ui(val(), val(), val()))),
             ("compose_sync::sync_folder_ui", fut_size(|| crate::commands::compose_sync::sync_folder_ui(val(), val(), val(), val(), val()))),
@@ -2723,5 +2724,194 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
             .await
             .is_ok()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn startup_recovery_pauses_multiple_scheduled_sends_and_confirms_single_send_or_draft() {
+        let root = std::env::temp_dir().join(format!(
+            "rustyfox_outbox_restart_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_app_state(&root);
+        state.demo_mode = true;
+
+        let store = state.db_pool.get().unwrap();
+        let eml_store = rustyfox_storage::EmlStore::new(&root).unwrap();
+        let acct = rustyfox_core::model::Account {
+            id: "acc_restart".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "alice@corp.example".into(),
+            display_name: "Alice".into(),
+            imap_host: "imap.corp.example".into(),
+            imap_port: 993,
+            imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            smtp_host: "smtp.corp.example".into(),
+            smtp_port: 465,
+            smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            username: "alice@corp.example".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let sent_folder = rustyfox_core::model::Folder {
+            id: "fld_restart_sent".into(),
+            account_id: acct.id.clone(),
+            imap_name: "Sent".into(),
+            display_name: "已发送".into(),
+            role: rustyfox_core::model::FolderRole::Sent,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 0,
+        };
+        store.upsert_folder(&sent_folder).unwrap();
+
+        let out1 = rustyfox_proto::outbox::enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &acct,
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["bob@corp.example".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Quarterly Report".into(),
+                text_body: "See summary below.".into(),
+                html_body: Some("<p>See summary below.</p>".into()),
+                in_reply_to: None,
+                references: vec![],
+                message_id: None,
+                attachments: vec![],
+            },
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+        let out2 = rustyfox_proto::outbox::enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &acct,
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["carol@corp.example".into()],
+                cc: vec!["dave@corp.example".into()],
+                bcc: vec![],
+                subject: "Contract Attachment".into(),
+                text_body: "Attached draft.".into(),
+                html_body: Some("<p>Attached draft.</p>".into()),
+                in_reply_to: Some("<orig@corp.example>".into()),
+                references: vec![],
+                message_id: None,
+                attachments: vec![rustyfox_proto::smtp::OutgoingAttachment {
+                    filename: "terms.txt".into(),
+                    content_type: "text/plain".into(),
+                    bytes: b"contract terms v1".to_vec(),
+                    content_id: None,
+                    is_inline: false,
+                }],
+            },
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+        let out_sending = rustyfox_proto::outbox::enqueue_outgoing_to_outbox(
+            &store,
+            &eml_store,
+            &acct,
+            rustyfox_proto::smtp::OutgoingEmail {
+                from: format!("Alice <{}>", acct.email),
+                to: vec!["erin@corp.example".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "In Flight Crash".into(),
+                text_body: "Mid-flight".into(),
+                html_body: None,
+                in_reply_to: None,
+                references: vec![],
+                message_id: None,
+                attachments: vec![],
+            },
+            None,
+            0,
+            true,
+        )
+        .unwrap();
+        assert!(store.claim_outbox_for_sending(&out_sending.id).unwrap());
+
+        let (sending_rec, scheduled_paused) =
+            crate::commands::compose_sync::recover_outbox_on_startup_sync(&store);
+        assert_eq!(sending_rec, 1);
+        assert_eq!(scheduled_paused, 2);
+        assert_eq!(
+            store.get_outbox_message(&out_sending.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::Unknown
+        );
+        assert_eq!(
+            store.get_outbox_message(&out1.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::InterruptedScheduled
+        );
+        assert_eq!(
+            store.get_outbox_message(&out2.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::InterruptedScheduled
+        );
+        assert_eq!(
+            store.list_folder_messages(&sent_folder.id, 20, 0).unwrap().len(),
+            0,
+            "restart recovery must never auto-send leftover scheduled messages"
+        );
+
+        let sent_res = crate::commands::compose_sync::retry_outbox_message_inner(
+            None,
+            &state,
+            &out1.id,
+        )
+        .await
+        .expect("explicit user send-now should succeed once");
+        assert!(!sent_res.message_id.is_empty());
+        assert_eq!(
+            store.list_folder_messages(&sent_folder.id, 20, 0).unwrap().len(),
+            1
+        );
+        assert!(
+            crate::commands::compose_sync::retry_outbox_message_inner(None, &state, &out1.id)
+                .await
+                .is_err(),
+            "second confirmation for already-sent outbox item must be rejected"
+        );
+        assert_eq!(
+            store.list_folder_messages(&sent_folder.id, 20, 0).unwrap().len(),
+            1
+        );
+        assert_eq!(
+            store.get_outbox_message(&out2.id).unwrap().unwrap().status,
+            rustyfox_storage::OutboxStatus::InterruptedScheduled
+        );
+
+        let restored_draft = crate::commands::compose_sync::move_outbox_to_draft_inner(
+            None,
+            &state,
+            out2.id.clone(),
+        )
+        .await
+        .expect("move_outbox_to_draft should restore draft");
+        assert_eq!(restored_draft.subject, "Contract Attachment");
+        assert_eq!(restored_draft.to_addrs, "carol@corp.example");
+        assert_eq!(restored_draft.cc_addrs, "dave@corp.example");
+        assert!(restored_draft.text_body.contains("Attached draft."));
+        assert_eq!(restored_draft.in_reply_to.as_deref(), Some("<orig@corp.example>"));
+        let draft_atts = store.list_draft_attachments(&restored_draft.id).unwrap();
+        assert_eq!(draft_atts.len(), 1);
+        assert_eq!(draft_atts[0].filename, "terms.txt");
+        assert!(store.get_outbox_message(&out2.id).unwrap().is_none());
+        assert!(
+            crate::commands::compose_sync::retry_outbox_message_inner(None, &state, &out2.id)
+                .await
+                .is_err()
+        );
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }

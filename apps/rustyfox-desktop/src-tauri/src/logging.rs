@@ -158,6 +158,10 @@ pub(crate) async fn get_diagnostics_summary(state: State<'_, AppState>) -> Resul
             .iter()
             .filter(|o| o.status == OutboxStatus::Scheduled)
             .count();
+        let outbox_interrupted = outbox
+            .iter()
+            .filter(|o| o.status == OutboxStatus::InterruptedScheduled)
+            .count();
         let outbox_failed = outbox
             .iter()
             .filter(|o| o.status == OutboxStatus::Failed)
@@ -186,7 +190,7 @@ pub(crate) async fn get_diagnostics_summary(state: State<'_, AppState>) -> Resul
                 dead_ops
             ),
             format!(
-                "outbox: scheduled={outbox_scheduled} sent_pending_copy={outbox_sent_pending_copy} failed={outbox_failed} unknown={outbox_unknown}"
+                "outbox: scheduled={outbox_scheduled} interrupted={outbox_interrupted} sent_pending_copy={outbox_sent_pending_copy} failed={outbox_failed} unknown={outbox_unknown}"
             ),
             "--- recent_logs (sanitized) ---".to_string(),
         ];

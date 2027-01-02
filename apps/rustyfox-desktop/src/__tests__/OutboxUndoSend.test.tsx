@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import { ComposeTab } from "../components/ComposeTab";
+import { InterruptedOutboxBanner } from "../components/InterruptedOutboxBanner";
 import { I18nProvider } from "../i18n";
-import type { Account, ComposeData, OutboxSendEvent } from "../types";
+import type { Account, ComposeData, OutboxMessage, OutboxSendEvent } from "../types";
 
 const SAMPLE_ACCOUNT: Account = {
   id: "acc1",
@@ -454,5 +455,93 @@ describe("A2 Persistent Outbox backend Undo-Send", () => {
     fireEvent.click(discardBtn);
     await waitFor(() => expect(discardPending).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(allowWindowCloseRef.current).toBe(true));
+  });
+
+  it("renders startup-paused interrupted outbox banner for multiple messages with single-click Send now and Move to drafts", async () => {
+    const items: OutboxMessage[] = [
+      {
+        id: "out_p1",
+        account_id: "acc1",
+        rfc_message_id: "<p1@example.com>",
+        subject: "Delayed Report 1",
+        to_addrs: '["bob@example.com"]',
+        cc_addrs: "[]",
+        bcc_addrs: "[]",
+        eml_rel_path: "Outbox/acc1/p1.eml",
+        content_sha256: "sha1",
+        status: "interrupted_scheduled",
+        not_before: 1700000000,
+        draft_id: null,
+        sent_message_id: null,
+        sent_folder_imap: "Sent",
+        append_claimed_by: null,
+        append_claimed_at: null,
+        attempts: 0,
+        last_error: "",
+        created_at: 1700000000,
+        updated_at: 1700000100,
+      },
+      {
+        id: "out_p2",
+        account_id: "acc1",
+        rfc_message_id: "<p2@example.com>",
+        subject: "Delayed Report 2",
+        to_addrs: '["carol@example.com"]',
+        cc_addrs: "[]",
+        bcc_addrs: "[]",
+        eml_rel_path: "Outbox/acc1/p2.eml",
+        content_sha256: "sha2",
+        status: "interrupted_scheduled",
+        not_before: 1700000010,
+        draft_id: null,
+        sent_message_id: null,
+        sent_folder_imap: "Sent",
+        append_claimed_by: null,
+        append_claimed_at: null,
+        attempts: 0,
+        last_error: "",
+        created_at: 1700000010,
+        updated_at: 1700000100,
+      },
+    ];
+
+    let resolveSend!: () => void;
+    const sendPromise = new Promise<void>((r) => {
+      resolveSend = r;
+    });
+    const onSendNow = vi.fn().mockImplementation(() => sendPromise);
+    const onMoveToDraft = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <I18nProvider locale="zh-CN">
+        <InterruptedOutboxBanner
+          items={items}
+          accounts={[SAMPLE_ACCOUNT]}
+          onSendNow={onSendNow}
+          onMoveToDraft={onMoveToDraft}
+        />
+      </I18nProvider>,
+    );
+
+    const banner = screen.getByTestId("interrupted-outbox-banner");
+    expect(banner.textContent).toContain("2 封待发邮件");
+    const rows = screen.getAllByTestId("interrupted-outbox-item");
+    expect(rows).toHaveLength(2);
+
+    // Double-clicking "立即发送" while in flight must invoke onSendNow only once.
+    const sendBtns = screen.getAllByTestId("interrupted-outbox-send-now");
+    fireEvent.click(sendBtns[0]);
+    fireEvent.click(sendBtns[0]);
+    expect(onSendNow).toHaveBeenCalledTimes(1);
+    expect(onSendNow).toHaveBeenCalledWith("out_p1");
+
+    resolveSend();
+    await waitFor(() => expect((sendBtns[1] as HTMLButtonElement).disabled).toBe(false));
+
+    // Clicking "改回草稿" on item #2 invokes onMoveToDraft with out_p2.
+    const draftBtns = screen.getAllByTestId("interrupted-outbox-to-draft");
+    fireEvent.click(draftBtns[1]);
+    await waitFor(() => expect(onMoveToDraft).toHaveBeenCalledTimes(1));
+    expect(onMoveToDraft).toHaveBeenCalledWith("out_p2");
   });
 });

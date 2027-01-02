@@ -7,6 +7,7 @@ use super::{StorageError, StorageStore};
 #[serde(rename_all = "snake_case")]
 pub enum OutboxStatus {
     Scheduled,
+    InterruptedScheduled,
     Sending,
     Sent,
     SentCopySaved,
@@ -19,6 +20,7 @@ impl OutboxStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Scheduled => "scheduled",
+            Self::InterruptedScheduled => "interrupted_scheduled",
             Self::Sending => "sending",
             Self::Sent => "sent",
             Self::SentCopySaved => "sent_copy_saved",
@@ -31,6 +33,7 @@ impl OutboxStatus {
     pub fn from_db(s: &str) -> Self {
         match s {
             "scheduled" => Self::Scheduled,
+            "interrupted_scheduled" => Self::InterruptedScheduled,
             "sending" => Self::Sending,
             "sent" => Self::Sent,
             "sent_copy_saved" => Self::SentCopySaved,
@@ -255,14 +258,57 @@ impl StorageStore {
         Ok(n > 0)
     }
 
-    /// Re-queue a `failed` or `unknown` outbox message only when explicitly triggered by the user.
+    /// Re-queue a `failed`, `unknown`, or startup-paused `interrupted_scheduled` outbox message
+    /// only when explicitly triggered by the user. Atomic update ensures at most one confirmation
+    /// can transition the row back to `scheduled`.
     pub fn requeue_outbox_for_manual_retry(&self, id: &str) -> Result<bool, StorageError> {
         let now = Utc::now().timestamp();
         let n = self.conn.execute(
             "UPDATE outbox_messages
              SET status = 'scheduled', not_before = ?1, last_error = '', updated_at = ?1
-             WHERE id = ?2 AND status IN ('failed', 'unknown')",
+             WHERE id = ?2 AND status IN ('failed', 'unknown', 'interrupted_scheduled')",
             params![now, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Atomically claim a paused/failed/unknown outbox row so it can be moved back to Drafts
+    /// without racing a concurrent "Send now" action. Returns the previous status when claimed.
+    pub fn claim_outbox_for_move_to_draft(
+        &self,
+        id: &str,
+    ) -> Result<Option<OutboxStatus>, StorageError> {
+        let Some(row) = self.get_outbox_message(id)? else {
+            return Ok(None);
+        };
+        if !matches!(
+            row.status,
+            OutboxStatus::InterruptedScheduled | OutboxStatus::Failed | OutboxStatus::Unknown
+        ) {
+            return Ok(None);
+        }
+        let now = Utc::now().timestamp();
+        let n = self.conn.execute(
+            "UPDATE outbox_messages
+             SET status = 'cancelled', updated_at = ?1
+             WHERE id = ?2 AND status = ?3",
+            params![now, id, row.status.as_str()],
+        )?;
+        if n > 0 { Ok(Some(row.status)) } else { Ok(None) }
+    }
+
+    /// Restore an outbox row's status if moving back to Drafts fails mid-flight.
+    pub fn restore_claimed_outbox_status(
+        &self,
+        id: &str,
+        prev_status: OutboxStatus,
+    ) -> Result<bool, StorageError> {
+        let now = Utc::now().timestamp();
+        let n = self.conn.execute(
+            "UPDATE outbox_messages
+             SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'cancelled'",
+            params![prev_status.as_str(), now, id],
         )?;
         Ok(n > 0)
     }
@@ -424,6 +470,23 @@ impl StorageStore {
         Ok(n)
     }
 
+    /// Crash-recovery on startup: transition any leftover `scheduled` outbox rows (currently
+    /// representing interrupted undo-send windows) into `interrupted_scheduled` so they are
+    /// NEVER auto-sent after restart. Users must explicitly choose "Send now" or "Move to drafts".
+    ///
+    /// Future user-scheduled send support will add a `schedule_kind` discriminator so only
+    /// undo-send windows pause here while deliberate future-dated sends can follow their own rule.
+    pub fn recover_interrupted_scheduled_outbox(&self) -> Result<usize, StorageError> {
+        let now = Utc::now().timestamp();
+        let n = self.conn.execute(
+            "UPDATE outbox_messages
+             SET status = 'interrupted_scheduled', updated_at = ?1
+             WHERE status = 'scheduled'",
+            params![now],
+        )?;
+        Ok(n)
+    }
+
     pub fn delete_outbox_message(&self, id: &str) -> Result<bool, StorageError> {
         let n = self
             .conn
@@ -436,7 +499,7 @@ impl StorageStore {
     pub fn delete_discardable_outbox_message(&self, id: &str) -> Result<bool, StorageError> {
         let n = self.conn.execute(
             "DELETE FROM outbox_messages
-             WHERE id = ?1 AND status IN ('failed', 'unknown', 'cancelled', 'scheduled')",
+             WHERE id = ?1 AND status IN ('failed', 'unknown', 'cancelled', 'scheduled', 'interrupted_scheduled')",
             params![id],
         )?;
         Ok(n > 0)

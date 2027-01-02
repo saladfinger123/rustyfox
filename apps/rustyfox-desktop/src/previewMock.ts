@@ -825,7 +825,56 @@ let previewDrafts: Draft[] = [
 ];
 
 const previewDraftAttachments: Record<string, DraftAttachmentView[]> = {};
-const previewOutbox: OutboxMessage[] = [];
+const previewOutbox: OutboxMessage[] =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("outboxPrompt") === "1"
+    ? [
+        {
+          id: "out_paused_1",
+          account_id: "acc_qq",
+          rfc_message_id: "<paused-1@demo.local>",
+          subject: "Q4 采购合同复核意见（请确认）",
+          to_addrs: '["finance@partner.example","legal@partner.example"]',
+          cc_addrs: "[]",
+          bcc_addrs: "[]",
+          eml_rel_path: "Outbox/acc_qq/out_paused_1.eml",
+          content_sha256: "demo_sha_paused_1",
+          status: "interrupted_scheduled",
+          not_before: 1797758000,
+          draft_id: null,
+          sent_message_id: null,
+          sent_folder_imap: "Sent",
+          append_claimed_by: null,
+          append_claimed_at: null,
+          attempts: 0,
+          last_error: "",
+          created_at: 1797757990,
+          updated_at: 1797761000,
+        },
+        {
+          id: "out_paused_2",
+          account_id: "acc_163",
+          rfc_message_id: "<paused-2@demo.local>",
+          subject: "Re: 项目里程碑排期更新",
+          to_addrs: '["pm@vendor.example"]',
+          cc_addrs: "[]",
+          bcc_addrs: "[]",
+          eml_rel_path: "Outbox/acc_163/out_paused_2.eml",
+          content_sha256: "demo_sha_paused_2",
+          status: "interrupted_scheduled",
+          not_before: 1797758300,
+          draft_id: null,
+          sent_message_id: null,
+          sent_folder_imap: "Sent",
+          append_claimed_by: null,
+          append_claimed_at: null,
+          attempts: 0,
+          last_error: "",
+          created_at: 1797758290,
+          updated_at: 1797761000,
+        },
+      ]
+    : [];
 const previewOutboxTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const previewOutboxListeners = new Set<(evt: OutboxSendEvent) => void>();
 const previewRoleOverridesByAccount = new Map<string, FolderRoleOverride[]>();
@@ -2901,7 +2950,12 @@ export const previewApi = {
     outboxId: string,
   ): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
     const row = previewOutbox.find((x) => x.id === outboxId);
-    if (!row || (row.status !== "failed" && row.status !== "unknown")) {
+    if (
+      !row ||
+      (row.status !== "failed" &&
+        row.status !== "unknown" &&
+        row.status !== "interrupted_scheduled")
+    ) {
       throw new Error("Outbox item is not in a retryable state");
     }
     row.status = "sent_copy_saved";
@@ -2913,6 +2967,43 @@ export const previewApi = {
       mode: "demo-local",
       warning: null,
     };
+  },
+
+  async moveOutboxToDraft(outboxId: string): Promise<Draft> {
+    const idx = previewOutbox.findIndex((x) => x.id === outboxId);
+    if (idx < 0) {
+      throw new Error("Outbox message not found");
+    }
+    const row = previewOutbox[idx];
+    if (
+      row.status !== "interrupted_scheduled" &&
+      row.status !== "failed" &&
+      row.status !== "unknown"
+    ) {
+      throw new Error("Outbox item cannot be moved to drafts");
+    }
+    previewOutbox.splice(idx, 1);
+    let toStr = row.to_addrs;
+    try {
+      const parsed = JSON.parse(row.to_addrs);
+      if (Array.isArray(parsed)) toStr = parsed.join(", ");
+    } catch {
+      // keep raw
+    }
+    const restored: Draft = {
+      id: row.draft_id || `dft_restored_${Date.now()}`,
+      account_id: row.account_id,
+      to_addrs: toStr,
+      cc_addrs: "",
+      bcc_addrs: "",
+      subject: row.subject,
+      html_body: `<p>${row.subject}</p>`,
+      text_body: row.subject,
+      in_reply_to: null,
+      updated_at: Math.floor(Date.now() / 1000),
+    };
+    previewDrafts.unshift(restored);
+    return restored;
   },
 
   async discardOutboxMessage(outboxId: string): Promise<boolean> {

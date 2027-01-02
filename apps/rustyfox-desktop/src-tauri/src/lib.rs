@@ -120,6 +120,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::check_outgoing_recipients,
             commands::compose_sync::list_outbox_messages,
             commands::compose_sync::retry_outbox_message,
+            commands::compose_sync::move_outbox_to_draft,
             commands::compose_sync::discard_outbox_message,
             commands::compose_sync::sync_account_ui,
             commands::compose_sync::sync_folder_ui,

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use base64::Engine;
 use chrono::Utc;
 use rustyfox_core::{
-    eml::extract_attachment_bytes,
+    eml::{ParseEmlParams, extract_attachment_bytes, parse_eml_bytes},
     mime::sanitize_windows_filename,
     model::{Account, AccountKind, Draft, DraftAttachmentMeta, FolderRole},
 };
@@ -457,7 +457,7 @@ impl DesktopOutboxError {
 }
 
 async fn deliver_outbox_id_desktop(
-    app: &tauri::AppHandle,
+    app: Option<&tauri::AppHandle>,
     state: &AppState,
     outbox_id: &str,
 ) -> Result<SendEmailOutput, DesktopOutboxError> {
@@ -640,7 +640,7 @@ async fn deliver_outbox_id_desktop(
         let bg_account = account.clone();
         let bg_pw = password;
         let bg_oid = report.outbox_id.clone();
-        let app_bg = app.clone();
+        let app_bg = app.cloned();
         tokio::spawn(async move {
             if cancel_rx.is_cancelled() {
                 return;
@@ -683,14 +683,16 @@ async fn deliver_outbox_id_desktop(
                     }
                 })
                 .await;
-                if ok {
-                    let _ = app_bg.emit("mailbox-updated", ());
+                if ok && let Some(ref app_handle) = app_bg {
+                    let _ = app_handle.emit("mailbox-updated", ());
                 }
             }
         });
     }
 
-    let _ = app.emit("mailbox-updated", ());
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("mailbox-updated", ());
+    }
     Ok(SendEmailOutput {
         message_id: report.sent_message_id.unwrap_or(report.outbox_id),
         eml_rel_path: report.sent_eml_rel_path.unwrap_or_default(),
@@ -699,42 +701,43 @@ async fn deliver_outbox_id_desktop(
     })
 }
 
-/// Startup recovery: transition any orphaned `sending` outbox rows to `unknown` (never auto-resend),
-/// and dispatch any due `scheduled` outbox rows whose `not_before` has elapsed.
+/// Pure startup outbox recovery:
+/// - `sending -> unknown` (never auto-resend indeterminate SMTP transactions).
+/// - `scheduled -> interrupted_scheduled` (never auto-send leftover pending messages after
+///   restart; surface them to the user for explicit "Send now" or "Move back to drafts").
+pub(crate) fn recover_outbox_on_startup_sync(
+    store: &rustyfox_storage::StorageStore,
+) -> (usize, usize) {
+    let sending_recovered = store.recover_interrupted_sending_outbox().unwrap_or(0);
+    let scheduled_paused = store.recover_interrupted_scheduled_outbox().unwrap_or(0);
+    (sending_recovered, scheduled_paused)
+}
+
+/// Startup recovery hook invoked on application launch.
 pub(crate) fn recover_and_flush_outbox_on_startup(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let st = app.state::<AppState>();
         let pool = st.db_pool.clone();
-        let due_ids: Vec<(String, i64)> = tokio::task::spawn_blocking(move || {
+        let (sending_recovered, scheduled_paused) = tokio::task::spawn_blocking(move || {
             let Ok(store) = pool.get() else {
-                return Vec::new();
+                return (0, 0);
             };
-            if let Ok(n) = store.recover_interrupted_sending_outbox()
-                && n > 0
-            {
-                eprintln!("[outbox] recovered {n} interrupted sending row(s) to unknown");
-            }
-            store
-                .list_outbox_messages(None, Some(&[OutboxStatus::Scheduled]))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|o| (o.id, o.not_before))
-                .collect()
+            recover_outbox_on_startup_sync(&store)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or((0, 0));
 
-        let now = Utc::now().timestamp();
-        for (oid, not_before) in due_ids {
-            let app_t = app.clone();
-            let wait_secs = (not_before - now).max(0) as u64;
-            tauri::async_runtime::spawn(async move {
-                if wait_secs > 0 {
-                    tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
-                }
-                let st_t = app_t.state::<AppState>();
-                let _ = deliver_outbox_id_desktop(&app_t, &st_t, &oid).await;
-            });
+        if sending_recovered > 0 {
+            eprintln!("[outbox] recovered {sending_recovered} interrupted sending row(s) to unknown");
+        }
+        if scheduled_paused > 0 {
+            eprintln!(
+                "[outbox] paused {scheduled_paused} leftover scheduled row(s) for explicit user confirmation"
+            );
+        }
+        if sending_recovered > 0 || scheduled_paused > 0 {
+            let _ = app.emit("outbox-recovered", scheduled_paused + sending_recovered);
+            let _ = app.emit("mailbox-updated", ());
         }
     });
 }
@@ -747,7 +750,7 @@ pub(crate) async fn send_email_ui(
 ) -> Result<SendEmailOutput, String> {
     let (_acct, outbox) = prepare_and_enqueue_desktop_outbox(&state, input, 0).await?;
     let is_zh = state.is_zh();
-    deliver_outbox_id_desktop(&app, &state, &outbox.id)
+    deliver_outbox_id_desktop(Some(&app), &state, &outbox.id)
         .await
         .map_err(|e| e.into_ipc_string(is_zh))
 }
@@ -779,7 +782,7 @@ pub(crate) async fn schedule_send_email_ui(
         // Deliver directly: `deliver_outbox_id_desktop` atomically checks/claims `scheduled -> sending`
         // and returns `NotScheduled` if already cancelled or flushed, while surfacing real DB errors
         // so the compose tab never hangs silently.
-        match deliver_outbox_id_desktop(&app_bg, &st, &oid_bg).await {
+        match deliver_outbox_id_desktop(Some(&app_bg), &st, &oid_bg).await {
             Ok(out) => {
                 let _ = app_bg.emit(
                     "outbox-send-result",
@@ -899,7 +902,7 @@ pub(crate) async fn flush_scheduled_outbox_ui(
     let mut flushed = 0usize;
     let is_zh = state.is_zh();
     for oid in scheduled_ids {
-        match deliver_outbox_id_desktop(&app, &state, &oid).await {
+        match deliver_outbox_id_desktop(Some(&app), &state, &oid).await {
             Ok(out) => {
                 flushed += 1;
                 let _ = app.emit(
@@ -1004,14 +1007,29 @@ pub(crate) async fn list_outbox_messages(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub(crate) async fn retry_outbox_message(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-    outbox_id: String,
+fn decode_outbox_addr_field(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(trimmed) {
+        return list
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    trimmed.to_string()
+}
+
+pub(crate) async fn retry_outbox_message_inner(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    outbox_id: &str,
 ) -> Result<SendEmailOutput, String> {
     let pool = state.db_pool.clone();
-    let oid = outbox_id.clone();
+    let oid = outbox_id.to_string();
     let requeued = tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
         store
@@ -1026,9 +1044,174 @@ pub(crate) async fn retry_outbox_message(
             .into());
     }
     let is_zh = state.is_zh();
-    deliver_outbox_id_desktop(&app, &state, &outbox_id)
+    deliver_outbox_id_desktop(app, state, outbox_id)
         .await
         .map_err(|e| e.into_ipc_string(is_zh))
+}
+
+#[tauri::command]
+pub(crate) async fn retry_outbox_message(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    outbox_id: String,
+) -> Result<SendEmailOutput, String> {
+    retry_outbox_message_inner(Some(&app), &state, &outbox_id).await
+}
+
+pub(crate) async fn move_outbox_to_draft_inner(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    outbox_id: String,
+) -> Result<Draft, String> {
+    let pool = state.db_pool.clone();
+    let data_dir = state.data_dir.clone();
+    let is_zh = state.is_zh();
+    let draft = tokio::task::spawn_blocking(move || -> Result<Draft, String> {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let Some(row) = store.get_outbox_message(&outbox_id).map_err(|e| e.to_string())? else {
+            return Err(if is_zh {
+                "找不到该发件箱记录"
+            } else {
+                "Outbox message not found"
+            }
+            .into());
+        };
+        let Some(prev_status) = store
+            .claim_outbox_for_move_to_draft(&outbox_id)
+            .map_err(|e| e.to_string())?
+        else {
+            return Err(if is_zh {
+                "该发件箱记录正在发送或已处理，无法改回草稿"
+            } else {
+                "Outbox item is already being sent or resolved and cannot be moved to drafts"
+            }
+            .into());
+        };
+
+        let result = (|| -> Result<Draft, String> {
+            let eml_store = EmlStore::new(&data_dir).map_err(|e| e.to_string())?;
+            let raw_eml = (!row.eml_rel_path.trim().is_empty())
+                .then(|| eml_store.read_outbox_eml(&row.eml_rel_path).ok())
+                .flatten();
+
+            let parsed = raw_eml.as_deref().map(|bytes| {
+                parse_eml_bytes(
+                    bytes,
+                    ParseEmlParams {
+                        id: format!("draft_restore_{}", Uuid::new_v4().simple()),
+                        account_id: &row.account_id,
+                        folder_id: "drafts",
+                        imap_uid: None,
+                        eml_rel_path: String::new(),
+                        content_sha256: row.content_sha256.clone(),
+                        is_read: true,
+                        is_starred: false,
+                    },
+                )
+            });
+
+            let existing_draft = row
+                .draft_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|did| store.get_draft(did).ok().flatten());
+
+            let draft_id = existing_draft
+                .as_ref()
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| format!("dft_{}", Uuid::new_v4().simple()));
+
+            let to_addrs = decode_outbox_addr_field(&row.to_addrs);
+            let cc_addrs = decode_outbox_addr_field(&row.cc_addrs);
+            let bcc_addrs = decode_outbox_addr_field(&row.bcc_addrs);
+            let text_body = parsed
+                .as_ref()
+                .map(|p| p.text_body.clone())
+                .or_else(|| existing_draft.as_ref().map(|d| d.text_body.clone()))
+                .unwrap_or_default();
+            let html_body = parsed
+                .as_ref()
+                .and_then(|p| p.html_body.clone())
+                .or_else(|| existing_draft.as_ref().map(|d| d.html_body.clone()))
+                .unwrap_or_else(|| text_body.clone());
+            let in_reply_to = parsed
+                .as_ref()
+                .and_then(|p| p.header.in_reply_to.clone())
+                .or_else(|| existing_draft.as_ref().and_then(|d| d.in_reply_to.clone()));
+
+            let restored = Draft {
+                id: draft_id.clone(),
+                account_id: row.account_id.clone(),
+                to_addrs,
+                cc_addrs,
+                bcc_addrs,
+                subject: row.subject.clone(),
+                html_body,
+                text_body,
+                in_reply_to,
+                updated_at: Utc::now().timestamp(),
+            };
+            store.save_draft(&restored).map_err(|e| e.to_string())?;
+
+            // Re-stage attachments from the staged outbox .eml when creating a new draft
+            // (existing drafts keep their already-staged attachments if present).
+            if existing_draft.is_none()
+                && let (Some(raw), Some(p)) = (raw_eml.as_deref(), parsed.as_ref())
+                && !p.attachments.is_empty()
+            {
+                let mut staged_metas = Vec::new();
+                for att in &p.attachments {
+                    if let Some((fname, bytes)) = extract_attachment_bytes(raw, att.part_index) {
+                        let att_id = format!("datt_{}", Uuid::new_v4().simple());
+                        let safe_name = sanitize_windows_filename(&fname);
+                        let rel = eml_store
+                            .write_draft_attachment(&draft_id, &att_id, &safe_name, &bytes)
+                            .map_err(|e| e.to_string())?;
+                        staged_metas.push(DraftAttachmentMeta {
+                            id: att_id,
+                            draft_id: draft_id.clone(),
+                            filename: safe_name,
+                            content_type: att.content_type.clone(),
+                            size_bytes: bytes.len() as u64,
+                            staging_rel_path: rel,
+                            content_id: att.content_id.clone(),
+                            is_inline: att.is_inline,
+                        });
+                    }
+                }
+                if !staged_metas.is_empty() {
+                    let _ = store.replace_draft_attachments(&draft_id, &staged_metas);
+                }
+            }
+
+            let _ = store.delete_outbox_message(&outbox_id);
+            if !row.eml_rel_path.trim().is_empty() {
+                let _ = eml_store.delete_outbox_eml(&row.eml_rel_path);
+            }
+            Ok(restored)
+        })();
+
+        if result.is_err() {
+            let _ = store.restore_claimed_outbox_status(&outbox_id, prev_status);
+        }
+        result
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if let Some(app_handle) = app {
+        let _ = app_handle.emit("mailbox-updated", ());
+    }
+    Ok(draft)
+}
+
+#[tauri::command]
+pub(crate) async fn move_outbox_to_draft(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    outbox_id: String,
+) -> Result<Draft, String> {
+    move_outbox_to_draft_inner(Some(&app), &state, outbox_id).await
 }
 
 #[tauri::command]

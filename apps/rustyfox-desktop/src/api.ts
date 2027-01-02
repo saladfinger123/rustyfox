@@ -630,6 +630,11 @@ export const api = {
     return (await getPreviewApi()).retryOutboxMessage(outboxId);
   },
 
+  async moveOutboxToDraft(outboxId: string): Promise<Draft> {
+    if (isTauriRuntime()) return commands.moveOutboxToDraft(outboxId);
+    return (await getPreviewApi()).moveOutboxToDraft(outboxId);
+  },
+
   discardOutboxMessage: bridge("discardOutboxMessage"),
 
   async subscribeOutboxSendResult(handler: (evt: OutboxSendEvent) => void): Promise<() => void> {
@@ -637,6 +642,13 @@ export const api = {
       return listen<OutboxSendEvent>("outbox-send-result", (ev) => handler(ev.payload));
     }
     return (await getPreviewApi()).subscribeOutboxSendResult(handler);
+  },
+
+  async subscribeOutboxRecovered(handler: (count: number) => void): Promise<() => void> {
+    if (isTauriRuntime()) {
+      return listen<number>("outbox-recovered", (ev) => handler(ev.payload));
+    }
+    return () => {};
   },
 
   async syncAccount(accountId: string): Promise<SyncSummary> {

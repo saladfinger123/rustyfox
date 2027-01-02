@@ -85,6 +85,7 @@ export const commands = {
 	checkOutgoingRecipients: (accountId: string, toAddrs: string[], ccAddrs: string[], bccAddrs: string[], inReplyTo: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OutgoingWarning_Serialize[]>("check_outgoing_recipients", { accountId, toAddrs, ccAddrs, bccAddrs, inReplyTo }, options),
 	listOutboxMessages: (accountId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<OutboxMessage_Serialize[]>("list_outbox_messages", { accountId }, options),
 	retryOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("retry_outbox_message", { outboxId }, options),
+	moveOutboxToDraft: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("move_outbox_to_draft", { outboxId }, options),
 	discardOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("discard_outbox_message", { outboxId }, options),
 	syncAccountUi: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_account_ui", { accountId }, options),
 	syncFolderUi: (accountId: string, folderId: string, includeSubfolders: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_ui", { accountId, folderId, includeSubfolders }, options),
@@ -1517,7 +1518,7 @@ export type OutboxMessage_Serialize = {
 	updated_at: number,
 };
 
-export type OutboxStatus = "scheduled" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
+export type OutboxStatus = "scheduled" | "interrupted_scheduled" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
 
 export type OutgoingWarning = OutgoingWarning_Serialize | OutgoingWarning_Deserialize;
 

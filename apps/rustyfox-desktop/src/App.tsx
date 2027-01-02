@@ -65,6 +65,7 @@ import {
   type LabelRenameModalState,
 } from "./components/WorkspaceModals";
 import { McpApprovalModal } from "./components/McpApprovalModal";
+import { InterruptedOutboxBanner } from "./components/InterruptedOutboxBanner";
 import { useMailbox } from "./hooks/useMailbox";
 import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
@@ -362,6 +363,7 @@ export function App() {
   >(null);
   const [pendingImapOps, setPendingImapOps] = useState<PendingImapOp[]>([]);
   const [failedOutbox, setFailedOutbox] = useState<OutboxMessage[]>([]);
+  const [interruptedOutbox, setInterruptedOutbox] = useState<OutboxMessage[]>([]);
   const [mcpApprovals, setMcpApprovals] = useState<import("./types").ApprovalRequestPayload[]>([]);
 
   useEffect(() => {
@@ -429,6 +431,7 @@ export function App() {
       ]);
       setPendingImapOps(ops);
       setFailedOutbox(outbox.filter((o) => o.status === "failed" || o.status === "unknown"));
+      setInterruptedOutbox(outbox.filter((o) => o.status === "interrupted_scheduled"));
     } catch {
       // ignore background poll errors
     }
@@ -437,19 +440,30 @@ export function App() {
   useEffect(() => {
     void refreshUnsyncedOps();
     let cancelled = false;
-    let unsub: (() => void) | undefined;
+    let unsubResult: (() => void) | undefined;
+    let unsubRecovered: (() => void) | undefined;
     void api
       .subscribeOutboxSendResult(() => {
         if (!cancelled) void refreshUnsyncedOps();
       })
       .then((fn) => {
         if (cancelled) fn();
-        else unsub = fn;
+        else unsubResult = fn;
+      })
+      .catch(() => {});
+    void api
+      .subscribeOutboxRecovered(() => {
+        if (!cancelled) void refreshUnsyncedOps();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubRecovered = fn;
       })
       .catch(() => {});
     return () => {
       cancelled = true;
-      if (unsub) unsub();
+      if (unsubResult) unsubResult();
+      if (unsubRecovered) unsubRecovered();
     };
   }, [refreshUnsyncedOps]);
 
@@ -501,6 +515,20 @@ export function App() {
         await refreshUnsyncedOps();
       } catch (err) {
         toast.error(String(err));
+      }
+    },
+    [lang, refreshUnsyncedOps],
+  );
+
+  const handleMoveOutboxToDraft = useCallback(
+    async (outboxId: string) => {
+      try {
+        await api.moveOutboxToDraft(outboxId);
+        toast.info(translate(lang, "outbox.interruptedMovedToDraftToast"));
+        await refreshUnsyncedOps();
+      } catch (err) {
+        toast.error(String(err));
+        await refreshUnsyncedOps();
       }
     },
     [lang, refreshUnsyncedOps],
@@ -2082,6 +2110,23 @@ export function App() {
             </button>
           </div>
         </div>
+      )}
+
+      {interruptedOutbox.length > 0 && (
+        <InterruptedOutboxBanner
+          items={interruptedOutbox}
+          accounts={mailbox.accounts}
+          onSendNow={async (outboxId) => {
+            await handleRetryOutboxItem(outboxId);
+            await mailbox.refreshMessages();
+            await mailbox.refreshDraftCounts();
+          }}
+          onMoveToDraft={async (outboxId) => {
+            await handleMoveOutboxToDraft(outboxId);
+            await mailbox.refreshDraftCounts();
+            await mailbox.refreshMessages();
+          }}
+        />
       )}
 
       {/* Main Body — Keep each Compose tab mounted with its own key to preserve isolated editor & undo stack */}

@@ -6124,3 +6124,94 @@ use crate::EmlStore;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn startup_outbox_recovery_pauses_scheduled_rows_without_auto_sending() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account {
+            id: "acc_outbox_rec".into(),
+            kind: AccountKind::Imap,
+            email: "alice@example.com".into(),
+            display_name: "Alice".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "alice@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+
+        for (id, subj) in [("out_s1", "Pending One"), ("out_s2", "Pending Two")] {
+            store
+                .enqueue_outbox_message(&crate::NewOutboxMessage {
+                    id: id.into(),
+                    account_id: acct.id.clone(),
+                    rfc_message_id: format!("<{id}@example.com>"),
+                    subject: subj.into(),
+                    to_addrs: "[\"bob@example.com\"]".into(),
+                    cc_addrs: "[]".into(),
+                    bcc_addrs: "[]".into(),
+                    eml_rel_path: format!("Outbox/{id}.eml"),
+                    content_sha256: format!("sha_{id}"),
+                    not_before: 1_700_000_000,
+                    draft_id: None,
+                    sent_folder_imap: Some("Sent".into()),
+                })
+                .unwrap();
+        }
+        store
+            .enqueue_outbox_message(&crate::NewOutboxMessage {
+                id: "out_sending".into(),
+                account_id: acct.id.clone(),
+                rfc_message_id: "<sending@example.com>".into(),
+                subject: "In Flight".into(),
+                to_addrs: "[\"bob@example.com\"]".into(),
+                cc_addrs: "[]".into(),
+                bcc_addrs: "[]".into(),
+                eml_rel_path: "Outbox/sending.eml".into(),
+                content_sha256: "sha_sending".into(),
+                not_before: 1_700_000_000,
+                draft_id: None,
+                sent_folder_imap: Some("Sent".into()),
+            })
+            .unwrap();
+        assert!(store.claim_outbox_for_sending("out_sending").unwrap());
+
+        assert_eq!(store.recover_interrupted_sending_outbox().unwrap(), 1);
+        assert_eq!(store.recover_interrupted_scheduled_outbox().unwrap(), 2);
+        assert_eq!(
+            store
+                .get_outbox_message("out_sending")
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::OutboxStatus::Unknown
+        );
+        assert_eq!(
+            store.get_outbox_message("out_s1").unwrap().unwrap().status,
+            crate::OutboxStatus::InterruptedScheduled
+        );
+        assert_eq!(
+            store.get_outbox_message("out_s2").unwrap().unwrap().status,
+            crate::OutboxStatus::InterruptedScheduled
+        );
+        assert!(
+            store.list_due_scheduled_outbox(i64::MAX).unwrap().is_empty(),
+            "startup recovery must leave zero auto-sendable scheduled outbox rows"
+        );
+        // Paused rows cannot be claimed automatically without explicit user action.
+        assert!(!store.claim_outbox_for_sending("out_s1").unwrap());
+        // Manual confirmation requeues exactly once.
+        assert!(store.requeue_outbox_for_manual_retry("out_s1").unwrap());
+        assert!(!store.requeue_outbox_for_manual_retry("out_s1").unwrap());
+        // Move-to-draft claim is atomic and mutually exclusive with requeue.
+        assert_eq!(
+            store.claim_outbox_for_move_to_draft("out_s2").unwrap(),
+            Some(crate::OutboxStatus::InterruptedScheduled)
+        );
+        assert!(!store.requeue_outbox_for_manual_retry("out_s2").unwrap());
+    }
