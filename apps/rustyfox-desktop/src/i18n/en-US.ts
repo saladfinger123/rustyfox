@@ -923,7 +923,7 @@ export const enUS: Record<I18nKey, string> = {
   "sig.defaultReplyUpdated": "Updated default signature for replies & forwards",
   "sig.defaultUpdateFailed": "Failed to update default signature: {err}",
   "sig.perAccountTitle": "Per-Account Default Signatures",
-  "sig.perAccountDesc": "Assign distinct signatures for new emails vs replies/forwards; inserted cleanly with standard separator above quotes.",
+  "sig.perAccountDesc": "Assign distinct signatures for new emails vs replies/forwards; inserted cleanly above quotes with a per-signature separator toggle.",
   "sig.globalDefaultRowTitle": "Global Default Signature",
   "sig.globalDefaultRowDesc": "Used by accounts without an override",
   "sig.onlyAccountScopedNote": "Account-scoped signatures only; assign global templates in Global Default above",

@@ -129,13 +129,19 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
   if (tabParam === "compose") {
     const title = translate(lang, "tab.previewComposeTitle");
     const kindParam = getPreviewQueryParam("composeKind");
-    const composeKind: "new" | "reply" =
-      kindParam === "new" || getPreviewQueryParam("dropdown") === "1" ? "new" : "reply";
+    const composeKind: "new" | "reply" | "draft" =
+      kindParam === "draft"
+        ? "draft"
+        : kindParam === "new" || getPreviewQueryParam("dropdown") === "1"
+          ? "new"
+          : "reply";
     const sigPreview = getPreviewQueryParam("sigPreview") === "1";
     const previewLogoPng =
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAAoCAYAAAA16j4lAAAA40lEQVR42u3b3QnCMBSA0T67gBO4hHM4giO4heu4X0REKCK1f9F703Phey89LQk07UopndrNTQAswIoPvD+cSo1ux93ogCQEnoIMJCnwWGQgiYHHIANJDvwNGUgDwEPIQAIDP2Yp8tCF/vIBzN7qwP1Zggw4IPCnmYsMuEHgPjLgRoFfyIAbBn6/MAXZRQMGDDgD8BoDOCjwmjMXeMpnx2z9FbjGAA4E7A3eAHCENRiwXbQAAwYMGDDgCsDny7XoGWDAMU50AE4CPOdMljW44VOVgAELsAALMGDA/vAXYAFWDeA79G8kAxU3nIgAAAAASUVORK5CYII=";
     const previewBusinessSig = `<table cellpadding="0" cellspacing="0" border="0" width="520" bgcolor="#ffffff" style="border-collapse: collapse; font-family: 'Segoe UI', Arial, 'Microsoft YaHei', sans-serif; color: #1f2937;"><tbody><tr><td width="136" valign="top" align="left" style="padding: 4px 14px 4px 0; border-right: 2px solid #b43a0a;"><img src="${previewLogoPng}" width="120" height="40" alt="Northstar Process Ltd." style="display: block; border: 0;"></td><td valign="top" style="padding-left: 14px;"><table cellpadding="0" cellspacing="0" border="0" width="100%"><tbody><tr><td style="font-size: 15px; font-weight: bold; color: #172554; padding-bottom: 2px;">Lin Chen · 林晨</td></tr><tr><td style="font-size: 12px; color: #475569; padding-bottom: 6px;">Principal Systems Engineer · Northstar Process Ltd.</td></tr><tr><td style="font-size: 12px; color: #334155;">Tel: +1 555-0142 &nbsp;|&nbsp; <a href="https://northstar.example.com" rel="noopener noreferrer" style="color: #0b63a8; text-decoration: none;">northstar.example.com</a></td></tr></tbody></table></td></tr></tbody></table>`;
-    const baseHtml = translate(lang, "tab.previewComposeHtml");
+    const baseHtml = sigPreview
+      ? "<p>Alex 你好，</p><p>本周的工程排期与接口清单已核对完成，详见下方说明，如有调整请随时联系。</p>"
+      : translate(lang, "tab.previewComposeHtml");
     const previewHtml = sigPreview
       ? `${baseHtml}${buildSignatureMarkerHtml({
           sigId: "sig_demo_formal",
@@ -150,16 +156,23 @@ function buildInitialTabs(lang: ResolvedLanguage): { tabs: WorkspaceTab[]; activ
     base.push({
       id: "cmp_preview",
       kind: "compose",
-      title,
+      title: sigPreview ? "Q2 Engineering Schedule" : title,
       closable: true,
       compose: {
         accountId: "demo_acc_1",
         to: "alex@beacon.example.com",
         cc: "ops@northstar.example.com",
         bcc: "",
-        subject: composeKind === "reply" && sigPreview ? "Re: Q2 Engineering Schedule" : title,
+        subject:
+          sigPreview
+            ? composeKind === "reply"
+              ? "Re: Q2 Engineering Schedule"
+              : "Q2 Engineering Schedule"
+            : title,
         htmlBody: previewHtml,
-        textBody: translate(lang, "tab.previewComposeText"),
+        textBody: sigPreview
+          ? "Alex 你好，\n本周的工程排期与接口清单已核对完成，详见下方说明，如有调整请随时联系。"
+          : translate(lang, "tab.previewComposeText"),
         quotedHtml: previewQuoted,
         signatureId: sigPreview ? "sig_demo_formal" : null,
         references: [],

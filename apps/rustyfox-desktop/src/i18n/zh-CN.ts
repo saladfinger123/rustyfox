@@ -921,7 +921,7 @@ export const zhCN = {
   "sig.defaultReplyUpdated": "已更新回复/转发默认签名",
   "sig.defaultUpdateFailed": "更新默认签名失败：{err}",
   "sig.perAccountTitle": "按账户分配默认签名",
-  "sig.perAccountDesc": "新建邮件与回复/转发可分别指定不同签名，发信时自动插入在正文底部与引用块上方（带规范分隔线）。",
+  "sig.perAccountDesc": "新建邮件与回复/转发可分别指定不同签名，发信时自动插入在正文底部与引用块上方；分隔线可按签名单独开关。",
   "sig.globalDefaultRowTitle": "全局默认签名",
   "sig.globalDefaultRowDesc": "未单独指定的账户将使用此签名",
   "sig.onlyAccountScopedNote": "仅该账户签名；如需全局通用请在下方新建后分配至全局默认",
