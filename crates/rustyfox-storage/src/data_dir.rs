@@ -276,8 +276,9 @@ fn encode_sqlite_uri_path(path: &Path) -> String {
         .strip_prefix("//?/UNC/")
         .or_else(|| raw.strip_prefix("//?/unc/"))
     {
-        // Verbatim UNC path `\\?\UNC\server\share\...` -> `file://server/share/...`
-        ("file://", rest)
+        // SQLite URI parser rejects non-empty/non-localhost authority, so Windows UNC paths
+        // must use an empty authority followed by `//server/share/...`: `file:////server/share/...`.
+        ("file:////", rest)
     } else if let Some(rest) = raw.strip_prefix("//?/") {
         // Verbatim local drive path `\\?\C:\...` -> `file:///C:/...`
         if rest.starts_with('/') {
@@ -286,8 +287,8 @@ fn encode_sqlite_uri_path(path: &Path) -> String {
             ("file:///", rest)
         }
     } else if let Some(rest) = raw.strip_prefix("//") {
-        // Standard Windows UNC path `\\server\share\...` -> `file://server/share/...`
-        ("file://", rest)
+        // Standard Windows UNC path `\\server\share\...` -> `file:////server/share/...`
+        ("file:////", rest)
     } else if raw.starts_with('/') {
         ("file://", raw.as_str())
     } else {
@@ -312,21 +313,24 @@ fn encode_sqlite_uri_path(path: &Path) -> String {
     out
 }
 
+fn open_db_immutable_readonly(db_path: &Path) -> Result<Connection, rusqlite::Error> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let uri = format!("{}?mode=ro&immutable=1", encode_sqlite_uri_path(db_path));
+    Connection::open_with_flags(&uri, flags)
+}
+
 fn open_db_strictly_readonly(db_path: &Path) -> Result<Connection, rusqlite::Error> {
     let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
     let has_nonempty_wal = std::fs::symlink_metadata(&wal_path)
         .map(|m| m.is_file() && m.len() > 0)
         .unwrap_or(false);
 
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_URI;
-
     if !has_nonempty_wal {
         // When no active WAL exists, open with `immutable=1` so SQLite never creates `-shm`/`-wal`
         // sidecar files during read-only probing.
-        let uri = format!("{}?mode=ro&immutable=1", encode_sqlite_uri_path(db_path));
-        if let Ok(conn) = Connection::open_with_flags(&uri, flags) {
+        if let Ok(conn) = open_db_immutable_readonly(db_path) {
             return Ok(conn);
         }
     }
@@ -1162,17 +1166,17 @@ mod tests {
         let unc_uri = encode_sqlite_uri_path(Path::new(r"\\fileserver\mail share\测试\rustyfox.db"));
         assert_eq!(
             unc_uri,
-            "file://fileserver/mail%20share/%E6%B5%8B%E8%AF%95/rustyfox.db"
+            "file:////fileserver/mail%20share/%E6%B5%8B%E8%AF%95/rustyfox.db"
         );
         let verbatim_unc =
             encode_sqlite_uri_path(Path::new(r"\\?\UNC\fileserver\mail share\rustyfox.db"));
         assert_eq!(
             verbatim_unc,
-            "file://fileserver/mail%20share/rustyfox.db"
+            "file:////fileserver/mail%20share/rustyfox.db"
         );
 
         // 2. Real read-only probe on a directory containing Chinese, space, `#`, and `%`
-        //    must succeed via immutable=1 URI without creating `-shm` or `-wal` sidecars.
+        //    must open directly via immutable=1 URI (not fallback) without creating `-shm`/`-wal`.
         let root = temp_root("uri_readonly_cjk");
         let dir = root.join("中文 空格 #hash %25 目录");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1184,11 +1188,92 @@ mod tests {
         let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
         assert!(!shm_path.exists() && !wal_path.exists());
 
+        let imm_conn = open_db_immutable_readonly(&db_path)
+            .expect("immutable=1 URI open itself must succeed on Unicode/#/% path");
+        let count: i64 = imm_conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(imm_conn);
+
         let probe = probe_data_dir(&dir);
         assert!(probe.db_readable, "probe must read DB in Unicode/#/% dir: {probe:?}");
         assert!(
             !shm_path.exists() && !wal_path.exists(),
             "immutable=1 probe must not create sidecars: shm={}, wal={}",
+            shm_path.exists(),
+            wal_path.exists()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_db_immutable_readonly_supports_windows_unc_path() {
+        let root = temp_root("uri_readonly_unc");
+        let dir = root.join("中文 #1 %25");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        {
+            let _store = StorageStore::open_file(&db_path).unwrap();
+        }
+        let shm_path = PathBuf::from(format!("{}-shm", db_path.to_string_lossy()));
+        let wal_path = PathBuf::from(format!("{}-wal", db_path.to_string_lossy()));
+        assert!(!shm_path.exists() && !wal_path.exists());
+
+        let raw = db_path.to_string_lossy();
+        let bytes = raw.as_bytes();
+        let unc_path = if bytes.len() >= 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            PathBuf::from(format!(r"\\127.0.0.1\{drive}$\{}", &raw[3..]))
+        } else {
+            eprintln!("[skip] temp path is not drive-rooted, skipping live UNC SQLite test: {raw}");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+
+        if let Err(err) = std::fs::metadata(&unc_path) {
+            eprintln!(
+                "[skip] Windows admin share unavailable for live UNC SQLite open ({}): {err}",
+                unc_path.display()
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let imm_conn = open_db_immutable_readonly(&unc_path).unwrap_or_else(|e| {
+            panic!(
+                "immutable=1 URI open failed on UNC path {} (uri={}): {e}",
+                unc_path.display(),
+                encode_sqlite_uri_path(&unc_path)
+            )
+        });
+        let count: i64 = imm_conn
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        drop(imm_conn);
+
+        // Also verify verbatim UNC `\\?\UNC\127.0.0.1\<drive>$\...` opens via immutable=1 URI.
+        let drive = (bytes[0] as char).to_ascii_uppercase();
+        let verbatim_unc = PathBuf::from(format!(r"\\?\UNC\127.0.0.1\{drive}$\{}", &raw[3..]));
+        let imm_conn2 = open_db_immutable_readonly(&verbatim_unc).unwrap_or_else(|e| {
+            panic!(
+                "immutable=1 URI open failed on verbatim UNC path {} (uri={}): {e}",
+                verbatim_unc.display(),
+                encode_sqlite_uri_path(&verbatim_unc)
+            )
+        });
+        let count2: i64 = imm_conn2
+            .query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count2, 0);
+        drop(imm_conn2);
+
+        assert!(
+            !shm_path.exists() && !wal_path.exists(),
+            "immutable=1 UNC open must not create sidecars: shm={}, wal={}",
             shm_path.exists(),
             wal_path.exists()
         );
