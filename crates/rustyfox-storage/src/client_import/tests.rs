@@ -1839,3 +1839,156 @@ proptest::proptest! {
         let _ = extract_mork_folder_name(&raw);
     }
 }
+
+#[test]
+fn manual_profiles_ini_stays_within_selected_dir_while_auto_discovery_allows_local_absolute_only() {
+    let sb = TestSandbox::new("profiles-ini-boundaries");
+    let outside_prof = sb.path().join("outside_prof");
+    let outside_lf = outside_prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&outside_lf).unwrap();
+    fs::write(
+        outside_lf.join("Inbox"),
+        make_mbox_entry("out-1", "Outside Secret", "must not escape", "0001"),
+    )
+    .unwrap();
+    fs::write(outside_prof.join("prefs.js"), "").unwrap();
+
+    // Case A: Manual selection (`inspect_manual_profile_dir`) with `profiles.ini`
+    let picked = sb.path().join("picked_root");
+    let inside_prof = picked.join("Profiles").join("inside.default");
+    let inside_lf = inside_prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&inside_lf).unwrap();
+    fs::write(
+        inside_lf.join("Inbox"),
+        make_mbox_entry("in-1", "Inside Mail", "allowed inside picked dir", "0001"),
+    )
+    .unwrap();
+    fs::write(inside_prof.join("prefs.js"), "").unwrap();
+
+    fs::write(
+        picked.join("profiles.ini"),
+        format!(
+            "[Profile0]\nName=Escaped\nIsRelative=0\nPath={}\n\n\
+             [Profile1]\nName=ContainedAbs\nIsRelative=0\nPath={}\n",
+            outside_prof.to_string_lossy(),
+            inside_prof.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+    let manual_found = inspect_manual_profile_dir(&picked, &env, &HashSet::new());
+    assert!(
+        !manual_found.iter().any(|p| p.summary.profile_name == "Escaped"),
+        "manual inspect_directory must reject IsRelative=0 outside selected directory"
+    );
+    assert!(
+        manual_found
+            .iter()
+            .any(|p| p.summary.profile_name == "ContainedAbs"),
+        "manual inspect_directory should still accept IsRelative=0 contained inside selected directory"
+    );
+
+    // Case B: Auto-discovery (`discover_clients`) preserves local absolute paths (`IsRelative=0`),
+    // while rejecting UNC and device paths in `profiles.ini`.
+    let appdata = sb.path().join("appdata");
+    let tb_root = appdata.join("Thunderbird");
+    fs::create_dir_all(&tb_root).unwrap();
+    let local_abs_prof = sb.path().join("custom_local_profile");
+    let local_abs_lf = local_abs_prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&local_abs_lf).unwrap();
+    fs::write(
+        local_abs_lf.join("Inbox"),
+        make_mbox_entry("abs-1", "Custom Local", "local absolute ok", "0001"),
+    )
+    .unwrap();
+    fs::write(local_abs_prof.join("prefs.js"), "").unwrap();
+
+    let local_abs_str = local_abs_prof.to_string_lossy();
+    let unc_loopback = local_abs_str
+        .strip_prefix("C:\\")
+        .or_else(|| local_abs_str.strip_prefix("c:\\"))
+        .map(|rest| format!(r"\\127.0.0.1\C$\{rest}"))
+        .unwrap_or_else(|| r"\\127.0.0.1\C$\nonexistent".to_string());
+
+    fs::write(
+        tb_root.join("profiles.ini"),
+        format!(
+            "[Profile0]\nName=LocalAbs\nIsRelative=0\nPath={}\n\n\
+             [Profile1]\nName=UncPath\nIsRelative=0\nPath={}\n\n\
+             [Profile2]\nName=DevicePath\nIsRelative=0\nPath=\\\\.\\{}\n",
+            local_abs_prof.to_string_lossy(),
+            unc_loopback,
+            local_abs_prof.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let auto_env = DiscoveryEnvironment::with_roots(appdata);
+    let auto_found = discover_clients(&auto_env, &HashSet::new());
+    assert!(
+        auto_found.iter().any(|p| p.summary.profile_name == "LocalAbs"),
+        "auto-discovery must preserve normal local IsRelative=0 absolute paths"
+    );
+    assert!(
+        !auto_found.iter().any(|p| p.summary.profile_name == "UncPath"),
+        "auto-discovery must reject UNC paths from profiles.ini"
+    );
+    assert!(
+        !auto_found.iter().any(|p| p.summary.profile_name == "DevicePath"),
+        "auto-discovery must reject Windows device paths from profiles.ini"
+    );
+}
+
+#[test]
+fn verify_profile_dir_rejects_unc_and_device_paths_while_manual_share_picker_stays_compatible() {
+    let sb = TestSandbox::new("unc-and-device-guard");
+    let prof = sb.path().join("share_prof");
+    let lf = prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&lf).unwrap();
+    fs::write(
+        lf.join("Inbox"),
+        make_mbox_entry("unc-1", "Share Mail", "from loopback share", "0001"),
+    )
+    .unwrap();
+    fs::write(prof.join("prefs.js"), "").unwrap();
+
+    let unc_candidates = [
+        r"\\127.0.0.1\C$\Windows",
+        r"\\?\UNC\127.0.0.1\C$\Windows",
+        "//127.0.0.1/C$/Windows",
+        r"\\.\C:\Windows",
+        r"\\?\GlobalRoot\Device\HarddiskVolume1",
+    ];
+    for candidate in unc_candidates {
+        let res = super::verify_profile_dir_not_symlink(Path::new(candidate));
+        assert!(
+            res.is_err(),
+            "verify_profile_dir_not_symlink must reject UNC/device path: {candidate}"
+        );
+    }
+
+    // If loopback admin share `\\127.0.0.1\C$\...` is reachable on this machine, verify that a
+    // user-selected network share in manual inspection still works cleanly.
+    #[cfg(windows)]
+    {
+        let prof_str = prof.to_string_lossy();
+        if let Some(rest) = prof_str
+            .strip_prefix("C:\\")
+            .or_else(|| prof_str.strip_prefix("c:\\"))
+        {
+            let loopback_share = PathBuf::from(format!(r"\\127.0.0.1\C$\{rest}"));
+            if fs::metadata(&loopback_share).is_ok() {
+                let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+                let found = inspect_manual_profile_dir(&loopback_share, &env, &HashSet::new());
+                assert_eq!(
+                    found.len(),
+                    1,
+                    "user-selected UNC network share should remain importable via manual picker"
+                );
+            } else {
+                eprintln!("skipping live loopback share check: admin share unavailable");
+            }
+        }
+    }
+}

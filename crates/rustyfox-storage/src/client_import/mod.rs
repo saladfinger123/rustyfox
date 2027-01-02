@@ -481,7 +481,7 @@ pub fn authorize_external_account_dir(
     account_id: &str,
     approved_dir: &Path,
 ) -> Result<DiscoveredProfileSummary, StorageError> {
-    let safe_dir = verify_profile_dir_not_symlink(approved_dir)
+    let safe_dir = verify_user_selected_profile_dir(approved_dir)
         .map_err(|reason| StorageError::InvalidInput(format!("unsafe_external_dir:{reason}")))?;
 
     let acct_idx = profile
@@ -854,9 +854,76 @@ pub(crate) fn is_forbidden_credential_file(name: &str) -> bool {
     )
 }
 
+/// Returns `true` for Windows device namespace paths (`\\.\...`, `\\?\GlobalRoot\...`,
+/// `\\?\PIPE\...`, or raw non-disk/non-UNC verbatim device prefixes).
+pub(crate) fn is_windows_device_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let norm = raw.replace('/', "\\").to_ascii_lowercase();
+    if norm.starts_with(r"\\.\")
+        || norm.starts_with(r"\\?\globalroot")
+        || norm.starts_with(r"\\?\pipe")
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if let Some(Component::Prefix(p)) = path.components().next()
+            && matches!(p.kind(), Prefix::DeviceNS(_) | Prefix::Verbatim(_))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` for UNC network paths (`\\server\share`, `\\?\UNC\...`, `//server/share`),
+/// Windows device paths (`\\.\...`, `\\?\GlobalRoot\...`), or raw verbatim `\\?\...` paths
+/// that must never be accepted from untrusted configuration files.
+pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
+    if is_windows_device_path(path) {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if let Some(Component::Prefix(p)) = path.components().next()
+            && matches!(
+                p.kind(),
+                Prefix::UNC(..)
+                    | Prefix::VerbatimUNC(..)
+                    | Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+                    | Prefix::VerbatimDisk(_)
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_verbatim_disk_prefix(path: &Path) -> Option<PathBuf> {
+    let s = path.to_str()?;
+    let rest = s.strip_prefix(r"\\?\")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        Some(PathBuf::from(rest))
+    } else {
+        None
+    }
+}
+
 /// Verify that `target` does not traverse symlinks/NTFS junctions and remains strictly within
 /// `jail_root`.
 pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<PathBuf, String> {
+    if is_windows_device_path(target) {
+        return Err("refusing Windows device path".to_string());
+    }
     let root_meta =
         std::fs::symlink_metadata(jail_root).map_err(|_| "jail root unavailable".to_string())?;
     if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
@@ -864,6 +931,7 @@ pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<Pat
     }
     let canon_root =
         std::fs::canonicalize(jail_root).map_err(|_| "cannot canonicalize jail root".to_string())?;
+    let plain_canon_root = strip_verbatim_disk_prefix(&canon_root);
 
     // Build an absolute candidate without following symlinks on any component.
     let candidate = if target.is_absolute() {
@@ -892,6 +960,12 @@ pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<Pat
     let rel = normalized
         .strip_prefix(jail_root)
         .or_else(|_| normalized.strip_prefix(&canon_root))
+        .or_else(|_| {
+            plain_canon_root
+                .as_deref()
+                .ok_or(())
+                .and_then(|plain| normalized.strip_prefix(plain).map_err(|_| ()))
+        })
         .map_err(|_| "path outside profile boundary".to_string())?;
 
     let mut cur = jail_root.to_path_buf();
@@ -918,10 +992,7 @@ pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<Pat
     Ok(canon_target)
 }
 
-/// Check that a profile directory itself (which may be an absolute path from `profiles.ini` or
-/// manually chosen via system dialog) has no symlink/junction components on its leaf or ancestors
-/// within its root, and is a regular directory.
-pub(crate) fn verify_profile_dir_not_symlink(dir: &Path) -> Result<PathBuf, String> {
+fn verify_profile_dir_not_symlink_inner(dir: &Path) -> Result<PathBuf, String> {
     if dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("profile path contains parent traversal".to_string());
     }
@@ -930,13 +1001,13 @@ pub(crate) fn verify_profile_dir_not_symlink(dir: &Path) -> Result<PathBuf, Stri
     if is_symlink_or_reparse(&meta) || !meta.is_dir() {
         return Err("refusing symlink or non-directory profile".to_string());
     }
-    // Also inspect immediate ancestors up to drive root for reparse points where readable.
+    // Also inspect immediate ancestors up to drive/share root for reparse points where readable.
     let mut cur = dir.parent();
     while let Some(parent) = cur {
         if parent.as_os_str().is_empty() {
             break;
         }
-        // Stop at drive root (e.g. `C:\`)
+        // Stop at drive/share root (e.g. `C:\` or `\\server\share\`)
         if parent.parent().is_none() {
             break;
         }
@@ -948,6 +1019,26 @@ pub(crate) fn verify_profile_dir_not_symlink(dir: &Path) -> Result<PathBuf, Stri
         cur = parent.parent();
     }
     std::fs::canonicalize(dir).map_err(|_| "cannot canonicalize profile directory".to_string())
+}
+
+/// Check that a profile directory from untrusted configuration (such as `profiles.ini`
+/// `IsRelative=0`) is a local regular directory with no UNC/device prefix and no symlink/junction
+/// components.
+pub(crate) fn verify_profile_dir_not_symlink(dir: &Path) -> Result<PathBuf, String> {
+    if is_unc_or_device_path(dir) {
+        return Err("refusing UNC or device path".to_string());
+    }
+    verify_profile_dir_not_symlink_inner(dir)
+}
+
+/// Check a directory explicitly selected by the user through the OS folder picker. Rejects
+/// Windows device paths, parent traversal, and symlinks/junctions while preserving compatibility
+/// with user-selected SMB/UNC network shares.
+pub(crate) fn verify_user_selected_profile_dir(dir: &Path) -> Result<PathBuf, String> {
+    if is_windows_device_path(dir) {
+        return Err("refusing Windows device path".to_string());
+    }
+    verify_profile_dir_not_symlink_inner(dir)
 }
 
 pub(crate) fn read_bounded_jailed_file(

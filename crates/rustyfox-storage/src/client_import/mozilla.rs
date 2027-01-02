@@ -22,8 +22,8 @@ use super::{
     DiscoveredProfileSummary, DiscoveredSecurityMode, DiscoveryEnvironment, MAX_ADDRESS_BOOK_SQLITE_BYTES,
     MAX_FOLDER_CACHE_BYTES, MAX_INI_BYTES, MAX_MSF_BYTES, MAX_PREFS_JS_BYTES,
     MAX_SIGNATURE_FILE_BYTES, SourceAccountKind, StorageFormatKind, is_forbidden_credential_file,
-    is_microsoft_oauth_account, read_bounded_jailed_file, resolve_jailed_path,
-    verify_profile_dir_not_symlink,
+    is_microsoft_oauth_account, is_unc_or_device_path, read_bounded_jailed_file,
+    resolve_jailed_path, verify_profile_dir_not_symlink, verify_user_selected_profile_dir,
 };
 use crate::mbox::{FolderImportTarget, is_mbox_file_start_line, is_symlink_or_reparse};
 
@@ -125,6 +125,9 @@ impl ClientImportSource for MozillaImportSource {
             }
             let entries = parse_profiles_root(&root_dir);
             for entry in entries {
+                if is_unc_or_device_path(&entry.raw_path) {
+                    continue;
+                }
                 let resolved_dir = if entry.is_relative {
                     match resolve_jailed_path(&root_dir, &entry.raw_path) {
                         Ok(p) => p,
@@ -167,13 +170,14 @@ impl ClientImportSource for MozillaImportSource {
         env: &DiscoveryEnvironment,
         existing_imap_emails: &HashSet<String>,
     ) -> Vec<DiscoveredProfileInternal> {
-        let Ok(canon_dir) = verify_profile_dir_not_symlink(dir) else {
+        let Ok(canon_dir) = verify_user_selected_profile_dir(dir) else {
             return Vec::new();
         };
         let running_procs = env.query_running_processes();
 
         // Case 1: User picked a client root directory containing `profiles.ini` (e.g. a backup
-        // of `%APPDATA%\Thunderbird` on an external drive).
+        // of `%APPDATA%\Thunderbird` on an external drive). Manual selection stays strictly
+        // jailed within `canon_dir` even for `IsRelative=0` entries.
         let ini_path = canon_dir.join("profiles.ini");
         if std::fs::symlink_metadata(&ini_path)
             .is_ok_and(|m| !is_symlink_or_reparse(&m) && m.is_file())
@@ -181,16 +185,12 @@ impl ClientImportSource for MozillaImportSource {
             let mut results = Vec::new();
             let mut seen = HashSet::new();
             for entry in parse_profiles_root(&canon_dir) {
-                let resolved_dir = if entry.is_relative {
-                    match resolve_jailed_path(&canon_dir, &entry.raw_path) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    }
-                } else {
-                    match verify_profile_dir_not_symlink(&entry.raw_path) {
-                        Ok(p) => p,
-                        Err(_) => continue,
-                    }
+                if is_unc_or_device_path(&entry.raw_path) {
+                    continue;
+                }
+                let resolved_dir = match resolve_jailed_path(&canon_dir, &entry.raw_path) {
+                    Ok(p) => p,
+                    Err(_) => continue,
                 };
                 let canon_key = canonical_identity_key(&resolved_dir);
                 if !seen.insert(canon_key.clone()) {
