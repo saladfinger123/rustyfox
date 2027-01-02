@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
-import { useI18n } from "../i18n";
+import { useI18n, type TranslateFn } from "../i18n";
 import { UndoCountdownRing } from "../motion/microInteractions";
 import {
   FoldedEnvelopeIcon,
@@ -140,7 +140,7 @@ interface SignatureBlockStorage {
 
 function bindSandboxedPreviewLinkInterceptor(
   iframe: HTMLIFrameElement | null,
-  t: (key: string, vars?: Record<string, string | number>) => string,
+  t: TranslateFn,
   onMailto?: (
     to: string,
     subject?: string,
