@@ -442,40 +442,49 @@ impl StorageStore {
                                 ON followup_reminders(account_id, status);",
                         )?;
                     }
-                    // Backfill normalized Message-ID and indexed reply references for any
-                    // pre-existing messages upgraded from v19/v20.
-                    conn.execute_batch(
+                    // Backfill normalized Message-ID and indexed reply references ONLY for
+                    // messages from the last 365 days using `idx_messages_date_desc`, streaming
+                    // rows without loading them into memory. Keeps first-launch v20->v21
+                    // upgrade fast and bounded even for multi-year 100k+ message archives.
+                    // Older (>365d) pre-v21 messages fall back safely to indexed
+                    // `idx_messages_acct_msgid` lookups; all newly ingested, re-imported, or
+                    // `rebuild-index` messages are indexed unconditionally regardless of age.
+                    const V21_BACKFILL_WINDOW_SECS: i64 = 365 * 86_400;
+                    let cutoff_ts = chrono::Utc::now()
+                        .timestamp()
+                        .saturating_sub(V21_BACKFILL_WINDOW_SECS);
+                    conn.execute(
                         "UPDATE messages
                          SET rfc_message_id_norm = LOWER(TRIM(TRIM(TRIM(rfc_message_id), '<>'), ' ' || char(9) || char(10) || char(13)))
-                         WHERE rfc_message_id IS NOT NULL
+                         WHERE date_ts >= ?1
+                           AND rfc_message_id IS NOT NULL
                            AND TRIM(rfc_message_id) != ''
-                           AND rfc_message_id_norm = '';",
+                           AND rfc_message_id_norm = ''",
+                        params![cutoff_ts],
                     )?;
                     {
                         let mut sel = conn.prepare(
                             "SELECT id, account_id, in_reply_to, references_json, date_ts
                              FROM messages
-                             WHERE (in_reply_to IS NOT NULL AND TRIM(in_reply_to) != '')
-                                OR (references_json IS NOT NULL AND references_json != '' AND references_json != '[]')",
+                             WHERE date_ts >= ?1
+                               AND (
+                                   (in_reply_to IS NOT NULL AND TRIM(in_reply_to) != '')
+                                   OR (references_json IS NOT NULL AND references_json != '' AND references_json != '[]')
+                               )",
                         )?;
-                        let rows = sel
-                            .query_map([], |r| {
-                                Ok((
-                                    r.get::<_, String>(0)?,
-                                    r.get::<_, String>(1)?,
-                                    r.get::<_, Option<String>>(2)?,
-                                    r.get::<_, String>(3)?,
-                                    r.get::<_, i64>(4)?,
-                                ))
-                            })?
-                            .collect::<Result<Vec<_>, _>>()?;
-                        drop(sel);
                         let mut ins_ref = conn.prepare(
                             "INSERT OR IGNORE INTO message_reply_refs (account_id, ref_id_norm, message_id, date_ts)
                              VALUES (?1, ?2, ?3, ?4)",
                         )?;
-                        for (msg_id, acct_id, in_reply_to, refs_json, date_ts) in rows {
-                            let mut seen = Vec::new();
+                        let mut rows = sel.query(params![cutoff_ts])?;
+                        let mut seen: Vec<String> = Vec::new();
+                        while let Some(r) = rows.next()? {
+                            let msg_id: String = r.get(0)?;
+                            let acct_id: String = r.get(1)?;
+                            let in_reply_to: Option<String> = r.get(2)?;
+                            let refs_json: String = r.get(3)?;
+                            let date_ts: i64 = r.get(4)?;
+                            seen.clear();
                             if let Some(ref irt) = in_reply_to {
                                 for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(irt) {
                                     if !seen.contains(&key) {
@@ -492,7 +501,7 @@ impl StorageStore {
                                     }
                                 }
                             }
-                            for key in seen {
+                            for key in &seen {
                                 ins_ref.execute(params![acct_id, key, msg_id, date_ts])?;
                             }
                         }

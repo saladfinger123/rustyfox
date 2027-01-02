@@ -6353,6 +6353,303 @@ use crate::EmlStore;
         }
     }
 
+    #[test]
+    fn migration_0021_backfills_recent_365d_and_handles_old_messages_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_mig21_365d_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let now_ts = chrono::Utc::now().timestamp();
+        let recent_sent_ts = now_ts - 30 * 86_400;
+        let recent_reply_ts = now_ts - 29 * 86_400;
+        let old_sent_ts = now_ts - 450 * 86_400;
+        let old_other_ts = now_ts - 440 * 86_400;
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+            conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(rustyfox_core::search::normalize_fullwidth_alnum(&s))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(&s)))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+                let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+                let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                Ok(rustyfox_core::search::format_code_tokens_column(&[
+                    s0.as_str(),
+                    s1.as_str(),
+                    s2.as_str(),
+                ]))
+            })
+            .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            let migrations: [&str; 20] = [
+                super::MIGRATION_0001,
+                super::MIGRATION_0002,
+                super::MIGRATION_0003,
+                super::MIGRATION_0004,
+                super::MIGRATION_0005,
+                super::MIGRATION_0006,
+                super::MIGRATION_0007,
+                super::MIGRATION_0008,
+                super::MIGRATION_0009,
+                super::MIGRATION_0010,
+                super::MIGRATION_0011,
+                super::MIGRATION_0012,
+                super::MIGRATION_0013,
+                super::MIGRATION_0014,
+                super::MIGRATION_0015,
+                super::MIGRATION_0016,
+                super::MIGRATION_0017,
+                super::MIGRATION_0018,
+                super::MIGRATION_0019,
+                super::MIGRATION_0020,
+            ];
+            for (idx, sql) in migrations.iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                 VALUES ('acc_age', 'imap', 'owner@example.com', 'Owner', 'imap.example.com', 993, 'implicit_tls', 'smtp.example.com', 465, 'implicit_tls', 'owner@example.com', 0, 1, ?1)",
+                params![old_sent_ts - 86_400],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                 VALUES ('f_age_sent', 'acc_age', 'Sent', 'Sent', 'sent'),
+                        ('f_age_inbox', 'acc_age', 'INBOX', 'Inbox', 'inbox')",
+                [],
+            )
+            .unwrap();
+            let ins_sql = "INSERT INTO messages (
+                    id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                    references_json, thread_id, subject, from_name, from_addr, to_addrs,
+                    cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
+                    size_bytes, eml_rel_path, content_sha256, sync_state, search_norm,
+                    norm_subject, subject_is_reply, sender_auth
+                 ) VALUES (
+                    ?1, 'acc_age', ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, 'User', ?9, ?10,
+                    '', ?11, 'snip', 1, 0, 0,
+                    512, '', ?12, 'full', 'snip',
+                    'subj', 0, 'pass'
+                 )";
+            // Recent (<365d) sent email + human reply (bare vs angle-bracketed ID)
+            conn.execute(
+                ins_sql,
+                params![
+                    "m_recent_sent",
+                    "f_age_sent",
+                    1,
+                    "<Recent-Sent@Example.COM>",
+                    Option::<String>::None,
+                    "[]",
+                    "thr_rec",
+                    "近期项目确认",
+                    "owner@example.com",
+                    "partner@example.org",
+                    recent_sent_ts,
+                    "sha_r1"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                ins_sql,
+                params![
+                    "m_recent_reply",
+                    "f_age_inbox",
+                    2,
+                    "<recent-reply@example.org>",
+                    Some("recent-sent@example.com"),
+                    "[]",
+                    "thr_rec",
+                    "Re: 近期项目确认",
+                    "partner@example.org",
+                    "owner@example.com",
+                    recent_reply_ts,
+                    "sha_r2"
+                ],
+            )
+            .unwrap();
+            // Old (>365d) sent email + old archive message with a reply reference
+            conn.execute(
+                ins_sql,
+                params![
+                    "m_old_sent",
+                    "f_age_sent",
+                    3,
+                    "<Old-Archive-Sent@Example.COM>",
+                    Option::<String>::None,
+                    "[]",
+                    "thr_old",
+                    "一年前的归档报价",
+                    "owner@example.com",
+                    "vendor@example.net",
+                    old_sent_ts,
+                    "sha_o1"
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                ins_sql,
+                params![
+                    "m_old_other",
+                    "f_age_inbox",
+                    4,
+                    "<old-other@example.net>",
+                    Some("<some-old-parent@example.com>"),
+                    "[]",
+                    "thr_old2",
+                    "Re: 历史邮件",
+                    "vendor@example.net",
+                    "owner@example.com",
+                    old_other_ts,
+                    "sha_o2"
+                ],
+            )
+            .unwrap();
+        }
+
+        // Upgrade v20 -> v21
+        let store = StorageStore::open_file(&db_path).unwrap();
+
+        // 1. Recent messages were backfilled; >365d messages were skipped during fast migration
+        let recent_norm: String = store
+            .conn
+            .query_row(
+                "SELECT rfc_message_id_norm FROM messages WHERE id = 'm_recent_sent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recent_norm, "recent-sent@example.com");
+        let old_norm: String = store
+            .conn
+            .query_row(
+                "SELECT rfc_message_id_norm FROM messages WHERE id = 'm_old_sent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_norm, "", ">365d pre-v21 row should skip eager migration backfill");
+        let old_ref_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM message_reply_refs WHERE message_id = 'm_old_other'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_ref_count, 0);
+
+        // 2. Recent sent email immediately detects its existing human reply after upgrade
+        let rec_flw = store
+            .upsert_followup_reminder_at(
+                &crate::UpsertFollowupInput {
+                    account_id: "acc_age".into(),
+                    rfc_message_id: "<Recent-Sent@Example.COM>".into(),
+                    message_id: Some("m_recent_sent".into()),
+                    subject: "近期项目确认".into(),
+                    to_addrs: "partner@example.org".into(),
+                    sent_at: recent_sent_ts,
+                    remind_at: now_ts + 86_400,
+                },
+                now_ts,
+            )
+            .unwrap();
+        assert_eq!(rec_flw.status, crate::FollowupStatus::Replied);
+        assert_eq!(rec_flw.replied_msg_id.as_deref(), Some("m_recent_reply"));
+
+        // 3. Setting a follow-up reminder on a >365d old sent email succeeds without error,
+        //    resolves its location via indexed idx_messages_acct_msgid fallback (even when
+        //    message_id is None), and detects a new reply arriving after upgrade.
+        let old_flw = store
+            .upsert_followup_reminder_at(
+                &crate::UpsertFollowupInput {
+                    account_id: "acc_age".into(),
+                    rfc_message_id: "<Old-Archive-Sent@Example.COM>".into(),
+                    message_id: None,
+                    subject: "一年前的归档报价".into(),
+                    to_addrs: "vendor@example.net".into(),
+                    sent_at: old_sent_ts,
+                    remind_at: now_ts + 3 * 86_400,
+                },
+                now_ts,
+            )
+            .unwrap();
+        assert_eq!(old_flw.status, crate::FollowupStatus::Pending);
+
+        let loc = store
+            .resolve_followup_message_location(&old_flw)
+            .unwrap()
+            .expect("indexed idx_messages_acct_msgid fallback must locate >365d sent email");
+        assert_eq!(loc.folder_id, "f_age_sent");
+        assert_eq!(loc.message_id, "m_old_sent");
+
+        // Backfilled lazily on match
+        let old_norm_after: String = store
+            .conn
+            .query_row(
+                "SELECT rfc_message_id_norm FROM messages WHERE id = 'm_old_sent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_norm_after, "old-archive-sent@example.com");
+
+        // New reply arriving post-upgrade cancels the reminder on the old sent email
+        let new_reply = MessageDetail {
+            header: MessageHeader {
+                id: "m_late_reply".into(),
+                account_id: "acc_age".into(),
+                folder_id: "f_age_inbox".into(),
+                imap_uid: Some(5),
+                rfc_message_id: Some("<late-reply@example.net>".into()),
+                in_reply_to: Some("<Old-Archive-Sent@Example.COM>".into()),
+                references: vec![],
+                thread_id: "thr_old".into(),
+                subject: "Re: 一年前的归档报价".into(),
+                from_name: Some("Vendor".into()),
+                from_addr: "vendor@example.net".into(),
+                to_addrs: "owner@example.com".into(),
+                cc_addrs: String::new(),
+                date_ts: now_ts + 60,
+                snippet: "已确认".into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 320,
+                eml_rel_path: String::new(),
+                content_sha256: "sha_late".into(),
+                sync_state: rustyfox_core::model::MessageSyncState::Full,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Pass,
+            },
+            text_body: "已确认".into(),
+            html_body: None,
+            attachments: Vec::new(),
+        };
+        store.insert_message_with_auto_reply(&new_reply, false).unwrap();
+        let eval = store
+            .evaluate_followup_reminders_at(Some("acc_age"), now_ts + 120)
+            .unwrap();
+        assert_eq!(eval.replied_ids, vec![old_flw.id]);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn make_sched_test_account(id: &str) -> Account {
         Account {
             id: id.into(),
@@ -7175,6 +7472,274 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
         );
         assert!(first_ms < 300.0, "first eval too slow: {first_ms:.3}ms");
         assert!(idle_max_ms < 20.0, "idle eval too slow: {idle_max_ms:.3}ms");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "100k v20->v21 migration release benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_100k_v20_to_v21_migration_release() {
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rf_bench_100k_mig21_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let template_db = dir.join("v20_template.db");
+        let breakdown_db = dir.join("v20_breakdown.db");
+        let open_db = dir.join("v20_open.db");
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let total = 100_000usize;
+        let recent_count = 20_000usize; // 20% within last 365 days, 80% 1..5 years old
+
+        let t_seed = Instant::now();
+        {
+            let conn = rusqlite::Connection::open(&template_db).unwrap();
+            let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+            conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(rustyfox_core::search::normalize_fullwidth_alnum(&s))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(&s)))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+                let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+                let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                Ok(rustyfox_core::search::format_code_tokens_column(&[
+                    s0.as_str(),
+                    s1.as_str(),
+                    s2.as_str(),
+                ]))
+            })
+            .unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA foreign_keys = ON;")
+                .unwrap();
+            let migrations: [&str; 20] = [
+                super::MIGRATION_0001,
+                super::MIGRATION_0002,
+                super::MIGRATION_0003,
+                super::MIGRATION_0004,
+                super::MIGRATION_0005,
+                super::MIGRATION_0006,
+                super::MIGRATION_0007,
+                super::MIGRATION_0008,
+                super::MIGRATION_0009,
+                super::MIGRATION_0010,
+                super::MIGRATION_0011,
+                super::MIGRATION_0012,
+                super::MIGRATION_0013,
+                super::MIGRATION_0014,
+                super::MIGRATION_0015,
+                super::MIGRATION_0016,
+                super::MIGRATION_0017,
+                super::MIGRATION_0018,
+                super::MIGRATION_0019,
+                super::MIGRATION_0020,
+            ];
+            for (idx, sql) in migrations.iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                 VALUES ('acc_100k', 'imap', 'owner@example.com', 'Owner', 'imap.example.com', 993, 'implicit_tls', 'smtp.example.com', 465, 'implicit_tls', 'owner@example.com', 0, 1, ?1)",
+                params![now_ts - 5 * 365 * 86_400],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                 VALUES ('f_inbox', 'acc_100k', 'INBOX', 'Inbox', 'inbox'),
+                        ('f_sent', 'acc_100k', 'Sent', 'Sent', 'sent')",
+                [],
+            )
+            .unwrap();
+
+            let pad_search = "project schedule budget review quarterly summary invoice approval ".repeat(12);
+            let pad_body = "Detailed body text for realistic SQLite page density across a 100k message mailbox. ".repeat(24);
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            {
+                let mut ins_m = conn
+                    .prepare(
+                        "INSERT INTO messages (
+                            id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                            references_json, thread_id, subject, from_name, from_addr, to_addrs,
+                            cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
+                            size_bytes, eml_rel_path, content_sha256, sync_state, search_norm,
+                            norm_subject, subject_is_reply, sender_auth
+                         ) VALUES (
+                            ?1, 'acc_100k', ?2, ?3, ?4, ?5,
+                            ?6, ?7, ?8, 'Peer', 'peer@example.org', 'owner@example.com',
+                            '', ?9, 'snippet', 1, 0, 0,
+                            4096, '', ?10, 'full', ?11,
+                            'subject', 0, 'pass'
+                         )",
+                    )
+                    .unwrap();
+                let mut ins_b = conn
+                    .prepare(
+                        "INSERT INTO message_bodies (message_id, text_body, html_body) VALUES (?1, ?2, NULL)",
+                    )
+                    .unwrap();
+
+                for i in 0..total {
+                    let is_recent = i >= (total - recent_count);
+                    let date_ts = if is_recent {
+                        let offset = ((i - (total - recent_count)) as i64) * (360 * 86_400)
+                            / (recent_count as i64);
+                        now_ts - 360 * 86_400 + offset
+                    } else {
+                        let offset = (i as i64) * (4 * 365 * 86_400) / ((total - recent_count) as i64);
+                        now_ts - 5 * 365 * 86_400 + offset
+                    };
+                    let folder_id = if i % 10 == 0 { "f_sent" } else { "f_inbox" };
+                    let id = format!("m100k_{i:06}");
+                    let rfc_id = format!("<msg-{i:06}@bench.example>");
+                    let (irt, refs_json) = if i % 3 == 0 {
+                        let p1 = format!("<parent-{:06}@bench.example>", i / 3);
+                        let p0 = format!("<root-{:06}@bench.example>", i / 9);
+                        (Some(p1.clone()), format!("[\"{p0}\",\"{p1}\"]"))
+                    } else {
+                        (None, "[]".to_string())
+                    };
+                    let thr = format!("thr_{:06}", i / 3);
+                    let subj = format!("Message #{i:06}");
+                    let sha = format!("sha_{i:06}");
+                    ins_m
+                        .execute(params![
+                            id,
+                            folder_id,
+                            (i + 1) as i64,
+                            rfc_id,
+                            irt,
+                            refs_json,
+                            thr,
+                            subj,
+                            date_ts,
+                            sha,
+                            pad_search
+                        ])
+                        .unwrap();
+                    ins_b.execute(params![id, pad_body]).unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        let db_mb = std::fs::metadata(&template_db).unwrap().len() as f64 / (1024.0 * 1024.0);
+        let seed_s = t_seed.elapsed().as_secs_f64();
+
+        // 1) Breakdown measurement of the raw SQLite steps on copy 1
+        std::fs::copy(&template_db, &breakdown_db).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&breakdown_db).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;")
+                .unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+            let t_ddl = Instant::now();
+            conn.execute_batch(super::MIGRATION_0021).unwrap();
+            let ddl_ms = t_ddl.elapsed().as_secs_f64() * 1000.0;
+
+            let t_upd = Instant::now();
+            conn.execute_batch(
+                "UPDATE messages
+                 SET rfc_message_id_norm = LOWER(TRIM(TRIM(TRIM(rfc_message_id), '<>'), ' ' || char(9) || char(10) || char(13)))
+                 WHERE rfc_message_id IS NOT NULL
+                   AND TRIM(rfc_message_id) != ''
+                   AND rfc_message_id_norm = '';",
+            )
+            .unwrap();
+            let upd_all_ms = t_upd.elapsed().as_secs_f64() * 1000.0;
+
+            let t_refs = Instant::now();
+            let mut sel = conn
+                .prepare(
+                    "SELECT id, account_id, in_reply_to, references_json, date_ts
+                     FROM messages
+                     WHERE (in_reply_to IS NOT NULL AND TRIM(in_reply_to) != '')
+                        OR (references_json IS NOT NULL AND references_json != '' AND references_json != '[]')",
+                )
+                .unwrap();
+            let rows = sel
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            drop(sel);
+            let mut ins_ref = conn
+                .prepare(
+                    "INSERT OR IGNORE INTO message_reply_refs (account_id, ref_id_norm, message_id, date_ts)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .unwrap();
+            for (msg_id, acct_id, in_reply_to, refs_json, date_ts) in rows {
+                let mut seen = Vec::new();
+                if let Some(ref irt) = in_reply_to {
+                    for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(irt) {
+                        if !seen.contains(&key) {
+                            seen.push(key);
+                        }
+                    }
+                }
+                if !refs_json.is_empty() && refs_json != "[]" {
+                    for token in serde_json::from_str::<Vec<String>>(&refs_json).unwrap_or_default() {
+                        for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(&token) {
+                            if !seen.contains(&key) {
+                                seen.push(key);
+                            }
+                        }
+                    }
+                }
+                for key in seen {
+                    ins_ref.execute(params![acct_id, key, msg_id, date_ts]).unwrap();
+                }
+            }
+            let refs_all_ms = t_refs.elapsed().as_secs_f64() * 1000.0;
+            conn.execute_batch("COMMIT;").unwrap();
+
+            println!(
+                "BENCH_100K_MIG21_RAW_BREAKDOWN: db_mb={db_mb:.1} seed_s={seed_s:.2} ddl_ms={ddl_ms:.1} update_all_rfc_norm_ms={upd_all_ms:.1} backfill_all_reply_refs_ms={refs_all_ms:.1}"
+            );
+        }
+
+        // 2) Actual StorageStore::open_file end-to-end upgrade time on copy 2
+        std::fs::copy(&template_db, &open_db).unwrap();
+        let t_open = Instant::now();
+        let store = StorageStore::open_file(&open_db).unwrap();
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        let ref_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM message_reply_refs", [], |r| r.get(0))
+            .unwrap();
+        let norm_rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE rfc_message_id_norm != ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        println!(
+            "BENCH_100K_MIG21_OPEN_FILE: db_mb={db_mb:.1} open_upgrade_ms={open_ms:.1} norm_rows={norm_rows} reply_ref_rows={ref_rows}"
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

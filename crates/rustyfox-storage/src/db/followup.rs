@@ -656,7 +656,7 @@ impl StorageStore {
             return Ok(Some(loc));
         }
 
-        let loc = self
+        let mut loc = self
             .conn
             .prepare_cached(
                 "SELECT m.account_id, m.folder_id, m.id
@@ -679,6 +679,56 @@ impl StorageStore {
                 },
             )
             .optional()?;
+
+        // Indexed fallback via `idx_messages_acct_msgid` for pre-v21 messages older than
+        // 365 days whose `rfc_message_id_norm` was intentionally skipped during fast migration
+        // (zero full-table scan). Lazily backfills `rfc_message_id_norm` on match.
+        if loc.is_none() {
+            let trimmed_raw = reminder.rfc_message_id.trim();
+            let bare_raw = trimmed_raw.trim_matches(['<', '>']).trim();
+            let bracketed_raw = if bare_raw.is_empty() {
+                String::new()
+            } else {
+                format!("<{bare_raw}>")
+            };
+            let bracketed_norm = format!("<{}>", reminder.rfc_message_id_norm);
+            loc = self
+                .conn
+                .prepare_cached(
+                    "SELECT m.account_id, m.folder_id, m.id
+                     FROM messages m
+                     LEFT JOIN folders f ON f.id = m.folder_id
+                     WHERE m.account_id = ?1
+                       AND m.rfc_message_id IS NOT NULL
+                       AND m.rfc_message_id IN (?2, ?3, ?4, ?5)
+                     ORDER BY CASE WHEN f.role = 'sent' THEN 0 ELSE 1 END, m.date_ts DESC
+                     LIMIT 1",
+                )?
+                .query_row(
+                    params![
+                        reminder.account_id,
+                        bracketed_raw,
+                        bare_raw,
+                        bracketed_norm,
+                        reminder.rfc_message_id_norm,
+                    ],
+                    |r| {
+                        Ok(FollowupTargetLocation {
+                            account_id: r.get(0)?,
+                            folder_id: r.get(1)?,
+                            message_id: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if let Some(ref found) = loc {
+                let _ = self.conn.execute(
+                    "UPDATE messages SET rfc_message_id_norm = ?1
+                     WHERE id = ?2 AND rfc_message_id_norm = ''",
+                    params![reminder.rfc_message_id_norm, found.message_id],
+                );
+            }
+        }
 
         if let Some(ref found) = loc {
             let _ = self.conn.execute(
