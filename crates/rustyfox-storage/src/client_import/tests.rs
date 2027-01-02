@@ -1623,6 +1623,60 @@ user_pref("mail.identity.id1.sig_file-rel", "[ProfD]signatures/business.html");
 }
 
 #[test]
+fn mozilla_import_handles_chinese_signature_paths_word_styles_and_tel_without_panic() {
+    let sb = TestSandbox::new("rich-sig-cn");
+    let prof = sb.path().join("prof");
+    let sig_dir = prof.join("signatures");
+    let assets_dir = sig_dir.join("签名.files");
+    fs::create_dir_all(&assets_dir).unwrap();
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&80u32.to_be_bytes());
+    png.extend_from_slice(&28u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+    fs::write(assets_dir.join("图片1.png"), &png).unwrap();
+
+    let sig_html = r##"<!doctype html><html><head><style><!--
+p.MsoNormal { margin: 0cm; font-size: 10pt; color: #1f4e79; }
+--></style></head><body><p class="MsoNormal"><b>张三</b></p><img src="签名.files/图片1.png" width="80" height="28" alt="徽标"><a href="tel:+86 10-5550-0142">电话</a></body></html>"##;
+    fs::write(sig_dir.join("中文签名.html"), sig_html).unwrap();
+
+    fs::write(
+        prof.join("prefs.js"),
+        r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.example.com");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.socketType", 3);
+user_pref("mail.identity.id1.useremail", "zhang@northstar.example.com");
+user_pref("mail.identity.id1.attach_signature", true);
+user_pref("mail.identity.id1.sig_file-rel", "[ProfD]signatures/中文签名.html");
+"#,
+    )
+    .unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    let imap = found[0].accounts[0].summary.imap_settings.as_ref().unwrap();
+    let html = imap.signature_html.as_deref().expect("chinese rich signature html");
+    assert!(html.contains("<b>张三</b>"), "single-letter tag + CJK preserved: {html}");
+    assert!(html.contains("margin:0cm") && html.contains("font-size:10pt"), "Word style inlined: {html}");
+    assert!(html.contains("data:image/png;base64,"), "Chinese relative image path embedded: {html}");
+    assert!(html.contains(r#"href="tel:+86 10-5550-0142""#), "tel link preserved: {html}");
+    assert_eq!(rustyfox_core::signature::count_missing_signature_images(html), 0);
+}
+
+#[test]
 fn item9_mid_import_fatal_error_preserves_committed_count_and_pending_accounts() {
     let sb = TestSandbox::new("item9-fatal-mid");
     let prof = sb.path().join("prof");

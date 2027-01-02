@@ -355,9 +355,14 @@ fn parse_profiles_root(root_dir: &Path) -> Vec<ParsedIniProfile> {
                 &install_defaults,
             );
             let section = &line[1..line.len() - 1];
-            cur_is_profile = section.len() > 7
-                && section[..7].eq_ignore_ascii_case("Profile")
-                && section[7..].bytes().all(|b| b.is_ascii_digit());
+            cur_is_profile = section
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"Profile"))
+                && section
+                    .as_bytes()
+                    .get(7..)
+                    .is_some_and(|rest| !rest.is_empty() && rest.iter().all(|b| b.is_ascii_digit()));
             continue;
         }
         if !cur_is_profile {
@@ -399,7 +404,10 @@ fn collect_install_defaults(ini_text: &str, out: &mut HashSet<String>) {
         }
         if line.starts_with('[') && line.ends_with(']') {
             let section = &line[1..line.len() - 1];
-            in_install = section.len() >= 7 && section[..7].eq_ignore_ascii_case("Install");
+            in_install = section
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"Install"));
             continue;
         }
         if in_install
@@ -1354,7 +1362,10 @@ fn resolve_profile_signature_image(
         return LocalImageResolve::BlockedPath;
     }
 
-    let candidate_path: PathBuf = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://")
+    let candidate_path: PathBuf = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
     {
         let Some(local_str) = parse_local_file_uri_path(trimmed) else {
             return LocalImageResolve::BlockedPath;

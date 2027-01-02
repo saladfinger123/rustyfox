@@ -2018,6 +2018,83 @@ use crate::{
     }
 
     #[test]
+    fn import_signature_html_file_handles_chinese_paths_word_styles_and_blocks_ntfs_junction() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_sig_cn_junc_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sig_dir = dir.join("中文签名目录");
+        let assets_dir = sig_dir.join("签名.files");
+        let outside_dir = dir.join("outside_secret");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&96u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+        std::fs::write(assets_dir.join("图片1.png"), &png).unwrap();
+        std::fs::write(outside_dir.join("secret.png"), &png).unwrap();
+
+        #[cfg(windows)]
+        let junction_path = {
+            let jp = sig_dir.join("link_out");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&jp)
+                .arg(&outside_dir)
+                .status()
+                .expect("create NTFS junction");
+            assert!(status.success(), "mklink /J should succeed without admin");
+            // Confirm Rust std `FileType::is_symlink()` catches Windows NTFS junctions
+            // (name-surrogate reparse points) without rejecting benign cloud reparse points.
+            let jmeta = std::fs::symlink_metadata(&jp).expect("junction metadata");
+            assert!(
+                jmeta.file_type().is_symlink(),
+                "Windows NTFS junction must be reported as is_symlink() == true"
+            );
+            jp
+        };
+
+        let html_file = sig_dir.join("签名.html");
+        let html = r##"<!doctype html><html><head><style><!--
+p.MsoNormal { margin: 0cm; font-size: 10pt; color: #1f4e79; }
+--></style></head><body>
+<p class="MsoNormal"><b>张三</b></p>
+<img src="签名.files/图片1.png" width="96" height="32" alt="公司徽标">
+<img src="link_out/secret.png" width="32" height="32" alt="JunctionEscape">
+<a href="tel:+86 10-5550-0142">致电</a>
+</body></html>"##;
+        std::fs::write(&html_file, html).unwrap();
+
+        let res = crate::commands::org_mcp::import_signature_html_file_inner(&html_file, true)
+            .expect("import Chinese signature html");
+        assert!(res.html_body.contains("<b>张三</b>"), "got: {}", res.html_body);
+        assert!(res.html_body.contains("margin:0cm") && res.html_body.contains("font-size:10pt"), "got: {}", res.html_body);
+        assert!(res.html_body.contains("data:image/png;base64,"), "got: {}", res.html_body);
+        assert!(res.html_body.contains(r#"href="tel:+86 10-5550-0142""#), "got: {}", res.html_body);
+        assert_eq!(res.missing_image_count, 1, "junction image must become placeholder: {}", res.html_body);
+        #[cfg(windows)]
+        {
+            assert!(
+                res.warnings.iter().any(|w| w == "blocked_unsafe_image_path"),
+                "junction traversal must emit blocked_unsafe_image_path, got: {:?}",
+                res.warnings
+            );
+            let _ = std::fs::remove_dir(&junction_path);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rich_signature_full_lifecycle_store_resave_draft_reopen_mime_parse() {
         use rustyfox_core::{
             eml::{ParseEmlParams, extract_attachment_bytes, parse_eml_bytes},

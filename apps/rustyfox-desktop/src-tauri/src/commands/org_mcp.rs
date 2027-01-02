@@ -259,19 +259,10 @@ pub(crate) async fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Si
     .map_err(|e| e.to_string())?
 }
 
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
+/// Returns true for symbolic links and Windows NTFS junctions (name-surrogate reparse points),
+/// while allowing benign Windows cloud-storage reparse points such as OneDrive Files On-Demand.
+fn is_symlink_or_junction(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
 }
 
 fn resolve_jailed_relative_signature_image(base_dir: &Path, raw_src: &str) -> LocalImageResolve {
@@ -279,7 +270,10 @@ fn resolve_jailed_relative_signature_image(base_dir: &Path, raw_src: &str) -> Lo
     if trimmed.is_empty()
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
-        || trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:")
+        || trimmed
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"file:"))
     {
         return LocalImageResolve::BlockedPath;
     }
@@ -300,7 +294,7 @@ fn resolve_jailed_relative_signature_image(base_dir: &Path, raw_src: &str) -> Lo
     let Ok(base_meta) = std::fs::symlink_metadata(base_dir) else {
         return LocalImageResolve::BlockedPath;
     };
-    if is_reparse_or_symlink(&base_meta) || !base_meta.is_dir() {
+    if is_symlink_or_junction(&base_meta) || !base_meta.is_dir() {
         return LocalImageResolve::BlockedPath;
     }
     let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
@@ -315,7 +309,7 @@ fn resolve_jailed_relative_signature_image(base_dir: &Path, raw_src: &str) -> Lo
                 let Ok(meta) = std::fs::symlink_metadata(&cur) else {
                     return LocalImageResolve::Missing;
                 };
-                if is_reparse_or_symlink(&meta) {
+                if is_symlink_or_junction(&meta) {
                     return LocalImageResolve::BlockedPath;
                 }
             }
@@ -333,7 +327,7 @@ fn resolve_jailed_relative_signature_image(base_dir: &Path, raw_src: &str) -> Lo
     let Ok(meta) = std::fs::symlink_metadata(&canon_target) else {
         return LocalImageResolve::Missing;
     };
-    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
         return LocalImageResolve::BlockedPath;
     }
     if meta.len() > MAX_SIGNATURE_IMAGE_BYTES as u64 {
@@ -355,7 +349,7 @@ pub(crate) fn import_signature_html_file_inner(
             if is_zh { "无法读取所选 HTML 文件" } else { "Failed to inspect selected HTML file" }
         )
     })?;
-    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
         return Err(if is_zh {
             "所选路径不是普通文件，已拒绝读取"
         } else {
