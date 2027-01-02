@@ -1040,15 +1040,11 @@ pub fn signature_html_to_text(html: &str) -> String {
                         pending_cell_sep = false;
                     }
                 }
-                "/td" | "/th" => {
-                    if !cur_line.trim().is_empty() {
-                        pending_cell_sep = true;
-                    }
+                "/td" | "/th" if !cur_line.trim().is_empty() => {
+                    pending_cell_sep = true;
                 }
-                "p" | "div" | "li" | "table" => {
-                    if !cur_line.trim().is_empty() {
-                        flush_line(&mut lines, &mut cur_line, &mut pending_cell_sep);
-                    }
+                "p" | "div" | "li" | "table" if !cur_line.trim().is_empty() => {
+                    flush_line(&mut lines, &mut cur_line, &mut pending_cell_sep);
                 }
                 _ => {}
             }
