@@ -59,8 +59,10 @@ import {
   buildSignatureBlockTextFromAttrs,
   buildSignatureIframeSrcDoc,
   countMissingSignatureImages,
+  countMissingSignatureImagesInComposeHtml,
   encodeSignatureAttrHtml,
   extractSignatureAttrsFromElement,
+  isQuoteDividerText,
   prepareComposeHtmlAndAttachments,
   resolveEffectiveSignature,
   signatureToBlockAttrs,
@@ -164,8 +166,9 @@ function SignatureBlockNodeView({
         editable: false,
         minHeightPx: 44,
         padding: "8px 10px",
+        missingLabel: t("sig.clickToAddImg"),
       }),
-    [rawHtml, includeSeparator],
+    [rawHtml, includeSeparator, t],
   );
 
   const syncFrameHeight = useCallback(() => {
@@ -307,7 +310,23 @@ const SignatureBlock = TiptapNode.create({
   },
 });
 
-function replaceSignatureNodeInEditor(
+function findInlineQuoteInsertPos(doc: Editor["state"]["doc"]): number | null {
+  let firstQuotePos: number | null = null;
+  let prevOffset = 0;
+  let prevWasDivider = false;
+  doc.forEach((child, offset) => {
+    if (firstQuotePos !== null) return;
+    if (child.type.name === "blockquote") {
+      firstQuotePos = prevWasDivider ? prevOffset : offset;
+      return;
+    }
+    prevOffset = offset;
+    prevWasDivider = child.type.name === "paragraph" && isQuoteDividerText(child.textContent);
+  });
+  return firstQuotePos;
+}
+
+export function replaceSignatureNodeInEditor(
   editor: Editor,
   attrs: SignatureBlockAttrs | null,
 ): void {
@@ -334,7 +353,8 @@ function replaceSignatureNodeInEditor(
       }
       tr = tr.replaceWith(found[0].from, found[0].to, nextNode);
     } else {
-      tr = tr.insert(tr.doc.content.size, nextNode);
+      const quotePos = findInlineQuoteInsertPos(tr.doc);
+      tr = tr.insert(quotePos ?? tr.doc.content.size, nextNode);
     }
   } else {
     for (let i = found.length - 1; i >= 0; i--) {
@@ -462,6 +482,7 @@ export function ComposeTab({
   const [sendErrorUnknown, setSendErrorUnknown] = useState(false);
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
+  const [confirmMissingSigImgCount, setConfirmMissingSigImgCount] = useState(0);
   const [confirmMissingAttachOpen, setConfirmMissingAttachOpen] = useState(false);
   const [outgoingWarnDialog, setOutgoingWarnDialog] = useState<{
     warnings: OutgoingWarning[];
@@ -1268,7 +1289,7 @@ export function ComposeTab({
     }
   }, [executeSendNow, onSent, tabId, t]);
 
-  const handleSend = useCallback((skipMissingAttachCheck = false, skipOutgoingWarnCheck = false) => {
+  const handleSend = useCallback((skipMissingAttachCheck = false, skipOutgoingWarnCheck = false, skipMissingSigImgCheck = false) => {
     if (sendInFlightRef.current || sentFlagRef.current || sending || undoCountdown !== null || scheduledOutboxIdRef.current !== null) return;
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
@@ -1277,6 +1298,12 @@ export function ComposeTab({
     }
     const validated = validateRecipientsForSend(snap);
     if (!validated) return;
+    const liveHtml = editor ? editor.getHTML() : snap.htmlBody;
+    const missingSigImgs = countMissingSignatureImagesInComposeHtml(liveHtml);
+    if (!skipMissingSigImgCheck && missingSigImgs > 0) {
+      setConfirmMissingSigImgCount(missingSigImgs);
+      return;
+    }
     const hasRegularAttach = snap.attachments.some((a) => !a.is_inline);
     if (
       !skipMissingAttachCheck &&
@@ -2197,6 +2224,45 @@ export function ComposeTab({
       />
 
       <ConfirmDialog
+        open={confirmMissingSigImgCount > 0}
+        title={t("compose.missingSigImgTitle")}
+        description={t("compose.missingSigImgDesc", { count: confirmMissingSigImgCount })}
+        cancelLabel={t("compose.missingSigImgGoBack")}
+        secondaryLabel={t("compose.missingSigImgEditBtn")}
+        confirmLabel={t("compose.missingSigImgSendAnyway")}
+        initialFocus="cancel"
+        onCancel={() => setConfirmMissingSigImgCount(0)}
+        onSecondary={() => {
+          setConfirmMissingSigImgCount(0);
+          if (!editor) return;
+          let active: SignatureBlockAttrs | null = null;
+          editor.state.doc.descendants((node) => {
+            if (node.type.name === "signatureBlock" && !active) {
+              active = {
+                sigId: String(node.attrs.sigId ?? ""),
+                rawHtml: String(node.attrs.rawHtml ?? ""),
+                includeSeparator: Boolean(node.attrs.includeSeparator),
+                customized: Boolean(node.attrs.customized),
+              };
+            }
+          });
+          if (active) {
+            const cur = active as SignatureBlockAttrs;
+            setSigEditModal({
+              sigId: cur.sigId,
+              rawHtml: cur.rawHtml,
+              includeSeparator: cur.includeSeparator,
+              sessionKey: `override_${Date.now()}`,
+            });
+          }
+        }}
+        onConfirm={() => {
+          setConfirmMissingSigImgCount(0);
+          handleSend(false, false, true);
+        }}
+      />
+
+      <ConfirmDialog
         open={confirmMissingAttachOpen}
         title={t("compose.missingAttachDialogTitle")}
         description={t("compose.missingAttachDialogDesc")}
@@ -2211,7 +2277,7 @@ export function ComposeTab({
         }}
         onConfirm={() => {
           setConfirmMissingAttachOpen(false);
-          handleSend(true);
+          handleSend(true, false, true);
         }}
       />
 
@@ -2319,7 +2385,7 @@ export function ComposeTab({
         onCancel={() => setOutgoingWarnDialog(null)}
         onConfirm={() => {
           setOutgoingWarnDialog(null);
-          handleSend(true, true);
+          handleSend(true, true, true);
         }}
       />
     </div>

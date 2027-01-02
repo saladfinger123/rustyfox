@@ -990,7 +990,15 @@ export const zhCN = {
   "sig.importFailed": "导入 HTML 签名失败：{err}",
   "sig.htmlFileTooLarge": "HTML 签名文件不能超过 1 MB",
   "sig.pasteFailed": "粘贴处理失败：{err}",
-  "sig.invalidLinkUrl": "请输入有效的 http(s):// 或 mailto: 链接",
+  "sig.invalidLinkUrl": "请输入有效的 http(s)://、mailto: 或 tel: 链接",
+  "sig.clickToAddImg": "点击补图",
+  "compose.missingSigImgTitle": "签名中还有未补上的图片",
+  "compose.missingSigImgDesc": "当前签名还有 {count} 张图片未补上（将不会包含在发出的邮件中）。是否先返回补图，或忽略并继续发送？",
+  "compose.missingSigImgGoBack": "返回补图",
+  "compose.missingSigImgEditBtn": "修改本封签名",
+  "compose.missingSigImgSendAnyway": "忽略并继续发送",
+  "reading.quickMissingSigImgDesc": "当前账户的默认回复签名还有 {count} 张图片未补上（发出的邮件将不包含这些图片）。是否先去补图，或忽略并继续发送？",
+  "reading.openSignaturesBtn": "打开签名设置",
 
   // Contacts Tab
   "contacts.loadFailed": "加载通讯录失败：{err}",

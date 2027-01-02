@@ -992,7 +992,15 @@ export const enUS: Record<I18nKey, string> = {
   "sig.importFailed": "Failed to import HTML signature: {err}",
   "sig.htmlFileTooLarge": "HTML signature file cannot exceed 1 MB",
   "sig.pasteFailed": "Failed to process pasted content: {err}",
-  "sig.invalidLinkUrl": "Enter a valid http(s):// or mailto: URL",
+  "sig.invalidLinkUrl": "Enter a valid http(s)://, mailto:, or tel: URL",
+  "sig.clickToAddImg": "Click to add",
+  "compose.missingSigImgTitle": "Signature has missing images",
+  "compose.missingSigImgDesc": "{count} image(s) in the signature have not been replaced yet and will be omitted from the sent email. Go back to replace them or send anyway?",
+  "compose.missingSigImgGoBack": "Go Back",
+  "compose.missingSigImgEditBtn": "Edit Signature",
+  "compose.missingSigImgSendAnyway": "Ignore & Send",
+  "reading.quickMissingSigImgDesc": "The default reply signature for this account still has {count} missing image(s) that will be omitted when sent. Open signature settings to replace them or send anyway?",
+  "reading.openSignaturesBtn": "Signature Settings",
 
   // Contacts Tab
   "contacts.loadFailed": "Failed to load contacts: {err}",

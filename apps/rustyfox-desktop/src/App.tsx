@@ -2183,6 +2183,9 @@ export function App() {
             onOpenContacts={openContactsWithQuery}
             onQuickSend={mailbox.handleQuickSend}
             onPopOutQuickReply={handlePopOutQuickReply}
+            signatures={mailbox.signatures}
+            legacySignaturesByAccount={mailbox.signaturesByAccount}
+            onOpenSignaturesSettings={() => openSettingsTab("signatures")}
             onTrustSender={mailbox.handleTrustSender}
             onUntrustSender={mailbox.handleUntrustSender}
             onRejectSender={mailbox.handleRejectSender}
@@ -2660,6 +2663,9 @@ export function App() {
                   onOpenContacts={openContactsWithQuery}
                   onQuickSend={mailbox.handleQuickSend}
                   onPopOutQuickReply={handlePopOutQuickReply}
+                  signatures={mailbox.signatures}
+                  legacySignaturesByAccount={mailbox.signaturesByAccount}
+                  onOpenSignaturesSettings={() => openSettingsTab("signatures")}
                   onTrustSender={mailbox.handleTrustSender}
                   onUntrustSender={mailbox.handleUntrustSender}
                   onRejectSender={mailbox.handleRejectSender}

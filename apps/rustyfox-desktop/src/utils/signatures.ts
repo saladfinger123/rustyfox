@@ -253,6 +253,58 @@ export function countMissingSignatureImages(html: string): number {
   return (html.match(/data-rf-missing-img\s*=\s*["']1["']/gi) ?? []).length;
 }
 
+export function countMissingSignatureImagesInComposeHtml(html: string): number {
+  if (!html) return 0;
+  return countMissingSignatureImages(expandSignatureBlocksInHtml(html, "draft"));
+}
+
+/**
+ * Validate a `tel:` hyperlink consistently with the Rust backend:
+ * allows digits, `+ - ( ) . space , * #`, and RFC 3966 `;param=value` extensions.
+ * Blocks `:` (scheme smuggling) and script payloads.
+ */
+export function isSafeTelHref(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!/^tel:/i.test(trimmed)) return false;
+  const body = trimmed.slice(4).trim();
+  if (!body || body.length > 64 || body.includes(":")) return false;
+  let hasDigit = false;
+  let inParam = false;
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i];
+    if (ch >= "0" && ch <= "9") {
+      hasDigit = true;
+    } else if (ch === ";") {
+      inParam = true;
+    } else if (
+      ch === "+" ||
+      ch === "-" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "." ||
+      ch === " " ||
+      ch === "," ||
+      ch === "*" ||
+      ch === "#"
+    ) {
+      // allowed phone punctuation
+    } else if (
+      inParam &&
+      ((ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "=")
+    ) {
+      // allowed RFC 3966 extension parameter (e.g. ;ext=108)
+    } else {
+      return false;
+    }
+  }
+  return hasDigit;
+}
+
+export function isSafeSignatureLinkHref(raw: string): boolean {
+  const trimmed = raw.trim();
+  return /^(?:https?:\/\/|mailto:)/i.test(trimmed) || isSafeTelHref(trimmed);
+}
+
 const ALLOWED_SIG_STYLE_PROPS = new Set([
   "color",
   "background",
@@ -333,28 +385,177 @@ function filterInlineStyleLocal(rawStyle: string): string {
   for (const decl of rawStyle.split(";")) {
     const trimmed = decl.trim();
     if (!trimmed) continue;
+    // Drop any declaration containing CSS backslash escapes or inline comments
+    if (trimmed.includes("\\") || trimmed.includes("/*") || trimmed.includes("*/")) {
+      continue;
+    }
     const colon = trimmed.indexOf(":");
     if (colon <= 0) continue;
     const prop = trimmed.slice(0, colon).trim().toLowerCase();
     const val = trimmed.slice(colon + 1).trim();
     if (!ALLOWED_SIG_STYLE_PROPS.has(prop)) continue;
-    const lowerVal = val.toLowerCase();
+    const compact = val.replace(/[\s\u0000-\u001f\u007f]+/g, "").toLowerCase();
     if (
-      lowerVal.includes("url(") ||
-      lowerVal.includes("expression(") ||
-      lowerVal.includes("javascript:") ||
-      lowerVal.includes("vbscript:") ||
-      lowerVal.includes("file:") ||
-      lowerVal.includes("-moz-binding") ||
-      lowerVal.includes("behavior:") ||
-      lowerVal.includes("image-set(") ||
-      lowerVal.includes("\\\\")
+      compact.includes("url(") ||
+      compact.includes("expression(") ||
+      compact.includes("javascript:") ||
+      compact.includes("vbscript:") ||
+      compact.includes("file:") ||
+      compact.includes("data:") ||
+      compact.includes("-moz-binding") ||
+      compact.includes("behavior:") ||
+      compact.includes("image-set(") ||
+      compact.includes("@import")
     ) {
       continue;
     }
     kept.push(`${prop}: ${val}`);
   }
   return kept.join("; ");
+}
+
+interface SimpleCssRuleLocal {
+  tag: string | null;
+  cls: string | null;
+  specificity: number;
+  order: number;
+  decls: Array<[string, string]>;
+}
+
+function inlineSimpleStyleRulesLocal(doc: Document): void {
+  const MAX_CSS_BYTES = 64 * 1024;
+  const MAX_RULES = 256;
+  const styleEls = Array.from(doc.querySelectorAll("style"));
+  if (styleEls.length === 0) return;
+
+  const rules: SimpleCssRuleLocal[] = [];
+  let totalBytes = 0;
+  let order = 0;
+
+  for (const styleEl of styleEls) {
+    let css = styleEl.textContent ?? "";
+    if (!css.trim()) continue;
+    if (totalBytes + css.length > MAX_CSS_BYTES) {
+      css = css.slice(0, Math.max(0, MAX_CSS_BYTES - totalBytes));
+    }
+    totalBytes += css.length;
+    // Strip Word HTML comment wrappers and CSS comments
+    css = css.replace(/<!--/g, " ").replace(/-->/g, " ").replace(/\/\*[\s\S]*?\*\//g, "");
+
+    let i = 0;
+    while (i < css.length && rules.length < MAX_RULES) {
+      while (i < css.length && /\s/.test(css[i])) i++;
+      if (i >= css.length) break;
+      if (css[i] === "@") {
+        let depth = 0;
+        while (i < css.length) {
+          if (css[i] === "{") depth++;
+          else if (css[i] === "}") {
+            if (depth > 0) depth--;
+            if (depth === 0) {
+              i++;
+              break;
+            }
+          } else if (css[i] === ";" && depth === 0) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      const openBrace = css.indexOf("{", i);
+      if (openBrace < 0) break;
+      const closeBrace = css.indexOf("}", openBrace + 1);
+      if (closeBrace < 0) break;
+      const selGroup = css.slice(i, openBrace);
+      const declBlock = css.slice(openBrace + 1, closeBrace);
+      i = closeBrace + 1;
+
+      const filtered = filterInlineStyleLocal(declBlock);
+      if (!filtered) continue;
+      const decls: Array<[string, string]> = [];
+      for (const d of filtered.split(";")) {
+        const c = d.indexOf(":");
+        if (c <= 0) continue;
+        const p = d.slice(0, c).trim().toLowerCase();
+        const v = d.slice(c + 1).trim().replace(/\s*!important$/i, "").trim();
+        if (p && v) decls.push([p, v]);
+      }
+      if (decls.length === 0) continue;
+
+      for (const rawSel of selGroup.split(",")) {
+        if (rules.length >= MAX_RULES) break;
+        const sel = rawSel.trim();
+        if (!sel || /[\s:[\]>+~#*]/.test(sel)) continue;
+        if (sel.startsWith(".")) {
+          const cls = sel.slice(1);
+          if (/^[A-Za-z0-9_-]+$/.test(cls)) {
+            rules.push({ tag: null, cls, specificity: 2, order: order++, decls });
+          }
+        } else if (sel.includes(".")) {
+          const parts = sel.split(".");
+          if (
+            parts.length === 2 &&
+            /^[A-Za-z0-9]+$/.test(parts[0]) &&
+            /^[A-Za-z0-9_-]+$/.test(parts[1])
+          ) {
+            rules.push({
+              tag: parts[0].toLowerCase(),
+              cls: parts[1],
+              specificity: 3,
+              order: order++,
+              decls,
+            });
+          }
+        } else if (/^[A-Za-z0-9]+$/.test(sel)) {
+          rules.push({ tag: sel.toLowerCase(), cls: null, specificity: 1, order: order++, decls });
+        }
+      }
+    }
+    if (totalBytes >= MAX_CSS_BYTES) break;
+  }
+
+  if (rules.length === 0) return;
+
+  doc.body.querySelectorAll("*").forEach((el) => {
+    const tag = el.tagName.toLowerCase();
+    const classList = (el.getAttribute("class") ?? "").split(/\s+/).filter(Boolean);
+    const matched = rules
+      .filter(
+        (r) =>
+          (r.tag === null || r.tag === tag) &&
+          (r.cls === null || classList.includes(r.cls)),
+      )
+      .sort((a, b) => a.specificity - b.specificity || a.order - b.order);
+    if (matched.length === 0) return;
+
+    const merged = new Map<string, string>();
+    for (const r of matched) {
+      for (const [p, v] of r.decls) {
+        merged.set(p, v);
+      }
+    }
+    const existing = el.getAttribute("style");
+    if (existing) {
+      const safeExisting = filterInlineStyleLocal(existing);
+      for (const d of safeExisting.split(";")) {
+        const c = d.indexOf(":");
+        if (c <= 0) continue;
+        const p = d.slice(0, c).trim().toLowerCase();
+        const v = d.slice(c + 1).trim();
+        if (p && v) merged.set(p, v);
+      }
+    }
+    if (merged.size > 0) {
+      el.setAttribute(
+        "style",
+        Array.from(merged.entries())
+          .map(([p, v]) => `${p}: ${v}`)
+          .join("; "),
+      );
+    }
+  });
 }
 
 /**
@@ -374,9 +575,10 @@ export function localSanitizeSignatureHtml(rawHtml: string): LocalSanitizedSigna
       warnings,
     };
   }
-  // Pre-scan images BEFORE DOMPurify so `file://`, `cid:`, and `https://` become placeholders
-  // instead of having their `src` stripped silently by DOMPurify's URL scheme filter.
+  // Pre-scan images and inline simple `<style>` rules BEFORE DOMPurify so Word/Outlook styles
+  // survive and `file://`, `cid:`, and `https://` become placeholders instead of being stripped.
   const preDoc = new DOMParser().parseFromString(rawHtml, "text/html");
+  inlineSimpleStyleRulesLocal(preDoc);
   preDoc.body.querySelectorAll("img").forEach((img) => {
     const src = (img.getAttribute("src") ?? "").trim();
     const alreadyMissing = img.getAttribute("data-rf-missing-img") === "1";
@@ -494,7 +696,7 @@ export function localSanitizeSignatureHtml(rawHtml: string): LocalSanitizedSigna
     }
     if (el.tagName.toLowerCase() === "a") {
       const href = (el.getAttribute("href") ?? "").trim();
-      if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
+      if (isSafeSignatureLinkHref(href)) {
         el.setAttribute("href", href);
         el.setAttribute("rel", "noopener noreferrer");
       } else {
@@ -621,7 +823,14 @@ export function applySignatureToHtml(
       ".rf-quote-wrap, .rf-quote-divider, blockquote.rf-quote, blockquote",
     );
     if (quoteAnchor && quoteAnchor.parentNode === doc.body) {
-      doc.body.insertBefore(wrapper, quoteAnchor);
+      let insertBeforeNode: ChildNode = quoteAnchor;
+      if (quoteAnchor.tagName.toLowerCase() === "blockquote") {
+        const prev = quoteAnchor.previousElementSibling;
+        if (prev && prev.tagName.toLowerCase() === "p" && isQuoteDividerText(prev.textContent ?? "")) {
+          insertBeforeNode = prev;
+        }
+      }
+      doc.body.insertBefore(wrapper, insertBeforeNode);
     } else {
       doc.body.appendChild(wrapper);
     }
@@ -921,6 +1130,164 @@ export function buildQuickReplyWithSignature(
   };
 }
 
+export function isQuoteDividerText(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return false;
+  return (
+    /^[-—–]{3,}\s*(?:原始邮件|转发邮件|Original\s+Message|Forwarded\s+Message|Original|Forwarded)?\s*[-—–]{3,}$/i.test(
+      trimmed,
+    ) ||
+    /^On\s+.+\s+wrote:\s*$/i.test(trimmed) ||
+    /^在\s+.+\s*写道[:：]\s*$/.test(trimmed)
+  );
+}
+
+function parseDimensionCssValue(raw: string | null | undefined): { css: string; px: number | null } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const n = Math.round(Number(trimmed));
+    if (n >= 8 && n <= 1600) return { css: `${n}px`, px: n };
+    return null;
+  }
+  const pxMatch = trimmed.match(/^(\d+(?:\.\d+)?)px$/i);
+  if (pxMatch) {
+    const n = Math.round(Number(pxMatch[1]));
+    if (n >= 8 && n <= 1600) return { css: `${n}px`, px: n };
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Transform canonical `<img data-rf-missing-img="1" ...>` tags into clean non-`<img>`
+ * visual placeholder boxes (dashed frame + pure-CSS picture icon + localized label) so
+ * Chromium/Edge never draws a broken-image icon inside the signature canvas or preview.
+ * Original `<img>` markup is preserved verbatim in `data-rf-orig-img` for lossless readback.
+ */
+export function renderMissingImgPlaceholdersForDisplay(
+  html: string,
+  missingLabel = "点击补图",
+): string {
+  if (!html || !html.includes("data-rf-missing-img")) return html;
+  if (typeof DOMParser === "undefined") return html;
+  const doc = new DOMParser().parseFromString(html, "text/html");
+  let changed = false;
+
+  doc.body.querySelectorAll('img[data-rf-missing-img="1"]').forEach((img) => {
+    changed = true;
+    const origOuter = img.outerHTML;
+    const reason = img.getAttribute("data-rf-missing-reason") ?? "local";
+    const alt = img.getAttribute("alt")?.trim() ?? "";
+
+    const wAttr = parseDimensionCssValue(img.getAttribute("width"));
+    const hAttr = parseDimensionCssValue(img.getAttribute("height"));
+    const styleEl = img as HTMLElement;
+    const wStyle = parseDimensionCssValue(styleEl.style?.width);
+    const hStyle = parseDimensionCssValue(styleEl.style?.height);
+    const widthSpec = wAttr ?? wStyle;
+    const heightSpec = hAttr ?? hStyle;
+
+    const styleParts: string[] = [];
+    if (widthSpec) styleParts.push(`width:${widthSpec.css}`);
+    else styleParts.push("min-width:104px");
+    if (heightSpec) styleParts.push(`height:${heightSpec.css}`);
+    else styleParts.push("min-height:36px");
+
+    const isTiny =
+      (widthSpec?.px !== null && widthSpec?.px !== undefined && widthSpec.px < 72) ||
+      (heightSpec?.px !== null && heightSpec?.px !== undefined && heightSpec.px < 24);
+
+    const wrap = doc.createElement("span");
+    wrap.className = isTiny ? "rf-missing-img-box rf-missing-img-compact" : "rf-missing-img-box";
+    wrap.setAttribute("data-rf-missing-wrap", "1");
+    wrap.setAttribute("data-rf-missing-reason", reason);
+    wrap.setAttribute("data-rf-orig-img", encodeSignatureAttrHtml(origOuter));
+    if (alt) wrap.setAttribute("data-rf-alt", alt);
+    if (widthSpec?.px) wrap.setAttribute("data-rf-w", String(widthSpec.px));
+    wrap.setAttribute("contenteditable", "false");
+    wrap.setAttribute("role", "button");
+    wrap.setAttribute("tabindex", "0");
+    wrap.setAttribute("aria-label", alt ? `${missingLabel}: ${alt}` : missingLabel);
+    wrap.setAttribute("title", alt ? `${missingLabel} (${alt})` : missingLabel);
+    wrap.setAttribute("style", styleParts.join(";"));
+
+    const glyph = doc.createElement("span");
+    glyph.className = "rf-missing-img-glyph";
+    glyph.setAttribute("aria-hidden", "true");
+    wrap.appendChild(glyph);
+
+    if (!isTiny) {
+      const labelSpan = doc.createElement("span");
+      labelSpan.className = "rf-missing-img-text";
+      labelSpan.textContent = missingLabel;
+      wrap.appendChild(labelSpan);
+    }
+
+    img.replaceWith(wrap);
+  });
+
+  return changed ? doc.body.innerHTML : html;
+}
+
+/**
+ * Restore all display placeholder wrappers (`[data-rf-missing-wrap="1"]`) back to their
+ * canonical `<img data-rf-missing-img="1" ...>` elements before persisting or switching to source mode.
+ */
+export function restoreMissingImgPlaceholders(root: HTMLElement): void {
+  if (typeof DOMParser === "undefined") return;
+  root.querySelectorAll('[data-rf-missing-wrap="1"]').forEach((wrap) => {
+    const encoded = wrap.getAttribute("data-rf-orig-img") ?? "";
+    const decoded = decodeSignatureAttrHtml(encoded);
+    if (decoded) {
+      const parsed = new DOMParser().parseFromString(decoded, "text/html");
+      const origImg = parsed.body.querySelector("img");
+      if (origImg) {
+        origImg.removeAttribute("data-rf-selected");
+        wrap.replaceWith(root.ownerDocument.importNode(origImg, true));
+        return;
+      }
+    }
+    const fallback = root.ownerDocument.createElement("img");
+    fallback.setAttribute("data-rf-missing-img", "1");
+    fallback.setAttribute(
+      "data-rf-missing-reason",
+      wrap.getAttribute("data-rf-missing-reason") ?? "local",
+    );
+    wrap.replaceWith(fallback);
+  });
+}
+
+/**
+ * Rebuild the original `<img>` from a missing-image placeholder wrapper with a newly validated
+ * `data:image/...` URI while preserving original `width`, `height`, `style`, `alt`, `border`, and `align`.
+ */
+export function buildImgElementFromPlaceholder(
+  doc: Document,
+  wrap: Element,
+  validDataUri: string,
+): HTMLImageElement {
+  let img: HTMLImageElement | null = null;
+  const encoded = wrap.getAttribute("data-rf-orig-img") ?? "";
+  const decoded = decodeSignatureAttrHtml(encoded);
+  if (decoded && typeof DOMParser !== "undefined") {
+    const parsed = new DOMParser().parseFromString(decoded, "text/html");
+    const orig = parsed.body.querySelector("img");
+    if (orig) {
+      img = doc.importNode(orig, true) as HTMLImageElement;
+    }
+  }
+  if (!img) {
+    img = doc.createElement("img");
+  }
+  img.setAttribute("src", validDataUri);
+  img.removeAttribute("data-rf-missing-img");
+  img.removeAttribute("data-rf-missing-reason");
+  img.removeAttribute("data-rf-selected");
+  return img;
+}
+
 /**
  * Build an isolated `srcDoc` for rendering or visually editing a signature on a crisp `#FFFFFF`
  * paper surface with strict CSP (zero script execution, zero remote resource loading).
@@ -932,15 +1299,20 @@ export function buildSignatureIframeSrcDoc(
     editable?: boolean;
     padding?: string;
     minHeightPx?: number;
+    missingLabel?: string;
   },
 ): string {
   const editable = Boolean(opts?.editable);
   const padding = opts?.padding ?? "10px 12px";
   const minHeight = opts?.minHeightPx ?? (editable ? 140 : 48);
   const sep = opts?.includeSeparator ? SIG_SEPARATOR_HTML : "";
+  const displayHtml = renderMissingImgPlaceholdersForDisplay(
+    innerHtml,
+    opts?.missingLabel ?? "点击补图",
+  );
   const bodyContent = editable
-    ? `<div id="rf-sig-canvas" contenteditable="true" spellcheck="true">${innerHtml}</div>`
-    : `<div id="rf-sig-canvas">${sep}${innerHtml}</div>`;
+    ? `<div id="rf-sig-canvas" contenteditable="true" spellcheck="true">${displayHtml}</div>`
+    : `<div id="rf-sig-canvas">${sep}${displayHtml}</div>`;
 
   return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" /><style>
 :root { color-scheme: light; }
@@ -964,22 +1336,77 @@ html, body {
 #rf-sig-canvas img {
   max-width: 100%;
 }
-#rf-sig-canvas img[data-rf-missing-img="1"] {
-  display: inline-block;
+#rf-sig-canvas .rf-missing-img-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   box-sizing: border-box;
-  min-width: 96px;
-  min-height: 32px;
   padding: 4px 8px;
   border: 1.5px dashed #b43a0a;
   border-radius: 4px;
   background: #fff7ed;
   color: #9a3412;
+  font-family: "Segoe UI Variable Text", "Microsoft YaHei UI", Arial, sans-serif;
   font-size: 11px;
-  line-height: 1.3;
+  font-weight: 500;
+  line-height: 1.2;
   cursor: pointer;
   vertical-align: middle;
+  overflow: hidden;
+  white-space: nowrap;
+  user-select: none;
 }
-#rf-sig-canvas img[data-rf-selected="1"] {
+#rf-sig-canvas .rf-missing-img-box:hover {
+  background: #ffedd5;
+  border-color: #9a3412;
+}
+#rf-sig-canvas .rf-missing-img-box:focus-visible {
+  outline: 2px solid #0b63a8;
+  outline-offset: 2px;
+}
+#rf-sig-canvas .rf-missing-img-box.rf-missing-img-compact {
+  padding: 2px 4px;
+  gap: 0;
+}
+#rf-sig-canvas .rf-missing-img-glyph {
+  position: relative;
+  display: inline-block;
+  width: 15px;
+  height: 12px;
+  flex-shrink: 0;
+  border: 1.5px solid #b43a0a;
+  border-radius: 2px;
+  background: #ffffff;
+  box-sizing: border-box;
+}
+#rf-sig-canvas .rf-missing-img-glyph::before {
+  content: "";
+  position: absolute;
+  top: 1.5px;
+  left: 2px;
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 50%;
+  background: #b43a0a;
+}
+#rf-sig-canvas .rf-missing-img-glyph::after {
+  content: "";
+  position: absolute;
+  right: 1.5px;
+  bottom: 1px;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-right: 3px solid transparent;
+  border-bottom: 5px solid #b43a0a;
+}
+#rf-sig-canvas .rf-missing-img-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#rf-sig-canvas img[data-rf-selected="1"],
+#rf-sig-canvas .rf-missing-img-box[data-rf-selected="1"] {
   outline: 2px solid #0b63a8;
   outline-offset: 2px;
 }

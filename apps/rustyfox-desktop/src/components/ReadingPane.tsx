@@ -57,10 +57,15 @@ import type {
   RenderedMessage,
   ResolvedLanguage,
   ResolvedTheme,
+  Signature,
   ThreadItem,
   TnefAttachmentInfo,
   TnefListing,
 } from "../types";
+import {
+  countMissingSignatureImages,
+  resolveEffectiveSignature,
+} from "../utils/signatures";
 import {
   buildReplySubject,
   detectLinkDomainMismatch,
@@ -148,6 +153,9 @@ interface ReadingPaneProps {
   onBulkApplyLabel?: (labelName: string) => void;
   onOpenAddAccount?: () => void;
   onOpenImportArchive?: () => void;
+  signatures?: Signature[];
+  legacySignaturesByAccount?: Record<string, string>;
+  onOpenSignaturesSettings?: () => void;
 }
 
 import {
@@ -242,6 +250,9 @@ export function ReadingPane({
   onBulkApplyLabel,
   onOpenAddAccount,
   onOpenImportArchive,
+  signatures = [],
+  legacySignaturesByAccount,
+  onOpenSignaturesSettings,
 }: ReadingPaneProps) {
   const { t, lang } = useI18n();
   const [localDarkSafePaper, setLocalDarkSafePaper] = useState(false);
@@ -278,6 +289,7 @@ export function ReadingPane({
   const [quickReplyFocused, setQuickReplyFocused] = useState(false);
   const [sendingQuick, setSendingQuick] = useState(false);
   const [confirmQuickSendOpen, setConfirmQuickSendOpen] = useState(false);
+  const [quickMissingSigImgCount, setQuickMissingSigImgCount] = useState(0);
   const [quickOutgoingWarnDialog, setQuickOutgoingWarnDialog] = useState<{
     warnings: OutgoingWarning[];
     replyToMismatch?: { replyTo: string; from: string };
@@ -286,6 +298,7 @@ export function ReadingPane({
 
   useEffect(() => {
     setQuickOutgoingWarnDialog(null);
+    setQuickMissingSigImgCount(0);
     setQuickReplyFocused(false);
   }, [detail?.header.id]);
   const [allowRemoteForMsgId, setAllowRemoteForMsgId] = useState<string | null>(null);
@@ -1294,8 +1307,30 @@ export function ReadingPane({
     return () => window.removeEventListener("keydown", onKey);
   }, [detail, handlePrint]);
 
-  const handleQuickReplySubmit = async (bypassOutgoingWarn = false) => {
+  const handleQuickReplySubmit = async (
+    bypassOutgoingWarn = false,
+    bypassMissingSigImg = false,
+  ) => {
     if (!detail || !quickReply.trim() || sendingQuick) return;
+    const imapAcct =
+      accounts.find((a) => a.id === detail.header.account_id && a.kind === "imap") ??
+      accounts.find((a) => a.kind === "imap");
+    const checkAcctId = imapAcct?.id ?? detail.header.account_id;
+    if (!bypassMissingSigImg && signatures.length > 0) {
+      const effSig = resolveEffectiveSignature(
+        signatures,
+        legacySignaturesByAccount,
+        checkAcctId,
+        "reply",
+      );
+      if (effSig && effSig.kind === "named") {
+        const missing = countMissingSignatureImages(effSig.signature.html_body);
+        if (missing > 0) {
+          setQuickMissingSigImgCount(missing);
+          return;
+        }
+      }
+    }
     setSendingQuick(true);
     try {
       if (!bypassOutgoingWarn) {
@@ -1306,10 +1341,6 @@ export function ReadingPane({
           replyToTrimmed.toLowerCase() !== detail.header.from_addr.trim().toLowerCase()
             ? { replyTo: replyToTrimmed, from: detail.header.from_addr }
             : undefined;
-        const imapAcct =
-          accounts.find((a) => a.id === detail.header.account_id && a.kind === "imap") ??
-          accounts.find((a) => a.kind === "imap");
-        const checkAcctId = imapAcct?.id ?? detail.header.account_id;
         let warnings: OutgoingWarning[] = [];
         let checkError: string | undefined;
         if (checkAcctId && targetAddr) {
@@ -2790,6 +2821,29 @@ export function ReadingPane({
       />
 
       <ConfirmDialog
+        open={quickMissingSigImgCount > 0}
+        title={t("compose.missingSigImgTitle")}
+        description={t("reading.quickMissingSigImgDesc", { count: quickMissingSigImgCount })}
+        cancelLabel={t("compose.missingSigImgGoBack")}
+        secondaryLabel={onOpenSignaturesSettings ? t("reading.openSignaturesBtn") : undefined}
+        confirmLabel={t("compose.missingSigImgSendAnyway")}
+        initialFocus="cancel"
+        onCancel={() => setQuickMissingSigImgCount(0)}
+        onSecondary={
+          onOpenSignaturesSettings
+            ? () => {
+                setQuickMissingSigImgCount(0);
+                onOpenSignaturesSettings();
+              }
+            : undefined
+        }
+        onConfirm={() => {
+          setQuickMissingSigImgCount(0);
+          void handleQuickReplySubmit(false, true);
+        }}
+      />
+
+      <ConfirmDialog
         open={Boolean(quickOutgoingWarnDialog)}
         title={t("compose.outgoingWarnTitle")}
         description={
@@ -2816,7 +2870,7 @@ export function ReadingPane({
         onCancel={() => setQuickOutgoingWarnDialog(null)}
         onConfirm={() => {
           setQuickOutgoingWarnDialog(null);
-          void handleQuickReplySubmit(true);
+          void handleQuickReplySubmit(true, true);
         }}
       />
 

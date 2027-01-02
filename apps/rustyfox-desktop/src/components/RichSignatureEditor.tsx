@@ -22,9 +22,13 @@ import { useI18n } from "../i18n";
 import {
   MAX_SIGNATURE_HTML_FILE_BYTES,
   MAX_SIGNATURE_IMAGE_BYTES,
+  buildImgElementFromPlaceholder,
   buildSignatureIframeSrcDoc,
   countMissingSignatureImages,
   escapeHtmlBasic,
+  isSafeSignatureLinkHref,
+  renderMissingImgPlaceholdersForDisplay,
+  restoreMissingImgPlaceholders,
 } from "../utils/signatures";
 
 export interface RichSignatureEditorProps {
@@ -86,16 +90,21 @@ function readFileAsText(file: File): Promise<string> {
   });
 }
 
+function getCanvasMediaElements(canvas: HTMLElement): HTMLElement[] {
+  return Array.from(canvas.querySelectorAll<HTMLElement>('img, [data-rf-missing-wrap="1"]'));
+}
+
 function readCleanCanvasHtml(canvas: HTMLElement): string {
   const clone = canvas.cloneNode(true) as HTMLElement;
-  clone.querySelectorAll('img[data-rf-selected="1"]').forEach((img) => {
-    img.removeAttribute("data-rf-selected");
+  clone.querySelectorAll('[data-rf-selected="1"]').forEach((el) => {
+    el.removeAttribute("data-rf-selected");
   });
+  restoreMissingImgPlaceholders(clone);
   return clone.innerHTML;
 }
 
 function isCanvasEffectivelyEmpty(canvas: HTMLElement): boolean {
-  if (canvas.querySelector("img, table, hr")) return false;
+  if (canvas.querySelector('img, [data-rf-missing-wrap="1"], table, hr')) return false;
   const txt = (canvas.textContent ?? "").replace(/\u00a0/g, " ").trim();
   return txt.length === 0;
 }
@@ -167,11 +176,12 @@ export function RichSignatureEditor({
       buildSignatureIframeSrcDoc(value, {
         editable: !disabled,
         minHeightPx,
+        missingLabel: t("sig.clickToAddImg"),
       }),
     // Only recompute srcDoc when sessionKey, frameRevision, disabled, or mode changes —
     // NOT on every keystroke inside the iframe (which would reset cursor position!).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sessionKey, frameRevision, disabled, mode, minHeightPx],
+    [sessionKey, frameRevision, disabled, mode, minHeightPx, t],
   );
 
   const getCanvas = useCallback((): { doc: Document; canvas: HTMLElement } | null => {
@@ -198,24 +208,34 @@ export function RichSignatureEditor({
         setSelectedImgInfo(null);
         return;
       }
-      const imgs = Array.from(ctx.canvas.querySelectorAll("img"));
-      imgs.forEach((im, idx) => {
-        if (idx === index) im.setAttribute("data-rf-selected", "1");
-        else im.removeAttribute("data-rf-selected");
+      const items = getCanvasMediaElements(ctx.canvas);
+      items.forEach((el, idx) => {
+        if (idx === index) el.setAttribute("data-rf-selected", "1");
+        else el.removeAttribute("data-rf-selected");
       });
-      if (index === null || index < 0 || index >= imgs.length) {
+      if (index === null || index < 0 || index >= items.length) {
         setSelectedImgInfo(null);
         return;
       }
-      const target = imgs[index];
-      const attrW = target.getAttribute("width")?.replace(/[^0-9]/g, "") ?? "";
+      const target = items[index];
+      const isMissing =
+        target.getAttribute("data-rf-missing-wrap") === "1" ||
+        target.getAttribute("data-rf-missing-img") === "1";
+      const attrW =
+        (target.getAttribute("width") ?? target.getAttribute("data-rf-w") ?? "").replace(
+          /[^0-9]/g,
+          "",
+        );
       const styleW = target.style.width?.replace(/[^0-9]/g, "") ?? "";
-      const renderedW = target.naturalWidth ? String(target.naturalWidth) : "";
+      const renderedW =
+        target instanceof HTMLImageElement && target.naturalWidth
+          ? String(target.naturalWidth)
+          : "";
       setSelectedImgInfo({
         index,
         width: attrW || styleW || renderedW,
-        isMissing: target.getAttribute("data-rf-missing-img") === "1",
-        alt: target.getAttribute("alt") ?? "",
+        isMissing,
+        alt: target.getAttribute("alt") ?? target.getAttribute("data-rf-alt") ?? "",
       });
     },
     [getCanvas],
@@ -288,18 +308,27 @@ export function RichSignatureEditor({
       if (mode === "visual") {
         const ctx = getCanvas();
         if (ctx) {
-          const imgs = Array.from(ctx.canvas.querySelectorAll("img"));
+          const items = getCanvasMediaElements(ctx.canvas);
           const target =
-            targetIdx !== null && targetIdx >= 0 && targetIdx < imgs.length
-              ? imgs[targetIdx]
-              : imgs.find((im) => im.getAttribute("data-rf-missing-img") === "1");
+            targetIdx !== null && targetIdx >= 0 && targetIdx < items.length
+              ? items[targetIdx]
+              : items.find(
+                  (el) =>
+                    el.getAttribute("data-rf-missing-wrap") === "1" ||
+                    el.getAttribute("data-rf-missing-img") === "1",
+                );
           if (target) {
-            // Preserve original width, height, style, alt, border, align verbatim!
-            target.setAttribute("src", validDataUri);
-            target.removeAttribute("data-rf-missing-img");
-            target.removeAttribute("data-rf-missing-reason");
+            const idx = items.indexOf(target);
+            if (target.getAttribute("data-rf-missing-wrap") === "1") {
+              // Rebuild original <img> preserving width, height, style, alt, border, align verbatim
+              const newImg = buildImgElementFromPlaceholder(ctx.doc, target, validDataUri);
+              target.replaceWith(newImg);
+            } else {
+              target.setAttribute("src", validDataUri);
+              target.removeAttribute("data-rf-missing-img");
+              target.removeAttribute("data-rf-missing-reason");
+            }
             commitCanvasToParent();
-            const idx = imgs.indexOf(target);
             selectImageAtIndex(idx >= 0 ? idx : null);
             toast.success(t("sig.imageReplaced"));
             return;
@@ -398,18 +427,33 @@ export function RichSignatureEditor({
     };
 
     const handleClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && target.tagName.toLowerCase() === "img") {
-        const imgs = Array.from(canvas.querySelectorAll("img"));
-        const idx = imgs.indexOf(target as HTMLImageElement);
+      const rawTarget = e.target as HTMLElement | null;
+      const missingWrap = rawTarget?.closest<HTMLElement>('[data-rf-missing-wrap="1"]') ?? null;
+      const imgEl = rawTarget?.tagName.toLowerCase() === "img" ? rawTarget : null;
+      const mediaEl = missingWrap ?? imgEl;
+      if (mediaEl) {
+        const items = getCanvasMediaElements(canvas);
+        const idx = items.indexOf(mediaEl);
         selectImageAtIndex(idx >= 0 ? idx : null);
-        if (target.getAttribute("data-rf-missing-img") === "1") {
+        if (missingWrap || mediaEl.getAttribute("data-rf-missing-img") === "1") {
           e.preventDefault();
           triggerReplaceMissingImage(idx >= 0 ? idx : null);
         }
       } else {
         selectImageAtIndex(null);
       }
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const rawTarget = e.target as HTMLElement | null;
+      const missingWrap = rawTarget?.closest<HTMLElement>('[data-rf-missing-wrap="1"]') ?? null;
+      if (!missingWrap) return;
+      e.preventDefault();
+      const items = getCanvasMediaElements(canvas);
+      const idx = items.indexOf(missingWrap);
+      selectImageAtIndex(idx >= 0 ? idx : null);
+      triggerReplaceMissingImage(idx >= 0 ? idx : null);
     };
 
     const handlePaste = (e: ClipboardEvent) => {
@@ -454,13 +498,17 @@ export function RichSignatureEditor({
             }
             const cur = getCanvas();
             if (!cur) return;
+            const displayHtml = renderMissingImgPlaceholdersForDisplay(
+              res.html_body,
+              t("sig.clickToAddImg"),
+            );
             if (isCanvasEffectivelyEmpty(cur.canvas)) {
-              cur.canvas.innerHTML = res.html_body;
+              cur.canvas.innerHTML = displayHtml;
             } else {
               cur.canvas.focus();
-              const ok = cur.doc.execCommand("insertHTML", false, res.html_body);
+              const ok = cur.doc.execCommand("insertHTML", false, displayHtml);
               if (!ok) {
-                cur.canvas.insertAdjacentHTML("beforeend", res.html_body);
+                cur.canvas.insertAdjacentHTML("beforeend", displayHtml);
               }
             }
             commitCanvasToParent();
@@ -497,10 +545,12 @@ export function RichSignatureEditor({
 
     canvas.addEventListener("input", handleInput);
     canvas.addEventListener("click", handleClick);
+    canvas.addEventListener("keydown", handleKeyDown);
     canvas.addEventListener("paste", handlePaste);
     return () => {
       canvas.removeEventListener("input", handleInput);
       canvas.removeEventListener("click", handleClick);
+      canvas.removeEventListener("keydown", handleKeyDown);
       canvas.removeEventListener("paste", handlePaste);
     };
   }, [
@@ -571,7 +621,7 @@ export function RichSignatureEditor({
       setLinkOpen(false);
       return;
     }
-    if (!/^(?:https?:\/\/|mailto:)/i.test(href)) {
+    if (!isSafeSignatureLinkHref(href)) {
       toast.error(t("sig.invalidLinkUrl"));
       return;
     }
@@ -584,10 +634,21 @@ export function RichSignatureEditor({
     setSelectedImgInfo((prev) => (prev ? { ...prev, width: rawWidth } : null));
     const ctx = getCanvas();
     if (!ctx) return;
-    const imgs = Array.from(ctx.canvas.querySelectorAll("img"));
-    const target = imgs[selectedImgInfo.index];
+    const items = getCanvasMediaElements(ctx.canvas);
+    const target = items[selectedImgInfo.index];
     if (!target) return;
     const num = Number.parseInt(rawWidth, 10);
+    if (target.getAttribute("data-rf-missing-wrap") === "1") {
+      if (Number.isFinite(num) && num >= 8 && num <= 1200) {
+        target.style.width = `${num}px`;
+        target.setAttribute("data-rf-w", String(num));
+      } else if (!rawWidth.trim()) {
+        target.style.width = "";
+        target.removeAttribute("data-rf-w");
+      }
+      commitCanvasToParent();
+      return;
+    }
     if (!rawWidth.trim()) {
       target.removeAttribute("width");
       target.style.width = "";
@@ -604,8 +665,8 @@ export function RichSignatureEditor({
     if (!selectedImgInfo || disabled) return;
     const ctx = getCanvas();
     if (!ctx) return;
-    const imgs = Array.from(ctx.canvas.querySelectorAll("img"));
-    const target = imgs[selectedImgInfo.index];
+    const items = getCanvasMediaElements(ctx.canvas);
+    const target = items[selectedImgInfo.index];
     if (target) {
       target.remove();
       setSelectedImgInfo(null);

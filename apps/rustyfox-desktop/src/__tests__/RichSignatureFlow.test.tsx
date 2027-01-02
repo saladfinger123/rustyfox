@@ -4,8 +4,9 @@ import { I18nProvider } from "../i18n";
 import { api } from "../api";
 import { AccountFormPanel, makeDefaultSyncPolicy } from "../components/AccountFormPanel";
 import { ComposeTab } from "../components/ComposeTab";
+import { ReadingPane } from "../components/ReadingPane";
 import { SignatureManager } from "../components/SignatureManager";
-import type { Account, ComposeData, Signature } from "../types";
+import type { Account, ComposeData, RenderedMessage, Signature } from "../types";
 import {
   buildSignatureMarkerHtml,
   localSanitizeSignatureHtml,
@@ -453,5 +454,238 @@ describe("Rich HTML Signatures End-to-End Flows", () => {
     expect(upsertSpy.mock.calls[0][0].html_body).toContain("Line 1<br/>Line 2");
     expect(setLegacySpy).toHaveBeenCalledWith("acc_2", "");
     expect(onOpenSigLegacy).toHaveBeenCalledWith({ signatureId: "sig_converted_1" });
+  });
+
+  it("ComposeTab inserts newly chosen signature BEFORE an inlined quote block (quoteEditInline)", async () => {
+    const sendSpy = vi.spyOn(api, "sendEmail").mockResolvedValue({
+      message_id: "m_inline_quote",
+      eml_rel_path: "Mail/acc_1/Sent/2026-12/inline.eml",
+      mode: "demo",
+    });
+    vi.spyOn(api, "checkOutgoingRecipients").mockResolvedValue([]);
+
+    let composeState: ComposeData = {
+      accountId: "acc_1",
+      to: "partner@beacon.example.com",
+      cc: "",
+      bcc: "",
+      subject: "Re: Inline Quote Order",
+      htmlBody: "<p>感谢反馈，请看如下确认。</p>",
+      textBody: "感谢反馈，请看如下确认。",
+      quotedHtml: `<div class="rf-quote-wrap"><p class="rf-quote-divider">-------- 原始邮件 --------</p><blockquote class="rf-quote"><p>这是被转成可编辑正文的引用内容</p></blockquote></div>`,
+      references: [],
+      attachments: [],
+      signatureId: null,
+      composeKind: "reply",
+      dirty: true,
+    };
+
+    const { rerender } = render(
+      wrap(
+        <ComposeTab
+          tabId="cmp_inline_quote"
+          data={composeState}
+          accounts={TEST_ACCOUNTS}
+          signatures={TEST_SIGNATURES}
+          undoSendSecs={0}
+          onChange={(updater) => {
+            composeState = updater(composeState);
+          }}
+          onSent={vi.fn()}
+        />,
+      ),
+    );
+
+    // 1. Click "转为可编辑正文" so quote lives inside editor doc
+    fireEvent.click(await screen.findByRole("button", { name: "转为可编辑正文" }));
+
+    // 2. Now select a signature -> must insert BEFORE the quote divider & blockquote!
+    const sigSelect = screen.getByLabelText("选择邮件签名") as HTMLSelectElement;
+    fireEvent.change(sigSelect, { target: { value: "sig_biz" } });
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "仅修改本封签名" })).toBeTruthy();
+    });
+
+    rerender(
+      wrap(
+        <ComposeTab
+          tabId="cmp_inline_quote"
+          data={composeState}
+          accounts={TEST_ACCOUNTS}
+          signatures={TEST_SIGNATURES}
+          undoSendSecs={0}
+          onChange={(updater) => {
+            composeState = updater(composeState);
+          }}
+          onSent={vi.fn()}
+        />,
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /发送/ }));
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    const sentHtml = sendSpy.mock.calls[0][0].html_body ?? "";
+    expect(sentHtml).toContain("Lin Chen");
+    expect(sentHtml).toContain("这是被转成可编辑正文的引用内容");
+    expect(sentHtml.indexOf("Lin Chen")).toBeLessThan(sentHtml.indexOf("原始邮件"));
+    expect(sentHtml.indexOf("Lin Chen")).toBeLessThan(
+      sentHtml.indexOf("这是被转成可编辑正文的引用内容"),
+    );
+  });
+
+  it("ComposeTab and ReadingPane QuickReply prompt before sending when signature has missing images", async () => {
+    const missingSig: Signature = {
+      id: "sig_missing_send",
+      name: "缺图商务签名",
+      account_id: "acc_1",
+      html_body: `<table><tbody><tr><td><img data-rf-missing-img="1" data-rf-missing-reason="remote" width="120" height="40" alt="Logo"></td><td>Lin Chen</td></tr></tbody></table>`,
+      text_body: "Lin Chen",
+      is_default_new: true,
+      is_default_reply: true,
+      include_separator: false,
+      updated_at: 600,
+    };
+
+    const sendSpy = vi.spyOn(api, "sendEmail").mockResolvedValue({
+      message_id: "m_missing_ok",
+      eml_rel_path: "Mail/acc_1/Sent/2026-12/m.eml",
+      mode: "demo",
+    });
+    vi.spyOn(api, "checkOutgoingRecipients").mockResolvedValue([]);
+
+    let composeState: ComposeData = {
+      accountId: "acc_1",
+      to: "partner@beacon.example.com",
+      cc: "",
+      bcc: "",
+      subject: "Missing Image Guard",
+      htmlBody: `<p>正文内容</p>${buildSignatureMarkerHtml(signatureToBlockAttrs(missingSig))}`,
+      textBody: "正文内容",
+      references: [],
+      attachments: [],
+      signatureId: missingSig.id,
+      composeKind: "new",
+      dirty: true,
+    };
+
+    render(
+      wrap(
+        <ComposeTab
+          tabId="cmp_missing_guard"
+          data={composeState}
+          accounts={TEST_ACCOUNTS}
+          signatures={[missingSig]}
+          undoSendSecs={0}
+          onChange={(updater) => {
+            composeState = updater(composeState);
+          }}
+          onSent={vi.fn()}
+        />,
+      ),
+    );
+
+    // 1. ComposeTab: clicking Send opens confirmation dialog instead of silently stripping placeholder
+    fireEvent.click(screen.getByRole("button", { name: /发送/ }));
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Go back -> still not sent
+    fireEvent.click(screen.getByRole("button", { name: "返回补图" }));
+    await waitFor(() => {
+      expect(screen.queryByText("签名中还有未补上的图片")).toBeNull();
+    });
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // Send again -> click "忽略并继续发送" -> sends cleanly without placeholder tag
+    fireEvent.click(screen.getByRole("button", { name: /发送/ }));
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "忽略并继续发送" }));
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy.mock.calls[0][0].html_body).not.toContain("data-rf-missing-img");
+
+    cleanup();
+
+    // 2. ReadingPane QuickReply: also prompts before sending when default reply signature has missing images
+    const quickSendSpy = vi.fn().mockResolvedValue(undefined);
+    const sampleDetail: RenderedMessage = {
+      header: {
+        id: "m_qr_1",
+        account_id: "acc_1",
+        folder_id: "inbox",
+        subject: "Project Update",
+        from_addr: "partner@beacon.example.com",
+        from_name: "Partner",
+        to_addrs: "lin@northstar.example.com",
+        cc_addrs: "",
+        date_ts: 1700000000,
+        snippet: "Please confirm.",
+        is_read: true,
+        is_starred: false,
+        has_attachment: false,
+        rfc_message_id: "<m1@beacon.example.com>",
+        in_reply_to: null,
+        thread_id: "th_1",
+        eml_rel_path: "Mail/acc_1/INBOX/2026-12/m_qr_1.eml",
+        size_bytes: 1024,
+        content_sha256: "abc123",
+        imap_uid: null,
+        references: [],
+        sync_state: "full",
+        sender_auth: "unverifiable",
+      },
+      sanitized_html: "<p>Please confirm.</p>",
+      text_body: "Please confirm.",
+      attachments: [],
+      labels: [],
+      thread: [],
+      warnings: [],
+      reply_to: null,
+      one_click_unsubscribe_url: null,
+      auth_info: null,
+    };
+
+    render(
+      wrap(
+        <ReadingPane
+          detail={sampleDetail}
+          allLabels={[]}
+          trustedSenders={[]}
+          accounts={TEST_ACCOUNTS}
+          signatures={[missingSig]}
+          resolvedTheme="light"
+          fontSize={14}
+          onZoom={vi.fn()}
+          onSelectMessage={vi.fn()}
+          onReply={vi.fn()}
+          onMailto={vi.fn()}
+          onQuickSend={quickSendSpy}
+          onTrustSender={vi.fn().mockResolvedValue(undefined)}
+          onToggleStar={vi.fn()}
+          onToggleRead={vi.fn()}
+          onToggleLabel={vi.fn().mockResolvedValue(undefined)}
+          onClickLabelFilter={vi.fn()}
+          onMoveRole={vi.fn()}
+        />,
+      ),
+    );
+
+    const qrInput = screen.getByPlaceholderText(/Partner/);
+    fireEvent.focus(qrInput);
+    fireEvent.change(qrInput, { target: { value: "已收到，谢谢！" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    expect(quickSendSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "返回补图" }));
+    await waitFor(() => {
+      expect(screen.queryByText("签名中还有未补上的图片")).toBeNull();
+    });
+    expect(quickSendSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "忽略并继续发送" }));
+    await waitFor(() => expect(quickSendSpy).toHaveBeenCalledTimes(1));
   });
 });

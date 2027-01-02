@@ -2514,7 +2514,12 @@ export function AccountFormPanel({
                           sandbox="allow-same-origin"
                           srcDoc={buildSignatureIframeSrcDoc(
                             sigHtmlDraft || plainTextToSignatureHtml(sigDraft),
-                            { editable: false, minHeightPx: 68, padding: "8px 10px" },
+                            {
+                              editable: false,
+                              minHeightPx: 68,
+                              padding: "8px 10px",
+                              missingLabel: t("sig.clickToAddImg"),
+                            },
                           )}
                         />
                       </div>
@@ -2737,6 +2742,7 @@ export function AccountFormPanel({
                             editable: false,
                             minHeightPx: 72,
                             padding: "8px 10px",
+                            missingLabel: t("sig.clickToAddImg"),
                           })}
                         />
                       </div>

@@ -6,16 +6,19 @@ import {
   buildQuickReplyWithSignature,
   buildSignatureBlockHtml,
   buildSignatureBlockText,
+  buildSignatureIframeSrcDoc,
   buildSignatureMarkerHtml,
   countMissingSignatureImages,
   expandSignatureBlocksInHtml,
   extractSignatureAttrsFromElement,
   hydrateDraftInlineImages,
+  isSafeSignatureLinkHref,
   localSanitizeSignatureHtml,
   prepareComposeHtmlAndAttachments,
   prepareHtmlForCidSend,
   resolveDefaultSignature,
   resolveEffectiveSignature,
+  restoreMissingImgPlaceholders,
   signatureHtmlToText,
   signatureToBlockAttrs,
 } from "../utils/signatures";
@@ -227,5 +230,59 @@ describe("signatures utils", () => {
     const rehydrated = hydrateDraftInlineImages(forSend, atts);
     expect(rehydrated).toContain('src="data:image/png;base64,AAAA"');
     expect(rehydrated).toContain('data-cid="img123@rustyfox"');
+  });
+
+  it("blocks CSS escape/comment url() bypasses, inlines Word <style> rules, and allows safe tel: links", () => {
+    const cssBypass = `<p style="color: #112233; background: \\75rl(https://t.example.com/x); background-color: u/**/rl(https://t.example.com/y);">Text</p>`;
+    const resBypass = localSanitizeSignatureHtml(cssBypass);
+    expect(resBypass.html_body).toContain("#112233");
+    expect(resBypass.html_body.toLowerCase()).not.toContain("t.example.com");
+    expect(resBypass.html_body.toLowerCase()).not.toContain("url(");
+
+    const wordDoc = `<html><head><style><!--
+      p.MsoNormal { margin: 0cm; font-size: 10pt; color: #1f4e79; }
+    --></style></head><body><p class="MsoNormal">Lin</p><p class="MsoNormal" style="color: #990000;">Override</p></body></html>`;
+    const resWord = localSanitizeSignatureHtml(wordDoc);
+    expect(resWord.html_body).toContain("margin: 0cm");
+    expect(resWord.html_body).toContain("font-size: 10pt");
+    expect(resWord.html_body).toContain("#1f4e79");
+    expect(resWord.html_body).toContain("#990000");
+
+    const telHtml = `<a href="tel:+1 555-0142;ext=108">Call</a><a href="tel:javascript:alert(1)">Bad</a>`;
+    const resTel = localSanitizeSignatureHtml(telHtml);
+    expect(resTel.html_body).toContain('href="tel:+1 555-0142;ext=108"');
+    expect(resTel.html_body).not.toContain("javascript:");
+
+    expect(isSafeSignatureLinkHref("tel:+86 10-5550-0142")).toBe(true);
+    expect(isSafeSignatureLinkHref("https://northstar.example.com")).toBe(true);
+    expect(isSafeSignatureLinkHref("mailto:lin@northstar.example.com")).toBe(true);
+    expect(isSafeSignatureLinkHref("tel:javascript:alert(1)")).toBe(false);
+    expect(isSafeSignatureLinkHref("javascript:alert(1)")).toBe(false);
+  });
+
+  it("renders clean non-img missing-image placeholder boxes and restores canonical img tags verbatim", () => {
+    const missingHtml = `<table><tbody><tr><td><img data-rf-missing-img="1" data-rf-missing-reason="remote" width="140" height="44" alt="Northstar Logo"></td><td>Lin Chen</td></tr></tbody></table>`;
+    const srcDoc = buildSignatureIframeSrcDoc(missingHtml, {
+      editable: true,
+      missingLabel: "点击补图",
+    });
+    const parsed = new DOMParser().parseFromString(srcDoc, "text/html");
+    const canvas = parsed.getElementById("rf-sig-canvas")!;
+    // Zero broken <img> elements inside rendered iframe; clean placeholder box preserves 140x44
+    expect(canvas.querySelectorAll("img").length).toBe(0);
+    const box = canvas.querySelector<HTMLElement>('[data-rf-missing-wrap="1"]')!;
+    expect(box).toBeTruthy();
+    expect(box.style.width).toBe("140px");
+    expect(box.style.height).toBe("44px");
+    expect(box.textContent).toContain("点击补图");
+    expect(box.querySelector(".rf-missing-img-glyph")).toBeTruthy();
+
+    // Restoring placeholders recovers exact canonical <img data-rf-missing-img="1">
+    restoreMissingImgPlaceholders(canvas);
+    const restoredImg = canvas.querySelector('img[data-rf-missing-img="1"]')!;
+    expect(restoredImg).toBeTruthy();
+    expect(restoredImg.getAttribute("width")).toBe("140");
+    expect(restoredImg.getAttribute("height")).toBe("44");
+    expect(restoredImg.getAttribute("alt")).toBe("Northstar Logo");
   });
 });
