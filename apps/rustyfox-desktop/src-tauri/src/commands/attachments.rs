@@ -331,6 +331,11 @@ pub(crate) async fn pick_dialog_path(
                 .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择 vCard (.vcf) 联系人文件" } else { "Select vCard (.vcf) Contacts File" }))
                 .add_filter(if is_zh { "vCard 联系人" } else { "vCard Contacts" }, &["vcf"])
                 .blocking_pick_file(),
+            "html-file" => dialog
+                .file()
+                .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择 HTML 签名文件" } else { "Select HTML Signature File" }))
+                .add_filter(if is_zh { "HTML 签名文件" } else { "HTML Signature" }, &["html", "htm"])
+                .blocking_pick_file(),
             "mbox-file" => dialog
                 .file()
                 .set_title(title_owned.as_deref().unwrap_or(if is_zh { "选择 mbox 邮件归档文件" } else { "Select MBOX Archive File" }))

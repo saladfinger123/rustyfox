@@ -1,10 +1,16 @@
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 use chrono::Utc;
 use rustyfox_core::{
     filters::FilterRule,
-    html::{sanitize_email_html, sanitize_imported_signature_html},
     model::{Contact, ContactSuggestion, Label, LabelWithCounts, Signature},
+    signature::{
+        ImageValidationError, LocalImageResolve, MAX_SIGNATURE_HTML_FILE_BYTES,
+        MAX_SIGNATURE_IMAGE_BYTES, SanitizedSignatureResult, decode_signature_html_bytes,
+        import_signature_html_with_resolver, sanitize_signature_html_detailed,
+        validate_raster_data_uri,
+    },
     vcard::{export_vcard, parse_vcard},
 };
 use rustyfox_mcp_core::{McpPolicy, policy::load_or_default_policy, policy::save_policy};
@@ -253,6 +259,131 @@ pub(crate) async fn list_signatures(state: State<'_, AppState>) -> Result<Vec<Si
     .map_err(|e| e.to_string())?
 }
 
+fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_jailed_relative_signature_image(base_dir: &Path, raw_src: &str) -> LocalImageResolve {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("file:")
+    {
+        return LocalImageResolve::BlockedPath;
+    }
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+    let decoded = rustyfox_core::html::percent_decode_cid(without_query);
+    let rel = PathBuf::from(decoded.replace('/', "\\"));
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+            )
+        })
+    {
+        return LocalImageResolve::BlockedPath;
+    }
+
+    let Ok(base_meta) = std::fs::symlink_metadata(base_dir) else {
+        return LocalImageResolve::BlockedPath;
+    };
+    if is_reparse_or_symlink(&base_meta) || !base_meta.is_dir() {
+        return LocalImageResolve::BlockedPath;
+    }
+    let Ok(canon_base) = std::fs::canonicalize(base_dir) else {
+        return LocalImageResolve::BlockedPath;
+    };
+
+    let mut cur = base_dir.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    return LocalImageResolve::Missing;
+                };
+                if is_reparse_or_symlink(&meta) {
+                    return LocalImageResolve::BlockedPath;
+                }
+            }
+            Component::CurDir => {}
+            _ => return LocalImageResolve::BlockedPath,
+        }
+    }
+
+    let Ok(canon_target) = std::fs::canonicalize(&cur) else {
+        return LocalImageResolve::Missing;
+    };
+    if !canon_target.starts_with(&canon_base) {
+        return LocalImageResolve::BlockedPath;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(&canon_target) else {
+        return LocalImageResolve::Missing;
+    };
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return LocalImageResolve::BlockedPath;
+    }
+    if meta.len() > MAX_SIGNATURE_IMAGE_BYTES as u64 {
+        return LocalImageResolve::TooLarge;
+    }
+    match std::fs::read(&canon_target) {
+        Ok(bytes) => LocalImageResolve::Bytes(bytes),
+        Err(_) => LocalImageResolve::Missing,
+    }
+}
+
+pub(crate) fn import_signature_html_file_inner(
+    file_path: &Path,
+    is_zh: bool,
+) -> Result<SanitizedSignatureResult, String> {
+    let meta = std::fs::symlink_metadata(file_path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            if is_zh { "无法读取所选 HTML 文件" } else { "Failed to inspect selected HTML file" }
+        )
+    })?;
+    if is_reparse_or_symlink(&meta) || !meta.is_file() {
+        return Err(if is_zh {
+            "所选路径不是普通文件，已拒绝读取"
+        } else {
+            "Selected path is not a regular file"
+        }
+        .to_string());
+    }
+    if meta.len() > MAX_SIGNATURE_HTML_FILE_BYTES as u64 {
+        return Err(if is_zh {
+            "HTML 签名文件超过 1 MB 上限"
+        } else {
+            "HTML signature file exceeds the 1 MB limit"
+        }
+        .to_string());
+    }
+    let bytes = std::fs::read(file_path).map_err(|e| {
+        format!(
+            "{}: {e}",
+            if is_zh { "读取 HTML 签名文件失败" } else { "Failed to read HTML signature file" }
+        )
+    })?;
+    let raw_html = decode_signature_html_bytes(&bytes);
+    let base_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    Ok(import_signature_html_with_resolver(&raw_html, |src| {
+        resolve_jailed_relative_signature_image(base_dir, src)
+    }))
+}
+
 #[tauri::command]
 pub(crate) async fn upsert_signature(
     state: State<'_, AppState>,
@@ -261,24 +392,93 @@ pub(crate) async fn upsert_signature(
     let pool = state.db_pool.clone();
     tokio::task::spawn_blocking(move || {
         let store = pool.get().map_err(|e| e.to_string())?;
+        let existing_id = input.id.unwrap_or_default();
+        let existing = if existing_id.trim().is_empty() {
+            None
+        } else {
+            store.get_signature(&existing_id).map_err(|e| e.to_string())?
+        };
+        let sanitized = sanitize_signature_html_detailed(&input.html_body);
+        let derived_text = if !sanitized.html_body.trim().is_empty() {
+            if !sanitized.text_body.trim().is_empty() {
+                sanitized.text_body
+            } else {
+                input.text_body
+            }
+        } else {
+            input.text_body
+        };
+        let include_separator = input
+            .include_separator
+            .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.include_separator));
+        let _ = input.sanitize_strict;
         let sig = Signature {
-            id: input.id.unwrap_or_default(),
+            id: existing_id,
             name: input.name,
             account_id: input.account_id.filter(|s| !s.trim().is_empty()),
-            html_body: if input.sanitize_strict.unwrap_or(false) {
-                sanitize_imported_signature_html(&input.html_body)
-            } else {
-                sanitize_email_html(&input.html_body)
-            },
-            text_body: input.text_body,
+            html_body: sanitized.html_body,
+            text_body: derived_text,
             is_default_new: input.is_default_new.unwrap_or(false),
             is_default_reply: input.is_default_reply.unwrap_or(false),
+            include_separator,
             updated_at: Utc::now().timestamp(),
         };
         store.upsert_signature(&sig).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn sanitize_signature_html_ui(
+    raw_html: String,
+) -> Result<SanitizedSignatureResult, String> {
+    tokio::task::spawn_blocking(move || Ok(sanitize_signature_html_detailed(&raw_html)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn validate_signature_image_ui(
+    state: State<'_, AppState>,
+    data_uri: String,
+) -> Result<String, String> {
+    let is_zh = state.is_zh();
+    tokio::task::spawn_blocking(move || match validate_raster_data_uri(&data_uri) {
+        Ok(valid) => Ok(valid.data_uri),
+        Err(ImageValidationError::TooLarge) => Err(if is_zh {
+            "签名图片不能超过 2 MB"
+        } else {
+            "Signature image cannot exceed 2 MB"
+        }
+        .to_string()),
+        Err(ImageValidationError::InvalidDimensions) => Err(if is_zh {
+            "签名图片像素尺寸超出允许范围（最大 4096×4096）"
+        } else {
+            "Signature image dimensions exceed limit (max 4096x4096)"
+        }
+        .to_string()),
+        Err(ImageValidationError::UnsupportedFormat) => Err(if is_zh {
+            "仅支持 PNG、JPEG、GIF、WebP 或 BMP 位图图片（不支持 SVG）"
+        } else {
+            "Only PNG, JPEG, GIF, WebP, or BMP raster images are supported (SVG is blocked)"
+        }
+        .to_string()),
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn import_signature_html_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SanitizedSignatureResult, String> {
+    let safe_path = state.take_approved_read_path(&path)?;
+    let is_zh = state.is_zh();
+    tokio::task::spawn_blocking(move || import_signature_html_file_inner(&safe_path, is_zh))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -127,6 +127,9 @@ export const commands = {
 	upsertSignature: (input: SignatureInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Signature_Serialize>("upsert_signature", { input }, options),
 	deleteSignature: (signatureId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_signature", { signatureId }, options),
 	setDefaultSignature: (accountId: string | null, kind: string, signatureId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_default_signature", { accountId, kind, signatureId }, options),
+	sanitizeSignatureHtmlUi: (rawHtml: string, options?: InvokeOptions) => __TAURI_INVOKE<SanitizedSignatureResult>("sanitize_signature_html_ui", { rawHtml }, options),
+	validateSignatureImageUi: (dataUri: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("validate_signature_image_ui", { dataUri }, options),
+	importSignatureHtmlFile: (path: string, options?: InvokeOptions) => __TAURI_INVOKE<SanitizedSignatureResult>("import_signature_html_file", { path }, options),
 	listContacts: (query: string | null, groupName: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Contact[]>("list_contacts", { query, groupName }, options),
 	upsertContact: (input: ContactInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<Contact>("upsert_contact", { input }, options),
 	deleteContact: (contactId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("delete_contact", { contactId }, options),
@@ -1692,6 +1695,13 @@ export type RolledBackMoveOp = {
 	reason: string,
 };
 
+export type SanitizedSignatureResult = {
+	html_body: string,
+	text_body: string,
+	missing_image_count: number,
+	warnings: string[],
+};
+
 export type SavedSearch = SavedSearch_Serialize | SavedSearch_Deserialize;
 
 export type SavedSearchScopeStatus = "valid" | "missing_account" | "missing_folder";
@@ -1970,6 +1980,7 @@ export type SignatureInput_Deserialize = {
 	text_body: string,
 	is_default_new?: boolean | null,
 	is_default_reply?: boolean | null,
+	include_separator?: boolean | null,
 	sanitize_strict?: boolean | null,
 };
 
@@ -1981,6 +1992,7 @@ export type SignatureInput_Serialize = {
 	text_body: string,
 	is_default_new: boolean | null,
 	is_default_reply: boolean | null,
+	include_separator: boolean | null,
 	sanitize_strict: boolean | null,
 };
 
@@ -1992,6 +2004,7 @@ export type Signature_Deserialize = {
 	text_body: string,
 	is_default_new: boolean,
 	is_default_reply: boolean,
+	include_separator?: boolean,
 	updated_at: number,
 };
 
@@ -2003,6 +2016,7 @@ export type Signature_Serialize = {
 	text_body: string,
 	is_default_new: boolean,
 	is_default_reply: boolean,
+	include_separator: boolean,
 	updated_at: number,
 };
 

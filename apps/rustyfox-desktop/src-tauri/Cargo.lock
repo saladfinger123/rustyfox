@@ -3866,6 +3866,7 @@ name = "rustyfox-core"
 version = "0.4.4"
 dependencies = [
  "ammonia",
+ "base64 0.22.1",
  "encoding_rs",
  "mail-parser",
  "schemars 1.2.3",

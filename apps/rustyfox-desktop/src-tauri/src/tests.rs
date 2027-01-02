@@ -1404,6 +1404,9 @@ use crate::{
             ("org_mcp::upsert_signature", fut_size(|| crate::commands::org_mcp::upsert_signature(val(), val()))),
             ("org_mcp::delete_signature", fut_size(|| crate::commands::org_mcp::delete_signature(val(), val()))),
             ("org_mcp::set_default_signature", fut_size(|| crate::commands::org_mcp::set_default_signature(val(), val(), val(), val()))),
+            ("org_mcp::sanitize_signature_html_ui", fut_size(|| crate::commands::org_mcp::sanitize_signature_html_ui(val()))),
+            ("org_mcp::validate_signature_image_ui", fut_size(|| crate::commands::org_mcp::validate_signature_image_ui(val(), val()))),
+            ("org_mcp::import_signature_html_file", fut_size(|| crate::commands::org_mcp::import_signature_html_file(val(), val()))),
             ("org_mcp::list_contacts", fut_size(|| crate::commands::org_mcp::list_contacts(val(), val(), val()))),
             ("org_mcp::upsert_contact", fut_size(|| crate::commands::org_mcp::upsert_contact(val(), val()))),
             ("org_mcp::delete_contact", fut_size(|| crate::commands::org_mcp::delete_contact(val(), val()))),
@@ -1950,5 +1953,66 @@ use crate::{
         );
 
         drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_signature_html_file_jails_relative_images_and_blocks_escape() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_sig_html_import_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sig_dir = dir.join("sig_bundle");
+        let assets_dir = sig_dir.join("sig_files");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&120u32.to_be_bytes());
+        png.extend_from_slice(&40u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+        std::fs::write(assets_dir.join("logo.png"), &png).unwrap();
+        std::fs::write(dir.join("outside.png"), &png).unwrap();
+
+        let html_file = sig_dir.join("northstar.htm");
+        let html = r##"<!doctype html><html><head><title>Sig</title><style>.x{color:red}</style></head><body>
+<table cellpadding="0" cellspacing="0" border="0">
+  <tr>
+    <td><img src="sig_files/logo.png" width="120" height="40" alt="Northstar"></td>
+    <td style="padding-left:10px; color:#112233;"><b>Lin Chen</b><br>
+      <img src="../outside.png" width="40" height="40" alt="Outside">
+      <img src="https://cdn.example.com/pixel.png" width="16" height="16" alt="Remote">
+      <img src="file:///C:/Windows/win.ini" width="16" height="16" alt="FileUri">
+      <script>alert(1)</script>
+    </td>
+  </tr>
+</table>
+</body></html>"##;
+        std::fs::write(&html_file, html).unwrap();
+
+        let res = crate::commands::org_mcp::import_signature_html_file_inner(&html_file, false)
+            .expect("import signature html");
+        assert!(res.html_body.contains("data:image/png;base64,"));
+        assert!(res.html_body.contains(r#"width="120""#));
+        assert!(res.html_body.contains(r#"height="40""#));
+        assert!(!res.html_body.contains("<script"));
+        assert!(!res.html_body.contains("outside.png"));
+        assert!(!res.html_body.contains("cdn.example.com"));
+        assert!(!res.html_body.contains("win.ini"));
+        assert_eq!(res.missing_image_count, 3);
+        assert!(res.warnings.iter().any(|w| w == "blocked_unsafe_image_path"));
+        assert!(res.text_body.contains("Lin Chen"));
+
+        // Oversized HTML file (> 1 MiB) must be rejected
+        let huge_file = sig_dir.join("huge.html");
+        std::fs::write(&huge_file, vec![b'a'; 1024 * 1024 + 64]).unwrap();
+        assert!(crate::commands::org_mcp::import_signature_html_file_inner(&huge_file, false).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }

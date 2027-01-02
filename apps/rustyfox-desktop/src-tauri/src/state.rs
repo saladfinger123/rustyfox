@@ -1136,6 +1136,8 @@ pub(crate) struct SignatureInput {
     pub(crate) is_default_new: Option<bool>,
     pub(crate) is_default_reply: Option<bool>,
     #[serde(default)]
+    pub(crate) include_separator: Option<bool>,
+    #[serde(default)]
     pub(crate) sanitize_strict: Option<bool>,
 }
 
