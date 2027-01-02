@@ -27,6 +27,38 @@ fn to_tool_payload<T: serde::Serialize>(val: T) -> Result<Value, (i32, String)> 
     serde_json::to_value(val).map_err(|e| (-32000, format!("JSON serialization error: {e}")))
 }
 
+fn extract_reply_to_safe(
+    eml_store: &rustyfox_storage::EmlStore,
+    eml_rel_path: &str,
+) -> Option<String> {
+    let rel = eml_rel_path.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    eml_store
+        .read_eml(rel)
+        .ok()
+        .and_then(|raw| rustyfox_core::eml::extract_reply_to(&raw))
+}
+
+fn load_warning_reference_lists(
+    store: &rustyfox_storage::StorageStore,
+) -> (Vec<String>, Vec<String>) {
+    let known_contacts = store
+        .list_contacts(None, None)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| c.email)
+        .collect();
+    let own_accounts = store
+        .list_accounts()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|a| a.email)
+        .collect();
+    (known_contacts, own_accounts)
+}
+
 pub(super) fn dispatch_sync_tool(
     ctx: &McpContext,
     name: &str,
@@ -256,22 +288,12 @@ pub(super) fn dispatch_sync_tool(
                 max_body_chars,
                 body_offset,
             );
-            let known_contacts: Vec<String> = store
-                .list_contacts(None, None)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| c.email)
-                .collect();
-            let own_accounts: Vec<String> = store
-                .list_accounts()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|a| a.email)
-                .collect();
+            let (known_contacts, own_accounts) = load_warning_reference_lists(&store);
+            let reply_to = extract_reply_to_safe(&eml_store, &detail.header.eml_rel_path);
             framed.warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
                 detail.header.from_name.as_deref(),
                 &detail.header.from_addr,
-                None,
+                reply_to.as_deref(),
                 detail.header.sender_auth,
                 &known_contacts,
                 &own_accounts,
@@ -310,11 +332,25 @@ pub(super) fn dispatch_sync_tool(
                 .filter(|m| policy.is_account_allowed(&m.header.account_id))
                 .collect();
             let total = allowed_msgs.len();
+            let (known_contacts, own_accounts) = load_warning_reference_lists(&store);
             let msgs: Vec<_> = allowed_msgs
                 .into_iter()
                 .skip(offset)
                 .take(limit)
-                .map(|m| super::authz::frame_untrusted_message_window(&m, false, max_body_chars, 0))
+                .map(|m| {
+                    let reply_to = extract_reply_to_safe(&eml_store, &m.header.eml_rel_path);
+                    let mut framed =
+                        super::authz::frame_untrusted_message_window(&m, false, max_body_chars, 0);
+                    framed.warnings = rustyfox_core::sender_warnings::evaluate_incoming_warnings(
+                        m.header.from_name.as_deref(),
+                        &m.header.from_addr,
+                        reply_to.as_deref(),
+                        m.header.sender_auth,
+                        &known_contacts,
+                        &own_accounts,
+                    );
+                    framed
+                })
                 .collect();
             let count = msgs.len();
             let has_more = offset.saturating_add(count) < total;

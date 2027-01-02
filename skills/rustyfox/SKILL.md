@@ -39,8 +39,9 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 ### B. Read a Long Thread
 1. Call `get_thread` with `thread_id` (plus optional `account_id`, `limit` default 10, `offset`, `max_body_chars` default 4000).
 2. Paginate with `next_offset` while `has_more: true`.
-3. If any message has `body_truncated: true`, call `get_message` with `message_id` and `body_offset: next_body_offset` (or higher `max_body_chars`) to read the remaining chunks.
-4. For attachments listed in `get_message.attachments`, call `extract_attachment` with `part_index`. Inline base64 is capped at 256 KiB; for larger files pass a single filename in `output_path` (e.g. `"invoice.pdf"`) to export into `<data_dir>/McpExports/` (requires `allow_attachment_write=true`).
+3. Inspect `warnings` on `get_message` and `get_thread` entries (authentication failures, lookalike senders, and `Reply-To` domain mismatches when `.eml` is locally cached) and inform the user before acting on suspicious messages.
+4. If any message has `body_truncated: true`, call `get_message` with `message_id` and `body_offset: next_body_offset` (or higher `max_body_chars`) to read the remaining chunks.
+5. For attachments listed in `get_message.attachments`, call `extract_attachment` with `part_index`. Inline base64 is capped at 256 KiB; for larger files pass a single filename in `output_path` (e.g. `"invoice.pdf"`) to export into `<data_dir>/McpExports/` (requires `allow_attachment_write=true`).
 
 ### C. Write a Reply Draft (or Reply)
 1. Prefer `create_reply_draft` (`message_id`, `text_body`, optional `reply_all`, `cc`) — it automatically follows `Reply-To` (falling back to `From`), builds `Re:` subject and `In-Reply-To`, excludes the user's own address, and deduplicates recipients.
@@ -67,8 +68,8 @@ RustyFox is a Windows 10/11 (x64 & ARM64) desktop email client (IMAP + SMTP + Lo
 | `list_accounts` | `allow_read` | Filtered by `allowed_accounts` |
 | `list_folders` | `allow_read` | Server-aligned folders & unread counts for an account (optional roles such as Archive may not exist until first use) |
 | `search_messages` | `allow_read` | Paged CJK + DSL search (`account_id`, `folder_id`, `offset`, `total`, `has_more`, `local_coverage`, `has_blocking_error`, `include_match_contexts`) |
-| `get_message` | `allow_read` | Framed body with `max_body_chars` (default 8000), `body_offset`, `body_truncated`, `next_body_offset`, optional `include_html` |
-| `get_thread` | `allow_read` | Chronological paged thread (`limit` default 10, `offset`, `max_body_chars` default 4000, `has_more`) |
+| `get_message` | `allow_read` | Framed body with `max_body_chars` (default 8000), `body_offset`, `body_truncated`, `next_body_offset`, optional `include_html`, and sender `warnings` (including `Reply-To` mismatch) |
+| `get_thread` | `allow_read` | Chronological paged thread (`limit` default 10, `offset`, `max_body_chars` default 4000, `has_more`) with per-message sender `warnings` (including `Reply-To` mismatch) |
 | `list_labels` | `allow_read` | Labels with message/unread counts |
 | `list_filters` | `allow_read` | Priority-ordered filter rules |
 | `list_drafts` | `allow_read` | Lists saved local drafts (filtered by `allowed_accounts`) |

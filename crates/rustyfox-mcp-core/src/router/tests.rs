@@ -2956,5 +2956,176 @@ use uuid::Uuid;
         );
     }
 
+    #[tokio::test]
+    async fn get_message_and_get_thread_surface_reply_to_mismatch_and_handle_headers_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_mcp_warnings_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_warn".into(),
+            kind: AccountKind::LocalArchive,
+            display_name: "Warn Test".into(),
+            email: "me@corp.example".into(),
+            imap_host: String::new(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: String::new(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@corp.example".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let folder = Folder {
+            id: "fld_warn_inbox".into(),
+            account_id: acct.id.clone(),
+            display_name: "INBOX".into(),
+            imap_name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 2,
+        };
+        store.upsert_folder(&folder).unwrap();
+
+        // 1. Full message with mismatched Reply-To in SSOT .eml
+        let raw_eml = concat!(
+            "From: Billing Team <billing@trusted-vendor.example>\r\n",
+            "Reply-To: Accounts <payout@external-collect.example>\r\n",
+            "To: me@corp.example\r\n",
+            "Subject: Invoice Update\r\n",
+            "Message-ID: <warn-1@trusted-vendor.example>\r\n",
+            "Date: Mon, 01 Jan 2026 10:00:00 +0000\r\n",
+            "\r\n",
+            "Please reply with updated wire details.\r\n"
+        );
+        let (rel, sha) = eml_store
+            .write_eml(&acct.id, "INBOX", 1_767_261_600, "msg_rt", raw_eml.as_bytes())
+            .unwrap();
+        let mut detail_rt = parse_eml_bytes(
+            raw_eml.as_bytes(),
+            ParseEmlParams {
+                id: "msg_rt".into(),
+                account_id: &acct.id,
+                folder_id: &folder.id,
+                imap_uid: None,
+                eml_rel_path: rel,
+                content_sha256: sha,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        detail_rt.header.thread_id = "thr_warn_1".into();
+        store.insert_message(&detail_rt).unwrap();
+
+        // 2. Headers-only message in the same thread (no .eml file, auth fail)
+        let detail_hdr = rustyfox_core::model::MessageDetail {
+            header: rustyfox_core::model::MessageHeader {
+                id: "msg_hdr_only".into(),
+                account_id: acct.id.clone(),
+                folder_id: folder.id.clone(),
+                imap_uid: Some(42),
+                rfc_message_id: Some("<warn-2@trusted-vendor.example>".into()),
+                thread_id: "thr_warn_1".into(),
+                in_reply_to: Some("<warn-1@trusted-vendor.example>".into()),
+                references: Vec::new(),
+                subject: "Re: Invoice Update".into(),
+                from_name: Some("Billing Team".into()),
+                from_addr: "billing@trusted-vendor.example".into(),
+                to_addrs: "me@corp.example".into(),
+                cc_addrs: String::new(),
+                date_ts: 1_767_265_200,
+                snippet: "Headers only follow-up".into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 512,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                sync_state: rustyfox_core::model::MessageSyncState::HeadersOnly,
+                sender_auth: rustyfox_core::model::SenderAuthStatus::Fail,
+            },
+            text_body: String::new(),
+            html_body: None,
+            attachments: Vec::new(),
+        };
+        store.insert_message(&detail_hdr).unwrap();
+
+        let policy_path = dir.join("mcp_policy.toml");
+        crate::policy::save_policy(&policy_path, &McpPolicy::default()).unwrap();
+        let ctx = McpContext::new(dir.clone(), policy_path, "test");
+
+        let parse_payload = |resp: &Value| -> Value {
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text");
+            serde_json::from_str(text).expect("valid JSON tool payload")
+        };
+
+        // get_message on full message must report reply_to_mismatch
+        let gm = call_tool(&ctx, 1, "get_message", json!({ "message_id": "msg_rt" })).await;
+        assert_ne!(gm["result"]["isError"], true);
+        let gm_payload = parse_payload(&gm);
+        let gm_warnings = gm_payload["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            gm_warnings.iter().any(|w| w["kind"] == "reply_to_mismatch"),
+            "get_message must surface reply_to_mismatch warning, got: {gm_payload}"
+        );
+
+        // get_message on headers-only message must succeed safely and report auth_fail
+        let gm_hdr = call_tool(&ctx, 2, "get_message", json!({ "message_id": "msg_hdr_only" })).await;
+        assert_ne!(gm_hdr["result"]["isError"], true);
+        let gm_hdr_payload = parse_payload(&gm_hdr);
+        let gm_hdr_warnings = gm_hdr_payload["warnings"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            gm_hdr_warnings.iter().any(|w| w["kind"] == "auth_failed"),
+            "headers-only get_message must still report auth_failed, got: {gm_hdr_payload}"
+        );
+
+        // get_thread must surface warnings for both messages
+        let gt = call_tool(&ctx, 3, "get_thread", json!({ "thread_id": "thr_warn_1" })).await;
+        assert_ne!(gt["result"]["isError"], true);
+        let gt_payload = parse_payload(&gt);
+        let thread_msgs = gt_payload["messages"]
+            .as_array()
+            .expect("thread messages");
+        assert_eq!(thread_msgs.len(), 2);
+        let msg_rt_in_thread = thread_msgs
+            .iter()
+            .find(|m| m["header"]["id"] == "msg_rt")
+            .expect("msg_rt in thread");
+        assert!(
+            msg_rt_in_thread["warnings"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|w| w["kind"] == "reply_to_mismatch")),
+            "get_thread must surface reply_to_mismatch warning, got: {msg_rt_in_thread}"
+        );
+        let msg_hdr_in_thread = thread_msgs
+            .iter()
+            .find(|m| m["header"]["id"] == "msg_hdr_only")
+            .expect("msg_hdr_only in thread");
+        assert!(
+            msg_hdr_in_thread["warnings"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|w| w["kind"] == "auth_failed")),
+            "get_thread must surface auth_failed on headers-only message, got: {msg_hdr_in_thread}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
 
 
