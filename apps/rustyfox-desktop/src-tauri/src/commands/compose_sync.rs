@@ -11,8 +11,9 @@ use rustyfox_proto::{
     idle::is_auth_error_msg,
     imap::{ImapError, flush_pending_imap_ops_cancellable_report, imap_append_message_dedup},
     outbox::{
-        OutboxError, enqueue_outgoing_to_outbox, finalize_outbox_append,
-        finalize_outbox_smtp_outcome, prepare_outbox_append, prepare_outbox_send,
+        OutboxEnqueueOptions, OutboxError, enqueue_outgoing_to_outbox_with_options,
+        finalize_outbox_append, finalize_outbox_smtp_outcome_at,
+        prepare_due_user_scheduled_outbox_send, prepare_outbox_append, prepare_outbox_send,
         submit_prepared_outbox_smtp,
     },
     smtp::{OutgoingAttachment, OutgoingEmail},
@@ -23,16 +24,17 @@ use rustyfox_proto::{
     },
 };
 use rustyfox_storage::{
-    EmlStore, ImportOptions, ImportStats, OutboxMessage, OutboxStatus, PendingImapOp,
-    WindowsCredentialStore, export_mbox_folder, import_eml_dir_with_progress,
-    import_mbox_path_with_progress, rebuild_index,
+    EmlStore, FollowupReminder, FollowupStatus, FollowupTargetLocation, ImportOptions,
+    ImportStats, OutboxMessage, OutboxScheduleKind, OutboxStatus, PendingImapOp,
+    UpsertFollowupInput, WindowsCredentialStore, export_mbox_folder,
+    import_eml_dir_with_progress, import_mbox_path_with_progress, rebuild_index,
 };
 use tauri::{Emitter, Manager, State};
 use uuid::Uuid;
 
 use crate::state::{
-    AppState, DraftAttachmentView, DraftInput, OutboxSendEvent, ScheduledSendOutput,
-    SendEmailInput, SendEmailOutput,
+    AppState, DraftAttachmentView, DraftInput, FollowupDueEvent, FollowupReminderView,
+    OutboxSendEvent, ScheduledSendOutput, SendEmailInput, SendEmailOutput,
 };
 
 pub(crate) async fn save_draft_inner(state: &AppState, input: DraftInput) -> Result<Draft, String> {
@@ -263,6 +265,8 @@ async fn prepare_and_enqueue_desktop_outbox(
     state: &AppState,
     input: SendEmailInput,
     delay_secs: i64,
+    schedule_kind: OutboxScheduleKind,
+    not_before_ts: Option<i64>,
 ) -> Result<(Account, OutboxMessage), String> {
     if input.to.is_empty() {
         return Err(state.tr("请填写至少一个收件人", "Please enter at least one recipient").into());
@@ -412,7 +416,13 @@ async fn prepare_and_enqueue_desktop_outbox(
             attachments: resolved_atts,
             message_id: None,
         };
-        let outbox = enqueue_outgoing_to_outbox(
+        let enqueue_opts = OutboxEnqueueOptions {
+            schedule_kind,
+            not_before_ts,
+            followup_delay_secs: input.followup_delay_secs,
+            followup_remind_at: input.followup_remind_at,
+        };
+        let outbox = enqueue_outgoing_to_outbox_with_options(
             &store,
             &eml_store,
             &account,
@@ -420,6 +430,7 @@ async fn prepare_and_enqueue_desktop_outbox(
             input.draft_id,
             delay_secs,
             is_zh,
+            &enqueue_opts,
         )
         .map_err(|e| e.to_string())?;
         Ok((account, outbox))
@@ -460,6 +471,15 @@ async fn deliver_outbox_id_desktop(
     app: Option<&tauri::AppHandle>,
     state: &AppState,
     outbox_id: &str,
+) -> Result<SendEmailOutput, DesktopOutboxError> {
+    deliver_outbox_id_desktop_inner(app, state, outbox_id, None).await
+}
+
+async fn deliver_outbox_id_desktop_inner(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    outbox_id: &str,
+    due_user_scheduled_now: Option<i64>,
 ) -> Result<SendEmailOutput, DesktopOutboxError> {
     let is_zh = state.is_zh();
     let demo_mode = state.demo_mode;
@@ -505,7 +525,10 @@ async fn deliver_outbox_id_desktop(
                 return Err(OutboxError::Prepare(msg));
             }
         };
-        let prep = prepare_outbox_send(&store, &eml_store, &oid)?;
+        let prep = match due_user_scheduled_now {
+            Some(now_ts) => prepare_due_user_scheduled_outbox_send(&store, &eml_store, &oid, now_ts)?,
+            None => prepare_outbox_send(&store, &eml_store, &oid)?,
+        };
         Ok((acct, prep))
     })
     .await
@@ -574,7 +597,8 @@ async fn deliver_outbox_id_desktop(
             OutboxError::Prepare(last_pool_err.unwrap_or_else(|| "db pool unavailable".to_string()))
         })?;
         let eml_store = EmlStore::new(&data_dir_c).map_err(|e| OutboxError::Prepare(e.to_string()))?;
-        finalize_outbox_smtp_outcome(
+        let sent_at_ts = due_user_scheduled_now.unwrap_or_else(|| Utc::now().timestamp());
+        finalize_outbox_smtp_outcome_at(
             &store,
             &eml_store,
             &acct_c,
@@ -584,6 +608,7 @@ async fn deliver_outbox_id_desktop(
             has_pw,
             demo_mode,
             is_zh,
+            sent_at_ts,
         )
     })
     .await;
@@ -692,6 +717,7 @@ async fn deliver_outbox_id_desktop(
 
     if let Some(app_handle) = app {
         let _ = app_handle.emit("mailbox-updated", ());
+        let _ = app_handle.emit("followup-updated", ());
     }
     Ok(SendEmailOutput {
         message_id: report.sent_message_id.unwrap_or(report.outbox_id),
@@ -701,16 +727,27 @@ async fn deliver_outbox_id_desktop(
     })
 }
 
-/// Pure startup outbox recovery:
+/// Pure startup outbox recovery at explicit wall-clock timestamp `now_ts`:
 /// - `sending -> unknown` (never auto-resend indeterminate SMTP transactions).
-/// - `scheduled -> interrupted_scheduled` (never auto-send leftover pending messages after
-///   restart; surface them to the user for explicit "Send now" or "Move back to drafts").
+/// - `undo` `scheduled`/`restoring_draft` -> `interrupted_scheduled` (`app_restarted`).
+/// - `user_scheduled` `scheduled` missed by > 10 minutes -> `interrupted_scheduled` (`missed_schedule`).
+/// - `user_scheduled` within 10 minutes or future -> stays `scheduled`.
+pub(crate) fn recover_outbox_on_startup_at(
+    store: &rustyfox_storage::StorageStore,
+    now_ts: i64,
+) -> (usize, usize) {
+    let sending_recovered = store.recover_interrupted_sending_outbox().unwrap_or(0);
+    let scheduled_paused = store
+        .recover_interrupted_scheduled_outbox_at(now_ts)
+        .unwrap_or(0);
+    (sending_recovered, scheduled_paused)
+}
+
+#[allow(dead_code)]
 pub(crate) fn recover_outbox_on_startup_sync(
     store: &rustyfox_storage::StorageStore,
 ) -> (usize, usize) {
-    let sending_recovered = store.recover_interrupted_sending_outbox().unwrap_or(0);
-    let scheduled_paused = store.recover_interrupted_scheduled_outbox().unwrap_or(0);
-    (sending_recovered, scheduled_paused)
+    recover_outbox_on_startup_at(store, Utc::now().timestamp())
 }
 
 /// Startup recovery hook invoked on application launch.
@@ -718,11 +755,12 @@ pub(crate) fn recover_and_flush_outbox_on_startup(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let st = app.state::<AppState>();
         let pool = st.db_pool.clone();
+        let now_ts = Utc::now().timestamp();
         let (sending_recovered, scheduled_paused) = tokio::task::spawn_blocking(move || {
             let Ok(store) = pool.get() else {
                 return (0, 0);
             };
-            recover_outbox_on_startup_sync(&store)
+            recover_outbox_on_startup_at(&store, now_ts)
         })
         .await
         .unwrap_or((0, 0));
@@ -732,12 +770,213 @@ pub(crate) fn recover_and_flush_outbox_on_startup(app: tauri::AppHandle) {
         }
         if scheduled_paused > 0 {
             eprintln!(
-                "[outbox] paused {scheduled_paused} leftover scheduled row(s) for explicit user confirmation"
+                "[outbox] paused {scheduled_paused} leftover/missed scheduled row(s) for explicit user confirmation"
             );
         }
         if sending_recovered > 0 || scheduled_paused > 0 {
             let _ = app.emit("outbox-recovered", scheduled_paused + sending_recovered);
             let _ = app.emit("mailbox-updated", ());
+        }
+        // Wake the periodic scheduler immediately so any user-scheduled message due within
+        // the 10-minute grace window and any missed follow-up reminders evaluate promptly.
+        st.scheduler_notify.notify_one();
+    });
+}
+
+/// Run a single periodic check tick at `now_ts` for:
+/// 1) Missed user-scheduled sends (>10m overdue -> `interrupted_scheduled`),
+/// 2) Due user-scheduled sends (<=10m overdue -> atomic claim & deliver),
+/// 3) Follow-up reminder reply reconciliation & single-shot due notifications.
+pub(crate) async fn run_scheduler_and_followup_tick(
+    app: Option<&tauri::AppHandle>,
+    state: &AppState,
+    now_ts: i64,
+) {
+    let pool = state.db_pool.clone();
+    let (missed_count, due_ids) = tokio::task::spawn_blocking(move || {
+        let Ok(store) = pool.get() else {
+            return (0usize, Vec::new());
+        };
+        let missed = store
+            .pause_missed_user_scheduled_outbox_at(now_ts)
+            .unwrap_or(0);
+        let due = store
+            .list_due_user_scheduled_outbox(now_ts)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.id)
+            .collect::<Vec<_>>();
+        (missed, due)
+    })
+    .await
+    .unwrap_or((0, Vec::new()));
+
+    if missed_count > 0 && let Some(app_handle) = app {
+        let _ = app_handle.emit("outbox-recovered", missed_count);
+        let _ = app_handle.emit("mailbox-updated", ());
+    }
+
+    let is_zh = state.is_zh();
+    for oid in due_ids {
+        match deliver_outbox_id_desktop_inner(app, state, &oid, Some(now_ts)).await {
+            Ok(out) => {
+                if let Some(app_handle) = app {
+                    let _ = app_handle.emit(
+                        "outbox-send-result",
+                        OutboxSendEvent {
+                            outbox_id: oid,
+                            schedule_kind: "user_scheduled".to_string(),
+                            status: "sent".to_string(),
+                            message_id: Some(out.message_id),
+                            eml_rel_path: Some(out.eml_rel_path),
+                            mode: out.mode.to_string(),
+                            warning: out.warning,
+                            error: None,
+                        },
+                    );
+                }
+            }
+            Err(DesktopOutboxError::NotScheduled) => {
+                // Already claimed, rescheduled, moved to draft, or paused by another path.
+            }
+            Err(err) => {
+                let db_status = match &err {
+                    DesktopOutboxError::Unknown(_) => "unknown".to_string(),
+                    _ => "failed".to_string(),
+                };
+                if let Some(app_handle) = app {
+                    let _ = app_handle.emit(
+                        "outbox-send-result",
+                        OutboxSendEvent {
+                            outbox_id: oid,
+                            schedule_kind: "user_scheduled".to_string(),
+                            status: db_status,
+                            message_id: None,
+                            eml_rel_path: None,
+                            mode: if state.demo_mode {
+                                "demo-local".to_string()
+                            } else {
+                                "smtp-live".to_string()
+                            },
+                            warning: None,
+                            error: Some(err.into_ipc_string(is_zh)),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // Evaluate follow-up reminders (auto-cancel on human reply, mark due, notify once).
+    let pool_f = state.db_pool.clone();
+    let eval_res = tokio::task::spawn_blocking(move || {
+        let Ok(store) = pool_f.get() else {
+            return None;
+        };
+        let report = store.evaluate_followup_reminders_at(None, now_ts).ok()?;
+        let accounts = store.list_accounts().unwrap_or_default();
+        let kind_by_id: HashMap<String, AccountKind> =
+            accounts.into_iter().map(|a| (a.id, a.kind)).collect();
+        let mut claimed_due = Vec::new();
+        for item in report.newly_due {
+            if store.mark_followup_notified(&item.id, now_ts).unwrap_or(false) {
+                let kind = kind_by_id
+                    .get(&item.account_id)
+                    .copied()
+                    .unwrap_or(AccountKind::Imap);
+                claimed_due.push((item, kind));
+            }
+        }
+        Some((report.replied_ids.len(), claimed_due))
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if let Some((replied_count, claimed_due)) = eval_res {
+        if (replied_count > 0 || !claimed_due.is_empty()) && let Some(app_handle) = app {
+            let _ = app_handle.emit("followup-updated", ());
+        }
+        if !claimed_due.is_empty() && let Some(app_handle) = app {
+            use tauri_plugin_notification::NotificationExt;
+            let desktop_notify_on = state
+                .desktop_notifications
+                .load(std::sync::atomic::Ordering::Relaxed);
+            for (item, kind) in claimed_due {
+                let (sync_stale, _) = state.account_sync_staleness_for_followup(
+                    kind,
+                    &item.account_id,
+                    item.remind_at,
+                    now_ts,
+                );
+                let _ = app_handle.emit(
+                    "followup-due",
+                    FollowupDueEvent {
+                        id: item.id.clone(),
+                        account_id: item.account_id.clone(),
+                        subject: item.subject.clone(),
+                        to_addrs: item.to_addrs.clone(),
+                        remind_at: item.remind_at,
+                        sync_stale,
+                    },
+                );
+                if desktop_notify_on {
+                    let subj = if item.subject.trim().is_empty() {
+                        if is_zh { "(无主题)" } else { "(No Subject)" }
+                    } else {
+                        item.subject.trim()
+                    };
+                    let title = if is_zh {
+                        "无回复提醒到期"
+                    } else {
+                        "Follow-up Reminder Due"
+                    };
+                    let caveat = if sync_stale {
+                        if is_zh {
+                            "（可能有未同步的回复）"
+                        } else {
+                            " (May have unsynced replies)"
+                        }
+                    } else {
+                        ""
+                    };
+                    let body = if is_zh {
+                        format!("尚未收到回复：{subj}{caveat}")
+                    } else {
+                        format!("No reply received yet: {subj}{caveat}")
+                    };
+                    let _ = app_handle
+                        .notification()
+                        .builder()
+                        .title(title)
+                        .body(&body)
+                        .show();
+                }
+            }
+        }
+    }
+}
+
+/// Spawn persistent periodic scheduler + follow-up evaluator (15s poll + immediate wakeup
+/// notify; never uses a long single sleep so sleep/wake and clock/timezone shifts work cleanly).
+pub(crate) fn spawn_scheduled_and_followup_loop(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Consume the immediate first tick so startup recovery runs first; startup recovery
+        // triggers `scheduler_notify.notify_one()` right after finishing.
+        interval.tick().await;
+        loop {
+            let notify = {
+                let st = app.state::<AppState>();
+                st.scheduler_notify.clone()
+            };
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = notify.notified() => {}
+            }
+            let st = app.state::<AppState>();
+            run_scheduler_and_followup_tick(Some(&app), &st, Utc::now().timestamp()).await;
         }
     });
 }
@@ -748,7 +987,14 @@ pub(crate) async fn send_email_ui(
     state: State<'_, AppState>,
     input: SendEmailInput,
 ) -> Result<SendEmailOutput, String> {
-    let (_acct, outbox) = prepare_and_enqueue_desktop_outbox(&state, input, 0).await?;
+    let (_acct, outbox) = prepare_and_enqueue_desktop_outbox(
+        &state,
+        input,
+        0,
+        OutboxScheduleKind::Undo,
+        None,
+    )
+    .await?;
     let is_zh = state.is_zh();
     deliver_outbox_id_desktop(Some(&app), &state, &outbox.id)
         .await
@@ -763,7 +1009,14 @@ pub(crate) async fn schedule_send_email_ui(
     delay_secs: u32,
 ) -> Result<ScheduledSendOutput, String> {
     let delay = i64::from(delay_secs.min(3600));
-    let (acct, outbox) = prepare_and_enqueue_desktop_outbox(&state, input, delay).await?;
+    let (acct, outbox) = prepare_and_enqueue_desktop_outbox(
+        &state,
+        input,
+        delay,
+        OutboxScheduleKind::Undo,
+        None,
+    )
+    .await?;
     let mode = if state.demo_mode || acct.kind == AccountKind::LocalArchive {
         "demo-local"
     } else {
@@ -779,15 +1032,13 @@ pub(crate) async fn schedule_send_email_ui(
             tokio::time::sleep(std::time::Duration::from_secs(delay as u64)).await;
         }
         let st = app_bg.state::<AppState>();
-        // Deliver directly: `deliver_outbox_id_desktop` atomically checks/claims `scheduled -> sending`
-        // and returns `NotScheduled` if already cancelled or flushed, while surfacing real DB errors
-        // so the compose tab never hangs silently.
         match deliver_outbox_id_desktop(Some(&app_bg), &st, &oid_bg).await {
             Ok(out) => {
                 let _ = app_bg.emit(
                     "outbox-send-result",
                     OutboxSendEvent {
                         outbox_id: oid_bg,
+                        schedule_kind: "undo".to_string(),
                         status: "sent".to_string(),
                         message_id: Some(out.message_id),
                         eml_rel_path: Some(out.eml_rel_path),
@@ -797,9 +1048,7 @@ pub(crate) async fn schedule_send_email_ui(
                     },
                 );
             }
-            Err(DesktopOutboxError::NotScheduled) => {
-                // Already claimed by Send Now / app-exit flush or cancelled by user.
-            }
+            Err(DesktopOutboxError::NotScheduled) => {}
             Err(err) => {
                 let is_zh = st.is_zh();
                 let db_status = match &err {
@@ -810,6 +1059,7 @@ pub(crate) async fn schedule_send_email_ui(
                     "outbox-send-result",
                     OutboxSendEvent {
                         outbox_id: oid_bg,
+                        schedule_kind: "undo".to_string(),
                         status: db_status,
                         message_id: None,
                         eml_rel_path: None,
@@ -827,6 +1077,339 @@ pub(crate) async fn schedule_send_email_ui(
         not_before,
         mode,
     })
+}
+
+#[tauri::command]
+pub(crate) async fn schedule_user_send_email_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: SendEmailInput,
+    send_at_ts: i64,
+) -> Result<ScheduledSendOutput, String> {
+    let now_ts = Utc::now().timestamp();
+    if send_at_ts <= now_ts {
+        return Err(state
+            .tr(
+                "定时发送时间必须晚于当前时间",
+                "Scheduled send time must be in the future",
+            )
+            .into());
+    }
+    if let Some(rem) = input.followup_remind_at
+        && rem <= send_at_ts
+    {
+        return Err(state
+            .tr(
+                "无回复提醒时间必须晚于计划发送时间",
+                "Follow-up reminder time must be after the scheduled send time",
+            )
+            .into());
+    }
+    let (acct, outbox) = prepare_and_enqueue_desktop_outbox(
+        &state,
+        input,
+        0,
+        OutboxScheduleKind::UserScheduled,
+        Some(send_at_ts),
+    )
+    .await?;
+    let mode = if state.demo_mode || acct.kind == AccountKind::LocalArchive {
+        "demo-local"
+    } else {
+        "smtp-live"
+    };
+    state.scheduler_notify.notify_one();
+    let _ = app.emit("mailbox-updated", ());
+    Ok(ScheduledSendOutput {
+        outbox_id: outbox.id,
+        not_before: outbox.not_before,
+        mode,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn reschedule_outbox_message_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    outbox_id: String,
+    new_send_at_ts: i64,
+) -> Result<OutboxMessage, String> {
+    let now_ts = Utc::now().timestamp();
+    if new_send_at_ts <= now_ts {
+        return Err(state
+            .tr(
+                "定时发送时间必须晚于当前时间",
+                "Scheduled send time must be in the future",
+            )
+            .into());
+    }
+    let is_zh = state.is_zh();
+    let pool = state.db_pool.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .reschedule_user_scheduled_outbox_at(&outbox_id, new_send_at_ts, now_ts)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let Some(row) = updated else {
+        return Err(if is_zh {
+            "该定时邮件正在发送或已处理，无法修改计划时间"
+        } else {
+            "This scheduled message is already sending or resolved and cannot be rescheduled"
+        }
+        .into());
+    };
+    state.scheduler_notify.notify_one();
+    let _ = app.emit("mailbox-updated", ());
+    Ok(row)
+}
+
+#[tauri::command]
+pub(crate) async fn send_scheduled_outbox_now_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    outbox_id: String,
+) -> Result<SendEmailOutput, String> {
+    let is_zh = state.is_zh();
+    deliver_outbox_id_desktop(Some(&app), &state, &outbox_id)
+        .await
+        .map_err(|e| e.into_ipc_string(is_zh))
+}
+
+#[tauri::command]
+pub(crate) async fn list_followup_reminders_ui(
+    state: State<'_, AppState>,
+    account_id: Option<String>,
+    include_inactive: Option<bool>,
+) -> Result<Vec<FollowupReminderView>, String> {
+    let pool = state.db_pool.clone();
+    let now_ts = Utc::now().timestamp();
+    let inc = include_inactive.unwrap_or(false);
+    let (items, kind_by_id) = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let statuses = if inc {
+            None
+        } else {
+            Some([FollowupStatus::Pending, FollowupStatus::Due])
+        };
+        let list = store
+            .list_followup_reminders(account_id.as_deref(), statuses.as_ref().map(|s| s.as_slice()))
+            .map_err(|e| e.to_string())?;
+        let accounts = store.list_accounts().unwrap_or_default();
+        let kinds: HashMap<String, AccountKind> =
+            accounts.into_iter().map(|a| (a.id, a.kind)).collect();
+        Ok::<_, String>((list, kinds))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(items
+        .into_iter()
+        .map(|item| {
+            let kind = kind_by_id
+                .get(&item.account_id)
+                .copied()
+                .unwrap_or(AccountKind::Imap);
+            let (sync_stale, sync_state) = state.account_sync_staleness_for_followup(
+                kind,
+                &item.account_id,
+                item.remind_at,
+                now_ts,
+            );
+            FollowupReminderView {
+                id: item.id,
+                account_id: item.account_id,
+                rfc_message_id: item.rfc_message_id,
+                message_id: item.message_id,
+                subject: item.subject,
+                to_addrs: item.to_addrs,
+                sent_at: item.sent_at,
+                remind_at: item.remind_at,
+                status: item.status,
+                notified_at: item.notified_at,
+                replied_msg_id: item.replied_msg_id,
+                replied_at: item.replied_at,
+                sync_stale,
+                sync_state,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) async fn get_message_followup_ui(
+    state: State<'_, AppState>,
+    account_id: String,
+    rfc_message_id: String,
+) -> Result<Option<FollowupReminder>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .get_followup_by_rfc_id(&account_id, &rfc_message_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub(crate) async fn set_message_followup_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+    message_id: Option<String>,
+    rfc_message_id: String,
+    subject: String,
+    to_addrs: String,
+    sent_at: i64,
+    remind_at: i64,
+) -> Result<FollowupReminder, String> {
+    let now_ts = Utc::now().timestamp();
+    if remind_at <= now_ts {
+        return Err(state
+            .tr(
+                "提醒时间必须晚于当前时间",
+                "Reminder time must be in the future",
+            )
+            .into());
+    }
+    let pool = state.db_pool.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .upsert_followup_reminder_at(
+                &UpsertFollowupInput {
+                    account_id,
+                    rfc_message_id,
+                    message_id,
+                    subject,
+                    to_addrs,
+                    sent_at,
+                    remind_at,
+                },
+                now_ts,
+            )
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.scheduler_notify.notify_one();
+    let _ = app.emit("followup-updated", ());
+    Ok(res)
+}
+
+#[tauri::command]
+pub(crate) async fn snooze_followup_reminder_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    new_remind_at: i64,
+) -> Result<FollowupReminder, String> {
+    let now_ts = Utc::now().timestamp();
+    if new_remind_at <= now_ts {
+        return Err(state
+            .tr(
+                "提醒时间必须晚于当前时间",
+                "Reminder time must be in the future",
+            )
+            .into());
+    }
+    let is_zh = state.is_zh();
+    let pool = state.db_pool.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .snooze_followup_reminder_at(&id, new_remind_at, now_ts)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let Some(item) = updated else {
+        return Err(if is_zh {
+            "找不到该待跟进提醒或该提醒已结束"
+        } else {
+            "Follow-up reminder not found or already closed"
+        }
+        .into());
+    };
+    state.scheduler_notify.notify_one();
+    let _ = app.emit("followup-updated", ());
+    Ok(item)
+}
+
+#[tauri::command]
+pub(crate) async fn mark_followup_done_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let now_ts = Utc::now().timestamp();
+    let pool = state.db_pool.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store.mark_followup_done(&id, now_ts).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if ok {
+        let _ = app.emit("followup-updated", ());
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub(crate) async fn cancel_followup_reminder_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let now_ts = Utc::now().timestamp();
+    let pool = state.db_pool.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        store
+            .cancel_followup_reminder(&id, now_ts)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if ok {
+        let _ = app.emit("followup-updated", ());
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub(crate) async fn resolve_followup_location_ui(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<FollowupTargetLocation>, String> {
+    let pool = state.db_pool.clone();
+    tokio::task::spawn_blocking(move || {
+        let store = pool.get().map_err(|e| e.to_string())?;
+        let Some(item) = store.get_followup_reminder(&id).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        store
+            .resolve_followup_message_location(&item)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn check_scheduled_and_followups_now_ui(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    run_scheduler_and_followup_tick(Some(&app), &state, Utc::now().timestamp()).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -884,16 +1467,32 @@ pub(crate) async fn flush_scheduled_outbox_ui(
     state: State<'_, AppState>,
     outbox_id: Option<String>,
 ) -> Result<usize, String> {
-    let scheduled_ids: Vec<String> = if let Some(target_id) = outbox_id {
-        vec![target_id]
+    let scheduled_targets: Vec<(String, String)> = if let Some(target_id) = outbox_id {
+        let pool = state.db_pool.clone();
+        let tid = target_id.clone();
+        let kind = tokio::task::spawn_blocking(move || {
+            pool.get()
+                .ok()
+                .and_then(|s| s.get_outbox_message(&tid).ok().flatten())
+                .map(|r| r.schedule_kind.as_str().to_string())
+                .unwrap_or_else(|| "undo".to_string())
+        })
+        .await
+        .unwrap_or_else(|_| "undo".to_string());
+        vec![(target_id, kind)]
     } else {
+        // Bulk flush on app exit MUST ONLY flush short undo-send windows, never user-scheduled sends.
         let pool = state.db_pool.clone();
         tokio::task::spawn_blocking(move || {
             let store = pool.get().map_err(|e| e.to_string())?;
             let rows = store
-                .list_outbox_messages(None, Some(&[OutboxStatus::Scheduled]))
+                .list_scheduled_outbox_by_kind(OutboxScheduleKind::Undo)
                 .map_err(|e| e.to_string())?;
-            Ok::<Vec<String>, String>(rows.into_iter().map(|r| r.id).collect())
+            Ok::<Vec<(String, String)>, String>(
+                rows.into_iter()
+                    .map(|r| (r.id, r.schedule_kind.as_str().to_string()))
+                    .collect(),
+            )
         })
         .await
         .map_err(|e| e.to_string())??
@@ -901,7 +1500,7 @@ pub(crate) async fn flush_scheduled_outbox_ui(
 
     let mut flushed = 0usize;
     let is_zh = state.is_zh();
-    for oid in scheduled_ids {
+    for (oid, kind) in scheduled_targets {
         match deliver_outbox_id_desktop(Some(&app), &state, &oid).await {
             Ok(out) => {
                 flushed += 1;
@@ -909,6 +1508,7 @@ pub(crate) async fn flush_scheduled_outbox_ui(
                     "outbox-send-result",
                     OutboxSendEvent {
                         outbox_id: oid,
+                        schedule_kind: kind,
                         status: "sent".to_string(),
                         message_id: Some(out.message_id),
                         eml_rel_path: Some(out.eml_rel_path),
@@ -930,6 +1530,7 @@ pub(crate) async fn flush_scheduled_outbox_ui(
                     "outbox-send-result",
                     OutboxSendEvent {
                         outbox_id: oid,
+                        schedule_kind: kind,
                         status: db_status,
                         message_id: None,
                         eml_rel_path: None,
@@ -1505,6 +2106,7 @@ pub(crate) async fn sync_account_ui(
             messages_fetched: summary.messages_fetched,
         });
     }
+    state.scheduler_notify.notify_one();
     Ok(summary)
 }
 
@@ -1683,6 +2285,7 @@ pub(crate) async fn sync_folder_ui(
             messages_fetched: summary.messages_fetched,
         });
     }
+    state.scheduler_notify.notify_one();
     Ok(summary)
 }
 

@@ -7,7 +7,7 @@ use std::{
 
 use chrono::Utc;
 use rustyfox_core::model::AccountKind;
-use rustyfox_storage::OutboxStatus;
+use rustyfox_storage::{FollowupStatus, OutboxScheduleKind, OutboxStatus};
 use tauri::State;
 
 use crate::state::AppState;
@@ -154,9 +154,13 @@ pub(crate) async fn get_diagnostics_summary(state: State<'_, AppState>) -> Resul
         let pending_ops = store.list_all_pending_imap_ops(None).unwrap_or_default();
         let dead_ops = pending_ops.iter().filter(|o| o.attempts >= 5).count();
         let outbox = store.list_outbox_messages(None, None).unwrap_or_default();
-        let outbox_scheduled = outbox
+        let outbox_undo_scheduled = outbox
             .iter()
-            .filter(|o| o.status == OutboxStatus::Scheduled)
+            .filter(|o| o.status == OutboxStatus::Scheduled && o.schedule_kind == OutboxScheduleKind::Undo)
+            .count();
+        let outbox_user_scheduled = outbox
+            .iter()
+            .filter(|o| o.status == OutboxStatus::Scheduled && o.schedule_kind == OutboxScheduleKind::UserScheduled)
             .count();
         let outbox_interrupted = outbox
             .iter()
@@ -174,6 +178,10 @@ pub(crate) async fn get_diagnostics_summary(state: State<'_, AppState>) -> Resul
             .iter()
             .filter(|o| o.status == OutboxStatus::Sent)
             .count();
+        let followups_active = store
+            .list_followup_reminders(None, Some(&[FollowupStatus::Pending, FollowupStatus::Due]))
+            .map(|v| v.len())
+            .unwrap_or(0);
 
         let recent_logs = read_recent_logs(&data_dir, 40);
         let mut lines = vec![
@@ -190,8 +198,9 @@ pub(crate) async fn get_diagnostics_summary(state: State<'_, AppState>) -> Resul
                 dead_ops
             ),
             format!(
-                "outbox: scheduled={outbox_scheduled} interrupted={outbox_interrupted} sent_pending_copy={outbox_sent_pending_copy} failed={outbox_failed} unknown={outbox_unknown}"
+                "outbox: undo_scheduled={outbox_undo_scheduled} user_scheduled={outbox_user_scheduled} interrupted={outbox_interrupted} sent_pending_copy={outbox_sent_pending_copy} failed={outbox_failed} unknown={outbox_unknown}"
             ),
+            format!("followups: active={followups_active}"),
             "--- recent_logs (sanitized) ---".to_string(),
         ];
         if recent_logs.is_empty() {

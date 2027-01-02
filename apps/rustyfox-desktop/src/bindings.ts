@@ -80,6 +80,9 @@ export const commands = {
 	listDraftAttachments: (draftId: string, options?: InvokeOptions) => __TAURI_INVOKE<DraftAttachmentView_Serialize[]>("list_draft_attachments", { draftId }, options),
 	sendEmailUi: (input: SendEmailInput_Deserialize, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("send_email_ui", { input }, options),
 	scheduleSendEmailUi: (input: SendEmailInput_Deserialize, delaySecs: number, options?: InvokeOptions) => __TAURI_INVOKE<ScheduledSendOutput>("schedule_send_email_ui", { input, delaySecs }, options),
+	scheduleUserSendEmailUi: (input: SendEmailInput_Deserialize, sendAtTs: number, options?: InvokeOptions) => __TAURI_INVOKE<ScheduledSendOutput>("schedule_user_send_email_ui", { input, sendAtTs }, options),
+	rescheduleOutboxMessageUi: (outboxId: string, newSendAtTs: number, options?: InvokeOptions) => __TAURI_INVOKE<OutboxMessage_Serialize>("reschedule_outbox_message_ui", { outboxId, newSendAtTs }, options),
+	sendScheduledOutboxNowUi: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("send_scheduled_outbox_now_ui", { outboxId }, options),
 	cancelScheduledSendUi: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_scheduled_send_ui", { outboxId }, options),
 	cancelAllScheduledOutboxUi: (options?: InvokeOptions) => __TAURI_INVOKE<number>("cancel_all_scheduled_outbox_ui", undefined, options),
 	flushScheduledOutboxUi: (outboxId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<number>("flush_scheduled_outbox_ui", { outboxId }, options),
@@ -88,6 +91,14 @@ export const commands = {
 	retryOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<SendEmailOutput_Serialize>("retry_outbox_message", { outboxId }, options),
 	moveOutboxToDraft: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<Draft_Serialize>("move_outbox_to_draft", { outboxId }, options),
 	discardOutboxMessage: (outboxId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("discard_outbox_message", { outboxId }, options),
+	listFollowupRemindersUi: (accountId: string | null, includeInactive: boolean | null, options?: InvokeOptions) => __TAURI_INVOKE<FollowupReminderView_Serialize[]>("list_followup_reminders_ui", { accountId, includeInactive }, options),
+	getMessageFollowupUi: (accountId: string, rfcMessageId: string, options?: InvokeOptions) => __TAURI_INVOKE<FollowupReminder_Serialize | null>("get_message_followup_ui", { accountId, rfcMessageId }, options),
+	setMessageFollowupUi: (accountId: string, messageId: string | null, rfcMessageId: string, subject: string, toAddrs: string, sentAt: number, remindAt: number, options?: InvokeOptions) => __TAURI_INVOKE<FollowupReminder_Serialize>("set_message_followup_ui", { accountId, messageId, rfcMessageId, subject, toAddrs, sentAt, remindAt }, options),
+	snoozeFollowupReminderUi: (id: string, newRemindAt: number, options?: InvokeOptions) => __TAURI_INVOKE<FollowupReminder_Serialize>("snooze_followup_reminder_ui", { id, newRemindAt }, options),
+	markFollowupDoneUi: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("mark_followup_done_ui", { id }, options),
+	cancelFollowupReminderUi: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("cancel_followup_reminder_ui", { id }, options),
+	resolveFollowupLocationUi: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<FollowupTargetLocation | null>("resolve_followup_location_ui", { id }, options),
+	checkScheduledAndFollowupsNowUi: (options?: InvokeOptions) => __TAURI_INVOKE<null>("check_scheduled_and_followups_now_ui", undefined, options),
 	syncAccountUi: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_account_ui", { accountId }, options),
 	syncFolderUi: (accountId: string, folderId: string, includeSubfolders: boolean, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_ui", { accountId, folderId, includeSubfolders }, options),
 	syncFolderOlderUi: (accountId: string, folderId: string, limit: number | null, options?: InvokeOptions) => __TAURI_INVOKE<SyncSummary_Serialize>("sync_folder_older_ui", { accountId, folderId, limit }, options),
@@ -1139,6 +1150,88 @@ export type Folder_Serialize = {
 	unread_count: number,
 };
 
+export type FollowupReminder = FollowupReminder_Serialize | FollowupReminder_Deserialize;
+
+export type FollowupReminderView = FollowupReminderView_Serialize | FollowupReminderView_Deserialize;
+
+export type FollowupReminderView_Deserialize = {
+	id: string,
+	account_id: string,
+	rfc_message_id: string,
+	message_id?: string | null,
+	subject: string,
+	to_addrs: string,
+	sent_at: number,
+	remind_at: number,
+	status: FollowupStatus,
+	notified_at?: number | null,
+	replied_msg_id?: string | null,
+	replied_at?: number | null,
+	sync_stale: boolean,
+	sync_state: string,
+};
+
+export type FollowupReminderView_Serialize = {
+	id: string,
+	account_id: string,
+	rfc_message_id: string,
+	message_id: string | null,
+	subject: string,
+	to_addrs: string,
+	sent_at: number,
+	remind_at: number,
+	status: FollowupStatus,
+	notified_at: number | null,
+	replied_msg_id: string | null,
+	replied_at: number | null,
+	sync_stale: boolean,
+	sync_state: string,
+};
+
+export type FollowupReminder_Deserialize = {
+	id: string,
+	account_id: string,
+	rfc_message_id: string,
+	rfc_message_id_norm: string,
+	message_id?: string | null,
+	subject: string,
+	to_addrs: string,
+	sent_at: number,
+	remind_at: number,
+	status: FollowupStatus,
+	notified_at?: number | null,
+	replied_msg_id?: string | null,
+	replied_at?: number | null,
+	created_at: number,
+	updated_at: number,
+};
+
+export type FollowupReminder_Serialize = {
+	id: string,
+	account_id: string,
+	rfc_message_id: string,
+	rfc_message_id_norm: string,
+	message_id: string | null,
+	subject: string,
+	to_addrs: string,
+	sent_at: number,
+	remind_at: number,
+	status: FollowupStatus,
+	notified_at: number | null,
+	replied_msg_id: string | null,
+	replied_at: number | null,
+	created_at: number,
+	updated_at: number,
+};
+
+export type FollowupStatus = "pending" | "due" | "replied" | "done" | "cancelled";
+
+export type FollowupTargetLocation = {
+	account_id: string,
+	folder_id: string,
+	message_id: string,
+};
+
 export type HydrateOnOpen = "auto_body" | "auto_full" | "manual";
 
 export type ImapConnectionTestResult = ImapConnectionTestResult_Serialize | ImapConnectionTestResult_Deserialize;
@@ -1484,12 +1577,16 @@ export type OutboxMessage_Deserialize = {
 	eml_rel_path: string,
 	content_sha256: string,
 	status: OutboxStatus,
+	schedule_kind: OutboxScheduleKind,
+	interrupted_reason: string,
 	not_before: number,
 	draft_id?: string | null,
 	sent_message_id?: string | null,
 	sent_folder_imap?: string | null,
 	append_claimed_by?: string | null,
 	append_claimed_at?: number | null,
+	followup_delay_secs?: number | null,
+	followup_remind_at?: number | null,
 	attempts: number,
 	last_error: string,
 	created_at: number,
@@ -1507,17 +1604,23 @@ export type OutboxMessage_Serialize = {
 	eml_rel_path: string,
 	content_sha256: string,
 	status: OutboxStatus,
+	schedule_kind: OutboxScheduleKind,
+	interrupted_reason: string,
 	not_before: number,
 	draft_id: string | null,
 	sent_message_id: string | null,
 	sent_folder_imap: string | null,
 	append_claimed_by: string | null,
 	append_claimed_at: number | null,
+	followup_delay_secs: number | null,
+	followup_remind_at: number | null,
 	attempts: number,
 	last_error: string,
 	created_at: number,
 	updated_at: number,
 };
+
+export type OutboxScheduleKind = "undo" | "user_scheduled";
 
 export type OutboxStatus = "scheduled" | "interrupted_scheduled" | "restoring_draft" | "sending" | "sent" | "sent_copy_saved" | "failed" | "unknown" | "cancelled";
 
@@ -1906,6 +2009,8 @@ export type SendEmailInput_Deserialize = {
 	references?: string[] | null,
 	attachments?: SendAttachmentInput_Deserialize[] | null,
 	draft_id?: string | null,
+	followup_delay_secs?: number | null,
+	followup_remind_at?: number | null,
 };
 
 export type SendEmailInput_Serialize = {
@@ -1920,6 +2025,8 @@ export type SendEmailInput_Serialize = {
 	references: string[] | null,
 	attachments: SendAttachmentInput_Serialize[] | null,
 	draft_id: string | null,
+	followup_delay_secs: number | null,
+	followup_remind_at: number | null,
 };
 
 export type SendEmailOutput = SendEmailOutput_Serialize | SendEmailOutput_Deserialize;

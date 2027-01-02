@@ -115,6 +115,9 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::list_draft_attachments,
             commands::compose_sync::send_email_ui,
             commands::compose_sync::schedule_send_email_ui,
+            commands::compose_sync::schedule_user_send_email_ui,
+            commands::compose_sync::reschedule_outbox_message_ui,
+            commands::compose_sync::send_scheduled_outbox_now_ui,
             commands::compose_sync::cancel_scheduled_send_ui,
             commands::compose_sync::cancel_all_scheduled_outbox_ui,
             commands::compose_sync::flush_scheduled_outbox_ui,
@@ -123,6 +126,14 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             commands::compose_sync::retry_outbox_message,
             commands::compose_sync::move_outbox_to_draft,
             commands::compose_sync::discard_outbox_message,
+            commands::compose_sync::list_followup_reminders_ui,
+            commands::compose_sync::get_message_followup_ui,
+            commands::compose_sync::set_message_followup_ui,
+            commands::compose_sync::snooze_followup_reminder_ui,
+            commands::compose_sync::mark_followup_done_ui,
+            commands::compose_sync::cancel_followup_reminder_ui,
+            commands::compose_sync::resolve_followup_location_ui,
+            commands::compose_sync::check_scheduled_and_followups_now_ui,
             commands::compose_sync::sync_account_ui,
             commands::compose_sync::sync_folder_ui,
             commands::compose_sync::sync_folder_older_ui,
@@ -409,6 +420,7 @@ pub fn run() {
                 client_import_runtime: std::sync::Arc::new(Mutex::new(
                     state::ClientImportStateSnapshot::idle(),
                 )),
+                scheduler_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             });
 
             let deep_link_handle = app.handle().clone();
@@ -518,8 +530,10 @@ pub fn run() {
                 );
             });
 
-            // Recover any interrupted outbox deliveries (`sending -> unknown`) and flush due scheduled sends
+            // Recover any interrupted outbox deliveries (`sending -> unknown`), pause leftover
+            // undo windows / >10m missed scheduled sends, and start periodic scheduler + follow-up loop.
             commands::compose_sync::recover_and_flush_outbox_on_startup(app.handle().clone());
+            commands::compose_sync::spawn_scheduled_and_followup_loop(app.handle().clone());
 
             // Background v0.2.2 maintenance tasks (A1 rethread + A3 sender_auth backfill).
             // Runs off-thread per account under `account_sync_lock` so startup and UI stay responsive.

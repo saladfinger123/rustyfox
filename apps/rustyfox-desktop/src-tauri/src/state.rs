@@ -169,6 +169,7 @@ pub(crate) struct AppState {
         Mutex<HashMap<String, rustyfox_storage::DiscoveredProfileInternal>>,
     pub(crate) client_import_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub(crate) client_import_runtime: Arc<Mutex<ClientImportStateSnapshot>>,
+    pub(crate) scheduler_notify: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, specta::Type)]
@@ -696,6 +697,33 @@ impl AppState {
             .collect()
     }
 
+    pub(crate) fn account_sync_staleness_for_followup(
+        &self,
+        account_kind: rustyfox_core::model::AccountKind,
+        account_id: &str,
+        remind_at: i64,
+        now_ts: i64,
+    ) -> (bool, String) {
+        if account_kind == rustyfox_core::model::AccountKind::LocalArchive {
+            return (false, "local".to_string());
+        }
+        let guard = self
+            .account_statuses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(account_id) else {
+            return (true, "offline".to_string());
+        };
+        let snap = entry.snapshot(account_id);
+        let state = snap.state.clone();
+        let failed_or_offline = matches!(state.as_str(), "offline" | "error" | "auth_error");
+        let stale_sync = match snap.last_sync_ts {
+            None => true,
+            Some(ts) => ts < remind_at && now_ts.saturating_sub(ts) > 600,
+        };
+        (failed_or_offline || stale_sync, state)
+    }
+
     /// Record an in-memory recent OTP code (max 3, deduplicated, never persisted to disk).
     pub(crate) fn record_recent_otp(&self, entry: RecentOtpEntry) -> bool {
         let mut guard = self.recent_otps.lock().unwrap_or_else(|e| e.into_inner());
@@ -1175,6 +1203,10 @@ pub(crate) struct SendEmailInput {
     pub(crate) references: Option<Vec<String>>,
     pub(crate) attachments: Option<Vec<SendAttachmentInput>>,
     pub(crate) draft_id: Option<String>,
+    #[serde(default)]
+    pub(crate) followup_delay_secs: Option<i64>,
+    #[serde(default)]
+    pub(crate) followup_remind_at: Option<i64>,
 }
 
 #[derive(Debug, Serialize, specta::Type)]
@@ -1195,12 +1227,41 @@ pub(crate) struct ScheduledSendOutput {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct OutboxSendEvent {
     pub(crate) outbox_id: String,
+    pub(crate) schedule_kind: String,
     pub(crate) status: String,
     pub(crate) message_id: Option<String>,
     pub(crate) eml_rel_path: Option<String>,
     pub(crate) mode: String,
     pub(crate) warning: Option<String>,
     pub(crate) error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, specta::Type)]
+pub(crate) struct FollowupReminderView {
+    pub(crate) id: String,
+    pub(crate) account_id: String,
+    pub(crate) rfc_message_id: String,
+    pub(crate) message_id: Option<String>,
+    pub(crate) subject: String,
+    pub(crate) to_addrs: String,
+    pub(crate) sent_at: i64,
+    pub(crate) remind_at: i64,
+    pub(crate) status: rustyfox_storage::FollowupStatus,
+    pub(crate) notified_at: Option<i64>,
+    pub(crate) replied_msg_id: Option<String>,
+    pub(crate) replied_at: Option<i64>,
+    pub(crate) sync_stale: bool,
+    pub(crate) sync_state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct FollowupDueEvent {
+    pub(crate) id: String,
+    pub(crate) account_id: String,
+    pub(crate) subject: String,
+    pub(crate) to_addrs: String,
+    pub(crate) remind_at: i64,
+    pub(crate) sync_stale: bool,
 }
 
 #[derive(Debug, Serialize, specta::Type)]

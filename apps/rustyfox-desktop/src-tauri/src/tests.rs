@@ -448,6 +448,7 @@ use crate::{
             client_import_runtime: std::sync::Arc::new(Mutex::new(
                 crate::state::ClientImportStateSnapshot::idle(),
             )),
+            scheduler_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         };
 
         // In-memory recent OTP cache: dedup, newest-first, capped at 3.
@@ -875,6 +876,9 @@ use crate::{
             content_sha256: "sha".into(),
             not_before: 0,
             sent_folder_imap: None,
+            schedule_kind: rustyfox_storage::OutboxScheduleKind::Undo,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         };
         store.enqueue_outbox_message(&row_sending).unwrap();
         assert!(store.claim_outbox_for_sending("ob_sending").unwrap());
@@ -1089,6 +1093,7 @@ use crate::{
             client_import_runtime: std::sync::Arc::new(Mutex::new(
                 crate::state::ClientImportStateSnapshot::idle(),
             )),
+            scheduler_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -3293,6 +3298,306 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
         .expect("retry after crash recovery should succeed");
         assert_eq!(after_crash.subject, "崩溃恢复测试");
         assert!(after_crash.text_body.contains("崩溃前正文"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn user_scheduled_move_to_draft_preserves_chinese_attachment_and_inline_signature_and_never_autosends() {
+        use rustyfox_core::model::{Account, AccountKind, Draft, Folder, FolderRole, TlsMode};
+        use rustyfox_proto::outbox::{OutboxEnqueueOptions, enqueue_outgoing_to_outbox_with_options};
+        use rustyfox_proto::smtp::{OutgoingAttachment, OutgoingEmail};
+        use rustyfox_storage::{EmlStore, OutboxScheduleKind};
+
+        let root = std::env::temp_dir().join(format!(
+            "rf_sched_draft_cn_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_app_state(&root);
+        state.demo_mode = true;
+
+        let store = state.db_pool.get().unwrap();
+        let eml_store = EmlStore::new(&root).unwrap();
+        let acct = Account {
+            id: "acc_cn_sched".into(),
+            kind: AccountKind::Imap,
+            email: "sender@example.com".into(),
+            display_name: "陈明".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "sender@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_cn_sent".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent".into(),
+                display_name: "已发送".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        store
+            .save_draft(&Draft {
+                id: "dft_orig_cn".into(),
+                account_id: acct.id.clone(),
+                to_addrs: "财务部 <finance@example.org>".into(),
+                cc_addrs: String::new(),
+                bcc_addrs: String::new(),
+                subject: "2027年季度预算审批与附件".into(),
+                html_body: "<p>请查阅附件</p>".into(),
+                text_body: "请查阅附件".into(),
+                in_reply_to: None,
+                updated_at: 1_800_000_000,
+            })
+            .unwrap();
+
+        let due_ts = 1_800_003_600i64;
+        let regular_bytes = b"xlsx-chinese-budget-bytes-2027".to_vec();
+        let sig_png_bytes = b"\x89PNG\r\n\x1a\nSIG_LOGO_2027".to_vec();
+        let scheduled = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "陈明 <sender@example.com>".into(),
+                to: vec!["财务部 <finance@example.org>".into()],
+                cc: vec![],
+                bcc: vec![],
+                subject: "2027年季度预算审批与附件".into(),
+                text_body: "请查阅季度预算附件".into(),
+                html_body: Some(
+                    "<p>请查阅季度预算附件</p><div data-rf-signature=\"true\"><img src=\"cid:sig_cn_logo_1\" alt=\"logo\" /></div>".into(),
+                ),
+                in_reply_to: None,
+                references: vec![],
+                message_id: None,
+                attachments: vec![
+                    OutgoingAttachment {
+                        filename: "2027年季度预算表.xlsx".into(),
+                        content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into(),
+                        bytes: regular_bytes.clone(),
+                        content_id: None,
+                        is_inline: false,
+                    },
+                    OutgoingAttachment {
+                        filename: "company_logo.png".into(),
+                        content_type: "image/png".into(),
+                        bytes: sig_png_bytes.clone(),
+                        content_id: Some("sig_cn_logo_1".into()),
+                        is_inline: true,
+                    },
+                ],
+            },
+            Some("dft_orig_cn".into()),
+            0,
+            true,
+            &OutboxEnqueueOptions {
+                schedule_kind: OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(due_ts),
+                followup_delay_secs: Some(3 * 86400),
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+
+        assert!(store.get_draft("dft_orig_cn").unwrap().is_none());
+
+        let restored = crate::commands::compose_sync::move_outbox_to_draft_inner(
+            None,
+            &state,
+            scheduled.id.clone(),
+        )
+        .await
+        .expect("moving scheduled email to draft must succeed");
+        assert_eq!(restored.subject, "2027年季度预算审批与附件");
+        assert!(restored.to_addrs.contains("finance@example.org"));
+        assert!(restored.html_body.contains("cid:sig_cn_logo_1"));
+
+        let atts = store.list_draft_attachments(&restored.id).unwrap();
+        assert_eq!(atts.len(), 2, "must preserve both Chinese attachment and inline signature image");
+        let regular_att = atts.iter().find(|a| !a.is_inline).expect("regular Chinese attachment");
+        assert_eq!(regular_att.filename, "2027年季度预算表.xlsx");
+        assert_eq!(
+            eml_store
+                .read_draft_attachment(&regular_att.staging_rel_path)
+                .unwrap(),
+            regular_bytes
+        );
+        let inline_att = atts.iter().find(|a| a.is_inline).expect("inline signature image");
+        assert_eq!(inline_att.content_id.as_deref(), Some("sig_cn_logo_1"));
+        assert_eq!(
+            eml_store
+                .read_draft_attachment(&inline_att.staging_rel_path)
+                .unwrap(),
+            sig_png_bytes
+        );
+
+        crate::commands::compose_sync::run_scheduler_and_followup_tick(None, &state, due_ts).await;
+        assert!(store.get_outbox_message(&scheduled.id).unwrap().is_none());
+        let sent_page = store
+            .search_messages_page("", Some(&acct.id), Some("fld_cn_sent"), 20, 0)
+            .unwrap();
+        assert!(
+            sent_page.0.is_empty(),
+            "moved-to-draft scheduled email must never auto-send"
+        );
+        assert!(
+            store.list_followup_reminders(Some(&acct.id), None).unwrap().is_empty(),
+            "moved-to-draft email must not create follow-up reminder"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn scheduler_tick_delivers_within_grace_pauses_over_10m_and_notifies_followup_once() {
+        use rustyfox_core::model::{Account, AccountKind, Folder, FolderRole, TlsMode};
+        use rustyfox_proto::outbox::{OutboxEnqueueOptions, enqueue_outgoing_to_outbox_with_options};
+        use rustyfox_proto::smtp::OutgoingEmail;
+        use rustyfox_storage::{EmlStore, FollowupStatus, OutboxScheduleKind, OutboxStatus};
+
+        let root = std::env::temp_dir().join(format!(
+            "rf_sched_tick_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut state = make_test_app_state(&root);
+        state.demo_mode = true;
+
+        let store = state.db_pool.get().unwrap();
+        let eml_store = EmlStore::new(&root).unwrap();
+        let acct = Account {
+            id: "acc_tick".into(),
+            kind: AccountKind::Imap,
+            email: "user@example.com".into(),
+            display_name: "User".into(),
+            imap_host: "imap.example.com".into(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "smtp.example.com".into(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "user@example.com".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "fld_tick_sent".into(),
+                account_id: acct.id.clone(),
+                imap_name: "Sent".into(),
+                display_name: "Sent".into(),
+                role: FolderRole::Sent,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        let now_ts = 1_900_010_000i64;
+        let within_grace = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "User <user@example.com>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "10分钟内照常发送".into(),
+                text_body: "ok".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &OutboxEnqueueOptions {
+                schedule_kind: OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(now_ts - 600),
+                followup_delay_secs: Some(3600),
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+        let missed = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "User <user@example.com>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "超时超过10分钟转待确认".into(),
+                text_body: "missed".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &OutboxEnqueueOptions {
+                schedule_kind: OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(now_ts - 601),
+                followup_delay_secs: Some(3600),
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+        drop(store);
+
+        crate::commands::compose_sync::run_scheduler_and_followup_tick(None, &state, now_ts).await;
+
+        let store = state.db_pool.get().unwrap();
+        assert_eq!(
+            store.get_outbox_message(&within_grace.id).unwrap().unwrap().status,
+            OutboxStatus::SentCopySaved
+        );
+        let missed_after = store.get_outbox_message(&missed.id).unwrap().unwrap();
+        assert_eq!(missed_after.status, OutboxStatus::InterruptedScheduled);
+        assert_eq!(missed_after.interrupted_reason, "missed_schedule");
+
+        let flw = store
+            .get_followup_by_rfc_id(&acct.id, &within_grace.rfc_message_id)
+            .unwrap()
+            .expect("sent message should have follow-up");
+        assert_eq!(flw.status, FollowupStatus::Pending);
+        assert!(
+            store
+                .get_followup_by_rfc_id(&acct.id, &missed.rfc_message_id)
+                .unwrap()
+                .is_none()
+        );
+
+        let after_due_ts = flw.remind_at + 10;
+        drop(store);
+        crate::commands::compose_sync::run_scheduler_and_followup_tick(None, &state, after_due_ts)
+            .await;
+        let store = state.db_pool.get().unwrap();
+        let flw_due = store.get_followup_reminder(&flw.id).unwrap().unwrap();
+        assert_eq!(flw_due.status, FollowupStatus::Due);
+        let first_notified = flw_due.notified_at.expect("notified_at must be stamped");
+        drop(store);
+
+        crate::commands::compose_sync::run_scheduler_and_followup_tick(
+            None,
+            &state,
+            after_due_ts + 30,
+        )
+        .await;
+        let store = state.db_pool.get().unwrap();
+        let flw_again = store.get_followup_reminder(&flw.id).unwrap().unwrap();
+        assert_eq!(flw_again.notified_at, Some(first_notified));
 
         drop(store);
         let _ = std::fs::remove_dir_all(&root);

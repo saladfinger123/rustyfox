@@ -737,6 +737,7 @@ pub(crate) fn trigger_background_account_sync(
                                 messages_fetched: summary.messages_fetched,
                             });
                         }
+                        st.scheduler_notify.notify_one();
                     }
                 }
                 BgSyncOutcome::AccountGone => {
