@@ -485,18 +485,6 @@ enum RequestSafety {
     SendTool,
 }
 
-fn is_send_tool(req: &Value) -> bool {
-    if req.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return false;
-    }
-    matches!(
-        req.get("params")
-            .and_then(|p| p.get("name"))
-            .and_then(Value::as_str),
-        Some("send_email" | "reply_email" | "forward_email")
-    )
-}
-
 fn classify_tool_safety_explicit(name: &str, args: Option<&Value>) -> Option<RequestSafety> {
     match name {
         "list_accounts"
@@ -1165,7 +1153,7 @@ async fn process_stdio_line(
         }
         ProxyOutcome::ConnectFailed(err) => {
             // Never fall back to local execution for send tools, to avoid duplicate emails.
-            if is_send_tool(&req) {
+            if classify_request_safety(&req) == RequestSafety::SendTool {
                 if is_notification {
                     None
                 } else {
