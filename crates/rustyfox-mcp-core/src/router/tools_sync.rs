@@ -191,8 +191,8 @@ pub(super) fn dispatch_sync_tool(
                         super::audit(&store, ctx, name, account_id_opt, args, true, "not_found", fid)?;
                         return Ok(super::tool_err(msg));
                     }
-                    Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                        super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                    Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                        super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                         return Ok(super::tool_err(message));
                     }
                     Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -202,12 +202,17 @@ pub(super) fn dispatch_sync_tool(
             let limit = input.limit.clamp(1, 500) as usize;
             let offset = input.offset.min(usize::MAX as u64) as usize;
             let parsed = rustyfox_core::search::parse_search_query(&input.query);
+            let auth_cutoff = super::authz::auth_hide_cutoff_ts(&policy);
+            if let Some(cutoff) = auth_cutoff {
+                let _ = store.backfill_recent_unchecked_auth_messages(cutoff);
+            }
             let (hits, total) = store
-                .search_messages_page_for_accounts(
+                .search_messages_page_for_accounts_with_privacy(
                     &input.query,
                     account_id_opt,
                     folder_id_opt,
                     &policy.limits.allowed_accounts,
+                    auth_cutoff,
                     limit,
                     offset,
                 )
@@ -242,6 +247,8 @@ pub(super) fn dispatch_sync_tool(
             };
             let count = hits.len();
             let has_more = offset.saturating_add(count) < total;
+            let privacy_notice = auth_cutoff
+                .map(|_| super::authz::AUTH_PRIVACY_POLICY_NOTICE.to_string());
             super::audit(&store, ctx, name, account_id_opt, args, true, "ok", "")?;
             Ok(ok(to_tool_payload(SearchMessagesOutput {
                 count,
@@ -254,6 +261,7 @@ pub(super) fn dispatch_sync_tool(
                 local_coverage,
                 warnings: parsed.warnings,
                 match_contexts,
+                privacy_notice,
             })?))
         }
         "get_message" => {
@@ -275,8 +283,8 @@ pub(super) fn dispatch_sync_tool(
                     super::audit(&store, ctx, name, None, args, true, "not_found", mid)?;
                     return Ok(super::tool_err(msg));
                 }
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                     return Ok(super::tool_err(message));
                 }
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -314,22 +322,30 @@ pub(super) fn dispatch_sync_tool(
                 .max_body_chars
                 .map(|v| (v as usize).clamp(100, MAX_THREAD_BODY_MAX_CHARS))
                 .unwrap_or(DEFAULT_THREAD_BODY_MAX_CHARS);
+            let auth_cutoff = super::authz::auth_hide_cutoff_ts(&policy);
+            if let Some(cutoff) = auth_cutoff {
+                let _ = store.backfill_recent_unchecked_auth_messages(cutoff);
+            }
             let raw_msgs = if let Some(aid) = input.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if let Err(msg) = super::authz::authorize_account(&policy, aid) {
                     super::audit(&store, ctx, name, Some(aid), args, false, "denied", "account not allowed")?;
                     return Ok(super::tool_err(msg));
                 }
                 store
-                    .get_thread_messages_in_account(aid, tid)
+                    .get_thread_messages_filtered(Some(aid), tid, auth_cutoff)
                     .map_err(|e| (-32000, e.to_string()))?
             } else {
                 store
-                    .get_thread_messages(tid)
+                    .get_thread_messages_filtered(None, tid, auth_cutoff)
                     .map_err(|e| (-32000, e.to_string()))?
             };
             let allowed_msgs: Vec<_> = raw_msgs
                 .into_iter()
-                .filter(|m| policy.is_account_allowed(&m.header.account_id))
+                .filter(|m| {
+                    policy.is_account_allowed(&m.header.account_id)
+                        && !auth_cutoff
+                            .is_some_and(|c| super::authz::is_detail_hidden_by_auth_policy(m, c))
+                })
                 .collect();
             let total = allowed_msgs.len();
             let (known_contacts, own_accounts) = load_warning_reference_lists(&store);
@@ -355,6 +371,8 @@ pub(super) fn dispatch_sync_tool(
             let count = msgs.len();
             let has_more = offset.saturating_add(count) < total;
             let next_offset = has_more.then_some(offset.saturating_add(count));
+            let privacy_notice = auth_cutoff
+                .map(|_| super::authz::AUTH_PRIVACY_POLICY_NOTICE.to_string());
             super::audit(&store, ctx, name, None, args, true, "ok", tid)?;
             Ok(ok(to_tool_payload(GetThreadOutput {
                 untrusted_content: true,
@@ -366,6 +384,7 @@ pub(super) fn dispatch_sync_tool(
                 has_more,
                 next_offset,
                 messages: msgs,
+                privacy_notice,
             })?))
         }
         "extract_attachment" => {
@@ -384,8 +403,8 @@ pub(super) fn dispatch_sync_tool(
                     super::audit(&store, ctx, name, None, args, true, "not_found", mid)?;
                     return Ok(super::tool_err(msg));
                 }
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                     return Ok(super::tool_err(message));
                 }
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -500,8 +519,8 @@ pub(super) fn dispatch_sync_tool(
                     super::audit(&store, ctx, name, None, args, true, "not_found", mid)?;
                     return Ok(super::tool_err(msg));
                 }
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                     return Ok(super::tool_err(message));
                 }
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -556,12 +575,23 @@ pub(super) fn dispatch_sync_tool(
                 return Ok(super::tool_err(msg));
             }
             let limit = input.limit.clamp(1, 200) as usize;
-            let allowed: Vec<Draft> = store
+            let auth_cutoff = super::authz::auth_hide_cutoff_ts(&policy);
+            let raw_drafts = store
                 .list_drafts(account_id_opt)
-                .map_err(|e| (-32000, e.to_string()))?
-                .into_iter()
-                .filter(|d| policy.is_account_allowed(&d.account_id))
-                .collect();
+                .map_err(|e| (-32000, e.to_string()))?;
+            let mut allowed: Vec<Draft> = Vec::with_capacity(raw_drafts.len());
+            for d in raw_drafts {
+                if !policy.is_account_allowed(&d.account_id) {
+                    continue;
+                }
+                if let Some(cutoff) = auth_cutoff
+                    && super::authz::is_draft_hidden_by_auth_policy(&store, &d, cutoff)
+                        .map_err(|e| (-32000, e))?
+                {
+                    continue;
+                }
+                allowed.push(d);
+            }
             let total = allowed.len();
             let drafts: Vec<DraftSummary> = allowed
                 .into_iter()
@@ -583,8 +613,10 @@ pub(super) fn dispatch_sync_tool(
                 })
                 .collect();
             let count = drafts.len();
+            let privacy_notice = auth_cutoff
+                .map(|_| super::authz::AUTH_PRIVACY_POLICY_NOTICE.to_string());
             super::audit(&store, ctx, name, account_id_opt, args, true, "ok", "")?;
-            Ok(ok(to_tool_payload(ListDraftsOutput { count, total, drafts })?))
+            Ok(ok(to_tool_payload(ListDraftsOutput { count, total, drafts, privacy_notice })?))
         }
         "get_draft" => {
             if !policy.permissions.allow_read {
@@ -604,6 +636,13 @@ pub(super) fn dispatch_sync_tool(
             if let Err(msg) = super::authz::authorize_account(&policy, &draft.account_id) {
                 super::audit(&store, ctx, name, Some(&draft.account_id), args, false, "denied", "account not allowed")?;
                 return Ok(super::tool_err(msg));
+            }
+            if let Some(cutoff) = super::authz::auth_hide_cutoff_ts(&policy)
+                && super::authz::is_draft_hidden_by_auth_policy(&store, &draft, cutoff)
+                    .map_err(|e| (-32000, e))?
+            {
+                super::audit(&store, ctx, name, Some(&draft.account_id), args, false, "denied", "hide_auth_messages")?;
+                return Ok(super::tool_err(super::authz::AUTH_DRAFT_DENIED_ERROR));
             }
             super::audit(&store, ctx, name, Some(&draft.account_id), args, true, "ok", &draft.id)?;
             Ok(ok(to_tool_payload(DraftOutput { draft })?))
@@ -667,6 +706,13 @@ pub(super) fn dispatch_sync_tool(
                 super::audit(&store, ctx, name, Some(&draft.account_id), args, false, "denied", "account not allowed")?;
                 return Ok(super::tool_err(msg));
             }
+            if let Some(cutoff) = super::authz::auth_hide_cutoff_ts(&policy)
+                && super::authz::is_draft_hidden_by_auth_policy(&store, &draft, cutoff)
+                    .map_err(|e| (-32000, e))?
+            {
+                super::audit(&store, ctx, name, Some(&draft.account_id), args, false, "denied", "hide_auth_messages")?;
+                return Ok(super::tool_err(super::authz::AUTH_DRAFT_DENIED_ERROR));
+            }
             if let Some(v) = input.to {
                 draft.to_addrs = v.into_string();
             }
@@ -701,8 +747,8 @@ pub(super) fn dispatch_sync_tool(
                     super::audit(&store, ctx, name, None, args, true, "not_found", mid)?;
                     return Ok(super::tool_err(msg));
                 }
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                     return Ok(super::tool_err(message));
                 }
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -757,8 +803,8 @@ pub(super) fn dispatch_sync_tool(
             let detail = match super::authz::authorize_message(&store, &policy, mid) {
                 Ok(d) => d,
                 Err(super::authz::AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
-                Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                    super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                     return Ok(super::tool_err(message));
                 }
                 Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -883,8 +929,8 @@ pub(super) fn dispatch_sync_tool(
                 match super::authz::authorize_message(&store, &policy, id) {
                     Ok(_) => {}
                     Err(super::authz::AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
-                    Err(super::authz::AuthzError::Denied { account_id, message }) => {
-                        super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", "account not allowed")?;
+                    Err(super::authz::AuthzError::Denied { account_id, message, audit_detail }) => {
+                        super::audit(&store, ctx, name, Some(&account_id), args, false, "denied", audit_detail)?;
                         return Ok(super::tool_err(message));
                     }
                     Err(super::authz::AuthzError::Storage(msg)) => return Err((-32000, msg)),

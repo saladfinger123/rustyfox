@@ -6324,7 +6324,7 @@ use crate::EmlStore;
                 .conn
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver, 21);
+            assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
 
             let legacy = store.get_outbox_message("ob_legacy").unwrap().unwrap();
             assert_eq!(legacy.schedule_kind, crate::OutboxScheduleKind::Undo);
@@ -7739,6 +7739,407 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
             .unwrap();
         println!(
             "BENCH_100K_MIG21_OPEN_FILE: db_mb={db_mb:.1} open_upgrade_ms={open_ms:.1} norm_rows={norm_rows} reply_ref_rows={ref_rows}"
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v22_migration_backfills_only_last_30_days_and_recomputes_on_body_upgrade() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_v22_mig_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+        let now_ts = chrono::Utc::now().timestamp();
+        let recent_ts = now_ts - 2 * 86_400;
+        let old_ts = now_ts - 45 * 86_400;
+
+        // Seed a v21 database before v22 exists
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+            conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(rustyfox_core::search::normalize_fullwidth_alnum(&s))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(&s)))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+                let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+                let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                Ok(rustyfox_core::search::format_code_tokens_column(&[
+                    s0.as_str(),
+                    s1.as_str(),
+                    s2.as_str(),
+                ]))
+            })
+            .unwrap();
+            let migrations: [&str; 21] = [
+                super::MIGRATION_0001,
+                super::MIGRATION_0002,
+                super::MIGRATION_0003,
+                super::MIGRATION_0004,
+                super::MIGRATION_0005,
+                super::MIGRATION_0006,
+                super::MIGRATION_0007,
+                super::MIGRATION_0008,
+                super::MIGRATION_0009,
+                super::MIGRATION_0010,
+                super::MIGRATION_0011,
+                super::MIGRATION_0012,
+                super::MIGRATION_0013,
+                super::MIGRATION_0014,
+                super::MIGRATION_0015,
+                super::MIGRATION_0016,
+                super::MIGRATION_0017,
+                super::MIGRATION_0018,
+                super::MIGRATION_0019,
+                super::MIGRATION_0020,
+                super::MIGRATION_0021,
+            ];
+            for (idx, sql) in migrations.iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                 VALUES ('acc_v22', 'imap', 'u@example.test', 'U', 'imap.example.test', 993, 'implicit_tls', 'smtp.example.test', 465, 'implicit_tls', 'u@example.test', 0, 1, ?1)",
+                params![old_ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                 VALUES ('fld_v22', 'acc_v22', 'INBOX', 'INBOX', 'inbox')",
+                [],
+            )
+            .unwrap();
+            let seed_msg = |id: &str, subj: &str, body: &str, ts: i64| {
+                conn.execute(
+                    "INSERT INTO messages (
+                        id, account_id, folder_id, thread_id, subject, from_addr, to_addrs,
+                        date_ts, snippet, sync_state, search_norm
+                     ) VALUES (?1, 'acc_v22', 'fld_v22', ?1, ?2, 'no-reply@example.test', 'u@example.test', ?3, ?4, 'full', ?5)",
+                    params![id, subj, ts, body, format!("{} {}", subj, body).to_lowercase()],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO message_bodies (message_id, text_body, html_body) VALUES (?1, ?2, NULL)",
+                    params![id, body],
+                )
+                .unwrap();
+            };
+            seed_msg("m_recent_otp", "登录验证码", "您的验证码是 849201，5分钟内有效。", recent_ts);
+            seed_msg("m_recent_ok", "订单通知", "您的订单号 849201 已发货。", recent_ts);
+            seed_msg("m_old_otp", "登录验证码", "旧验证码 112233 已过期。", old_ts);
+        }
+
+        // Opening upgrades v21 -> v22 and backfills ONLY recent 30 days
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 22);
+
+        let flag = |id: &str| -> i32 {
+            store
+                .conn
+                .query_row("SELECT is_auth_message FROM messages WHERE id = ?1", params![id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(flag("m_recent_otp"), 1);
+        assert_eq!(flag("m_recent_ok"), 0);
+        assert_eq!(flag("m_old_otp"), -1, "older >30d rows must not be scanned during v22 migration");
+
+        // Header-only message starts non-auth, then flips to 1 when body arrives via upgrade_message_to_body_only
+        let hdr_only = MessageDetail {
+            header: MessageHeader {
+                id: "m_hdr_later".into(),
+                account_id: "acc_v22".into(),
+                folder_id: "fld_v22".into(),
+                imap_uid: Some(900),
+                rfc_message_id: Some("<hdr900@example.test>".into()),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_hdr900".into(),
+                subject: "账户安全通知".into(),
+                from_name: Some("Security".into()),
+                from_addr: "sec@example.test".into(),
+                to_addrs: "u@example.test".into(),
+                cc_addrs: String::new(),
+                date_ts: recent_ts,
+                snippet: String::new(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 512,
+                eml_rel_path: String::new(),
+                content_sha256: String::new(),
+                sync_state: MessageSyncState::HeadersOnly,
+                sender_auth: SenderAuthStatus::Pass,
+            },
+            text_body: String::new(),
+            html_body: None,
+            attachments: vec![],
+        };
+        store.insert_message(&hdr_only).unwrap();
+        assert_eq!(flag("m_hdr_later"), 0);
+
+        store
+            .upgrade_message_to_body_only(
+                "m_hdr_later",
+                "您的安全验证码是：604918，请勿泄露。",
+                None,
+                "您的安全验证码是：604918",
+                None,
+            )
+            .unwrap();
+        assert_eq!(flag("m_hdr_later"), 1, "upgrade_message_to_body_only must recompute is_auth_message");
+
+        // upgrade_message_to_full also recomputes is_auth_message
+        let mut full_upgrade = hdr_only.clone();
+        full_upgrade.header.id = "m_hdr_full".into();
+        full_upgrade.header.imap_uid = Some(901);
+        store.insert_message(&full_upgrade).unwrap();
+        assert_eq!(flag("m_hdr_full"), 0);
+        full_upgrade.header.sync_state = MessageSyncState::Full;
+        full_upgrade.text_body =
+            "Click to reset your password: https://id.example.test/reset-password?token=xyz987654"
+                .into();
+        store.upgrade_message_to_full("m_hdr_full", &full_upgrade).unwrap();
+        assert_eq!(flag("m_hdr_full"), 1, "upgrade_message_to_full must recompute is_auth_message");
+
+        // Unchecked (-1) recent message fails closed in SQL before backfill, then classifies after backfill
+        store
+            .conn
+            .execute("UPDATE messages SET is_auth_message = -1 WHERE id = 'm_recent_ok'", [])
+            .unwrap();
+        let cutoff = now_ts - rustyfox_core::otp::AUTH_MESSAGE_HIDE_WINDOW_SECS;
+        let (rows_before_bf, total_before_bf) = store
+            .search_messages_page_for_accounts_with_privacy("", Some("acc_v22"), None, &[], Some(cutoff), 50, 0)
+            .unwrap();
+        assert_eq!(total_before_bf, 1, "only m_old_otp is visible while m_recent_ok is unchecked -1");
+        assert_eq!(rows_before_bf[0].id, "m_old_otp");
+
+        let backfilled = store.backfill_recent_unchecked_auth_messages(cutoff).unwrap();
+        assert_eq!(backfilled, 1);
+        assert_eq!(flag("m_recent_ok"), 0);
+        let (rows_after_bf, total_after_bf) = store
+            .search_messages_page_for_accounts_with_privacy("", Some("acc_v22"), None, &[], Some(cutoff), 50, 0)
+            .unwrap();
+        assert_eq!(total_after_bf, 2);
+        let ids: Vec<&str> = rows_after_bf.iter().map(|m| m.id.as_str()).collect();
+        assert!(ids.contains(&"m_recent_ok"));
+        assert!(ids.contains(&"m_old_otp"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "100k-row v21->v22 migration & search latency benchmark; run with --ignored --nocapture"]
+    fn bench_100k_v21_to_v22_migration_and_search_overhead() {
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_bench_100k_v22_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("bench_v21.db");
+        let now_ts = chrono::Utc::now().timestamp();
+        let total = 100_000usize;
+        let recent_30d_count = 2_000usize;
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let det_utf8 = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+                | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+            conn.create_scalar_function("rf_norm_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(rustyfox_core::search::normalize_fullwidth_alnum(&s))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_has_fw", 1, det_utf8, |ctx| {
+                let s = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                Ok(i32::from(rustyfox_core::search::contains_fullwidth_alnum(&s)))
+            })
+            .unwrap();
+            conn.create_scalar_function("rf_code_tokens", 3, det_utf8, |ctx| {
+                let s0 = ctx.get::<Option<String>>(0)?.unwrap_or_default();
+                let s1 = ctx.get::<Option<String>>(1)?.unwrap_or_default();
+                let s2 = ctx.get::<Option<String>>(2)?.unwrap_or_default();
+                Ok(rustyfox_core::search::format_code_tokens_column(&[
+                    s0.as_str(),
+                    s1.as_str(),
+                    s2.as_str(),
+                ]))
+            })
+            .unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA foreign_keys = ON;")
+                .unwrap();
+            let migrations: [&str; 21] = [
+                super::MIGRATION_0001,
+                super::MIGRATION_0002,
+                super::MIGRATION_0003,
+                super::MIGRATION_0004,
+                super::MIGRATION_0005,
+                super::MIGRATION_0006,
+                super::MIGRATION_0007,
+                super::MIGRATION_0008,
+                super::MIGRATION_0009,
+                super::MIGRATION_0010,
+                super::MIGRATION_0011,
+                super::MIGRATION_0012,
+                super::MIGRATION_0013,
+                super::MIGRATION_0014,
+                super::MIGRATION_0015,
+                super::MIGRATION_0016,
+                super::MIGRATION_0017,
+                super::MIGRATION_0018,
+                super::MIGRATION_0019,
+                super::MIGRATION_0020,
+                super::MIGRATION_0021,
+            ];
+            for (idx, sql) in migrations.iter().enumerate() {
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch(&format!("PRAGMA user_version = {};", idx + 1))
+                    .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO accounts (id, kind, email, display_name, imap_host, imap_port, imap_tls, smtp_host, smtp_port, smtp_tls, username, send_imap_id, auto_append_sent, created_at)
+                 VALUES ('acc_100k', 'imap', 'owner@example.test', 'Owner', 'imap.example.test', 993, 'implicit_tls', 'smtp.example.test', 465, 'implicit_tls', 'owner@example.test', 0, 1, ?1)",
+                params![now_ts - 5 * 365 * 86_400],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO folders (id, account_id, imap_name, display_name, role)
+                 VALUES ('f_inbox', 'acc_100k', 'INBOX', 'Inbox', 'inbox')",
+                [],
+            )
+            .unwrap();
+            let normal_body = "Quarterly schedule review and engineering document summary. ".repeat(8);
+            let otp_body = "您的登录验证码是：482910，5分钟内有效，请勿泄露给他人。";
+            let normal_search = "quarterly schedule review engineering document summary 报告 发票";
+            let otp_search = "登录验证码 您的登录验证码是 482910";
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            {
+                let mut ins_m = conn
+                    .prepare(
+                        "INSERT INTO messages (
+                            id, account_id, folder_id, imap_uid, thread_id, subject, from_addr, to_addrs,
+                            date_ts, snippet, is_read, sync_state, search_norm, norm_subject, sender_auth
+                         ) VALUES (?1, 'acc_100k', 'f_inbox', ?2, ?3, ?4, 'peer@example.test', 'owner@example.test', ?5, ?6, 1, 'full', ?7, 'subject', 'pass')",
+                    )
+                    .unwrap();
+                let mut ins_b = conn
+                    .prepare("INSERT INTO message_bodies (message_id, text_body, html_body) VALUES (?1, ?2, NULL)")
+                    .unwrap();
+                let mut ins_fts = conn
+                    .prepare(
+                        "INSERT INTO messages_fts (rowid, message_id, subject, from_addr, to_addrs, cc_addrs, text_body, attachment_names, code_tokens)
+                         VALUES (?1, ?2, ?3, 'peer@example.test', 'owner@example.test', '', ?4, '', '')",
+                    )
+                    .unwrap();
+                for i in 0..total {
+                    let is_recent = i >= (total - recent_30d_count);
+                    let date_ts = if is_recent {
+                        let offset = ((i - (total - recent_30d_count)) as i64) * (29 * 86_400)
+                            / (recent_30d_count as i64);
+                        now_ts - 29 * 86_400 + offset
+                    } else {
+                        let offset = (i as i64) * (4 * 365 * 86_400) / ((total - recent_30d_count) as i64);
+                        now_ts - 5 * 365 * 86_400 + offset
+                    };
+                    let is_otp = is_recent && i % 40 == 0;
+                    let id = format!("m_{i:06}");
+                    let thr = format!("t_{:06}", i / 3);
+                    let (subj, body, sn) = if is_otp {
+                        ("登录验证码", otp_body, otp_search)
+                    } else {
+                        ("Quarterly Review 报告", normal_body.as_str(), normal_search)
+                    };
+                    ins_m.execute(params![id, (i + 1) as i64, thr, subj, date_ts, body, sn]).unwrap();
+                    let rowid = conn.last_insert_rowid();
+                    ins_b.execute(params![id, body]).unwrap();
+                    ins_fts.execute(params![rowid, id, subj, body]).unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+
+        let t_mig = Instant::now();
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let mig_ms = t_mig.elapsed().as_secs_f64() * 1000.0;
+
+        let auth_1: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE is_auth_message = 1", [], |r| r.get(0))
+            .unwrap();
+        let auth_0: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE is_auth_message = 0", [], |r| r.get(0))
+            .unwrap();
+        let auth_neg1: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM messages WHERE is_auth_message = -1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(auth_1, 50);
+        assert_eq!(auth_0, 1950);
+        assert_eq!(auth_neg1, 98_000);
+        assert!(
+            mig_ms < 1_000.0,
+            "v21->v22 migration on 100k DB must stay under 1000ms, got {mig_ms:.1}ms"
+        );
+
+        let cutoff = now_ts - rustyfox_core::otp::AUTH_MESSAGE_HIDE_WINDOW_SECS;
+        let _ = store
+            .search_messages_page_for_accounts_with_privacy("quarterly", None, None, &[], None, 50, 0)
+            .unwrap();
+        let measure = |q: &str, ex: Option<i64>| -> (f64, usize) {
+            let mut best = f64::MAX;
+            let mut tot = 0usize;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let (_rows, total_hits) = store
+                    .search_messages_page_for_accounts_with_privacy(q, None, None, &[], ex, 50, 0)
+                    .unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if ms < best {
+                    best = ms;
+                }
+                tot = total_hits;
+            }
+            (best, tot)
+        };
+        let (empty_before_ms, empty_before_tot) = measure("", None);
+        let (empty_after_ms, empty_after_tot) = measure("", Some(cutoff));
+        let (fts_before_ms, fts_before_tot) = measure("quarterly", None);
+        let (fts_after_ms, fts_after_tot) = measure("quarterly", Some(cutoff));
+        let (cjk_before_ms, cjk_before_tot) = measure("报告", None);
+        let (cjk_after_ms, cjk_after_tot) = measure("报告", Some(cutoff));
+
+        assert_eq!(empty_before_tot, 100_000);
+        assert_eq!(empty_after_tot, 99_950);
+        assert_eq!(fts_before_tot, fts_after_tot);
+        assert_eq!(cjk_before_tot, cjk_after_tot);
+
+        println!(
+            "BENCH_100K_V22: mig_ms={mig_ms:.1} auth1={auth_1} auth0={auth_0} old_neg1={auth_neg1} \
+             empty_ms={empty_before_ms:.2}->{empty_after_ms:.2} \
+             fts_ms={fts_before_ms:.2}->{fts_after_ms:.2} \
+             cjk2_ms={cjk_before_ms:.2}->{cjk_after_ms:.2}"
         );
 
         drop(store);

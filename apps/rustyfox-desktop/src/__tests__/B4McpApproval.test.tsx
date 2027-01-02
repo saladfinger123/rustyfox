@@ -51,6 +51,7 @@ function makeMcpSnapshot(
       server: { http_enabled: true, http_bind: "127.0.0.1:47291", require_bearer_token: true },
       permissions: {
         allow_read: true,
+        hide_auth_messages: true,
         allow_draft: false,
         allow_attachment_write: false,
         allow_mark_read_flag: false,

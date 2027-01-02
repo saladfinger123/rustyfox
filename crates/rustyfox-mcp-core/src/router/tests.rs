@@ -3128,6 +3128,411 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn hide_auth_messages_covers_all_id_tools_resources_drafts_digit_oracle_and_toggle() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_mcp_hide_auth_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let now_ts = chrono::Utc::now().timestamp();
+        let recent_ts = now_ts - 3600;
+        let expired_ts = now_ts - 45 * 86_400;
+
+        let acct = Account {
+            id: "acc_priv".into(),
+            kind: AccountKind::LocalArchive,
+            display_name: "Privacy Test".into(),
+            email: "user@example.test".into(),
+            imap_host: String::new(),
+            imap_port: 993,
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: String::new(),
+            smtp_port: 465,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "user@example.test".into(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let inbox = Folder {
+            id: "fld_priv_inbox".into(),
+            account_id: acct.id.clone(),
+            display_name: "INBOX".into(),
+            imap_name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 5,
+        };
+        let other_folder = Folder {
+            id: "fld_priv_work".into(),
+            account_id: acct.id.clone(),
+            display_name: "Work".into(),
+            imap_name: "Work".into(),
+            role: FolderRole::Custom,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 0,
+        };
+        store.upsert_folder(&inbox).unwrap();
+        store.upsert_folder(&other_folder).unwrap();
+
+        let secret_otp = "739104";
+        let otp_eml = format!(
+            "From: Auth Service <auth@service.example>\r\n\
+             To: user@example.test\r\n\
+             Subject: 登录验证码\r\n\
+             Message-ID: <otp-recent@service.example>\r\n\
+             Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=\"bnd_otp\"\r\n\
+             \r\n\
+             --bnd_otp\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             \r\n\
+             您的登录验证码是：{secret_otp}，5分钟内有效。\r\n\
+             --bnd_otp\r\n\
+             Content-Type: text/plain; name=\"info.txt\"\r\n\
+             Content-Disposition: attachment; filename=\"info.txt\"\r\n\
+             \r\n\
+             code={secret_otp}\r\n\
+             --bnd_otp--\r\n"
+        );
+        let (otp_rel, otp_sha) = eml_store
+            .write_eml(&acct.id, "INBOX", recent_ts, "msg_otp_recent", otp_eml.as_bytes())
+            .unwrap();
+        let mut d_otp = parse_eml_bytes(
+            otp_eml.as_bytes(),
+            ParseEmlParams {
+                id: "msg_otp_recent".into(),
+                account_id: &acct.id,
+                folder_id: &inbox.id,
+                imap_uid: None,
+                eml_rel_path: otp_rel,
+                content_sha256: otp_sha,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        d_otp.header.date_ts = recent_ts;
+        d_otp.header.thread_id = "thr_mixed".into();
+        store.insert_message(&d_otp).unwrap();
+
+        let mk_plain = |id: &str, tid: &str, rfc_id: &str, subj: &str, body: &str, ts: i64| {
+            rustyfox_core::model::MessageDetail {
+                header: rustyfox_core::model::MessageHeader {
+                    id: id.into(),
+                    account_id: acct.id.clone(),
+                    folder_id: inbox.id.clone(),
+                    imap_uid: None,
+                    rfc_message_id: Some(rfc_id.into()),
+                    in_reply_to: None,
+                    references: vec![],
+                    thread_id: tid.into(),
+                    subject: subj.into(),
+                    from_name: Some("Sender".into()),
+                    from_addr: "sender@example.test".into(),
+                    to_addrs: "user@example.test".into(),
+                    cc_addrs: String::new(),
+                    date_ts: ts,
+                    snippet: body.into(),
+                    is_read: false,
+                    is_starred: false,
+                    has_attachment: false,
+                    size_bytes: 512,
+                    eml_rel_path: String::new(),
+                    content_sha256: format!("sha_{id}"),
+                    sync_state: rustyfox_core::model::MessageSyncState::Full,
+                    sender_auth: rustyfox_core::model::SenderAuthStatus::Pass,
+                },
+                text_body: body.into(),
+                html_body: None,
+                attachments: vec![],
+            }
+        };
+
+        store
+            .insert_message(&mk_plain(
+                "msg_thr_1",
+                "thr_mixed",
+                "<thr1@example.test>",
+                "账户设置讨论",
+                "请先登录控制台确认配置，订单号 551122 正常。",
+                recent_ts - 60,
+            ))
+            .unwrap();
+        store
+            .insert_message(&mk_plain(
+                "msg_thr_2",
+                "thr_mixed",
+                "<thr2@example.test>",
+                "Re: 账户设置讨论",
+                "已经处理完成，会议号 448822 见附件说明。",
+                recent_ts + 60,
+            ))
+            .unwrap();
+        store
+            .insert_message(&mk_plain(
+                "msg_otp_old",
+                "thr_old_otp",
+                "<otp-old@service.example>",
+                "旧登录验证码",
+                "您的登录验证码是：119988，已过期。",
+                expired_ts,
+            ))
+            .unwrap();
+        let mut hdr_later = mk_plain(
+            "msg_hdr_to_otp",
+            "thr_hdr_later",
+            "<hdr-later@service.example>",
+            "Security Notification",
+            "",
+            recent_ts,
+        );
+        hdr_later.header.sync_state = rustyfox_core::model::MessageSyncState::HeadersOnly;
+        store.insert_message(&hdr_later).unwrap();
+
+        store
+            .save_draft(&Draft {
+                id: "drf_normal".into(),
+                account_id: acct.id.clone(),
+                to_addrs: "colleague@example.test".into(),
+                cc_addrs: String::new(),
+                bcc_addrs: String::new(),
+                subject: "Weekly status".into(),
+                text_body: "All milestones on track.".into(),
+                html_body: String::new(),
+                in_reply_to: None,
+                updated_at: recent_ts,
+                followup_delay_secs: None,
+                followup_remind_at: None,
+            })
+            .unwrap();
+        store
+            .save_draft(&Draft {
+                id: "drf_otp_body".into(),
+                account_id: acct.id.clone(),
+                to_addrs: "colleague@example.test".into(),
+                cc_addrs: String::new(),
+                bcc_addrs: String::new(),
+                subject: "Fwd: 登录验证码".into(),
+                text_body: format!("您的验证码是：{secret_otp}"),
+                html_body: String::new(),
+                in_reply_to: None,
+                updated_at: recent_ts,
+                followup_delay_secs: None,
+                followup_remind_at: None,
+            })
+            .unwrap();
+        store
+            .save_draft(&Draft {
+                id: "drf_otp_reply".into(),
+                account_id: acct.id.clone(),
+                to_addrs: "auth@service.example".into(),
+                cc_addrs: String::new(),
+                bcc_addrs: String::new(),
+                subject: "Re: question".into(),
+                text_body: "Did not request this.".into(),
+                html_body: String::new(),
+                in_reply_to: Some("<otp-recent@service.example>".into()),
+                updated_at: recent_ts,
+                followup_delay_secs: None,
+                followup_remind_at: None,
+            })
+            .unwrap();
+
+        let policy_path = dir.join("mcp_policy.toml");
+        std::fs::write(
+            &policy_path,
+            "[server]\nhttp_enabled = true\nhttp_bind = \"127.0.0.1:47291\"\nrequire_bearer_token = true\n\
+             [permissions]\nallow_read = true\nallow_draft = true\nallow_attachment_write = true\n\
+             allow_mark_read_flag = true\nallow_move_archive_label = true\nallow_delete = true\n\
+             allow_permanent_delete = true\nallow_send = true\n",
+        )
+        .unwrap();
+
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "stdio");
+        assert!(
+            ctx.load_policy().permissions.hide_auth_messages,
+            "legacy policy omitting hide_auth_messages must default to true"
+        );
+
+        let parse_payload = |resp: &Value| -> Value {
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text");
+            serde_json::from_str(text).expect("valid JSON payload")
+        };
+
+        let mut notices = Vec::new();
+        for probe in ["739", "7391", "739104", "000", "999", "888"] {
+            let res = call_tool(
+                &ctx,
+                10,
+                "search_messages",
+                json!({ "query": probe, "include_match_contexts": true }),
+            )
+            .await;
+            assert_ne!(res["result"]["isError"], true);
+            let p = parse_payload(&res);
+            assert_eq!(p["total"], 0, "probe {probe} must not leak hidden OTP in total");
+            assert_eq!(p["count"], 0, "probe {probe} must not leak hidden OTP in count");
+            assert_eq!(p["has_more"], false);
+            assert!(p["match_contexts"].as_object().is_none_or(|m| m.is_empty()));
+            let raw = serde_json::to_string(&p).unwrap();
+            assert!(!raw.contains(secret_otp));
+            assert!(!raw.contains("hidden_count"));
+            notices.push(p["privacy_notice"].as_str().unwrap().to_string());
+        }
+        assert!(notices.windows(2).all(|w| w[0] == w[1]), "privacy_notice must be invariant");
+
+        let all_res = call_tool(&ctx, 11, "search_messages", json!({ "query": "" })).await;
+        let all_p = parse_payload(&all_res);
+        assert_eq!(all_p["total"], 4);
+        let found_ids: Vec<&str> = all_p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert!(!found_ids.contains(&"msg_otp_recent"));
+        assert!(found_ids.contains(&"msg_otp_old"));
+        assert!(found_ids.contains(&"msg_thr_1"));
+        assert!(found_ids.contains(&"msg_thr_2"));
+        assert!(found_ids.contains(&"msg_hdr_to_otp"));
+
+        let thr_res = call_tool(&ctx, 12, "get_thread", json!({ "thread_id": "thr_mixed" })).await;
+        assert_ne!(thr_res["result"]["isError"], true);
+        let thr_p = parse_payload(&thr_res);
+        assert_eq!(thr_p["total"], 2);
+        assert_eq!(thr_p["count"], 2);
+        assert_eq!(thr_p["privacy_notice"].as_str(), Some(notices[0].as_str()));
+        let thr_ids: Vec<&str> = thr_p["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["header"]["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(thr_ids, vec!["msg_thr_1", "msg_thr_2"]);
+
+        let id_calls: Vec<(&str, Value)> = vec![
+            ("get_message", json!({ "message_id": "msg_otp_recent" })),
+            ("extract_attachment", json!({ "message_id": "msg_otp_recent", "part_index": 0 })),
+            ("create_reply_draft", json!({ "message_id": "msg_otp_recent", "text_body": "hi" })),
+            ("set_message_flags", json!({ "message_id": "msg_otp_recent", "is_read": true })),
+            ("archive_message", json!({ "message_id": "msg_otp_recent" })),
+            ("manage_labels", json!({ "message_id": "msg_otp_recent", "action": "add", "label": "Test" })),
+            ("move_message", json!({ "message_id": "msg_otp_recent", "target_folder_id": "fld_priv_work" })),
+            ("delete_message", json!({ "message_id": "msg_otp_recent", "permanent": false })),
+            ("reply_email", json!({ "message_id": "msg_otp_recent", "text_body": "hi" })),
+            ("forward_email", json!({ "message_id": "msg_otp_recent", "to": ["x@example.test"] })),
+        ];
+        for (idx, (tool_name, tool_args)) in id_calls.iter().enumerate() {
+            let resp = call_tool(&ctx, 100 + idx as i64, tool_name, tool_args.clone()).await;
+            assert_eq!(resp["result"]["isError"], true, "{tool_name} must deny hidden OTP message");
+            let err_text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(err_text.contains("hide_auth_messages"), "{tool_name} error must explain policy: {err_text}");
+            assert!(!err_text.contains(secret_otp), "{tool_name} error leaked OTP");
+            assert!(!err_text.contains("登录验证码"), "{tool_name} error leaked subject");
+        }
+
+        let msg_res = handle_jsonrpc_value(
+            &ctx,
+            json!({"jsonrpc":"2.0","id":200,"method":"resources/read","params":{"uri":"rustyfox://message/msg_otp_recent"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(msg_res["error"]["code"], -32001);
+        let msg_err = msg_res["error"]["message"].as_str().unwrap();
+        assert!(msg_err.contains("hide_auth_messages"));
+        assert!(!msg_err.contains(secret_otp));
+
+        for inbox_uri in ["rustyfox://mailbox/inbox", "rustyfox://account/acc_priv/inbox"] {
+            let res = handle_jsonrpc_value(
+                &ctx,
+                json!({"jsonrpc":"2.0","id":201,"method":"resources/read","params":{"uri":inbox_uri}}),
+            )
+            .await
+            .unwrap();
+            let body: Value =
+                serde_json::from_str(res["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+            let ids: Vec<&str> = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap())
+                .collect();
+            assert!(!ids.contains(&"msg_otp_recent"), "{inbox_uri} must exclude recent OTP");
+            assert!(ids.contains(&"msg_otp_old"), "{inbox_uri} must keep >30d expired OTP");
+            assert_eq!(body["privacy_notice"].as_str(), Some(notices[0].as_str()));
+        }
+
+        let ld = call_tool(&ctx, 210, "list_drafts", json!({})).await;
+        let ld_p = parse_payload(&ld);
+        assert_eq!(ld_p["total"], 1);
+        assert_eq!(ld_p["drafts"][0]["id"], "drf_normal");
+        for did in ["drf_otp_body", "drf_otp_reply"] {
+            let gd = call_tool(&ctx, 211, "get_draft", json!({ "draft_id": did })).await;
+            assert_eq!(gd["result"]["isError"], true, "get_draft must deny {did}");
+            let ud = call_tool(&ctx, 212, "update_draft", json!({ "draft_id": did, "subject": "x" })).await;
+            assert_eq!(ud["result"]["isError"], true, "update_draft must deny {did}");
+        }
+
+        let audits = store.list_mcp_audit_log(100).unwrap();
+        let denied_auth_audits: Vec<_> = audits
+            .iter()
+            .filter(|a| !a.allowed && a.detail == "hide_auth_messages")
+            .collect();
+        assert!(
+            denied_auth_audits.len() >= id_calls.len() + 3,
+            "expected audit entries for every denied tool/resource/draft, got {}",
+            denied_auth_audits.len()
+        );
+        for a in &audits {
+            assert!(!a.detail.contains(secret_otp));
+            assert!(!a.detail.contains("登录验证码"));
+        }
+
+        store
+            .upgrade_message_to_body_only(
+                "msg_hdr_to_otp",
+                "Your verification code is 991122.",
+                None,
+                "Your verification code is 991122.",
+                None,
+            )
+            .unwrap();
+        let gm_hdr_after = call_tool(&ctx, 220, "get_message", json!({ "message_id": "msg_hdr_to_otp" })).await;
+        assert_eq!(gm_hdr_after["result"]["isError"], true);
+        let search_after_hdr = call_tool(&ctx, 221, "search_messages", json!({ "query": "991122" })).await;
+        assert_eq!(parse_payload(&search_after_hdr)["total"], 0);
+
+        let mut pol = ctx.load_policy();
+        pol.permissions.hide_auth_messages = false;
+        crate::policy::save_policy(&policy_path, &pol).unwrap();
+
+        let search_visible = call_tool(&ctx, 230, "search_messages", json!({ "query": secret_otp })).await;
+        let sv_p = parse_payload(&search_visible);
+        assert_eq!(sv_p["total"], 1);
+        assert_eq!(sv_p["messages"][0]["id"], "msg_otp_recent");
+        assert!(sv_p.get("privacy_notice").is_none());
+
+        let gm_visible = call_tool(&ctx, 231, "get_message", json!({ "message_id": "msg_otp_recent" })).await;
+        assert_ne!(gm_visible["result"]["isError"], true);
+        assert!(parse_payload(&gm_visible)["text_body"].as_str().unwrap().contains(secret_otp));
+
+        let thr_visible = call_tool(&ctx, 232, "get_thread", json!({ "thread_id": "thr_mixed" })).await;
+        assert_eq!(parse_payload(&thr_visible)["total"], 3);
+
+        let ld_visible = call_tool(&ctx, 233, "list_drafts", json!({})).await;
+        assert_eq!(parse_payload(&ld_visible)["total"], 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 
 
 

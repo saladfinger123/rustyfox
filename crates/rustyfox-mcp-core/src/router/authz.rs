@@ -8,7 +8,8 @@ use rustyfox_core::{
     display::{BodySource, display_text},
     html::sanitize_email_html,
     mime::{is_bidi_control, is_reserved_windows_device_name},
-    model::{AccountKind, AttachmentMeta, Folder, MessageDetail, MessageHeader, MessageSyncState},
+    model::{AccountKind, AttachmentMeta, Draft, Folder, MessageDetail, MessageHeader, MessageSyncState},
+    otp::{AUTH_MESSAGE_HIDE_WINDOW_SECS, is_auth_message},
     sender_warnings::MessageWarning,
 };
 use rustyfox_storage::{EmlStore, StorageStore};
@@ -24,6 +25,56 @@ pub const MAX_MESSAGE_BODY_MAX_CHARS: usize = 100_000;
 pub const DEFAULT_THREAD_BODY_MAX_CHARS: usize = 4_000;
 pub const MAX_THREAD_BODY_MAX_CHARS: usize = 50_000;
 pub const MAX_INLINE_BASE64_BYTES: usize = 256 * 1024;
+
+/// Fixed policy notice returned on list/search endpoints whenever `hide_auth_messages=true`.
+/// Intentionally invariant across queries (never exposes hidden counts).
+pub const AUTH_PRIVACY_POLICY_NOTICE: &str = "Verification code, login link, and password-reset emails from the last 30 days are hidden by MCP privacy policy (hide_auth_messages=true). Ask the user to view them directly in RustyFox.";
+
+/// Fixed policy denial message for single-message access to a hidden recent auth email.
+/// Contains zero subject, body, sender, or code material.
+pub const AUTH_MESSAGE_DENIED_ERROR: &str = "Policy denied: this message is hidden by MCP privacy policy (hide_auth_messages=true) because it contains a recent verification code, login link, or password-reset link. Ask the user to view it directly in RustyFox.";
+
+/// Fixed policy denial message for single-draft access to a hidden recent auth draft.
+pub const AUTH_DRAFT_DENIED_ERROR: &str = "Policy denied: this draft is hidden by MCP privacy policy (hide_auth_messages=true) because it contains or replies to a recent verification code, login link, or password-reset message. Ask the user to view it directly in RustyFox.";
+
+pub(super) fn auth_hide_cutoff_ts(policy: &McpPolicy) -> Option<i64> {
+    policy.permissions.hide_auth_messages.then(|| {
+        chrono::Utc::now()
+            .timestamp()
+            .saturating_sub(AUTH_MESSAGE_HIDE_WINDOW_SECS)
+    })
+}
+
+pub(super) fn is_detail_hidden_by_auth_policy(detail: &MessageDetail, cutoff_ts: i64) -> bool {
+    detail.header.date_ts >= cutoff_ts
+        && is_auth_message(
+            &detail.header.subject,
+            &detail.text_body,
+            detail.html_body.as_deref(),
+        )
+}
+
+pub(super) fn is_draft_hidden_by_auth_policy(
+    store: &StorageStore,
+    draft: &Draft,
+    cutoff_ts: i64,
+) -> Result<bool, String> {
+    let html_opt = (!draft.html_body.trim().is_empty()).then_some(draft.html_body.as_str());
+    if draft.updated_at >= cutoff_ts
+        && is_auth_message(&draft.subject, &draft.text_body, html_opt)
+    {
+        return Ok(true);
+    }
+    if let Some(ref irt) = draft.in_reply_to
+        && !irt.trim().is_empty()
+        && store
+            .is_rfc_message_id_hidden_auth(&draft.account_id, irt, cutoff_ts)
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
 
 fn is_false(v: &bool) -> bool {
     !*v
@@ -122,7 +173,11 @@ pub(super) fn enqueue_imap_writeback_if_online(
 
 pub(super) enum AuthzError {
     NotFound(String),
-    Denied { account_id: String, message: String },
+    Denied {
+        account_id: String,
+        message: String,
+        audit_detail: &'static str,
+    },
     Storage(String),
 }
 
@@ -146,6 +201,16 @@ pub(super) fn authorize_message(
         return Err(AuthzError::Denied {
             account_id: detail.header.account_id,
             message: "Policy denied: account is not allowed".to_string(),
+            audit_detail: "account not allowed",
+        });
+    }
+    if let Some(cutoff_ts) = auth_hide_cutoff_ts(policy)
+        && is_detail_hidden_by_auth_policy(&detail, cutoff_ts)
+    {
+        return Err(AuthzError::Denied {
+            account_id: detail.header.account_id,
+            message: AUTH_MESSAGE_DENIED_ERROR.to_string(),
+            audit_detail: "hide_auth_messages",
         });
     }
     Ok(detail)
@@ -164,6 +229,7 @@ pub(super) fn authorize_folder(
         return Err(AuthzError::Denied {
             account_id: folder.account_id,
             message: "Policy denied: target folder account is not allowed".to_string(),
+            audit_detail: "target folder account not allowed",
         });
     }
     Ok(folder)

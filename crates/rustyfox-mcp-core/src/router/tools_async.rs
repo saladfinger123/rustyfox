@@ -227,8 +227,8 @@ pub(super) async fn handle_sync_now(
     let out = tokio::task::spawn_blocking(move || {
         let (store, _) = ctx_c.open_stores().map_err(|e| (-32000, e))?;
         match res {
-            Ok(summary) => {
-                super::audit(&store, &ctx_c, "sync_now", Some(&account_id), &args_c, true, "ok", "")?;
+            Ok(mut summary) => {
+                let policy = ctx_c.load_policy();
                 let maybe_evt = if summary.messages_fetched > 0
                     || !summary.newly_fetched_inbox_ids.is_empty()
                 {
@@ -240,6 +240,14 @@ pub(super) async fn handle_sync_now(
                 } else {
                     None
                 };
+                if let Some(cutoff) = super::authz::auth_hide_cutoff_ts(&policy) {
+                    summary.newly_fetched_inbox_ids.retain(|mid| {
+                        !store
+                            .is_message_hidden_auth(mid, cutoff)
+                            .unwrap_or(true)
+                    });
+                }
+                super::audit(&store, &ctx_c, "sync_now", Some(&account_id), &args_c, true, "ok", "")?;
                 Ok((super::tool_ok(json!(summary), include_structured), maybe_evt))
             }
             Err(e) => {
@@ -337,8 +345,8 @@ pub(super) async fn handle_send_family(
                         Err(AuthzError::NotFound(_)) => {
                             return Ok(Err(super::tool_err(format!("Original message not found: {mid}"))));
                         }
-                        Err(AuthzError::Denied { account_id, message }) => {
-                            super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
+                        Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                            super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", audit_detail)?;
                             return Ok(Err(super::tool_err(message)));
                         }
                         Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -382,8 +390,8 @@ pub(super) async fn handle_send_family(
                         Err(AuthzError::NotFound(_)) => {
                             return Ok(Err(super::tool_err(format!("Original message not found: {mid}"))));
                         }
-                        Err(AuthzError::Denied { account_id, message }) => {
-                            super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", "account not allowed")?;
+                        Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                            super::audit(&store, &ctx_a1, &tool_a1, Some(&account_id), &args_a1, false, "denied", audit_detail)?;
                             return Ok(Err(super::tool_err(message)));
                         }
                         Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -883,8 +891,8 @@ pub(super) async fn handle_delete_message(
         let detail = match super::authz::authorize_message(&store, &policy, &mid_1) {
             Ok(d) => d,
             Err(AuthzError::NotFound(msg)) => return Ok(Err(super::tool_err(msg))),
-            Err(AuthzError::Denied { account_id, message }) => {
-                super::audit(&store, &ctx_1, "delete_message", Some(&account_id), &args_1, false, "denied", "account not allowed")?;
+            Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                super::audit(&store, &ctx_1, "delete_message", Some(&account_id), &args_1, false, "denied", audit_detail)?;
                 return Ok(Err(super::tool_err(message)));
             }
             Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -989,8 +997,8 @@ pub(super) async fn handle_delete_message(
         let detail = match super::authz::authorize_message(&store, &policy, &mid) {
             Ok(d) => d,
             Err(AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
-            Err(AuthzError::Denied { account_id, message }) => {
-                super::audit(&store, &ctx_2, "delete_message", Some(&account_id), &args_2, false, "denied", "account not allowed")?;
+            Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                super::audit(&store, &ctx_2, "delete_message", Some(&account_id), &args_2, false, "denied", audit_detail)?;
                 return Ok(super::tool_err(message));
             }
             Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -1150,8 +1158,8 @@ pub(super) async fn handle_move_message(
                 super::audit(&store, &ctx_1, "move_message", None, &args_1, true, "not_found", &input_1.message_id)?;
                 return Ok(Err(super::tool_err(msg)));
             }
-            Err(AuthzError::Denied { account_id, message }) => {
-                super::audit(&store, &ctx_1, "move_message", Some(&account_id), &args_1, false, "denied", "account not allowed")?;
+            Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                super::audit(&store, &ctx_1, "move_message", Some(&account_id), &args_1, false, "denied", audit_detail)?;
                 return Ok(Err(super::tool_err(message)));
             }
             Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -1162,8 +1170,8 @@ pub(super) async fn handle_move_message(
                 super::audit(&store, &ctx_1, "move_message", Some(&detail.header.account_id), &args_1, true, "not_found", &input_1.target_folder_id)?;
                 return Ok(Err(super::tool_err(msg)));
             }
-            Err(AuthzError::Denied { account_id, message }) => {
-                super::audit(&store, &ctx_1, "move_message", Some(&account_id), &args_1, false, "denied", "target folder account not allowed")?;
+            Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                super::audit(&store, &ctx_1, "move_message", Some(&account_id), &args_1, false, "denied", audit_detail)?;
                 return Ok(Err(super::tool_err(message)));
             }
             Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -1276,8 +1284,8 @@ pub(super) async fn handle_move_message(
         let detail = match super::authz::authorize_message(&store, &policy, &input.message_id) {
             Ok(d) => d,
             Err(AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
-            Err(AuthzError::Denied { account_id, message }) => {
-                super::audit(&store, &ctx_2, "move_message", Some(&account_id), &args_2, false, "denied", "account not allowed")?;
+            Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                super::audit(&store, &ctx_2, "move_message", Some(&account_id), &args_2, false, "denied", audit_detail)?;
                 return Ok(super::tool_err(message));
             }
             Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -1285,8 +1293,8 @@ pub(super) async fn handle_move_message(
         let target_folder = match super::authz::authorize_folder(&store, &policy, &input.target_folder_id) {
             Ok(f) => f,
             Err(AuthzError::NotFound(msg)) => return Ok(super::tool_err(msg)),
-            Err(AuthzError::Denied { account_id, message }) => {
-                super::audit(&store, &ctx_2, "move_message", Some(&account_id), &args_2, false, "denied", "target folder account not allowed")?;
+            Err(AuthzError::Denied { account_id, message, audit_detail }) => {
+                super::audit(&store, &ctx_2, "move_message", Some(&account_id), &args_2, false, "denied", audit_detail)?;
                 return Ok(super::tool_err(message));
             }
             Err(AuthzError::Storage(msg)) => return Err((-32000, msg)),
@@ -1531,7 +1539,7 @@ pub(super) async fn handle_resolve_sync_divergence(
         let folder = match super::authz::authorize_folder(&store, &policy, &fid_1) {
             Ok(f) => f,
             Err(AuthzError::NotFound(msg)) => return Ok(Err(super::tool_err(msg))),
-            Err(AuthzError::Denied { account_id, message }) => {
+            Err(AuthzError::Denied { account_id, message, .. }) => {
                 super::audit(&store, &ctx_1, "resolve_sync_divergence", Some(&account_id), &args_1, false, "denied", "account not allowed")?;
                 return Ok(Err(super::tool_err(message)));
             }
@@ -1761,7 +1769,7 @@ pub(super) async fn handle_resolve_sync_divergence(
                 )?;
                 return Ok(Err(super::tool_err(msg)));
             }
-            Err(AuthzError::Denied { account_id, message }) => {
+            Err(AuthzError::Denied { account_id, message, .. }) => {
                 super::audit(
                     &store,
                     &ctx_2,

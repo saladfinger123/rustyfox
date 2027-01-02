@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::eml::strip_html_tags_for_text;
 
+/// Rolling lookback window (30 days) during which verification code, login link,
+/// and password-reset emails are hidden from MCP clients when `hide_auth_messages` is enabled.
+pub const AUTH_MESSAGE_HIDE_WINDOW_SECS: i64 = 30 * 86_400;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct DetectedMagicLink {
     pub url: String,
@@ -50,7 +54,24 @@ const NEGATIVE_BEFORE_LABELS: &[&str] = &[
     "订单",
     "单号",
     "运单",
+    "快递",
+    "物流",
     "发票",
+    "发票号",
+    "发票代码",
+    "会议号",
+    "会议室",
+    "会议id",
+    "会议",
+    "工单",
+    "工单号",
+    "合同号",
+    "房间号",
+    "座位号",
+    "航班号",
+    "车次",
+    "卡号",
+    "号码",
     "编号",
     "邮编",
     "电话",
@@ -60,9 +81,27 @@ const NEGATIVE_BEFORE_LABELS: &[&str] = &[
     "合计",
     "付款",
     "order",
+    "order no",
+    "order no.",
+    "order number",
     "invoice",
+    "invoice no",
+    "invoice no.",
+    "invoice number",
     "receipt",
     "tracking",
+    "tracking no",
+    "tracking no.",
+    "tracking number",
+    "waybill",
+    "shipment",
+    "parcel",
+    "express",
+    "meeting",
+    "meeting id",
+    "conference",
+    "room",
+    "case",
     "tel",
     "phone",
     "mobile",
@@ -83,23 +122,83 @@ const NEGATIVE_BEFORE_LABELS: &[&str] = &[
     "id#",
 ];
 
-const MAGIC_URL_SIGNALS: &[&str] = &[
+const STRONG_MAGIC_URL_SIGNALS: &[&str] = &[
+    "magic",
+    "one-time",
+    "onetime",
+    "otp",
+    "login/magic",
+    "signin/magic",
+    "auth/callback",
+    "oauth/callback",
+    "reset-password",
+    "reset_password",
+    "password-reset",
+    "password_reset",
+    "password/reset",
+    "resetpassword",
+    "forgot-password",
+    "forgot_password",
+    "recover-password",
+    "account/recovery",
+    "verify-email",
+    "verify_email",
+    "email/verify",
+    "confirm-email",
+    "confirm_email",
+];
+
+const GENERIC_AUTH_URL_SIGNALS: &[&str] = &[
     "login",
     "signin",
     "sign-in",
     "log-in",
     "verify",
-    "magic",
     "auth",
     "token=",
-    "callback",
-    "confirm",
     "activate",
     "sso",
-    "otp",
-    "validate",
-    "one-time",
-    "onetime",
+];
+
+const SOFT_AUTH_URL_SIGNALS: &[&str] = &["callback", "confirm", "validate"];
+
+const AUTH_QUERY_PARAM_MARKERS: &[&str] = &[
+    "token=",
+    "code=",
+    "key=",
+    "sig=",
+    "signature=",
+    "hash=",
+    "nonce=",
+    "jwt=",
+    "secret=",
+    "ticket=",
+    "otp=",
+    "auth=",
+    "reset=",
+    "verify=",
+];
+
+const NON_AUTH_COMMERCE_URL_PARTS: &[&str] = &[
+    "/order",
+    "order=",
+    "order_id",
+    "orderid",
+    "/invoice",
+    "invoice=",
+    "/shipment",
+    "/shipping",
+    "/tracking",
+    "/delivery",
+    "/waybill",
+    "/booking",
+    "/receipt",
+    "/payment",
+    "/checkout",
+    "/meeting",
+    "/calendar",
+    "/event",
+    "/rsvp",
 ];
 
 const MAGIC_CONTEXT_SIGNALS: &[&str] = &[
@@ -110,6 +209,10 @@ const MAGIC_CONTEXT_SIGNALS: &[&str] = &[
     "确认登录",
     "激活账号",
     "点击登录",
+    "重置密码",
+    "找回密码",
+    "重设密码",
+    "设置新密码",
     "magic link",
     "sign in",
     "sign-in",
@@ -121,6 +224,11 @@ const MAGIC_CONTEXT_SIGNALS: &[&str] = &[
     "activate your account",
     "click to login",
     "click here to sign in",
+    "reset password",
+    "reset your password",
+    "password reset",
+    "forgot password",
+    "recover your account",
 ];
 
 const REJECTED_URL_PARTS: &[&str] = &[
@@ -442,15 +550,79 @@ fn validate_magic_url_domain(raw_url: &str) -> Option<(String, String)> {
     Some((url.to_string(), host))
 }
 
+fn url_carries_auth_credential(url: &str) -> bool {
+    let rest = url
+        .as_bytes()
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case(b"https://"))
+        .map(|_| &url[8..])
+        .unwrap_or(url);
+    let no_frag = rest.split('#').next().unwrap_or(rest);
+    let Some(slash_or_q) = no_frag.find(['/', '?']) else {
+        return false;
+    };
+    let path_and_query = &no_frag[slash_or_q..];
+    if let Some((_, query)) = path_and_query.split_once('?') {
+        let q = query.trim();
+        if q.len() >= 4 && (q.contains('=') || q.len() >= 8) {
+            return true;
+        }
+    }
+    let path = path_and_query.split('?').next().unwrap_or("");
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() < 2 {
+        return false;
+    }
+    // Accept multi-segment paths containing a token-like segment (length >= 8 with a digit or >= 16)
+    // or a strong auth path pattern (e.g. /reset-password/<id>, /login/magic, /verify-email/<id>).
+    segments[1..].iter().any(|seg| {
+        (seg.len() >= 8 && seg.bytes().any(|b| b.is_ascii_digit()))
+            || seg.len() >= 16
+            || seg.eq_ignore_ascii_case("magic")
+            || seg.eq_ignore_ascii_case("callback")
+    })
+}
+
 fn url_or_context_looks_like_magic_link(url: &str, context: &str) -> bool {
+    if !url_carries_auth_credential(url) {
+        return false;
+    }
     let lower_url = url.to_ascii_lowercase();
-    if MAGIC_URL_SIGNALS.iter().any(|sig| lower_url.contains(sig)) {
+    if STRONG_MAGIC_URL_SIGNALS
+        .iter()
+        .any(|sig| lower_url.contains(sig))
+    {
         return true;
     }
-    let lower_ctx = context.to_lowercase();
-    MAGIC_CONTEXT_SIGNALS
+    if NON_AUTH_COMMERCE_URL_PARTS
         .iter()
-        .any(|sig| lower_ctx.contains(sig))
+        .any(|part| lower_url.contains(part))
+    {
+        return false;
+    }
+    let lower_ctx = context.to_lowercase();
+    let has_auth_context = MAGIC_CONTEXT_SIGNALS
+        .iter()
+        .any(|sig| lower_ctx.contains(sig));
+    if has_auth_context {
+        return true;
+    }
+    if GENERIC_AUTH_URL_SIGNALS
+        .iter()
+        .any(|sig| lower_url.contains(sig))
+    {
+        return true;
+    }
+    if SOFT_AUTH_URL_SIGNALS
+        .iter()
+        .any(|sig| lower_url.contains(sig))
+        && AUTH_QUERY_PARAM_MARKERS
+            .iter()
+            .any(|marker| lower_url.contains(marker))
+    {
+        return true;
+    }
+    false
 }
 
 fn extract_html_anchors(html: &str) -> Vec<(String, String)> {
@@ -563,6 +735,12 @@ pub fn detect_auth_info(
         otp_code,
         magic_link,
     }
+}
+
+/// Returns `true` when the message contains a detected OTP code or authentication/password-reset link.
+pub fn is_auth_message(subject: &str, text_body: &str, html_body: Option<&str>) -> bool {
+    let info = detect_auth_info(subject, text_body, html_body);
+    info.otp_code.is_some() || info.magic_link.is_some()
 }
 
 #[cfg(test)]
@@ -697,5 +875,105 @@ mod tests {
             res.magic_link.as_ref().map(|m| m.domain.as_str()),
             Some("id.example.org")
         );
+    }
+
+    #[test]
+    fn detects_password_reset_links_in_chinese_and_english() {
+        let zh_reset = detect_auth_info(
+            "重置密码请求",
+            "请点击以下链接重置密码：https://accounts.example.org/reset-password?token=rst987654",
+            None,
+        );
+        assert!(zh_reset.magic_link.is_some());
+        assert!(is_auth_message(
+            "重置密码请求",
+            "请点击以下链接重置密码：https://accounts.example.org/reset-password?token=rst987654",
+            None,
+        ));
+
+        let en_reset = detect_auth_info(
+            "Reset your password",
+            "",
+            Some(
+                r#"<p>Follow this link to reset your password: <a href="https://id.example.org/password/reset/a1b2c3d4e5f6">Reset password</a></p>"#,
+            ),
+        );
+        assert_eq!(
+            en_reset.magic_link.as_ref().map(|m| m.domain.as_str()),
+            Some("id.example.org")
+        );
+    }
+
+    #[test]
+    fn avoids_false_positives_on_orders_shipping_invoices_meetings_and_ordinary_links() {
+        // Chinese negative cases
+        let zh_cases = [
+            (
+                "订单确认通知",
+                "您的订单号：884210 已支付，点击查看详情：https://shop.example.org/order/confirm?order_id=884210",
+                Some(r#"<a href="https://shop.example.org/order/confirm?order_id=884210">点击查看</a>"#),
+            ),
+            (
+                "快递发货通知",
+                "您的快递单号 672901 已发出，点击查看物流：https://track.example.org/tracking/detail?id=672901",
+                None,
+            ),
+            (
+                "电子发票已开具",
+                "发票号码：903412，发票代码 044001，查看发票：https://billing.example.org/invoice/verify?no=903412",
+                None,
+            ),
+            (
+                "周会日程邀请",
+                "会议号：459821，请准时入会：https://meet.example.org/meeting/join?room=459821",
+                None,
+            ),
+            (
+                "安全登录说明（无验证码）",
+                "如您忘记密码可访问官网登录页 https://portal.example.org/login 查看帮助，会议号 459821 与发票号码 903412 仅供测试。",
+                Some(r#"<a href="https://portal.example.org/login">点击查看</a>"#),
+            ),
+        ];
+        for (subj, text, html) in zh_cases {
+            assert!(
+                !is_auth_message(subj, text, html),
+                "unexpected auth positive for ZH case: {subj}"
+            );
+        }
+
+        // English negative cases
+        let en_cases = [
+            (
+                "Order confirmation #554321",
+                "Your order number: 554321 is confirmed. View order: https://shop.example.org/order/confirm?id=554321",
+                Some(r#"<a href="https://shop.example.org/order/confirm?id=554321">Click to view</a>"#),
+            ),
+            (
+                "Your shipment is on the way",
+                "Tracking number 784512 has left the warehouse. Track here: https://ship.example.org/tracking?code=784512",
+                None,
+            ),
+            (
+                "Invoice ready",
+                "Invoice no.: 339012 is ready. View invoice: https://billing.example.org/invoice/view?id=339012",
+                None,
+            ),
+            (
+                "Weekly sync invite",
+                "Meeting ID: 992841. Join at https://meet.example.org/meeting/992841",
+                None,
+            ),
+            (
+                "Monthly newsletter",
+                "Visit https://app.example.org/login anytime to manage your preferences. Meeting ID 992841 (no verification code needed).",
+                Some(r#"<a href="https://app.example.org/login">Sign in</a>"#),
+            ),
+        ];
+        for (subj, text, html) in en_cases {
+            assert!(
+                !is_auth_message(subj, text, html),
+                "unexpected auth positive for EN case: {subj}"
+            );
+        }
     }
 }

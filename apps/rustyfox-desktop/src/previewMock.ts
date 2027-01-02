@@ -317,6 +317,7 @@ let previewPolicy: McpPolicy = {
   },
   permissions: {
     allow_read: true,
+    hide_auth_messages: true,
     allow_draft: false,
     allow_attachment_write: false,
     allow_mark_read_flag: false,

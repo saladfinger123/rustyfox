@@ -128,6 +128,9 @@ impl Default for McpServerConfig {
 #[serde(default)]
 pub struct McpPermissions {
     pub allow_read: bool,
+    /// Hide verification code, login link, and password-reset messages from the last 30 days.
+    /// Defaults to `true` (including for legacy `mcp_policy.toml` files that omit this field).
+    pub hide_auth_messages: bool,
     pub allow_draft: bool,
     pub allow_attachment_write: bool,
     pub allow_mark_read_flag: bool,
@@ -144,6 +147,7 @@ impl Default for McpPermissions {
     fn default() -> Self {
         Self {
             allow_read: true,
+            hide_auth_messages: true,
             allow_draft: false,
             allow_attachment_write: false,
             allow_mark_read_flag: false,
@@ -200,6 +204,7 @@ impl McpPolicy {
             },
             permissions: McpPermissions {
                 allow_read: false,
+                hide_auth_messages: true,
                 allow_draft: false,
                 allow_attachment_write: false,
                 allow_mark_read_flag: false,
@@ -387,6 +392,7 @@ mod tests {
         assert_eq!(p.server.http_bind, "127.0.0.1:47291");
         assert!(p.server.require_bearer_token);
         assert!(p.permissions.allow_read);
+        assert!(p.permissions.hide_auth_messages);
         assert!(!p.permissions.allow_draft);
         assert!(!p.permissions.allow_attachment_write);
         assert!(!p.permissions.allow_mark_read_flag);
@@ -538,6 +544,19 @@ mod tests {
         let fc = McpPolicy::fail_closed();
         assert!(!fc.server.http_enabled);
         assert!(!fc.permissions.allow_read);
+        assert!(fc.permissions.hide_auth_messages);
+
+        // Legacy policy file omitting `hide_auth_messages` must default to `true`.
+        let legacy: McpPolicy = toml::from_str(
+            "[permissions]\nallow_read = true\nallow_draft = true\n",
+        )
+        .expect("legacy policy parses");
+        assert!(legacy.permissions.hide_auth_messages);
+        let explicit_off: McpPolicy = toml::from_str(
+            "[permissions]\nallow_read = true\nhide_auth_messages = false\n",
+        )
+        .expect("explicit false parses");
+        assert!(!explicit_off.permissions.hide_auth_messages);
 
         // Regression: out-of-range limits must be rejected by load_or_default_policy
         std::fs::write(

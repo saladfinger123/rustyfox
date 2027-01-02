@@ -847,6 +847,11 @@ impl StorageStore {
             .as_deref()
             .and_then(rustyfox_core::eml::canonical_message_id_key)
             .unwrap_or_default();
+        let is_auth_message = i32::from(rustyfox_core::otp::is_auth_message(
+            &h.subject,
+            &detail.text_body,
+            detail.html_body.as_deref(),
+        ));
 
         // Use ON CONFLICT(id) DO UPDATE (never INSERT OR REPLACE) so existing rowid & message_labels are preserved.
         {
@@ -856,11 +861,11 @@ impl StorageStore {
                     references_json, thread_id, subject, from_name, from_addr, to_addrs,
                     cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
                     size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject,
-                    subject_is_reply, sender_auth, is_auto_reply, rfc_message_id_norm
+                    subject_is_reply, sender_auth, is_auto_reply, rfc_message_id_norm, is_auth_message
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26, ?27, ?28
+                    ?25, ?26, ?27, ?28, ?29
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     account_id = excluded.account_id,
@@ -893,7 +898,8 @@ impl StorageStore {
                         WHEN excluded.is_auto_reply = 0 THEN 0
                         ELSE messages.is_auto_reply
                     END,
-                    rfc_message_id_norm = excluded.rfc_message_id_norm",
+                    rfc_message_id_norm = excluded.rfc_message_id_norm,
+                    is_auth_message = excluded.is_auth_message",
             )?;
             ins_msg.execute(params![
                 h.id,
@@ -924,6 +930,7 @@ impl StorageStore {
                 sender_auth_to_str(h.sender_auth),
                 auto_reply_state,
                 rfc_message_id_norm,
+                is_auth_message,
             ])?;
         }
         if existing_rowid.is_some() {
@@ -1073,6 +1080,35 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<MessageHeader>, StorageError> {
+        self.list_folder_messages_filtered(folder_id, limit, offset, None)
+    }
+
+    pub fn list_folder_messages_filtered(
+        &self,
+        folder_id: &str,
+        limit: usize,
+        offset: usize,
+        exclude_auth_since: Option<i64>,
+    ) -> Result<Vec<MessageHeader>, StorageError> {
+        if let Some(cutoff_ts) = exclude_auth_since {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
+                        references_json, thread_id, subject, from_name, from_addr,
+                        to_addrs, cc_addrs, date_ts, snippet, is_read, is_starred,
+                        has_attachment, size_bytes, eml_rel_path, content_sha256, sync_state,
+                        sender_auth
+                 FROM messages
+                 WHERE folder_id = ?1
+                   AND (date_ts < ?2 OR is_auth_message = 0)
+                 ORDER BY date_ts DESC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt.query_map(
+                params![folder_id, cutoff_ts, limit.max(1) as i64, offset as i64],
+                row_to_message_header,
+            )?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, account_id, folder_id, imap_uid, rfc_message_id, in_reply_to,
                     references_json, thread_id, subject, from_name, from_addr,
@@ -1089,6 +1125,182 @@ impl StorageStore {
             row_to_message_header,
         )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Lazily classify any recent messages (`date_ts >= cutoff_ts`) still marked `is_auth_message = -1`.
+    /// Uses `idx_messages_date_desc`; returns immediately with 0 work when none exist.
+    pub fn backfill_recent_unchecked_auth_messages(
+        &self,
+        cutoff_ts: i64,
+    ) -> Result<usize, StorageError> {
+        let has_unchecked: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE date_ts >= ?1 AND is_auth_message = -1)",
+            params![cutoff_ts],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )?;
+        if !has_unchecked {
+            return Ok(0);
+        }
+        let own_tx = self.conn.is_autocommit();
+        if own_tx {
+            self.begin_tx()?;
+        }
+        let res = (|| -> Result<usize, StorageError> {
+            let mut sel = self.conn.prepare(
+                "SELECT m.id, m.subject, b.text_body, b.html_body
+                 FROM messages m
+                 LEFT JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.date_ts >= ?1 AND m.is_auth_message = -1",
+            )?;
+            let mut upd = self
+                .conn
+                .prepare("UPDATE messages SET is_auth_message = ?1 WHERE id = ?2")?;
+            let mut rows = sel.query(params![cutoff_ts])?;
+            let mut updated = 0usize;
+            while let Some(r) = rows.next()? {
+                let msg_id: String = r.get(0)?;
+                let subject: String = r.get(1)?;
+                let text_body: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                let html_body: Option<String> = r.get(3)?;
+                let flag = i32::from(rustyfox_core::otp::is_auth_message(
+                    &subject,
+                    &text_body,
+                    html_body.as_deref(),
+                ));
+                upd.execute(params![flag, msg_id])?;
+                updated += 1;
+            }
+            Ok(updated)
+        })();
+        match res {
+            Ok(n) => {
+                if own_tx {
+                    self.commit_tx()?;
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                if own_tx {
+                    let _ = self.rollback_tx();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Returns `true` if `message_id` is within `date_ts >= cutoff_ts` and classified as an auth
+    /// message (or still unchecked `-1`, fail-closed, or live-detected as auth).
+    pub fn is_message_hidden_auth(
+        &self,
+        message_id: &str,
+        cutoff_ts: i64,
+    ) -> Result<bool, StorageError> {
+        struct AuthRow {
+            date_ts: i64,
+            col_flag: i32,
+            subject: String,
+            text_body: Option<String>,
+            html_body: Option<String>,
+        }
+        let row: Option<AuthRow> = self
+            .conn
+            .prepare_cached(
+                "SELECT m.date_ts, m.is_auth_message, m.subject, b.text_body, b.html_body
+                 FROM messages m
+                 LEFT JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.id = ?1",
+            )?
+            .query_row(params![message_id], |r| {
+                Ok(AuthRow {
+                    date_ts: r.get(0)?,
+                    col_flag: r.get(1)?,
+                    subject: r.get(2)?,
+                    text_body: r.get(3)?,
+                    html_body: r.get(4)?,
+                })
+            })
+            .optional()?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.date_ts < cutoff_ts {
+            return Ok(false);
+        }
+        if row.col_flag != 0 {
+            return Ok(true);
+        }
+        Ok(rustyfox_core::otp::is_auth_message(
+            &row.subject,
+            row.text_body.as_deref().unwrap_or(""),
+            row.html_body.as_deref(),
+        ))
+    }
+
+    /// Returns `true` if any recent message in `account_id` matching `raw_in_reply_to` is hidden
+    /// under the auth-message privacy window (`date_ts >= cutoff_ts`).
+    pub fn is_rfc_message_id_hidden_auth(
+        &self,
+        account_id: &str,
+        raw_in_reply_to: &str,
+        cutoff_ts: i64,
+    ) -> Result<bool, StorageError> {
+        let keys = rustyfox_core::eml::extract_canonical_message_ids_from_header(raw_in_reply_to);
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        let mut stmt_norm = self.conn.prepare_cached(
+            "SELECT m.date_ts, m.is_auth_message, m.subject, b.text_body, b.html_body
+             FROM messages m
+             LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE m.account_id = ?1 AND m.rfc_message_id_norm = ?2",
+        )?;
+        for key in &keys {
+            let mut rows = stmt_norm.query(params![account_id, key])?;
+            while let Some(r) = rows.next()? {
+                let date_ts: i64 = r.get(0)?;
+                if date_ts < cutoff_ts {
+                    continue;
+                }
+                let col_flag: i32 = r.get(1)?;
+                if col_flag != 0 {
+                    return Ok(true);
+                }
+                let subject: String = r.get(2)?;
+                let text_body: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+                let html_body: Option<String> = r.get(4)?;
+                if rustyfox_core::otp::is_auth_message(&subject, &text_body, html_body.as_deref()) {
+                    return Ok(true);
+                }
+            }
+        }
+        // Fallback for any row whose `rfc_message_id_norm` was not populated (e.g. raw bracketed header).
+        let raw_trimmed = raw_in_reply_to.trim();
+        if !raw_trimmed.is_empty() {
+            let mut stmt_raw = self.conn.prepare_cached(
+                "SELECT m.date_ts, m.is_auth_message, m.subject, b.text_body, b.html_body
+                 FROM messages m
+                 LEFT JOIN message_bodies b ON b.message_id = m.id
+                 WHERE m.account_id = ?1 AND m.rfc_message_id = ?2",
+            )?;
+            let mut rows = stmt_raw.query(params![account_id, raw_trimmed])?;
+            while let Some(r) = rows.next()? {
+                let date_ts: i64 = r.get(0)?;
+                if date_ts < cutoff_ts {
+                    continue;
+                }
+                let col_flag: i32 = r.get(1)?;
+                if col_flag != 0 {
+                    return Ok(true);
+                }
+                let subject: String = r.get(2)?;
+                let text_body: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
+                let html_body: Option<String> = r.get(4)?;
+                if rustyfox_core::otp::is_auth_message(&subject, &text_body, html_body.as_deref()) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub fn count_folder_messages(&self, folder_id: &str) -> Result<usize, StorageError> {
@@ -1557,14 +1769,48 @@ impl StorageStore {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
+        self.search_messages_page_for_accounts_with_privacy(
+            raw_query,
+            account_id,
+            folder_id,
+            allowed_accounts,
+            None,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_messages_page_for_accounts_with_privacy(
+        &self,
+        raw_query: &str,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+        allowed_accounts: &[String],
+        exclude_auth_since: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MessageHeader>, usize), StorageError> {
         let select_cols = "SELECT m.id, m.account_id, m.folder_id, m.imap_uid, m.rfc_message_id, m.in_reply_to,
                     m.references_json, m.thread_id, m.subject, m.from_name, m.from_addr,
                     m.to_addrs, m.cc_addrs, m.date_ts, m.snippet, m.is_read, m.is_starred,
                     m.has_attachment, m.size_bytes, m.eml_rel_path, m.content_sha256, m.sync_state, m.sender_auth
              FROM messages m";
         let allowed_opt = (!allowed_accounts.is_empty()).then_some(allowed_accounts);
-        let (joins, where_clause, mut args) =
+        let (joins, mut where_clause, mut args) =
             Self::build_search_filter_with_accounts(raw_query, account_id, allowed_opt, folder_id);
+        if let Some(cutoff_ts) = exclude_auth_since
+            && where_clause != " WHERE 1 = 0"
+        {
+            args.push(Value::Integer(cutoff_ts));
+            let idx = args.len();
+            let pred = format!("(m.date_ts < ?{idx} OR m.is_auth_message = 0)");
+            if where_clause.is_empty() {
+                where_clause = format!(" WHERE {pred}");
+            } else {
+                where_clause.push_str(&format!(" AND {pred}"));
+            }
+        }
 
         let count_sql = format!("SELECT COUNT(*) FROM messages m{joins}{where_clause}");
         let mut count_stmt = self.conn.prepare_cached(&count_sql)?;
@@ -2214,15 +2460,20 @@ impl StorageStore {
                 att_names
             ))
             .to_lowercase();
+            let is_auth_message = i32::from(rustyfox_core::otp::is_auth_message(
+                &subject,
+                text_body,
+                html_body,
+            ));
             if let Some(has_att) = updated_has_attachment {
                 self.conn.execute(
-                    "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2, has_attachment = ?3 WHERE id = ?4",
-                    params![snippet, search_norm, i32::from(has_att), message_id],
+                    "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2, has_attachment = ?3, is_auth_message = ?4 WHERE id = ?5",
+                    params![snippet, search_norm, i32::from(has_att), is_auth_message, message_id],
                 )?;
             } else {
                 self.conn.execute(
-                    "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2 WHERE id = ?3",
-                    params![snippet, search_norm, message_id],
+                    "UPDATE messages SET sync_state = 'body_only', snippet = ?1, search_norm = ?2, is_auth_message = ?3 WHERE id = ?4",
+                    params![snippet, search_norm, is_auth_message, message_id],
                 )?;
             }
             self.conn.execute(
@@ -2313,6 +2564,11 @@ impl StorageStore {
             .to_lowercase();
             let (norm_raw, subject_is_reply) = parse_subject_threading(&h.subject);
             let norm_subject = norm_raw.to_lowercase();
+            let is_auth_message = i32::from(rustyfox_core::otp::is_auth_message(
+                &h.subject,
+                &detail.text_body,
+                detail.html_body.as_deref(),
+            ));
             self.conn.execute(
                 "UPDATE messages SET
                     subject = ?1,
@@ -2329,8 +2585,9 @@ impl StorageStore {
                     search_norm = ?11,
                     norm_subject = ?12,
                     subject_is_reply = ?13,
-                    sender_auth = ?14
-                 WHERE id = ?15",
+                    sender_auth = ?14,
+                    is_auth_message = ?15
+                 WHERE id = ?16",
                 params![
                     h.subject,
                     h.from_name,
@@ -2346,6 +2603,7 @@ impl StorageStore {
                     norm_subject,
                     i32::from(subject_is_reply),
                     sender_auth_to_str(h.sender_auth),
+                    is_auth_message,
                     message_id,
                 ],
             )?;
@@ -2609,19 +2867,7 @@ impl StorageStore {
     }
 
     pub fn get_thread_messages(&self, thread_id: &str) -> Result<Vec<MessageDetail>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM messages WHERE thread_id = ?1 ORDER BY date_ts ASC",
-        )?;
-        let ids: Vec<String> = stmt
-            .query_map(params![thread_id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut out = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(detail) = self.get_message_detail(&id)? {
-                out.push(detail);
-            }
-        }
-        Ok(out)
+        self.get_thread_messages_filtered(None, thread_id, None)
     }
 
     pub fn get_thread_messages_in_account(
@@ -2629,12 +2875,51 @@ impl StorageStore {
         account_id: &str,
         thread_id: &str,
     ) -> Result<Vec<MessageDetail>, StorageError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM messages WHERE account_id = ?1 AND thread_id = ?2 ORDER BY date_ts ASC",
-        )?;
-        let ids: Vec<String> = stmt
-            .query_map(params![account_id, thread_id], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
+        self.get_thread_messages_filtered(Some(account_id), thread_id, None)
+    }
+
+    pub fn get_thread_messages_filtered(
+        &self,
+        account_id: Option<&str>,
+        thread_id: &str,
+        exclude_auth_since: Option<i64>,
+    ) -> Result<Vec<MessageDetail>, StorageError> {
+        let ids: Vec<String> = match (account_id, exclude_auth_since) {
+            (Some(aid), Some(cutoff_ts)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM messages
+                     WHERE account_id = ?1 AND thread_id = ?2
+                       AND (date_ts < ?3 OR is_auth_message = 0)
+                     ORDER BY date_ts ASC",
+                )?;
+                stmt.query_map(params![aid, thread_id, cutoff_ts], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            (Some(aid), None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM messages WHERE account_id = ?1 AND thread_id = ?2 ORDER BY date_ts ASC",
+                )?;
+                stmt.query_map(params![aid, thread_id], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            (None, Some(cutoff_ts)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM messages
+                     WHERE thread_id = ?1
+                       AND (date_ts < ?2 OR is_auth_message = 0)
+                     ORDER BY date_ts ASC",
+                )?;
+                stmt.query_map(params![thread_id, cutoff_ts], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+            (None, None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM messages WHERE thread_id = ?1 ORDER BY date_ts ASC",
+                )?;
+                stmt.query_map(params![thread_id], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(detail) = self.get_message_detail(&id)? {

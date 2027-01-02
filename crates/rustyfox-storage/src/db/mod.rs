@@ -66,7 +66,8 @@ const MIGRATION_0018: &str = include_str!("../../migrations/0018_folder_alignmen
 const MIGRATION_0019: &str = include_str!("../../migrations/0019_sync_divergence.sql");
 const MIGRATION_0020: &str = include_str!("../../migrations/0020_signature_separator.sql");
 const MIGRATION_0021: &str = include_str!("../../migrations/0021_scheduled_send_and_followup.sql");
-const LATEST_SCHEMA_VERSION: i64 = 21;
+const MIGRATION_0022: &str = include_str!("../../migrations/0022_auth_message_privacy.sql");
+const LATEST_SCHEMA_VERSION: i64 = 22;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -507,6 +508,46 @@ impl StorageStore {
                         }
                     }
                     conn.execute_batch("PRAGMA user_version = 21;")?;
+                }
+                if cur < 22 {
+                    let has_is_auth_col = conn
+                        .prepare("PRAGMA table_info(messages)")?
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .filter_map(Result::ok)
+                        .any(|col| col == "is_auth_message");
+                    if !has_is_auth_col {
+                        conn.execute_batch(MIGRATION_0022)?;
+                    }
+                    // Backfill ONLY messages from the last 30 days using `idx_messages_date_desc`,
+                    // streaming rows so upgrading a 100k+ message archive stays well under 1 second.
+                    let cutoff_ts = chrono::Utc::now()
+                        .timestamp()
+                        .saturating_sub(rustyfox_core::otp::AUTH_MESSAGE_HIDE_WINDOW_SECS);
+                    {
+                        let mut sel = conn.prepare(
+                            "SELECT m.id, m.subject, b.text_body, b.html_body
+                             FROM messages m
+                             LEFT JOIN message_bodies b ON b.message_id = m.id
+                             WHERE m.date_ts >= ?1 AND m.is_auth_message = -1",
+                        )?;
+                        let mut upd = conn.prepare(
+                            "UPDATE messages SET is_auth_message = ?1 WHERE id = ?2",
+                        )?;
+                        let mut rows = sel.query(params![cutoff_ts])?;
+                        while let Some(r) = rows.next()? {
+                            let msg_id: String = r.get(0)?;
+                            let subject: String = r.get(1)?;
+                            let text_body: String = r.get::<_, Option<String>>(2)?.unwrap_or_default();
+                            let html_body: Option<String> = r.get(3)?;
+                            let flag = i32::from(rustyfox_core::otp::is_auth_message(
+                                &subject,
+                                &text_body,
+                                html_body.as_deref(),
+                            ));
+                            upd.execute(params![flag, msg_id])?;
+                        }
+                    }
+                    conn.execute_batch("PRAGMA user_version = 22;")?;
                 }
                 Ok(())
             })();

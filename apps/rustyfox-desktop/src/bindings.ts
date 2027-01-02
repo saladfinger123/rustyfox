@@ -1378,6 +1378,11 @@ export type McpPermissions = McpPermissions_Serialize | McpPermissions_Deseriali
  */
 export type McpPermissions_Deserialize = {
 	allow_read?: boolean,
+	/**
+	 *  Hide verification code, login link, and password-reset messages from the last 30 days.
+	 *  Defaults to `true` (including for legacy `mcp_policy.toml` files that omit this field).
+	 */
+	hide_auth_messages?: boolean,
 	allow_draft?: boolean,
 	allow_attachment_write?: boolean,
 	allow_mark_read_flag?: boolean,
@@ -1393,6 +1398,11 @@ export type McpPermissions_Deserialize = {
  */
 export type McpPermissions_Serialize = {
 	allow_read: boolean,
+	/**
+	 *  Hide verification code, login link, and password-reset messages from the last 30 days.
+	 *  Defaults to `true` (including for legacy `mcp_policy.toml` files that omit this field).
+	 */
+	hide_auth_messages: boolean,
 	allow_draft: boolean,
 	allow_attachment_write: boolean,
 	allow_mark_read_flag: boolean,

@@ -29,7 +29,8 @@ Core workflow:
 5. Call `list_sync_divergences` to report missing-mail alerts; NEVER auto-choose—`resolve_sync_divergence` always requires desktop confirmation.
 
 Permissions:
-- Read-only by default; ZERO MCP tools modify `mcp_policy.toml` or approve requests.
+- Read-only by default; ZERO MCP tools edit `mcp_policy.toml` or approve requests.
+- Recent (30d) OTP/login/reset emails are hidden by default (`hide_auth_messages=true`); do not probe or bypass—ask the user to check RustyFox.
 - High-risk writes (`allow_send`, `allow_delete`, `allow_permanent_delete`) use `false`, `\"ask\"` (desktop confirmation), or `true`.
 - On `approval_unavailable` (desktop closed), do NOT retry sending; create a draft via `create_reply_draft`/`create_draft` and ask the user to open RustyFox Desktop.
 
@@ -272,6 +273,7 @@ mod tests {
         // 3. Every permission flag in McpPermissions + tri-state `"ask"` must be documented
         for perm in [
             "allow_read",
+            "hide_auth_messages",
             "allow_draft",
             "allow_attachment_write",
             "allow_mark_read_flag",

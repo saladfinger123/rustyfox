@@ -75,6 +75,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
     field: "allow_delete" | "allow_permanent_delete" | "allow_send";
     label: string;
   } | null>(null);
+  const [confirmDisableHideAuthOpen, setConfirmDisableHideAuthOpen] = useState(false);
   const [confirmRefreshOpen, setConfirmRefreshOpen] = useState(false);
   const [timeoutRangeHint, setTimeoutRangeHint] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
@@ -245,6 +246,7 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
 
   type BoolPermField =
     | "allow_read"
+    | "hide_auth_messages"
     | "allow_draft"
     | "allow_attachment_write"
     | "allow_mark_read_flag"
@@ -836,6 +838,20 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
                     onChange={(e) => updatePerm("allow_read", e.target.checked)}
                   />
                 </label>
+                <label className="rf-toggle-row" title="permissions.hide_auth_messages">
+                  <span>{t("mcp.permHideAuthMessages")}</span>
+                  <input
+                    type="checkbox"
+                    checked={policy.permissions.hide_auth_messages ?? true}
+                    onChange={(e) => {
+                      if (!e.target.checked) {
+                        setConfirmDisableHideAuthOpen(true);
+                      } else {
+                        updatePerm("hide_auth_messages", true);
+                      }
+                    }}
+                  />
+                </label>
                 <label className="rf-toggle-row" title="permissions.allow_draft">
                   <span>{t("mcp.permAllowDraft")}</span>
                   <input
@@ -1189,6 +1205,20 @@ export function McpTab({ onPolicySaved, onDirtyChange }: McpTabProps) {
           setConfirmRefreshOpen(false);
           setTimeoutRangeHint(null);
           void loadAll();
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmDisableHideAuthOpen}
+        title={t("mcp.confirmDisableHideAuthTitle")}
+        description={t("mcp.confirmDisableHideAuthDesc")}
+        cancelLabel={t("common.cancel")}
+        confirmLabel={t("mcp.confirmDisableHideAuthBtn")}
+        confirmDanger
+        onCancel={() => setConfirmDisableHideAuthOpen(false)}
+        onConfirm={() => {
+          setConfirmDisableHideAuthOpen(false);
+          updatePerm("hide_auth_messages", false);
         }}
       />
 

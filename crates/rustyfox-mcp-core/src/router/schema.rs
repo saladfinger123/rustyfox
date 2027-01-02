@@ -543,6 +543,8 @@ pub struct SearchMessagesOutput {
     pub warnings: Vec<SearchWarning>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub match_contexts: HashMap<String, SearchMatchContext>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -557,6 +559,8 @@ pub struct GetThreadOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
     pub messages: Vec<UntrustedMessageOutput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -587,6 +591,8 @@ pub struct ListDraftsOutput {
     pub count: usize,
     pub total: usize,
     pub drafts: Vec<DraftSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub privacy_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -732,17 +738,17 @@ pub fn tool_definitions() -> Vec<Tool> {
         ),
         tool_content_only::<SearchMessagesInput>(
             "search_messages",
-            "Search local messages with RustyFox query syntax (from:, to:, cc:, subject:, folder:, label:, has:attachment, is:unread/read/starred, after:/before: YYYY-MM-DD|YYYY/M/D|7d|2w|3m|1y, filename:, filetype:, larger:/smaller: K|M|G, CC direct search, code-variant matching, 1-2 char CJK & 3+ char FTS5).",
+            "Search local messages with RustyFox query syntax (from:, to:, cc:, subject:, folder:, label:, has:attachment, is:unread/read/starred, after:/before: YYYY-MM-DD|YYYY/M/D|7d|2w|3m|1y, filename:, filetype:, larger:/smaller: K|M|G, CC direct search, code-variant matching, 1-2 char CJK & 3+ char FTS5). When hide_auth_messages=true (default), recent (30-day) verification code, login link, and password-reset emails are excluded before counting and pagination; do not attempt to probe or bypass—ask the user to view them in RustyFox.",
             read_only.clone(),
         ),
         tool_content_only::<GetMessageInput>(
             "get_message",
-            "Read a single message's headers, untrusted display body (aligned with the reading pane; HTML takes precedence when present, with explicit inline hidden CSS stripped—does not claim to catch visual tricks like white-on-white text), optional sanitized HTML, and attachment metadata.",
+            "Read a single message's headers, untrusted display body (aligned with the reading pane; HTML takes precedence when present, with explicit inline hidden CSS stripped—does not claim to catch visual tricks like white-on-white text), optional sanitized HTML, and attachment metadata. Denied when hide_auth_messages=true (default) for recent (30-day) verification code, login link, or password-reset messages; ask the user to check RustyFox directly.",
             read_only.clone(),
         ),
         tool_content_only::<GetThreadInput>(
             "get_thread",
-            "Return all messages in a conversation thread ordered chronologically with untrusted content framing and reading-pane-aligned display text.",
+            "Return messages in a conversation thread ordered chronologically with untrusted content framing and reading-pane-aligned display text. When hide_auth_messages=true (default), recent (30-day) verification code, login link, and password-reset messages are excluded before counting and pagination.",
             read_only.clone(),
         ),
         tool_content_only::<ExtractAttachmentInput>(
@@ -852,7 +858,7 @@ pub fn resource_definitions() -> Vec<Resource> {
             .with_description("Current effective mcp_policy.toml switches and the 20 most recent audit log records.")
             .with_mime_type("application/json"),
         Resource::new("rustyfox://mailbox/inbox", "Recent Inbox Messages")
-            .with_description("Recent inbox message headers across all allowed accounts with untrusted content framing notice.")
+            .with_description("Recent inbox message headers across all allowed accounts with untrusted content framing notice (excludes recent 30-day auth/OTP messages when hide_auth_messages=true).")
             .with_mime_type("application/json"),
         crate::skill::bundled_skill_resource(),
     ]
@@ -861,10 +867,10 @@ pub fn resource_definitions() -> Vec<Resource> {
 pub fn resource_template_definitions() -> Vec<ResourceTemplate> {
     vec![
         ResourceTemplate::new("rustyfox://message/{id}", "Email Message (Markdown)")
-            .with_description("Read a single email message formatted as Markdown with untrusted-content framing.")
+            .with_description("Read a single email message formatted as Markdown with untrusted-content framing (denied for recent 30-day auth/OTP messages when hide_auth_messages=true).")
             .with_mime_type("text/markdown"),
         ResourceTemplate::new("rustyfox://account/{account_id}/inbox", "Account Inbox Messages")
-            .with_description("Recent inbox message headers for a specific allowed account.")
+            .with_description("Recent inbox message headers for a specific allowed account (excludes recent 30-day auth/OTP messages when hide_auth_messages=true).")
             .with_mime_type("application/json"),
     ]
 }

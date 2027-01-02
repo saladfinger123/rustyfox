@@ -56,6 +56,7 @@ describe("Phase 5 secondary tabs", () => {
         server: { http_enabled: true, http_bind: "127.0.0.1:47291", require_bearer_token: true },
         permissions: {
           allow_read: true,
+          hide_auth_messages: true,
           allow_draft: false,
           allow_attachment_write: false,
           allow_mark_read_flag: false,
@@ -571,6 +572,7 @@ describe("Phase 5 secondary tabs", () => {
         server: { http_enabled: true, http_bind: "127.0.0.1:47291", require_bearer_token: true },
         permissions: {
           allow_read: true,
+          hide_auth_messages: true,
           allow_draft: false,
           allow_attachment_write: false,
           allow_mark_read_flag: false,
@@ -608,6 +610,20 @@ describe("Phase 5 secondary tabs", () => {
 
     render(<McpTab onPolicySaved={vi.fn()} />);
     expect(await screen.findByLabelText(/Bearer Token/)).toBeTruthy();
+    const hideAuthToggle = screen.getByLabelText(/对 AI 隐藏验证码与登录链接邮件/) as HTMLInputElement;
+    expect(hideAuthToggle.checked).toBe(true);
+    // Turning off requires confirmation explaining the risk; Cancel keeps it enabled, Confirm disables it.
+    fireEvent.click(hideAuthToggle);
+    expect(await screen.findByText(/存在被提示注入诱导接管账户的风险/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(hideAuthToggle.checked).toBe(true);
+    fireEvent.click(hideAuthToggle);
+    fireEvent.click(await screen.findByRole("button", { name: "确认关闭" }));
+    expect(hideAuthToggle.checked).toBe(false);
+    // Turning back on happens immediately without a dialog
+    fireEvent.click(hideAuthToggle);
+    expect(hideAuthToggle.checked).toBe(true);
+
     expect(screen.getByLabelText(/每小时发信上限/)).toBeTruthy();
     expect(screen.getByLabelText(/单封最大收件人数/)).toBeTruthy();
     expect(screen.getByLabelText(/附件导出单次大小上限/)).toBeTruthy();
