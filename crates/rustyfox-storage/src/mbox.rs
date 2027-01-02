@@ -23,6 +23,11 @@ use crate::{
 pub const DEFAULT_MAX_MBOX_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EML_FILE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_IMPORT_DIR_DEPTH: usize = 32;
+/// Maximum directory depth scanned under `Mail/` during `rebuild_index`.
+/// Strictly above `EmlStore` paths produced by `MAX_IMPORT_DIR_DEPTH` imports
+/// (`1 account + 33 folder segments + 1 YYYY-MM = 35`) and non-extended Win32 `MAX_PATH` trees,
+/// while still bounding pathological directory nesting and counting any skipped subtree in `errors`.
+const MAX_REBUILD_EML_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DedupScope {
@@ -1572,8 +1577,9 @@ pub fn rebuild_index(
 ) -> Result<ImportStats, StorageError> {
     let mail_root = eml_store.mail_root();
     let mut all_emls: Vec<PathBuf> = Vec::new();
+    let mut walk_skipped = 0usize;
     if mail_root.exists() {
-        walk_all_emls(&mail_root, 0, &mut all_emls)?;
+        walk_all_emls(&mail_root, 0, &mut all_emls, &mut walk_skipped)?;
     }
 
     let existing_accounts = store.list_accounts()?;
@@ -1673,7 +1679,10 @@ pub fn rebuild_index(
     }
 
     let chunk_size = batch_size.max(1);
-    let mut stats = ImportStats::default();
+    let mut stats = ImportStats {
+        errors: walk_skipped,
+        ..ImportStats::default()
+    };
     let mut seen_folders = std::collections::HashSet::new();
     let mut seen_accounts = std::collections::HashSet::new();
     let mut seen_full_paths = std::collections::HashSet::new();
@@ -1869,22 +1878,44 @@ pub fn rebuild_index(
     Ok(stats)
 }
 
-fn walk_all_emls(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), StorageError> {
-    if depth >= MAX_IMPORT_DIR_DEPTH {
+fn walk_all_emls(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+    skipped_entries: &mut usize,
+) -> Result<(), StorageError> {
+    if depth >= MAX_REBUILD_EML_DEPTH {
+        *skipped_entries += 1;
         return Ok(());
     }
-    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    let read = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) if depth > 0 => {
+            *skipped_entries += 1;
+            return Ok(());
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut entries = Vec::new();
+    for item in read {
+        match item {
+            Ok(e) => entries.push(e),
+            Err(_) => *skipped_entries += 1,
+        }
+    }
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let p = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            *skipped_entries += 1;
             continue;
         };
         if is_symlink_or_reparse(&meta) {
+            *skipped_entries += 1;
             continue;
         }
         if meta.is_dir() {
-            walk_all_emls(&p, depth + 1, out)?;
+            walk_all_emls(&p, depth + 1, out, skipped_entries)?;
         } else if meta.is_file()
             && p.extension()
                 .and_then(|e| e.to_str())
@@ -2685,7 +2716,9 @@ mod tests {
 
         // Count `.eml` files on disk
         let mut eml_files = Vec::new();
-        walk_all_emls(&eml_store.mail_root(), 0, &mut eml_files).unwrap();
+        let mut walk_skipped = 0usize;
+        walk_all_emls(&eml_store.mail_root(), 0, &mut eml_files, &mut walk_skipped).unwrap();
+        assert_eq!(walk_skipped, 0);
         let db_rows = store.search_messages("", 100).unwrap().len();
 
         // All three MUST agree strictly: 2 completely read messages committed, 0 inflated, 0 orphans!
@@ -3172,5 +3205,55 @@ mod tests {
 
         // Regular files without FILE_ATTRIBUTE_REPARSE_POINT are never treated as reparse links.
         assert!(!is_name_surrogate_reparse_point(FILE_ATTR_REGULAR, IO_REPARSE_TAG_SYMLINK));
+    }
+
+    #[test]
+    fn rebuild_index_preserves_deep_legitimate_folders_and_reports_skipped_entries() {
+        let root = make_temp_dir("rebuild_depth_and_errors");
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        // 1. Legitimate deep folder path (33 folder segments -> 35 directory levels under Mail/:
+        //    <account> + 33 folder segments + <YYYY-MM>), exceeding MAX_IMPORT_DIR_DEPTH (32).
+        let deep_folder = (0..33)
+            .map(|i| format!("f{i}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let raw_eml = b"From: deep@example.test\r\nTo: u@example.test\r\nSubject: DeepLegit\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <deep-legit-1@example.test>\r\n\r\nLegit deep mail.\r\n";
+        let (rel, _) = eml_store
+            .write_eml("acc_deep", &deep_folder, 1_704_103_200, "m_deep_1", raw_eml)
+            .unwrap();
+        assert!(eml_store.resolve_rel_path(&rel).unwrap().is_file());
+
+        let stats_clean = rebuild_index(&store, &eml_store, 100).unwrap();
+        assert_eq!(
+            stats_clean.imported, 1,
+            "legitimate deep folder written by EmlStore must not be dropped during rebuild: {stats_clean:?}"
+        );
+        assert_eq!(stats_clean.errors, 0, "clean deep tree should have 0 errors: {stats_clean:?}");
+
+        // 2. Create a directory nesting past MAX_REBUILD_EML_DEPTH (130 levels under Mail/)
+        //    so walk_all_emls hits its depth guard and reports skipped count in stats.errors.
+        let mail_root = eml_store.mail_root();
+        let over_deep = {
+            let base = std::fs::canonicalize(&mail_root).unwrap_or_else(|_| mail_root.clone());
+            let mut p = base;
+            for _ in 0..130 {
+                p.push("x");
+            }
+            p
+        };
+        std::fs::create_dir_all(&over_deep).unwrap();
+        std::fs::write(over_deep.join("1_too_deep.eml"), raw_eml).unwrap();
+
+        let stats_over = rebuild_index(&store, &eml_store, 100).unwrap();
+        assert_eq!(stats_over.imported, 1, "legitimate deep message still rebuilt");
+        assert!(
+            stats_over.errors >= 1,
+            "exceeding rebuild depth limit must be reported in stats.errors: {stats_over:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

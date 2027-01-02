@@ -499,6 +499,7 @@ export const zhCN = {
   "mailbox.draftDeleted": "已删除草稿",
   "mailbox.draftDeleteFailed": "删除草稿失败：{err}",
   "mailbox.indexRebuilt": "已重建邮件索引（共 {count} 封）",
+  "mailbox.indexRebuiltWithErrors": "已重建邮件索引（共 {count} 封，跳过/异常 {errors} 项）",
   "mailbox.indexRebuildFailed": "重建索引失败：{err}",
 
   // Mail List
@@ -1371,6 +1372,7 @@ export const zhCN = {
   "acct.importEmlDone": "已导入 {imported} 封邮件",
   "acct.importEmlFailed": "导入邮件目录失败：{err}",
   "acct.rebuildDone": "已重建邮件全文索引（共 {imported} 封）",
+  "acct.rebuildDoneWithErrors": "已重建邮件全文索引（共 {imported} 封，跳过/异常 {errors} 项）",
   "acct.needExportTarget": "请选择文件夹并填写目标 mbox 文件路径",
   "acct.exportMboxDone": "已无损导出 {count} 封邮件至 {path}",
   "acct.exportMboxFailed": "导出 mbox 失败：{err}",
