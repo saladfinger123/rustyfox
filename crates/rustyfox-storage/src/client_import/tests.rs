@@ -2303,3 +2303,268 @@ fn resolve_jailed_path_guards_case_nonexistent_sibling_junction_and_non_network_
         );
     }
 }
+
+#[test]
+fn resolve_jailed_path_blocks_unicode_case_collisions_ads_inaccessible_and_junction_traversal() {
+    let sb = TestSandbox::new("jailed-unicode-ads-topdown-guards");
+
+    // 1. Unicode case-folding collisions must NEVER escape to sibling directories:
+    //    `uni_k` vs `uni_K` (U+212A Kelvin sign), `ß` vs `ẞ`, `Å` vs `å`, `Ω` vs `ω`.
+    let collision_pairs: [(&str, &str); 4] = [
+        ("uni_k", "uni_\u{212A}"),
+        ("dir_\u{00DF}", "dir_\u{1E9E}"),
+        ("dir_\u{00C5}", "dir_\u{00E5}"),
+        ("dir_\u{03A9}", "dir_\u{03C9}"),
+    ];
+    for (jailed_name, sibling_name) in collision_pairs {
+        let jailed_dir = sb.path().join(jailed_name);
+        fs::create_dir_all(&jailed_dir).unwrap();
+        let jailed_file = jailed_dir.join("ok.txt");
+        fs::write(&jailed_file, "inside").unwrap();
+
+        let canon_jailed = fs::canonicalize(&jailed_dir).unwrap();
+        let resolved_ok = super::resolve_jailed_path(&canon_jailed, &jailed_file)
+            .expect("exact non-ASCII jailed directory path must be accepted");
+        assert_eq!(resolved_ok, fs::canonicalize(&jailed_file).unwrap());
+
+        // Create sibling directory when the filesystem distinguishes the two names (e.g. NTFS
+        // distinguishes `uni_k` vs `uni_\u{212A}` and `ß` vs `ẞ`); even when the OS treats the
+        // two names as the same directory, the lexical path with the different Unicode case
+        // spelling must still be rejected as `outside`.
+        let sibling_dir = sb.path().join(sibling_name);
+        let _ = fs::create_dir_all(&sibling_dir);
+        let sibling_target = sibling_dir.join("secret.txt");
+        let _ = fs::write(&sibling_target, "sibling");
+
+        let err = super::resolve_jailed_path(&canon_jailed, &sibling_target).expect_err(&format!(
+            "Unicode case variant {sibling_name} must not match jailed dir {jailed_name}"
+        ));
+        assert!(
+            err.contains("outside"),
+            "expected outside error for {sibling_name} vs {jailed_name}, got: {err}"
+        );
+    }
+
+    // 2. Legitimate non-ASCII directory names inside and around `jail_root`.
+    let non_ascii_root = sb.path().join("中文配置根目录").join("档案_日本語");
+    let non_ascii_sub = non_ascii_root.join("子目录_数据").join("prefs.js");
+    fs::create_dir_all(non_ascii_sub.parent().unwrap()).unwrap();
+    fs::write(&non_ascii_sub, "// ok").unwrap();
+    let canon_non_ascii_root = fs::canonicalize(&non_ascii_root).unwrap();
+    assert_eq!(
+        super::resolve_jailed_path(&canon_non_ascii_root, &non_ascii_sub)
+            .expect("legitimate non-ASCII directory path must be accepted"),
+        fs::canonicalize(&non_ascii_sub).unwrap()
+    );
+    assert_eq!(
+        super::resolve_jailed_path(&canon_non_ascii_root, Path::new("子目录_数据\\prefs.js"))
+            .expect("relative non-ASCII path inside jail must be accepted"),
+        fs::canonicalize(&non_ascii_sub).unwrap()
+    );
+
+    // 3. Credential protection & NTFS ADS / trailing dot / trailing space / short-name bypasses.
+    let prof = sb.path().join("cred_guard_profile");
+    fs::create_dir_all(&prof).unwrap();
+    let logins = prof.join("logins.json");
+    fs::write(&logins, r#"{"logins":["secret"]}"#).unwrap();
+    let normal = prof.join("normal.txt");
+    fs::write(&normal, "visible-data").unwrap();
+
+    let canon_prof = fs::canonicalize(&prof).unwrap();
+    assert_eq!(
+        super::read_bounded_jailed_file(&canon_prof, &normal, 4096).unwrap(),
+        b"visible-data"
+    );
+
+    #[cfg(windows)]
+    {
+        // Write a real NTFS Alternate Data Stream on `normal.txt:hidden` when supported.
+        let _ = fs::write(format!("{}:hidden", normal.display()), "hidden-stream");
+
+        let bypass_paths = [
+            format!("{}::$DATA", logins.display()),
+            format!("{}.", logins.display()),
+            format!("{} ", logins.display()),
+            format!("{}:hidden", normal.display()),
+            "logins.json::$DATA".to_string(),
+            "logins.json.".to_string(),
+            "logins.json ".to_string(),
+            "normal.txt:hidden".to_string(),
+        ];
+        for raw in &bypass_paths {
+            assert!(
+                super::read_bounded_jailed_file(&canon_prof, Path::new(raw), 4096).is_err(),
+                "read_bounded_jailed_file must refuse bypass path: {raw}"
+            );
+            assert!(
+                super::resolve_jailed_path(&canon_prof, Path::new(raw)).is_err(),
+                "resolve_jailed_path must refuse ADS/trailing-dot/trailing-space path: {raw}"
+            );
+        }
+
+        // Forward slash after `\\?\` verbatim prefix must be rejected lexically.
+        let verbatim_fwd = format!("{}/normal.txt", canon_prof.display());
+        let err_vf = super::resolve_jailed_path(&canon_prof, Path::new(&verbatim_fwd))
+            .expect_err("forward slash after \\\\?\\ must be rejected");
+        assert!(err_vf.contains("outside"), "got: {err_vf}");
+
+        // 8.3 short name for `logins.json` (`LOGINS~1.JSO`) must be blocked by canonical name check.
+        if let Some(short_logins) = query_windows_short_path(&logins)
+            && short_logins
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.contains('~') && !n.eq_ignore_ascii_case("logins.json"))
+        {
+            let err_short_cred =
+                super::read_bounded_jailed_file(&canon_prof, &short_logins, 4096)
+                    .expect_err("read_bounded_jailed_file must block 8.3 short name of logins.json");
+            assert!(
+                err_short_cred.contains("credential"),
+                "expected credential denial for 8.3 logins.json, got: {err_short_cred}"
+            );
+        } else {
+            eprintln!(
+                "SKIPPED: volume did not generate an 8.3 short filename for {}",
+                logins.display()
+            );
+        }
+
+        // 4. Out-of-bounds inaccessible system path & drive root must return `outside` BEFORE FS.
+        let drive = prof
+            .to_string_lossy()
+            .chars()
+            .next()
+            .unwrap_or('C')
+            .to_ascii_uppercase();
+        let sys_vol_info = format!(r"{drive}:\System Volume Information\secret");
+        let err_svi = super::resolve_jailed_path(&canon_prof, Path::new(&sys_vol_info))
+            .expect_err("out-of-bounds inaccessible path must be rejected");
+        assert!(
+            err_svi.contains("outside"),
+            "System Volume Information outside jail must report outside, got: {err_svi}"
+        );
+
+        let drive_root = format!(r"{drive}:\");
+        let err_root = super::resolve_jailed_path(&canon_prof, Path::new(&drive_root))
+            .expect_err("drive root must be rejected");
+        assert!(err_root.contains("outside"), "got: {err_root}");
+
+        // 5. Short-name ancestor directory (parent of `jail_root` in 8.3 form, `jail_root` in long form).
+        let long_parent = sb.path().join("long_ancestor_directory_for_short_parent_test");
+        let child_jail = long_parent.join("jail");
+        let child_file = child_jail.join("prefs.js");
+        fs::create_dir_all(&child_jail).unwrap();
+        fs::write(&child_file, "// parent short ok").unwrap();
+        if let Some(short_parent) = query_windows_short_path(&long_parent)
+            && short_parent.to_string_lossy().contains('~')
+            && !short_parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&long_parent.to_string_lossy())
+        {
+            let canon_child_jail = fs::canonicalize(&child_jail).unwrap();
+            let target_via_short_parent = short_parent.join("jail").join("prefs.js");
+            let resolved =
+                super::resolve_jailed_path(&canon_child_jail, &target_via_short_parent)
+                    .expect("8.3 short ancestor directory must align with canon_root");
+            assert_eq!(resolved, fs::canonicalize(&child_file).unwrap());
+        } else {
+            eprintln!(
+                "SKIPPED: volume did not generate 8.3 short name for ancestor {}",
+                long_parent.display()
+            );
+        }
+
+        // 6. Top-down junction check: subpath under a junction must be refused BEFORE traversing
+        //    the junction (even when pointing to an unroutable remote share or outside directory).
+        let outside_dir = sb.path().join("outside_for_topdown_junction");
+        fs::create_dir_all(outside_dir.join("deep")).unwrap();
+        fs::write(outside_dir.join("deep").join("secret.txt"), "nope").unwrap();
+
+        let junc_local = prof.join("junc_topdown");
+        let st = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_local.to_string_lossy(),
+                &outside_dir.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink /J");
+        assert!(st.status.success(), "mklink /J failed");
+
+        let err_junc_sub = super::resolve_jailed_path(
+            &canon_prof,
+            &junc_local.join("deep").join("secret.txt"),
+        )
+        .expect_err("subpath under junction must be rejected before traversal");
+        assert!(
+            err_junc_sub.contains("symlink") || err_junc_sub.contains("junction"),
+            "expected symlink/junction error before traversal, got: {err_junc_sub}"
+        );
+
+        let err_junc_missing = super::resolve_jailed_path(
+            &canon_prof,
+            &junc_local.join("never_touched_sub").join("missing.txt"),
+        )
+        .expect_err("non-existent subpath under junction must be rejected at junction top-down");
+        assert!(
+            err_junc_missing.contains("symlink") || err_junc_missing.contains("junction"),
+            "expected symlink/junction error before probing child, got: {err_junc_missing}"
+        );
+
+        // 7. Valid user-selected UNC share: swapping server OR swapping share must be rejected
+        //    lexically as `outside` without network I/O. First assert anchor discrimination
+        //    directly (works even when admin share C$ is disabled), then test live loopback share
+        //    when reachable.
+        let a_same_1 = super::parse_target_lexical_kind(Path::new(r"\\server-a\share-a\prof\a.txt"))
+            .expect("UNC path parses lexically");
+        let a_same_2 =
+            super::parse_target_lexical_kind(Path::new(r"\\?\UNC\SERVER-A\SHARE-A\prof\a.txt"))
+                .expect("verbatim UNC path parses lexically");
+        let a_diff_srv =
+            super::parse_target_lexical_kind(Path::new(r"\\server-b\share-a\prof\a.txt"))
+                .expect("swapped-server UNC parses lexically");
+        let a_diff_sh =
+            super::parse_target_lexical_kind(Path::new(r"\\server-a\share-b\prof\a.txt"))
+                .expect("swapped-share UNC parses lexically");
+        assert_eq!(a_same_1, a_same_2);
+        assert_ne!(a_same_1, a_diff_srv);
+        assert_ne!(a_same_1, a_diff_sh);
+
+        let prof_str = prof.to_string_lossy();
+        if let Some(rest) = prof_str
+            .strip_prefix("C:\\")
+            .or_else(|| prof_str.strip_prefix("c:\\"))
+        {
+            let loopback_share = PathBuf::from(format!(r"\\127.0.0.1\C$\{rest}"));
+            if fs::metadata(&loopback_share).is_ok() {
+                let canon_share = super::verify_user_selected_profile_dir(&loopback_share)
+                    .expect("loopback share should verify");
+                assert!(
+                    super::resolve_jailed_path(&canon_share, &loopback_share.join("normal.txt"))
+                        .is_ok(),
+                    "file inside same user-selected UNC share must be accepted"
+                );
+                let t_unc = std::time::Instant::now();
+                let swapped_server = format!(r"\\192.0.2.1\C$\{rest}\normal.txt");
+                let err_srv = super::resolve_jailed_path(&canon_share, Path::new(&swapped_server))
+                    .expect_err("UNC target with different server must be rejected");
+                assert!(err_srv.contains("outside"), "got: {err_srv}");
+
+                let swapped_share = format!(r"\\127.0.0.1\OTHER$\{rest}\normal.txt");
+                let err_sh = super::resolve_jailed_path(&canon_share, Path::new(&swapped_share))
+                    .expect_err("UNC target with different share must be rejected");
+                assert!(err_sh.contains("outside"), "got: {err_sh}");
+
+                assert!(
+                    t_unc.elapsed() < std::time::Duration::from_millis(500),
+                    "UNC server/share swap rejection took {:?}",
+                    t_unc.elapsed()
+                );
+            } else {
+                eprintln!("SKIPPED: loopback admin share unavailable for UNC swap test");
+            }
+        }
+    }
+}

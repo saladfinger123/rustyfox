@@ -921,10 +921,11 @@ enum TargetLexicalKind {
     Anchored(PathAnchor),
 }
 
-fn parse_unc_server_share(rest: &str) -> Result<(String, String), String> {
-    let mut parts = rest.split('\\');
+fn parse_unc_server_share_and_rest(rest: &str) -> Result<(String, String, &str), String> {
+    let mut parts = rest.splitn(3, '\\');
     let server = parts.next().unwrap_or("");
     let share = parts.next().unwrap_or("");
+    let tail = parts.next().unwrap_or("");
     if server.is_empty()
         || share.is_empty()
         || matches!(server, "." | ".." | "?")
@@ -932,13 +933,34 @@ fn parse_unc_server_share(rest: &str) -> Result<(String, String), String> {
     {
         return Err("refusing UNC path outside profile boundary".to_string());
     }
-    Ok((server.to_ascii_lowercase(), share.to_ascii_lowercase()))
+    Ok((server.to_ascii_lowercase(), share.to_ascii_lowercase(), tail))
+}
+
+fn validate_path_segments_after_prefix(remainder: &str) -> Result<(), String> {
+    for seg in remainder.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("path escapes root".to_string());
+        }
+        if seg.contains(':') {
+            return Err("refusing NTFS stream or colon in path outside profile boundary".to_string());
+        }
+        if seg.ends_with('.') || seg.ends_with(' ') {
+            return Err(
+                "refusing trailing dot or space in path outside profile boundary".to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Strictly inspect `target` purely lexically BEFORE touching the filesystem so UNC shares,
 /// `\\?\UNC\...`, Windows device paths, `file:` URIs, `..` traversal (including inside verbatim
-/// `\\?\` paths), drive-relative paths, and root-relative paths are rejected without issuing any
-/// filesystem or network I/O.
+/// `\\?\` paths), `/` after `\\?\`, colons / NTFS Alternate Data Streams after the drive prefix,
+/// trailing dots/spaces in any segment, drive-relative paths, and root-relative paths are rejected
+/// without issuing any filesystem or network I/O.
 fn parse_target_lexical_kind(target: &Path) -> Result<TargetLexicalKind, String> {
     if target.as_os_str().is_empty() {
         return Err("empty path outside profile boundary".to_string());
@@ -953,6 +975,13 @@ fn parse_target_lexical_kind(target: &Path) -> Result<TargetLexicalKind, String>
     }
     if is_windows_device_path(target) {
         return Err("refusing Windows device path outside profile boundary".to_string());
+    }
+
+    // Reject any `/` after a `\\?\` verbatim prefix before normalizing separators.
+    if let Some(after_verbatim) = raw.strip_prefix(r"\\?\")
+        && after_verbatim.contains('/')
+    {
+        return Err("refusing forward slash after verbatim prefix outside profile boundary".to_string());
     }
 
     let bs = raw.replace('/', "\\");
@@ -985,11 +1014,13 @@ fn parse_target_lexical_kind(target: &Path) -> Result<TargetLexicalKind, String>
                 return Err("refusing Windows device path outside profile boundary".to_string());
             }
             if rest_lower.starts_with(r"unc\") {
-                let (server, share) = parse_unc_server_share(&rest[4..])?;
+                let (server, share, tail) = parse_unc_server_share_and_rest(&rest[4..])?;
+                validate_path_segments_after_prefix(tail)?;
                 return Ok(TargetLexicalKind::Anchored(PathAnchor::Unc(server, share)));
             }
             let rb = rest.as_bytes();
             if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
+                validate_path_segments_after_prefix(&rest[3..])?;
                 return Ok(TargetLexicalKind::Anchored(PathAnchor::Disk(
                     rb[0].to_ascii_uppercase(),
                 )));
@@ -997,12 +1028,14 @@ fn parse_target_lexical_kind(target: &Path) -> Result<TargetLexicalKind, String>
             return Err("refusing Windows device path outside profile boundary".to_string());
         }
         if let Some(unc_rest) = bs.strip_prefix(r"\\") {
-            let (server, share) = parse_unc_server_share(unc_rest)?;
+            let (server, share, tail) = parse_unc_server_share_and_rest(unc_rest)?;
+            validate_path_segments_after_prefix(tail)?;
             return Ok(TargetLexicalKind::Anchored(PathAnchor::Unc(server, share)));
         }
         let bb = bs.as_bytes();
         if bb.len() >= 2 && bb[0].is_ascii_alphabetic() && bb[1] == b':' {
             if bb.len() >= 3 && bb[2] == b'\\' {
+                validate_path_segments_after_prefix(&bs[3..])?;
                 return Ok(TargetLexicalKind::Anchored(PathAnchor::Disk(
                     bb[0].to_ascii_uppercase(),
                 )));
@@ -1018,6 +1051,7 @@ fn parse_target_lexical_kind(target: &Path) -> Result<TargetLexicalKind, String>
         {
             return Err("disallowed path prefix outside profile boundary".to_string());
         }
+        validate_path_segments_after_prefix(&bs)?;
         Ok(TargetLexicalKind::Relative)
     }
 
@@ -1029,6 +1063,7 @@ fn parse_target_lexical_kind(target: &Path) -> Result<TargetLexicalKind, String>
         if bs.starts_with(r"\\") {
             return Err("refusing UNC path outside profile boundary".to_string());
         }
+        validate_path_segments_after_prefix(&bs)?;
         if target.is_absolute() {
             Ok(TargetLexicalKind::Anchored(PathAnchor::UnixRoot))
         } else {
@@ -1065,15 +1100,52 @@ fn canonical_anchor(canon_path: &Path) -> Result<PathAnchor, String> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum NormComponent {
-    Anchor(PathAnchor),
-    RootDir,
-    Normal(String),
-    RawNormal(std::ffi::OsString),
+fn split_prefix_and_normal_segments(
+    path: &Path,
+) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let mut base = PathBuf::new();
+    let mut segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => base.push(p.as_os_str()),
+            Component::RootDir => base.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => return Err("path escapes root".to_string()),
+            Component::Normal(seg) => {
+                if seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    return Err("path escapes root".to_string());
+                }
+                segments.push(seg.to_os_string());
+            }
+        }
+    }
+    Ok((base, segments))
 }
 
-fn normalize_path_components(path: &Path) -> Option<Vec<NormComponent>> {
+fn segment_exact_or_ascii_ci_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if let (Some(sa), Some(sb)) = (a.to_str(), b.to_str()) {
+            return sa.eq_ignore_ascii_case(sb);
+        }
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExactComponent {
+    Anchor(PathAnchor),
+    RootDir,
+    Normal(std::ffi::OsString),
+}
+
+fn exact_path_components(path: &Path) -> Option<Vec<ExactComponent>> {
     let mut out = Vec::new();
     for comp in path.components() {
         match comp {
@@ -1091,49 +1163,38 @@ fn normalize_path_components(path: &Path) -> Option<Vec<NormComponent>> {
                         ),
                         _ => return None,
                     };
-                    out.push(NormComponent::Anchor(anchor));
+                    out.push(ExactComponent::Anchor(anchor));
                 }
             }
-            Component::RootDir => out.push(NormComponent::RootDir),
+            Component::RootDir => out.push(ExactComponent::RootDir),
             Component::CurDir => {}
             Component::ParentDir => return None,
             Component::Normal(seg) => {
                 if seg == ".." {
                     return None;
                 }
-                #[cfg(windows)]
-                {
-                    if let Some(s) = seg.to_str() {
-                        out.push(NormComponent::Normal(s.to_lowercase()));
-                    } else {
-                        out.push(NormComponent::RawNormal(seg.to_os_string()));
-                    }
-                }
-                #[cfg(not(windows))]
-                {
-                    out.push(NormComponent::RawNormal(seg.to_os_string()));
-                }
+                out.push(ExactComponent::Normal(seg.to_os_string()));
             }
         }
     }
     Some(out)
 }
 
-fn path_starts_with_components(candidate: &Path, root: &Path) -> bool {
-    let Some(root_comps) = normalize_path_components(root) else {
+fn path_starts_with_exact_components(candidate: &Path, root: &Path) -> bool {
+    let Some(root_comps) = exact_path_components(root) else {
         return false;
     };
-    let Some(cand_comps) = normalize_path_components(candidate) else {
+    let Some(cand_comps) = exact_path_components(candidate) else {
         return false;
     };
     cand_comps.len() >= root_comps.len() && cand_comps[..root_comps.len()] == root_comps[..]
 }
 
-fn paths_equal_components(a: &Path, b: &Path) -> bool {
-    let Some(ac) = normalize_path_components(a) else {
+fn paths_equal_exact_components(a: &Path, b: &Path) -> bool {
+    let Some(ac) = exact_path_components(a) else {
         return false;
     };
-    let Some(bc) = normalize_path_components(b) else {
+    let Some(bc) = exact_path_components(b) else {
         return false;
     };
     ac == bc
@@ -1156,10 +1217,26 @@ pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<Pat
     let canon_root =
         std::fs::canonicalize(jail_root).map_err(|_| "cannot canonicalize jail root".to_string())?;
     let root_anchor = canonical_anchor(&canon_root)?;
+    let (canon_base, canon_root_segments) = split_prefix_and_normal_segments(&canon_root)?;
 
-    // 2. Reject UNC / unexpected drive mismatches BEFORE touching `target` on the filesystem.
-    let candidate = match target_kind {
-        TargetLexicalKind::Relative => canon_root.join(target),
+    // Optional lexical spelling of `jail_root` (only when anchored on the same anchor and at the
+    // exact same segment depth as `canon_root`).
+    let jail_root_segments = if parse_target_lexical_kind(jail_root)
+        .ok()
+        .is_some_and(|k| k == TargetLexicalKind::Anchored(root_anchor.clone()))
+    {
+        split_prefix_and_normal_segments(jail_root)
+            .ok()
+            .map(|(_, segs)| segs)
+            .filter(|segs| segs.len() == canon_root_segments.len())
+    } else {
+        None
+    };
+
+    // 2. Determine the remaining path segments inside `canon_root` using strict top-down
+    //    prefix alignment. Never touch `target` before prefix alignment succeeds.
+    let remaining_segments: Vec<std::ffi::OsString> = match target_kind {
+        TargetLexicalKind::Relative => split_prefix_and_normal_segments(target)?.1,
         TargetLexicalKind::Anchored(target_anchor) => {
             if target_anchor != root_anchor {
                 return match target_anchor {
@@ -1171,99 +1248,78 @@ pub(crate) fn resolve_jailed_path(jail_root: &Path, target: &Path) -> Result<Pat
                     PathAnchor::UnixRoot => Err("path outside profile boundary".to_string()),
                 };
             }
-            target.to_path_buf()
+
+            let (_, target_segments) = split_prefix_and_normal_segments(target)?;
+            if target_segments.len() < canon_root_segments.len() {
+                return Err("path outside profile boundary".to_string());
+            }
+
+            let mut aligned_prefix = canon_base;
+            for (i, root_seg) in canon_root_segments.iter().enumerate() {
+                let cand_seg = &target_segments[i];
+                let expected_canon_prefix = aligned_prefix.join(root_seg);
+
+                let matched_lexically = segment_exact_or_ascii_ci_eq(cand_seg, root_seg)
+                    || jail_root_segments
+                        .as_ref()
+                        .is_some_and(|js| segment_exact_or_ascii_ci_eq(cand_seg, &js[i]));
+
+                if matched_lexically {
+                    aligned_prefix = expected_canon_prefix;
+                    continue;
+                }
+
+                #[cfg(windows)]
+                if cand_seg.to_string_lossy().contains('~') {
+                    // Only probe a single 8.3 short-name candidate directly under the already-
+                    // aligned canonical parent directory.
+                    let probe = aligned_prefix.join(cand_seg);
+                    let meta = std::fs::symlink_metadata(&probe)
+                        .map_err(|_| "path outside profile boundary".to_string())?;
+                    if is_symlink_or_reparse(&meta) {
+                        return Err("refusing symlink or junction".to_string());
+                    }
+                    let probe_canon = std::fs::canonicalize(&probe)
+                        .map_err(|_| "path outside profile boundary".to_string())?;
+                    if !paths_equal_exact_components(&probe_canon, &expected_canon_prefix) {
+                        return Err("path outside profile boundary".to_string());
+                    }
+                    aligned_prefix = expected_canon_prefix;
+                    continue;
+                }
+
+                return Err("path outside profile boundary".to_string());
+            }
+
+            target_segments[canon_root_segments.len()..].to_vec()
         }
     };
 
-    // 3. Clean lexical `.` segments (rejecting any `..`).
-    let mut cleaned = PathBuf::new();
-    for comp in candidate.components() {
-        match comp {
-            Component::Prefix(p) => cleaned.push(p.as_os_str()),
-            Component::RootDir => cleaned.push(comp.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => return Err("path escapes root".to_string()),
-            Component::Normal(seg) => {
-                if seg == ".." {
-                    return Err("path escapes root".to_string());
-                }
-                cleaned.push(seg);
-            }
-        }
-    }
-
-    // 4. Normalize `cleaned` into the same canonical form as `canon_root`. When the target does
-    //    not exist yet, canonicalize its nearest existing ancestor and re-attach the remaining
-    //    non-`..` segments. Refuse immediately if any probed path itself is a symlink/junction.
-    let mut probe = cleaned.clone();
-    let mut missing_tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        match std::fs::symlink_metadata(&probe) {
-            Ok(meta) => {
-                if is_symlink_or_reparse(&meta) {
-                    return Err("refusing symlink or junction".to_string());
-                }
-                break;
-            }
+    // 3. Walk strictly top-down from `canon_root` (never using caller's prefix), refusing any
+    //    symlink/junction BEFORE traversing into its children.
+    let mut cur = canon_root.clone();
+    for seg in &remaining_segments {
+        cur.push(seg);
+        let meta = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = probe.file_name() else {
-                    return Err("path outside profile boundary".to_string());
-                };
-                if name == ".." || name == "." {
-                    return Err("path escapes root".to_string());
-                }
-                missing_tail.push(name.to_os_string());
-                if !probe.pop() {
-                    return Err("path outside profile boundary".to_string());
-                }
+                return Err("path component missing".to_string());
             }
             Err(_) => {
                 return Err("path component unavailable".to_string());
             }
-        }
-    }
-    missing_tail.reverse();
-
-    let canon_ancestor = std::fs::canonicalize(&probe)
-        .map_err(|_| "cannot canonicalize target path".to_string())?;
-    let mut canonical_candidate = canon_ancestor.clone();
-    for seg in &missing_tail {
-        canonical_candidate.push(seg);
-    }
-
-    // 5. Component-wise boundary check (Windows case-insensitive), never raw string prefix.
-    if !path_starts_with_components(&canonical_candidate, &canon_root) {
-        return Err("path outside profile boundary".to_string());
-    }
-
-    // 6. Walk every existing segment from `probe` up to `canon_root` so no intermediate symlink
-    //    or NTFS junction (including one pointing back inside `jail_root`) can be traversed.
-    let mut cur = probe.as_path();
-    loop {
-        let meta = std::fs::symlink_metadata(cur)
-            .map_err(|_| "path component unavailable".to_string())?;
+        };
         if is_symlink_or_reparse(&meta) {
             return Err("refusing symlink or junction".to_string());
         }
-        let cur_canon = std::fs::canonicalize(cur)
-            .map_err(|_| "cannot canonicalize target path".to_string())?;
-        if paths_equal_components(&cur_canon, &canon_root) {
-            break;
-        }
-        let Some(parent) = cur.parent() else {
-            return Err("refusing symlink or junction".to_string());
-        };
-        if parent == cur {
-            return Err("refusing symlink or junction".to_string());
-        }
-        cur = parent;
     }
 
-    if !missing_tail.is_empty() {
-        return Err("path component missing".to_string());
+    let canon_target =
+        std::fs::canonicalize(&cur).map_err(|_| "cannot canonicalize target path".to_string())?;
+    if !path_starts_with_exact_components(&canon_target, &canon_root) {
+        return Err("canonical path outside profile boundary".to_string());
     }
-
-    Ok(canon_ancestor)
+    Ok(canon_target)
 }
 
 fn verify_profile_dir_not_symlink_inner(dir: &Path) -> Result<PathBuf, String> {
@@ -1315,17 +1371,31 @@ pub(crate) fn verify_user_selected_profile_dir(dir: &Path) -> Result<PathBuf, St
     verify_profile_dir_not_symlink_inner(dir)
 }
 
+fn is_forbidden_credential_filename_raw(name: &str) -> bool {
+    if is_forbidden_credential_file(name) {
+        return true;
+    }
+    let base = name.split(':').next().unwrap_or(name);
+    let stripped = base.trim_end_matches(['.', ' ']);
+    !stripped.is_empty() && is_forbidden_credential_file(stripped)
+}
+
 pub(crate) fn read_bounded_jailed_file(
     jail_root: &Path,
     path: &Path,
     max_bytes: u64,
 ) -> Result<Vec<u8>, String> {
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && is_forbidden_credential_file(name)
+        && is_forbidden_credential_filename_raw(name)
     {
         return Err("credential files are never read".to_string());
     }
     let safe_path = resolve_jailed_path(jail_root, path)?;
+    if let Some(canon_name) = safe_path.file_name().and_then(|n| n.to_str())
+        && is_forbidden_credential_file(canon_name)
+    {
+        return Err("credential files are never read".to_string());
+    }
     let meta =
         std::fs::symlink_metadata(&safe_path).map_err(|_| "file unavailable".to_string())?;
     if is_symlink_or_reparse(&meta) || !meta.is_file() {
