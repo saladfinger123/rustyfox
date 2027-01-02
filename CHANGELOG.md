@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.5.0] - 2027-01-02
+
+### Added
+- **Full HTML Signatures & Inline Logos (Schema v20)**:
+  - Upgraded the signature system to preserve full HTML signatures and embed logo/raster images inline (`cid:` deduplication) when sending, with isolated visual/source editing, paste and `.html` file import, per-signature separator toggle, and atomic signature blocks in Compose. Remote images in signatures are not downloaded automatically.
+- **Scheduled Send & No-Reply Follow-Up Reminders (Schema v21)**:
+  - Added user-scheduled sending with dedicated queue management, reschedule/send-now/cancel controls, and startup recovery for interrupted schedules (requires RustyFox Desktop to stay running at the scheduled time).
+  - Added no-reply follow-up reminders with queue views, snooze/done/cancel actions, and automatic cancellation when a matching reply arrives.
+- **Meeting Invite Cards (Schema v23)**:
+  - Added read-only meeting invite cards in the reading pane parsed locally from RFC 5545 calendar invites (with time zone, recurrence, update/cancel tracking, and open-with-system-calendar support; read-only display without RSVP or calendar writes).
+  - Exposed read-only `calendar_event` metadata in MCP `get_message` (treated as untrusted external data, parsed strictly from local `.eml` after authorization and privacy checks).
+- **Windows Taskbar Unread Badge**:
+  - Added a configurable Windows taskbar unread overlay badge (`count` / `dot` / `off`) synced with inbox unread counts.
+- **Always-On Tracking Pixel Blocking**:
+  - Added always-on blocking of tracking pixels across the reading pane, print output, and quoted replies.
+- **Hide Recent Verification-Code & Login-Link Emails from AI by Default (Schema v22)**:
+  - Enabled `hide_auth_messages = true` by default in `mcp_policy.toml` to hide recent (last 30 days) verification-code, one-time login-link, and password-reset emails (plus drafts referencing them) from MCP tools and resources. Classification uses best-effort local heuristics and may have omissions; users can manage the switch in **Settings -> MCP & Security**.
+- **MCP & Skill Sync**:
+  - MCP remains at **24 tools**; `skills/rustyfox/SKILL.md` updated to `0.5.0` with updated guidance on HTML signatures, scheduled send/follow-up boundaries, auth-message hiding, and read-only `calendar_event`.
+
+### Fixed
+- **Security & Stability Hardening**:
+  - Resolved multiple security and stability issues across email/signature sanitization, client import path validation, account/outbox handling, and MCP authorization boundaries. Upgrading promptly is recommended.
+
+### Upgrade & Rollback Notes
+- **Database Schema Upgrade (v19 -> v23)**: Launching `v0.5.0` automatically upgrades `rustyfox.db` to schema **v23** (migrations `0020`–`0023`). Once upgraded, the database **cannot be rolled back directly** to `v0.4.x` or earlier.
+- **First Launch Performance**: On large mailboxes, the first launch after upgrading may take slightly longer while migration and recent-mail backfill complete.
+- **Backup Recommendation**: Back up `rustyfox.db` (`%LOCALAPPDATA%\dev.rustyfox.mail\rustyfox.db` or legacy `%LOCALAPPDATA%\RustyFox\rustyfox.db`) and `mcp_policy.toml` (`%APPDATA%\RustyFox\mcp_policy.toml`) manually before upgrading.
+
 ## [0.4.4] - 2027-01-01
 
 ### Added
