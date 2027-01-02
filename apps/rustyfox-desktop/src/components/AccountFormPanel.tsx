@@ -13,7 +13,9 @@ import {
   Info,
   KeyRound,
   Loader2,
+  PenLine,
   PlugZap,
+  Plus,
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -40,9 +42,16 @@ import type {
   PendingAccountSetup,
   ProviderPreset,
   RetentionPolicy,
+  Signature,
   SyncDownloadScope,
   SyncTimeWindow,
 } from "../types";
+import {
+  buildSignatureIframeSrcDoc,
+  countMissingSignatureImages,
+  plainTextToSignatureHtml,
+  resolveDefaultSignature,
+} from "../utils/signatures";
 import { getPreviewQueryParam } from "../utils/mail";
 import { ProviderLogo } from "./ProviderLogo";
 import { isValidRecipientEntry } from "./RecipientInput";
@@ -187,9 +196,14 @@ export interface AccountFormPanelProps {
   backLabel?: string;
   folders: Folder[];
   signatures: Record<string, string>;
+  namedSignatures?: Signature[];
   syncPolicies?: Record<string, AccountSyncPolicy>;
   onCancel: () => void;
   onOpenImportClients?: () => void;
+  onOpenSignatureSettings?: (opts: {
+    signatureId?: string | null;
+    createForAccountId?: string | null;
+  }) => void;
   onAccountSaved: (account: Account, isNew: boolean) => void;
   onSignatureSaved: () => void;
   onPolicySaved?: () => void;
@@ -205,14 +219,6 @@ function prefillClientLabel(kind: PendingAccountSetup["source_client"]): string 
     case "sea_monkey":
       return "SeaMonkey";
   }
-}
-
-function escapeHtmlBasic(text: string): string {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("\n", "<br>");
 }
 
 /**
@@ -240,9 +246,11 @@ export function AccountFormPanel({
   backLabel,
   folders,
   signatures,
+  namedSignatures = [],
   syncPolicies,
   onCancel,
   onOpenImportClients,
+  onOpenSignatureSettings,
   onAccountSaved,
   onSignatureSaved,
   onPolicySaved,
@@ -353,7 +361,8 @@ export function AccountFormPanel({
     editingAccount ? (signatures[editingAccount.id] ?? "") : (prefill?.signature_text ?? ""),
   );
   const [sigHtmlDraft] = useState<string | null>(() => prefill?.signature_html ?? null);
-  const [sigEdited, setSigEdited] = useState(false);
+  const [importPrefillSig, setImportPrefillSig] = useState(true);
+  const [sigChooserOpen, setSigChooserOpen] = useState(false);
   const [savingSig, setSavingSig] = useState(false);
 
   const [syncPolicyDraft, setSyncPolicyDraft] = useState<AccountSyncPolicy>(() =>
@@ -1105,20 +1114,22 @@ export function AccountFormPanel({
         sync_policy: syncPolicyDraft,
       });
       const plainSig = sigDraft.trim();
-      const useOriginalHtml = !sigEdited && Boolean(sigHtmlDraft);
+      const useOriginalHtml = Boolean(sigHtmlDraft);
       let sigSavedOk = true;
-      if (plainSig || useOriginalHtml) {
+      if (importPrefillSig && (plainSig || useOriginalHtml)) {
         try {
-          await api.setAccountSignature(acct.id, plainSig);
+          if (plainSig && !useOriginalHtml) {
+            await api.setAccountSignature(acct.id, plainSig);
+          }
           await api.upsertSignature({
             name: acct.display_name || acct.email,
             account_id: acct.id,
             html_body:
-              useOriginalHtml && sigHtmlDraft ? sigHtmlDraft : escapeHtmlBasic(plainSig),
+              useOriginalHtml && sigHtmlDraft ? sigHtmlDraft : plainTextToSignatureHtml(plainSig),
             text_body: plainSig,
             is_default_new: true,
             is_default_reply: true,
-            sanitize_strict: useOriginalHtml,
+            include_separator: !useOriginalHtml,
           });
           onSignatureSaved();
         } catch (sigErr) {
@@ -1200,10 +1211,6 @@ export function AccountFormPanel({
         if (isImap && overridesPayload) {
           await api.setFolderRoleOverrides(editingAccount.id, overridesPayload);
         }
-        if (isImap && sigDraft !== (signatures[editingAccount.id] ?? "")) {
-          await api.setAccountSignature(editingAccount.id, sigDraft);
-          onSignatureSaved();
-        }
         toast.success(t("acct.updated", { email: updated.email }));
         onPolicySaved?.();
         onAccountSaved(updated, false);
@@ -1273,20 +1280,22 @@ export function AccountFormPanel({
         sync_policy: syncPolicyDraft,
       });
       const plainSig = sigDraft.trim();
-      const useOriginalHtml = !sigEdited && Boolean(sigHtmlDraft);
+      const useOriginalHtml = Boolean(sigHtmlDraft);
       let sigSavedOk = true;
-      if (plainSig || useOriginalHtml) {
+      if (importPrefillSig && (plainSig || useOriginalHtml)) {
         try {
-          await api.setAccountSignature(acct.id, plainSig);
+          if (plainSig && !useOriginalHtml) {
+            await api.setAccountSignature(acct.id, plainSig);
+          }
           await api.upsertSignature({
             name: acct.display_name || acct.email,
             account_id: acct.id,
             html_body:
-              useOriginalHtml && sigHtmlDraft ? sigHtmlDraft : escapeHtmlBasic(plainSig),
+              useOriginalHtml && sigHtmlDraft ? sigHtmlDraft : plainTextToSignatureHtml(plainSig),
             text_body: plainSig,
             is_default_new: true,
             is_default_reply: true,
-            sanitize_strict: useOriginalHtml,
+            include_separator: !useOriginalHtml,
           });
           onSignatureSaved();
         } catch (sigErr) {
@@ -1310,21 +1319,68 @@ export function AccountFormPanel({
     }
   };
 
-  const handleSaveSignatureOnly = () => {
+  const handleConvertLegacySignature = async () => {
+    if (!editingAccount) return;
+    const legacyText = (signatures[editingAccount.id] ?? "").trim();
+    if (!legacyText) return;
+    setSavingSig(true);
+    try {
+      const created = await api.upsertSignature({
+        id: null,
+        name: editingAccount.display_name || editingAccount.email,
+        account_id: editingAccount.id,
+        html_body: plainTextToSignatureHtml(legacyText),
+        text_body: legacyText,
+        is_default_new: true,
+        is_default_reply: true,
+        include_separator: true,
+      });
+      await api.setAccountSignature(editingAccount.id, "");
+      onSignatureSaved();
+      toast.success(t("acct.sigConverted", { name: created.name }));
+      onOpenSignatureSettings?.({ signatureId: created.id });
+    } catch (err) {
+      toast.error(t("acct.saveSigFailed", { err: String(err) }));
+    } finally {
+      setSavingSig(false);
+    }
+  };
+
+  const handleQuickAssignSignature = async (sigId: string) => {
     if (!editingAccount) return;
     setSavingSig(true);
-    void api
-      .setAccountSignature(editingAccount.id, sigDraft)
-      .then(() => {
-        toast.success(t("acct.sigSaved"));
+    try {
+      const targetSig = namedSignatures.find((s) => s.id === sigId);
+      if (!sigId) {
+        await api.setDefaultSignature(editingAccount.id, "new", null);
+        await api.setDefaultSignature(editingAccount.id, "reply", null);
+      } else if (targetSig && targetSig.account_id === editingAccount.id) {
+        await api.setDefaultSignature(editingAccount.id, "new", targetSig.id);
+        await api.setDefaultSignature(editingAccount.id, "reply", targetSig.id);
+      } else if (targetSig) {
+        const bound = await api.upsertSignature({
+          id: null,
+          name: targetSig.name,
+          account_id: editingAccount.id,
+          html_body: targetSig.html_body,
+          text_body: targetSig.text_body,
+          is_default_new: true,
+          is_default_reply: true,
+          include_separator: targetSig.include_separator,
+        });
+        toast.success(t("acct.sigAssigned", { name: bound.name }));
         onSignatureSaved();
-      })
-      .catch((err) => {
-        toast.error(t("acct.saveSigFailed", { err: String(err) }));
-      })
-      .finally(() => {
-        setSavingSig(false);
-      });
+        setSigChooserOpen(false);
+        return;
+      }
+      onSignatureSaved();
+      setSigChooserOpen(false);
+      toast.success(t("sig.defaultNewUpdated"));
+    } catch (err) {
+      toast.error(t("acct.saveSigFailed", { err: String(err) }));
+    } finally {
+      setSavingSig(false);
+    }
   };
 
   const passwordLabel = editingAccount
@@ -2425,7 +2481,7 @@ export function AccountFormPanel({
                     placeholder={t("acct.displayNamePlaceholder")}
                   />
                 </div>
-                {prefill && (
+                {prefill && (Boolean(sigHtmlDraft) || sigDraft.trim().length > 0 || prefill.external_signature_skipped) && (
                   <div className="rf-field">
                     <label htmlFor={signatureInputId}>{t("acct.prefillSignatureLabel")}</label>
                     {prefill.external_signature_skipped && (
@@ -2433,19 +2489,36 @@ export function AccountFormPanel({
                         {t("acct.prefillExternalSigSkipped")}
                       </span>
                     )}
-                    <textarea
-                      id={signatureInputId}
-                      className="rf-input"
-                      rows={3}
-                      style={{ height: "auto", padding: "7px 9px", resize: "vertical" }}
-                      value={sigDraft}
-                      disabled={busy}
-                      onChange={(e) => {
-                        setSigDraft(e.target.value);
-                        setSigEdited(true);
-                      }}
-                      placeholder={t("acct.sendSigPlaceholder")}
-                    />
+                    {(Boolean(sigHtmlDraft) || sigDraft.trim().length > 0) && (
+                      <div className="rf-acct-sig-card">
+                        <label className="rf-inline-check" htmlFor={signatureInputId}>
+                          <input
+                            id={signatureInputId}
+                            type="checkbox"
+                            checked={importPrefillSig}
+                            disabled={busy}
+                            onChange={(e) => setImportPrefillSig(e.target.checked)}
+                          />
+                          <span>{t("acct.prefillImportSigCheck")}</span>
+                        </label>
+                        {sigHtmlDraft && countMissingSignatureImages(sigHtmlDraft) > 0 && (
+                          <div className="rf-acct-field-hint">
+                            {t("acct.prefillMissingImagesHint", {
+                              count: countMissingSignatureImages(sigHtmlDraft),
+                            })}
+                          </div>
+                        )}
+                        <iframe
+                          className="rf-acct-sig-preview-frame"
+                          title={t("acct.prefillSignatureLabel")}
+                          sandbox="allow-same-origin"
+                          srcDoc={buildSignatureIframeSrcDoc(
+                            sigHtmlDraft || plainTextToSignatureHtml(sigDraft),
+                            { editable: false, minHeightPx: 68, padding: "8px 10px" },
+                          )}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
                 {renderServerFields()}
@@ -2508,35 +2581,169 @@ export function AccountFormPanel({
 
               {errorState?.category === "auth" && <InlineErrorBox error={errorState} t={t} />}
 
-              {/* Plaintext signature moved from account list into Edit view */}
-              <div className="rf-acct-subsection">
-                <div className="rf-acct-subsection-head">
-                  <div>
-                    <label htmlFor={signatureInputId} className="rf-acct-subsection-title">
-                      {t("acct.sendSigLabel")}
-                    </label>
-                    <div className="rf-acct-field-hint">{t("acct.sigLegacyHint")}</div>
+              {/* Account Signature preview + direct jump to rich signature editor */}
+              {(() => {
+                const activeNewSig = resolveDefaultSignature(namedSignatures, editingAccount.id, "new");
+                const activeReplySig = resolveDefaultSignature(namedSignatures, editingAccount.id, "reply");
+                const activeSig = activeNewSig ?? activeReplySig;
+                const legacyPlain = (signatures[editingAccount.id] ?? "").trim();
+                const selectableSigs = namedSignatures.filter(
+                  (s) => s.account_id === editingAccount.id || s.account_id === null,
+                );
+                const previewHtml = activeSig
+                  ? activeSig.html_body.trim() || plainTextToSignatureHtml(activeSig.text_body)
+                  : legacyPlain
+                    ? plainTextToSignatureHtml(legacyPlain)
+                    : "";
+                return (
+                  <div className="rf-acct-subsection">
+                    <div className="rf-acct-subsection-head">
+                      <div>
+                        <span className="rf-acct-subsection-title">
+                          {t("acct.sendSigLabel")}
+                        </span>
+                        <div className="rf-acct-field-hint">
+                          {activeSig
+                            ? t("acct.sigActiveSummary", {
+                                name: activeSig.name,
+                                scope:
+                                  activeSig.account_id === editingAccount.id
+                                    ? t("acct.sigScopeAccount")
+                                    : t("sig.globalBadge"),
+                              })
+                            : legacyPlain
+                              ? t("acct.sigLegacyActiveHint")
+                              : t("acct.sigNoneHint")}
+                        </div>
+                      </div>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                        {activeSig ? (
+                          <>
+                            <button
+                              type="button"
+                              className="rf-btn-secondary"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              onClick={() =>
+                                onOpenSignatureSettings?.({ signatureId: activeSig.id })
+                              }
+                            >
+                              <PenLine size={12} aria-hidden="true" />
+                              <span>{t("acct.editSigBtn")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="rf-btn-secondary"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              onClick={() => setSigChooserOpen((v) => !v)}
+                            >
+                              <span>{t("acct.chooseSigBtn")}</span>
+                            </button>
+                          </>
+                        ) : legacyPlain ? (
+                          <>
+                            <button
+                              type="button"
+                              className="rf-btn-primary"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              disabled={savingSig}
+                              onClick={() => void handleConvertLegacySignature()}
+                            >
+                              <PenLine size={12} aria-hidden="true" />
+                              <span>{t("acct.convertLegacySigBtn")}</span>
+                            </button>
+                            {selectableSigs.length > 0 && (
+                              <button
+                                type="button"
+                                className="rf-btn-secondary"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                onClick={() => setSigChooserOpen((v) => !v)}
+                              >
+                                <span>{t("acct.chooseSigBtn")}</span>
+                              </button>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="rf-btn-secondary"
+                              style={{ height: 26, fontSize: 11.5 }}
+                              onClick={() =>
+                                onOpenSignatureSettings?.({
+                                  createForAccountId: editingAccount.id,
+                                })
+                              }
+                            >
+                              <Plus size={12} aria-hidden="true" />
+                              <span>{t("acct.createSigBtn")}</span>
+                            </button>
+                            {selectableSigs.length > 0 && (
+                              <button
+                                type="button"
+                                className="rf-btn-secondary"
+                                style={{ height: 26, fontSize: 11.5 }}
+                                onClick={() => setSigChooserOpen((v) => !v)}
+                              >
+                                <span>{t("acct.chooseSigBtn")}</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {sigChooserOpen && (
+                      <div className="rf-acct-sig-chooser">
+                        <select
+                          id={signatureInputId}
+                          className="rf-input"
+                          aria-label={t("acct.chooseSigBtn")}
+                          disabled={savingSig}
+                          value={activeSig?.id ?? ""}
+                          onChange={(e) => void handleQuickAssignSignature(e.target.value)}
+                        >
+                          <option value="">{t("compose.noSig")}</option>
+                          {selectableSigs.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                              {s.account_id === null ? t("sig.globalParen") : ""}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="rf-btn-secondary"
+                          style={{ height: 28, fontSize: 11.5, flexShrink: 0 }}
+                          onClick={() =>
+                            onOpenSignatureSettings?.({
+                              createForAccountId: editingAccount.id,
+                            })
+                          }
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          <span>{t("acct.createSigBtn")}</span>
+                        </button>
+                      </div>
+                    )}
+
+                    {previewHtml && (
+                      <div className="rf-acct-sig-card">
+                        <iframe
+                          className="rf-acct-sig-preview-frame"
+                          title={t("acct.sigPreviewTitle")}
+                          sandbox="allow-same-origin"
+                          srcDoc={buildSignatureIframeSrcDoc(previewHtml, {
+                            includeSeparator: activeSig ? activeSig.include_separator : true,
+                            editable: false,
+                            minHeightPx: 72,
+                            padding: "8px 10px",
+                          })}
+                        />
+                      </div>
+                    )}
                   </div>
-                  <button
-                    type="button"
-                    className="rf-btn-secondary"
-                    style={{ height: 26, fontSize: 11.5, flexShrink: 0 }}
-                    disabled={savingSig}
-                    onClick={handleSaveSignatureOnly}
-                  >
-                    {savingSig ? t("common.saving") : t("acct.saveSigBtn")}
-                  </button>
-                </div>
-                <textarea
-                  id={signatureInputId}
-                  className="rf-input"
-                  rows={3}
-                  style={{ height: "auto", padding: "7px 9px", resize: "vertical" }}
-                  value={sigDraft}
-                  onChange={(e) => setSigDraft(e.target.value)}
-                  placeholder={t("acct.sendSigPlaceholder")}
-                />
-              </div>
+                );
+              })()}
 
               {renderServerFields()}
               {renderSyncPolicyFields()}

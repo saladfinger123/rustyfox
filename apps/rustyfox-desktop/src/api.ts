@@ -60,6 +60,7 @@ import type {
   SearchLocalCoverage,
   ShellStatus,
   Signature,
+  SanitizedSignatureResult,
   SyncSummary,
   ThreadItem,
   TnefListing,
@@ -948,10 +949,26 @@ export const api = {
     text_body: string;
     is_default_new?: boolean;
     is_default_reply?: boolean;
+    include_separator?: boolean | null;
     sanitize_strict?: boolean | null;
   }): Promise<Signature> {
     if (isTauriRuntime()) return commands.upsertSignature(input);
     return (await getPreviewApi()).upsertSignature(input);
+  },
+
+  async sanitizeSignatureHtml(rawHtml: string): Promise<SanitizedSignatureResult> {
+    if (isTauriRuntime()) return commands.sanitizeSignatureHtmlUi(rawHtml);
+    return (await getPreviewApi()).sanitizeSignatureHtml(rawHtml);
+  },
+
+  async validateSignatureImage(dataUri: string): Promise<string> {
+    if (isTauriRuntime()) return commands.validateSignatureImageUi(dataUri);
+    return (await getPreviewApi()).validateSignatureImage(dataUri);
+  },
+
+  async importSignatureHtmlFile(path: string): Promise<SanitizedSignatureResult> {
+    if (isTauriRuntime()) return commands.importSignatureHtmlFile(path);
+    return (await getPreviewApi()).importSignatureHtmlFile(path);
   },
 
   deleteSignature: bridge("deleteSignature"),
@@ -995,7 +1012,9 @@ export const api = {
 
   exportContactsVcf: bridge("exportContactsVcf"),
 
-  async pickPath(kind: "mbox-file" | "folder" | "save-mbox" | "vcf-file" | "save-vcf"): Promise<string | null> {
+  async pickPath(
+    kind: "mbox-file" | "folder" | "save-mbox" | "vcf-file" | "save-vcf" | "html-file",
+  ): Promise<string | null> {
     if (isTauriRuntime()) return commands.pickDialogPath(kind, null, null);
     return (await getPreviewApi()).pickPath(kind);
   },

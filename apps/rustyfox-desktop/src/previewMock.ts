@@ -49,6 +49,7 @@ import type {
   SearchMatchField,
   SearchWarning,
   ShellStatus,
+  SanitizedSignatureResult,
   Signature,
   SyncSummary,
   ThreadItem,
@@ -871,25 +872,46 @@ function deliverPreviewOutbox(outboxId: string): boolean {
   return true;
 }
 
+const PREVIEW_NORTHSTAR_LOGO_PNG =
+  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHgAAAAoCAYAAAA16j4lAAAA40lEQVR42u3b3QnCMBSA0T67gBO4hHM4giO4heu4X0REKCK1f9F703Phey89LQk07UopndrNTQAswIoPvD+cSo1ux93ogCQEnoIMJCnwWGQgiYHHIANJDvwNGUgDwEPIQAIDP2Yp8tCF/vIBzN7qwP1Zggw4IPCnmYsMuEHgPjLgRoFfyIAbBn6/MAXZRQMGDDgD8BoDOCjwmjMXeMpnx2z9FbjGAA4E7A3eAHCENRiwXbQAAwYMGDDgCsDny7XoGWDAMU50AE4CPOdMljW44VOVgAELsAALMGDA/vAXYAFWDeA79G8kAxU3nIgAAAAASUVORK5CYII=";
+
+const PREVIEW_BUSINESS_SIG_HTML = `<table cellpadding="0" cellspacing="0" border="0" width="520" bgcolor="#ffffff" style="border-collapse: collapse; font-family: 'Segoe UI', Arial, 'Microsoft YaHei', sans-serif; color: #1f2937;"><tbody><tr><td width="136" valign="top" align="left" style="padding: 4px 14px 4px 0; border-right: 2px solid #b43a0a;"><img src="${PREVIEW_NORTHSTAR_LOGO_PNG}" width="120" height="40" alt="Northstar Process Ltd." style="display: block; border: 0;"></td><td valign="top" style="padding-left: 14px;"><table cellpadding="0" cellspacing="0" border="0" width="100%"><tbody><tr><td style="font-size: 15px; font-weight: bold; color: #172554; padding-bottom: 2px;">Lin Chen · 林晨</td></tr><tr><td style="font-size: 12px; color: #475569; padding-bottom: 6px;">Principal Systems Engineer · Northstar Process Ltd.</td></tr><tr><td style="font-size: 12px; color: #334155;">Tel: +1 555-0142 &nbsp;|&nbsp; <a href="https://northstar.example.com" rel="noopener noreferrer" style="color: #0b63a8; text-decoration: none;">northstar.example.com</a></td></tr></tbody></table></td></tr></tbody></table>`;
+
+const PREVIEW_MISSING_IMG_SIG_HTML = `<table cellpadding="0" cellspacing="0" border="0" width="480" style="border-collapse: collapse; font-family: Arial, sans-serif;"><tbody><tr><td width="132" valign="top" style="padding-right: 12px;"><img data-rf-missing-img="1" data-rf-missing-reason="remote" width="120" height="40" alt="Northstar Logo (点击补图)" style="display: block; border: 0;"></td><td valign="top" style="padding-left: 12px; border-left: 2px solid #b43a0a;"><div style="font-size: 14px; font-weight: bold; color: #172554;">Alex Rivera</div><div style="font-size: 12px; color: #475569;">Operations Lead · Beacon Energy</div><div style="font-size: 12px; color: #0b63a8;"><a href="https://beacon.example.com" rel="noopener noreferrer" style="color: #0b63a8;">beacon.example.com</a></div></td></tr></tbody></table>`;
+
 let previewNamedSignatures: Signature[] = [
   {
     id: "sig_demo_formal",
-    name: "正式商务",
+    name: "正式商务（含 Logo 表格）",
     account_id: "demo_acc_1",
-    html_body: "<p><strong>Sam</strong> · RustyFox</p><p>demo@rustyfox.local</p>",
-    text_body: "Sam · RustyFox\ndemo@rustyfox.local",
+    html_body: PREVIEW_BUSINESS_SIG_HTML,
+    text_body:
+      "Lin Chen · 林晨\nPrincipal Systems Engineer · Northstar Process Ltd.\nTel: +1 555-0142 | northstar.example.com",
     is_default_new: true,
     is_default_reply: false,
+    include_separator: false,
     updated_at: 1797759000,
+  },
+  {
+    id: "sig_demo_missing",
+    name: "待补图商务签名",
+    account_id: "demo_acc_1",
+    html_body: PREVIEW_MISSING_IMG_SIG_HTML,
+    text_body: "Alex Rivera\nOperations Lead · Beacon Energy\nbeacon.example.com",
+    is_default_new: false,
+    is_default_reply: false,
+    include_separator: false,
+    updated_at: 1797758900,
   },
   {
     id: "sig_demo_short",
     name: "回复简洁",
     account_id: null,
-    html_body: "<p>祝好，<br/>Sam</p>",
-    text_body: "祝好，\nSam",
+    html_body: "<p>祝好，<br/>Lin Chen</p>",
+    text_body: "祝好，\nLin Chen",
     is_default_new: false,
     is_default_reply: true,
+    include_separator: true,
     updated_at: 1797759000,
   },
 ];
@@ -3924,15 +3946,24 @@ export const previewApi = {
     text_body: string;
     is_default_new?: boolean;
     is_default_reply?: boolean;
+    include_separator?: boolean | null;
+    sanitize_strict?: boolean | null;
   }): Promise<Signature> {
+    const { localSanitizeSignatureHtml } = await import("./utils/signatures");
+    const sanitized = localSanitizeSignatureHtml(input.html_body);
+    const existing = input.id
+      ? previewNamedSignatures.find((s) => s.id === input.id)
+      : undefined;
     const sig: Signature = {
       id: input.id || `sig_${Date.now()}`,
       name: input.name.trim() || "未命名签名",
       account_id: input.account_id || null,
-      html_body: input.html_body,
-      text_body: input.text_body,
+      html_body: sanitized.html_body,
+      text_body: sanitized.text_body || input.text_body,
       is_default_new: Boolean(input.is_default_new),
       is_default_reply: Boolean(input.is_default_reply),
+      include_separator:
+        input.include_separator ?? existing?.include_separator ?? false,
       updated_at: Math.floor(Date.now() / 1000),
     };
     if (sig.is_default_new) {
@@ -3949,6 +3980,29 @@ export const previewApi = {
     if (idx >= 0) previewNamedSignatures[idx] = sig;
     else previewNamedSignatures.unshift(sig);
     return sig;
+  },
+
+  async sanitizeSignatureHtml(rawHtml: string): Promise<SanitizedSignatureResult> {
+    const { localSanitizeSignatureHtml } = await import("./utils/signatures");
+    return localSanitizeSignatureHtml(rawHtml);
+  },
+
+  async validateSignatureImage(dataUri: string): Promise<string> {
+    const trimmed = dataUri.trim();
+    if (!/^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,/i.test(trimmed)) {
+      throw new Error("Only PNG, JPEG, GIF, WebP, or BMP raster images are supported");
+    }
+    return trimmed;
+  },
+
+  async importSignatureHtmlFile(_path: string): Promise<SanitizedSignatureResult> {
+    return {
+      html_body: PREVIEW_BUSINESS_SIG_HTML,
+      text_body:
+        "Lin Chen · 林晨\nPrincipal Systems Engineer · Northstar Process Ltd.\nTel: +1 555-0142 | northstar.example.com",
+      missing_image_count: 0,
+      warnings: [],
+    };
   },
 
   async deleteSignature(signatureId: string): Promise<boolean> {
@@ -4041,7 +4095,9 @@ export const previewApi = {
     return previewContacts.length;
   },
 
-  async pickPath(kind: "mbox-file" | "folder" | "save-mbox" | "vcf-file" | "save-vcf"): Promise<string | null> {
+  async pickPath(
+    kind: "mbox-file" | "folder" | "save-mbox" | "vcf-file" | "save-vcf" | "html-file",
+  ): Promise<string | null> {
     return null;
   },
 

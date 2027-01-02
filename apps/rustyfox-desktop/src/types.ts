@@ -74,6 +74,7 @@ import type {
   RenderedMessage_Serialize,
   ResetRoleOverride,
   RetentionPolicy,
+  SanitizedSignatureResult,
   SavedSearchScopeStatus,
   SavedSearch_Serialize,
   ScheduledSendOutput,
@@ -151,6 +152,7 @@ export type {
   ProviderPreset,
   ResetRoleOverride,
   RetentionPolicy,
+  SanitizedSignatureResult,
   SavedSearchScopeStatus,
   ScheduledSendOutput,
   SearchMatchContext,
@@ -234,6 +236,11 @@ export type BulkQueryAction =
   | "remove_label"
   | "delete_permanent";
 export type Signature = Signature_Serialize;
+export interface SignatureFocusTarget {
+  signatureId?: string | null;
+  createForAccountId?: string | null;
+  nonce: number;
+}
 export type SyncSummary = SyncSummary_Serialize;
 export type ThreadItem = ThreadItem_Serialize;
 export type ThreadSummary = ThreadSummary_Serialize;

@@ -22,6 +22,7 @@ import type {
   ImportProgress,
   ImportStats,
   PendingAccountSetup,
+  Signature,
 } from "../types";
 import { getPreviewQueryParam } from "../utils/mail";
 import { AccountFormPanel, formatSyncPolicySummary } from "./AccountFormPanel";
@@ -34,8 +35,13 @@ interface AccountsAndArchiveTabProps {
   accounts: Account[];
   folders: Folder[];
   signatures: Record<string, string>;
+  namedSignatures?: Signature[];
   syncPolicies?: Record<string, AccountSyncPolicy>;
   onChangeSection: (section: "accounts" | "archive") => void;
+  onOpenSignatureSettings?: (opts: {
+    signatureId?: string | null;
+    createForAccountId?: string | null;
+  }) => void;
   onDataChanged: () => void;
   onSignatureSaved: () => void;
   onPolicySaved?: () => void;
@@ -46,14 +52,20 @@ export function AccountsAndArchiveTab({
   accounts,
   folders,
   signatures,
+  namedSignatures = [],
   syncPolicies,
   onChangeSection,
+  onOpenSignatureSettings,
   onDataChanged,
   onSignatureSaved,
   onPolicySaved,
 }: AccountsAndArchiveTabProps) {
   const { t, lang } = useI18n();
-  const [editingAccount, setEditingAccount] = useState<Account | null>(null);
+  const [editingAccount, setEditingAccount] = useState<Account | null>(() =>
+    getPreviewQueryParam("acctMode") === "edit"
+      ? accounts.find((a) => a.kind === "imap") ?? null
+      : null,
+  );
   const [prefillPending, setPrefillPending] = useState<PendingAccountSetup | null>(null);
   const [persistedImportResult, setPersistedImportResult] =
     useState<ClientImportResult | null>(null);
@@ -366,6 +378,7 @@ export function AccountsAndArchiveTab({
               }
               folders={folders}
               signatures={signatures}
+              namedSignatures={namedSignatures}
               syncPolicies={syncPolicies}
               onCancel={closeAccountForm}
               onOpenImportClients={() => {
@@ -374,6 +387,7 @@ export function AccountsAndArchiveTab({
                 setAccountFormOpen(false);
                 onChangeSection("archive");
               }}
+              onOpenSignatureSettings={onOpenSignatureSettings}
               onAccountSaved={(saved, isNew) => {
                 const fromPending = prefillPending;
                 setEditingAccount(null);

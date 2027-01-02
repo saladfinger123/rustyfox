@@ -43,6 +43,7 @@ import type {
   ShellStatus,
   ShortcutScheme,
   Signature,
+  SignatureFocusTarget,
   ThemePreference,
   UndoSendSecs,
   UpdateCheckResult,
@@ -58,6 +59,7 @@ interface SettingsTabProps {
   folders?: Folder[];
   hiddenFolderIds?: Record<string, string[]>;
   signatures: Signature[];
+  signatureFocusTarget?: SignatureFocusTarget | null;
   labels: LabelWithCounts[];
   trustedSenders: string[];
   remoteImagePolicy?: RemoteImagePolicy;
@@ -211,6 +213,7 @@ export function SettingsTab({
   folders = [],
   hiddenFolderIds = {},
   signatures,
+  signatureFocusTarget,
   labels,
   trustedSenders,
   remoteImagePolicy = "trusted_only",
@@ -1184,6 +1187,7 @@ export function SettingsTab({
                   <SignatureManager
                     accounts={accounts}
                     signatures={signatures}
+                    focusTarget={signatureFocusTarget}
                     onChanged={onRefreshSignatures}
                   />
                 </div>

@@ -1,167 +1,131 @@
 import { useEffect, useRef, useState } from "react";
-import { Node as TiptapNode, mergeAttributes } from "@tiptap/core";
-import { EditorContent, useEditor, useEditorState } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import {
-  Bold,
-  Code,
-  Copy,
-  Image as ImageIcon,
-  Italic,
-  Link2,
-  List,
-  ListOrdered,
-  Minus,
-  Plus,
-  Save,
-  Trash2,
-  Underline as UnderlineIcon,
-} from "lucide-react";
+import { Copy, Plus, Save, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "../api";
 import { useI18n } from "../i18n";
-import type { Account, Signature } from "../types";
+import type { Account, Signature, SignatureFocusTarget } from "../types";
+import { getPreviewQueryParam } from "../utils/mail";
+import { signatureHtmlToText } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { RichSignatureEditor } from "./RichSignatureEditor";
 
 interface SignatureManagerProps {
   accounts: Account[];
   signatures: Signature[];
+  focusTarget?: SignatureFocusTarget | null;
   onChanged: () => Promise<void>;
 }
-
-const SigInlineImage = TiptapNode.create({
-  name: "inlineImage",
-  inline: true,
-  group: "inline",
-  draggable: true,
-  addAttributes() {
-    return {
-      src: { default: null },
-      alt: { default: "" },
-    };
-  },
-  parseHTML() {
-    return [{ tag: "img[src]" }];
-  },
-  renderHTML({ HTMLAttributes }) {
-    return ["img", mergeAttributes(HTMLAttributes, { class: "rf-inline-img" })];
-  },
-});
 
 export function SignatureManager({
   accounts,
   signatures,
+  focusTarget,
   onChanged,
 }: SignatureManagerProps) {
   const { t } = useI18n();
   const sendableAccounts = accounts.filter((a) => a.kind === "imap");
-  const [selectedId, setSelectedId] = useState<string | null>(signatures[0]?.id ?? null);
+  const sigPreviewParam = getPreviewQueryParam("sigMode");
+  const initialSelected = (() => {
+    if (sigPreviewParam === "missing") {
+      return signatures.find((s) => s.id === "sig_demo_missing")?.id ?? signatures[0]?.id ?? null;
+    }
+    return signatures[0]?.id ?? null;
+  })();
+
+  const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const [name, setName] = useState("");
   const [accountId, setAccountId] = useState<string>("");
+  const [htmlBody, setHtmlBody] = useState<string>("");
+  const [originalHtmlBody, setOriginalHtmlBody] = useState<string>("");
+  const [htmlModified, setHtmlModified] = useState(false);
   const [isDefaultNew, setIsDefaultNew] = useState(false);
   const [isDefaultReply, setIsDefaultReply] = useState(false);
+  const [includeSeparator, setIncludeSeparator] = useState(false);
   const [formDirty, setFormDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Signature | null>(null);
   const [deleting, setDeleting] = useState(false);
-  const [linkOpen, setLinkOpen] = useState(false);
-  const [linkUrl, setLinkUrl] = useState("");
+  const [editorSessionKey, setEditorSessionKey] = useState("init");
   const loadedSigKeyRef = useRef<string | null>(null);
-  const imgInputRef = useRef<HTMLInputElement | null>(null);
+  const handledFocusNonceRef = useRef<number | null>(null);
+  const newSeqRef = useRef(0);
 
-  const editor = useEditor({
-    extensions: [
-      StarterKit.configure({
-        link: { openOnClick: false },
-      }),
-      SigInlineImage,
-    ],
-    content: "<p></p>",
-    onUpdate: () => {
-      setFormDirty(true);
-    },
-  });
-
-  const editorState = useEditorState({
-    editor,
-    selector: ({ editor: ed }) => ({
-      bold: ed?.isActive("bold") ?? false,
-      italic: ed?.isActive("italic") ?? false,
-      underline: ed?.isActive("underline") ?? false,
-      link: ed?.isActive("link") ?? false,
-      bulletList: ed?.isActive("bulletList") ?? false,
-      orderedList: ed?.isActive("orderedList") ?? false,
-      code: ed?.isActive("code") ?? false,
-    }),
-  });
-
-  const loadIntoForm = (sig: Signature | null) => {
+  const loadIntoForm = (
+    sig: Signature | null,
+    createScopeAccountId?: string | null,
+  ) => {
     setFormDirty(false);
+    setHtmlModified(false);
     if (!sig) {
-      loadedSigKeyRef.current = "__new__";
+      const seq = ++newSeqRef.current;
+      const defaultHtml = t("sig.defaultHtml");
+      loadedSigKeyRef.current = `__new__${seq}`;
       setSelectedId(null);
       setName(t("sig.defaultName"));
-      setAccountId("");
-      setIsDefaultNew(false);
-      setIsDefaultReply(false);
-      editor?.commands.setContent(t("sig.defaultHtml"), { emitUpdate: false });
+      setAccountId(createScopeAccountId ?? "");
+      setHtmlBody(defaultHtml);
+      setOriginalHtmlBody(defaultHtml);
+      setIsDefaultNew(Boolean(createScopeAccountId));
+      setIsDefaultReply(Boolean(createScopeAccountId));
+      // Requirement E: newly created or imported HTML signatures default separator OFF
+      setIncludeSeparator(false);
+      setEditorSessionKey(`new_${seq}`);
       return;
     }
-    loadedSigKeyRef.current = `${sig.id}:${sig.updated_at}`;
+    const key = `${sig.id}:${sig.updated_at}`;
+    loadedSigKeyRef.current = key;
     setSelectedId(sig.id);
     setName(sig.name);
     setAccountId(sig.account_id ?? "");
+    const raw = sig.html_body || "";
+    setHtmlBody(raw);
+    setOriginalHtmlBody(raw);
     setIsDefaultNew(sig.is_default_new);
     setIsDefaultReply(sig.is_default_reply);
-    editor?.commands.setContent(sig.html_body || "<p></p>", { emitUpdate: false });
+    setIncludeSeparator(sig.include_separator ?? true);
+    setEditorSessionKey(key);
   };
 
+  // Handle deep-link focus from Account Edit page ("Edit signature" / "Create signature")
   useEffect(() => {
-    if (!editor) return;
+    if (!focusTarget || handledFocusNonceRef.current === focusTarget.nonce) return;
+    handledFocusNonceRef.current = focusTarget.nonce;
+    if (focusTarget.createForAccountId) {
+      loadIntoForm(null, focusTarget.createForAccountId);
+      return;
+    }
+    if (focusTarget.signatureId) {
+      const target = signatures.find((s) => s.id === focusTarget.signatureId);
+      if (target) {
+        loadIntoForm(target);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusTarget, signatures]);
+
+  useEffect(() => {
     if (formDirty) return;
     if (selectedId) {
       const found = signatures.find((s) => s.id === selectedId);
       if (found) {
         const key = `${found.id}:${found.updated_at}`;
         if (loadedSigKeyRef.current !== key) {
-          loadedSigKeyRef.current = key;
-          setName(found.name);
-          setAccountId(found.account_id ?? "");
-          setIsDefaultNew(found.is_default_new);
-          setIsDefaultReply(found.is_default_reply);
-          editor.commands.setContent(found.html_body || "<p></p>", { emitUpdate: false });
+          loadIntoForm(found);
         }
         return;
       }
     }
     if (signatures.length > 0 && selectedId === null && loadedSigKeyRef.current === null) {
-      loadIntoForm(signatures[0]);
+      const preferred =
+        sigPreviewParam === "missing"
+          ? signatures.find((s) => s.id === "sig_demo_missing") ?? signatures[0]
+          : signatures[0];
+      loadIntoForm(preferred);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, signatures, selectedId, formDirty]);
-
-  const handleInsertImageFile = (file: File) => {
-    if (!editor) return;
-    if (file.size > 2 * 1024 * 1024) {
-      toast.error(t("compose.imageTooLarge"));
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const src = typeof reader.result === "string" ? reader.result : "";
-      if (!src.startsWith("data:image/") || src.includes("image/svg")) return;
-      editor
-        .chain()
-        .focus()
-        .insertContent({ type: "inlineImage", attrs: { src, alt: file.name || "signature-logo" } })
-        .run();
-      setFormDirty(true);
-    };
-    reader.readAsDataURL(file);
-  };
+  }, [signatures, selectedId, formDirty]);
 
   const handleSave = async () => {
-    if (!editor) return;
     const cleanName = name.trim();
     if (!cleanName) {
       toast.error(t("sig.needName"));
@@ -169,18 +133,28 @@ export function SignatureManager({
     }
     setSaving(true);
     try {
+      // Requirement A: when saving without modifying HTML, pass exact original DB HTML untouched!
+      const htmlToSave = selectedId && !htmlModified ? originalHtmlBody : htmlBody;
+      const derivedText = signatureHtmlToText(htmlToSave);
       const saved = await api.upsertSignature({
         id: selectedId,
         name: cleanName,
         account_id: accountId || null,
-        html_body: editor.getHTML(),
-        text_body: editor.getText(),
+        html_body: htmlToSave,
+        text_body: derivedText,
         is_default_new: isDefaultNew,
         is_default_reply: isDefaultReply,
+        include_separator: includeSeparator,
       });
-      loadedSigKeyRef.current = `${saved.id}:${saved.updated_at}`;
+      const key = `${saved.id}:${saved.updated_at}`;
+      loadedSigKeyRef.current = key;
       setSelectedId(saved.id);
+      setHtmlBody(saved.html_body);
+      setOriginalHtmlBody(saved.html_body);
+      setIncludeSeparator(saved.include_separator);
+      setHtmlModified(false);
       setFormDirty(false);
+      setEditorSessionKey(key);
       await onChanged();
       toast.success(t("sig.saved", { name: saved.name }));
     } catch (err) {
@@ -200,6 +174,7 @@ export function SignatureManager({
         text_body: sig.text_body,
         is_default_new: false,
         is_default_reply: false,
+        include_separator: sig.include_separator,
       });
       await onChanged();
       loadIntoForm(copy);
@@ -347,7 +322,7 @@ export function SignatureManager({
         </div>
       </div>
 
-      {/* Signature list + rich editor */}
+      {/* Signature list + isolated HTML editor */}
       <div className="rf-sig-grid">
         <div className="rf-sig-list">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingBottom: 8, borderBottom: "1px solid var(--edge)" }}>
@@ -436,17 +411,6 @@ export function SignatureManager({
         </div>
 
         <div className="rf-sig-editor-pane">
-          <input
-            ref={imgInputRef}
-            type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
-            style={{ display: "none" }}
-            onChange={(e) => {
-              const f = e.target.files?.[0];
-              if (f) handleInsertImageFile(f);
-              e.target.value = "";
-            }}
-          />
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
             <div className="rf-field">
               <label>{t("sig.nameLabel")}</label>
@@ -503,152 +467,43 @@ export function SignatureManager({
               />
               <span>{t("sig.setDefaultReplyCheck")}</span>
             </label>
+            <label className="rf-inline-check">
+              <input
+                type="checkbox"
+                checked={includeSeparator}
+                onChange={(e) => {
+                  setIncludeSeparator(e.target.checked);
+                  setFormDirty(true);
+                }}
+              />
+              <span>{t("sig.includeSeparatorCheck")}</span>
+            </label>
           </div>
 
-          <div
-            className="rf-sig-editor-box"
-            onPaste={(e) => {
-              const items = Array.from(e.clipboardData?.items ?? []);
-              const imgItem = items.find((it) => it.kind === "file" && it.type.startsWith("image/"));
-              const file = imgItem?.getAsFile();
-              if (file) {
-                e.preventDefault();
-                handleInsertImageFile(file);
+          <RichSignatureEditor
+            value={htmlBody}
+            sessionKey={editorSessionKey}
+            includeSeparator={includeSeparator}
+            initialMode={sigPreviewParam === "source" ? "source" : "visual"}
+            minHeightPx={195}
+            disabled={saving}
+            onChangeHtml={(next) => {
+              setHtmlBody(next);
+              setHtmlModified(true);
+              setFormDirty(true);
+            }}
+            onImportedHtml={() => {
+              // Imported HTML signatures default separator OFF unless user explicitly turns it on
+              if (!selectedId) {
+                setIncludeSeparator(false);
               }
             }}
-          >
-            <div className="rf-editor-toolbar">
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.bold ? " active" : ""}`}
-                onClick={() => editor?.chain().focus().toggleBold().run()}
-                title={t("compose.fmtBold")}
-                aria-label={t("compose.fmtBold")}
-              >
-                <Bold size={13} />
-              </button>
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.italic ? " active" : ""}`}
-                onClick={() => editor?.chain().focus().toggleItalic().run()}
-                title={t("compose.fmtItalic")}
-                aria-label={t("compose.fmtItalic")}
-              >
-                <Italic size={13} />
-              </button>
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.underline ? " active" : ""}`}
-                onClick={() => editor?.chain().focus().toggleUnderline().run()}
-                title={t("sig.fmtUnderline")}
-                aria-label={t("sig.fmtUnderline")}
-              >
-                <UnderlineIcon size={13} />
-              </button>
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.link || linkOpen ? " active" : ""}`}
-                onClick={() => {
-                  const href = (editor?.getAttributes("link").href as string | undefined) ?? "";
-                  setLinkUrl(href);
-                  setLinkOpen((v) => !v);
-                }}
-                title={t("compose.fmtLink")}
-                aria-label={t("compose.fmtLink")}
-              >
-                <Link2 size={13} />
-              </button>
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.bulletList ? " active" : ""}`}
-                onClick={() => editor?.chain().focus().toggleBulletList().run()}
-                title={t("compose.fmtBulletList")}
-                aria-label={t("compose.fmtBulletList")}
-              >
-                <List size={13} />
-              </button>
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.orderedList ? " active" : ""}`}
-                onClick={() => editor?.chain().focus().toggleOrderedList().run()}
-                title={t("compose.fmtOrderedList")}
-                aria-label={t("compose.fmtOrderedList")}
-              >
-                <ListOrdered size={13} />
-              </button>
-              <button
-                type="button"
-                className={`rf-icon-btn${editorState?.code ? " active" : ""}`}
-                onClick={() => editor?.chain().focus().toggleCode().run()}
-                title={t("sig.monoCodeTip")}
-                aria-label={t("sig.monoCodeTip")}
-              >
-                <Code size={13} />
-              </button>
-              <button
-                type="button"
-                className="rf-icon-btn"
-                onClick={() => editor?.chain().focus().setHorizontalRule().run()}
-                title={t("sig.hrTip")}
-                aria-label={t("sig.hrTip")}
-              >
-                <Minus size={13} />
-              </button>
-              <button
-                type="button"
-                className="rf-icon-btn"
-                onClick={() => imgInputRef.current?.click()}
-                title={t("sig.fmtImage")}
-                aria-label={t("sig.fmtImage")}
-              >
-                <ImageIcon size={13} />
-              </button>
-              {linkOpen && (
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 4, marginLeft: 6 }}>
-                  <input
-                    className="rf-input"
-                    style={{ height: 22, width: 180, fontSize: 11.5 }}
-                    value={linkUrl}
-                    onChange={(e) => setLinkUrl(e.target.value)}
-                    placeholder={t("compose.fmtLinkPlaceholder")}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        const href = linkUrl.trim();
-                        if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
-                          editor?.chain().focus().extendMarkRange("link").setLink({ href }).run();
-                        } else if (!href) {
-                          editor?.chain().focus().extendMarkRange("link").unsetLink().run();
-                        }
-                        setLinkOpen(false);
-                      } else if (e.key === "Escape") {
-                        setLinkOpen(false);
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="rf-btn-secondary"
-                    style={{ height: 22, fontSize: 11 }}
-                    onClick={() => {
-                      const href = linkUrl.trim();
-                      if (/^(?:https?:\/\/|mailto:)/i.test(href)) {
-                        editor?.chain().focus().extendMarkRange("link").setLink({ href }).run();
-                      } else if (!href) {
-                        editor?.chain().focus().extendMarkRange("link").unsetLink().run();
-                      }
-                      setLinkOpen(false);
-                    }}
-                  >
-                    {t("compose.fmtLinkApply")}
-                  </button>
-                </div>
-              )}
-            </div>
-            <EditorContent editor={editor} className="rf-sig-tiptap" />
-          </div>
+          />
 
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 11.5, color: "var(--ink-tertiary)" }}>
+              {t("sig.pasteAndImportHint")}
+            </span>
             <button
               type="button"
               className="rf-btn-primary"
