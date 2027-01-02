@@ -356,6 +356,24 @@ pub(crate) fn reapply_taskbar_badge(app: &tauri::AppHandle) {
     apply_taskbar_badge(app, unread, true);
 }
 
+/// Schedules delayed taskbar overlay reapplies (160ms + ~1s) because Windows Explorer attaches
+/// or recreates the taskbar button asynchronously on app startup and tray restore.
+pub(crate) fn schedule_taskbar_badge_delayed_reapply(app: &tauri::AppHandle) {
+    let app_delayed = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+        reapply_taskbar_badge(&app_delayed);
+        tokio::time::sleep(std::time::Duration::from_millis(840)).await;
+        reapply_taskbar_badge(&app_delayed);
+    });
+}
+
+/// Reapplies the taskbar overlay badge immediately, plus 160ms and ~1s delayed fallbacks.
+pub(crate) fn schedule_taskbar_badge_reapply(app: &tauri::AppHandle) {
+    reapply_taskbar_badge(app);
+    schedule_taskbar_badge_delayed_reapply(app);
+}
+
 pub(crate) fn invalidate_taskbar_badge_applied(app: &tauri::AppHandle) {
     if let Some(state) = app.try_state::<AppState>()
         && let Ok(mut cache) = state.badge_cache.lock()
@@ -426,6 +444,14 @@ mod tests {
         let _ = cache.get_or_render(k100).expect("99+");
         assert_eq!(cache.render_count, 2);
         let _ = cache.get_or_render(k250).expect("99+ cached");
+        assert_eq!(cache.render_count, 2);
+
+        // Forced reapply (used on first frontend ready / mode sync / tray restore) re-applies
+        // without re-rendering cached RGBA pixels.
+        cache.mark_applied(k100);
+        assert!(!cache.should_apply(k100, false));
+        assert!(cache.should_apply(k100, true));
+        let _ = cache.get_or_render(k100).expect("99+ force cached");
         assert_eq!(cache.render_count, 2);
 
         // Verify white digit pixels and red background pixels exist in rendered badges

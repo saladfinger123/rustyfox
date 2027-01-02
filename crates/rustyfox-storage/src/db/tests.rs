@@ -8029,7 +8029,12 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
             )
             .unwrap();
             let normal_body = "Quarterly schedule review and engineering document summary. ".repeat(8);
-            let otp_body = "您的登录验证码是：482910，5分钟内有效，请勿泄露给他人。";
+            let normal_html = format!(
+                "<html><body><style>.h{{color:#333}}</style><div class=\"wrap\"><p>{}</p><p><a href=\"https://docs.example.org/lessons/2026-planning-guide?utm_source=digest\">View report</a></p></div></body></html>",
+                "Quarterly engineering update & document summary 2026年 1200人. ".repeat(12)
+            );
+            let otp_body = "您的邮件客户端不支持 HTML，请升级后查看。";
+            let otp_html = "<html><body><p>您的登录验证码是：<b>482910</b>，5分钟内有效。</p></body></html>";
             let normal_search = "quarterly schedule review engineering document summary 报告 发票";
             let otp_search = "登录验证码 您的登录验证码是 482910";
             conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
@@ -8043,7 +8048,7 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
                     )
                     .unwrap();
                 let mut ins_b = conn
-                    .prepare("INSERT INTO message_bodies (message_id, text_body, html_body) VALUES (?1, ?2, NULL)")
+                    .prepare("INSERT INTO message_bodies (message_id, text_body, html_body) VALUES (?1, ?2, ?3)")
                     .unwrap();
                 let mut ins_fts = conn
                     .prepare(
@@ -8064,14 +8069,16 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
                     let is_otp = is_recent && i % 40 == 0;
                     let id = format!("m_{i:06}");
                     let thr = format!("t_{:06}", i / 3);
-                    let (subj, body, sn) = if is_otp {
-                        ("登录验证码", otp_body, otp_search)
+                    let (subj, body, html_opt, sn) = if is_otp {
+                        ("登录验证码", otp_body, Some(otp_html), otp_search)
+                    } else if is_recent {
+                        ("Quarterly Review 报告", normal_body.as_str(), Some(normal_html.as_str()), normal_search)
                     } else {
-                        ("Quarterly Review 报告", normal_body.as_str(), normal_search)
+                        ("Quarterly Review 报告", normal_body.as_str(), None, normal_search)
                     };
                     ins_m.execute(params![id, (i + 1) as i64, thr, subj, date_ts, body, sn]).unwrap();
                     let rowid = conn.last_insert_rowid();
-                    ins_b.execute(params![id, body]).unwrap();
+                    ins_b.execute(params![id, body, html_opt]).unwrap();
                     ins_fts.execute(params![rowid, id, subj, body]).unwrap();
                 }
             }
@@ -8144,4 +8151,135 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_unchecked_auth_rows_stay_hidden_when_backfill_fails() {
+        let store = StorageStore::open_in_memory().unwrap();
+        let acct = Account {
+            id: "acc_fail_closed".into(),
+            email: "u@example.org".into(),
+            display_name: "U".into(),
+            kind: AccountKind::LocalArchive,
+            imap_host: String::new(),
+            imap_port: 993,
+            imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            smtp_host: String::new(),
+            smtp_port: 465,
+            smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            username: String::new(),
+            send_imap_id: false,
+            auto_append_sent: false,
+        };
+        store.upsert_account(&acct).unwrap();
+        let inbox = Folder {
+            id: "fld_fail_closed".into(),
+            account_id: acct.id.clone(),
+            imap_name: "INBOX".into(),
+            display_name: "INBOX".into(),
+            role: FolderRole::Inbox,
+            uid_validity: None,
+            last_uid: 0,
+            unread_count: 2,
+        };
+        store.upsert_folder(&inbox).unwrap();
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let cutoff = now_ts - rustyfox_core::otp::AUTH_MESSAGE_HIDE_WINDOW_SECS;
+
+        let mk = |id: &str, subj: &str, body: &str, ts: i64| MessageDetail {
+            header: MessageHeader {
+                id: id.into(),
+                account_id: acct.id.clone(),
+                folder_id: inbox.id.clone(),
+                imap_uid: None,
+                rfc_message_id: Some(format!("<{id}@example.org>")),
+                in_reply_to: None,
+                references: vec![],
+                thread_id: "thr_fc".into(),
+                subject: subj.into(),
+                from_name: Some("Sender".into()),
+                from_addr: "sender@example.org".into(),
+                to_addrs: "u@example.org".into(),
+                cc_addrs: String::new(),
+                date_ts: ts,
+                snippet: body.into(),
+                is_read: false,
+                is_starred: false,
+                has_attachment: false,
+                size_bytes: 256,
+                eml_rel_path: format!("Mail/acc_fail_closed/INBOX/{id}.eml"),
+                content_sha256: format!("sha_{id}"),
+                sync_state: MessageSyncState::Full,
+                sender_auth: SenderAuthStatus::Pass,
+            },
+            text_body: body.into(),
+            html_body: None,
+            attachments: vec![],
+        };
+
+        store
+            .insert_message(&mk("m_checked_ok", "Normal update", "Project milestone ready", now_ts - 60))
+            .unwrap();
+        store
+            .insert_message(&mk("m_unchecked_recent", "Login code", "Your verification code is 482910", now_ts - 30))
+            .unwrap();
+        store
+            .insert_message(&mk("m_unchecked_old", "Old code", "Your verification code is 111222", cutoff - 86_400))
+            .unwrap();
+
+        // Force both m_unchecked_recent and m_unchecked_old back to `-1` (unchecked).
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET is_auth_message = -1 WHERE id IN ('m_unchecked_recent', 'm_unchecked_old')",
+                [],
+            )
+            .unwrap();
+
+        // Install a trigger that aborts any UPDATE on messages so backfill fails with Err.
+        store
+            .conn
+            .execute(
+                "CREATE TRIGGER block_auth_backfill BEFORE UPDATE ON messages
+                 BEGIN
+                   SELECT RAISE(ABORT, 'simulated backfill failure');
+                 END;",
+                [],
+            )
+            .unwrap();
+
+        assert!(
+            store.backfill_recent_unchecked_auth_messages(cutoff).is_err(),
+            "backfill must fail under simulated write error"
+        );
+
+        // Fail-closed proof: recent `-1` row stays excluded from search, folder listing, and thread queries,
+        // while checked `0` row and expired (>30d) `-1` row remain visible.
+        let (search_rows, total) = store
+            .search_messages_page_for_accounts_with_privacy("", Some(&acct.id), None, &[], Some(cutoff), 50, 0)
+            .unwrap();
+        assert_eq!(total, 2);
+        let search_ids: Vec<&str> = search_rows.iter().map(|m| m.id.as_str()).collect();
+        assert!(search_ids.contains(&"m_checked_ok"));
+        assert!(search_ids.contains(&"m_unchecked_old"));
+        assert!(!search_ids.contains(&"m_unchecked_recent"));
+
+        let (otp_rows, otp_total) = store
+            .search_messages_page_for_accounts_with_privacy("482910", Some(&acct.id), None, &[], Some(cutoff), 50, 0)
+            .unwrap();
+        assert_eq!(otp_total, 0);
+        assert!(otp_rows.is_empty());
+
+        let folder_rows = store
+            .list_folder_messages_filtered(&inbox.id, 50, 0, Some(cutoff))
+            .unwrap();
+        assert!(!folder_rows.iter().any(|m| m.id == "m_unchecked_recent"));
+        assert_eq!(folder_rows.len(), 2);
+
+        let thread_rows = store
+            .get_thread_messages_filtered(Some(&acct.id), "thr_fc", Some(cutoff))
+            .unwrap();
+        assert!(!thread_rows.iter().any(|m| m.header.id == "m_unchecked_recent"));
+        assert_eq!(thread_rows.len(), 2);
     }

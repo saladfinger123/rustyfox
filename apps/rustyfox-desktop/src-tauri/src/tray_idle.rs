@@ -198,11 +198,19 @@ pub(crate) fn format_tray_tooltip(unread_total: u32, is_zh: bool) -> String {
 }
 
 pub(crate) fn update_tray_tooltip(app: &tauri::AppHandle, unread_total: u32) {
+    update_tray_tooltip_with_badge_force(app, unread_total, false);
+}
+
+fn update_tray_tooltip_with_badge_force(
+    app: &tauri::AppHandle,
+    unread_total: u32,
+    force_badge: bool,
+) {
     let is_zh = app.state::<AppState>().is_zh();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(format_tray_tooltip(unread_total, is_zh)));
     }
-    crate::taskbar_badge::apply_taskbar_badge(app, unread_total, false);
+    crate::taskbar_badge::apply_taskbar_badge(app, unread_total, force_badge);
 }
 
 pub(crate) fn compute_total_unread(pool: &StoragePool) -> u32 {
@@ -232,13 +240,8 @@ pub(crate) fn reveal_main_window(app: &tauri::AppHandle) {
         let _ = win.set_focus();
     }
     // Windows recreates the taskbar button when a window is restored from tray;
-    // reapply immediately and once more shortly after Explorer attaches the button.
-    crate::taskbar_badge::reapply_taskbar_badge(app);
-    let app_delayed = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(160)).await;
-        crate::taskbar_badge::reapply_taskbar_badge(&app_delayed);
-    });
+    // reapply immediately, at 160ms, and once more at ~1s after Explorer attaches the button.
+    crate::taskbar_badge::schedule_taskbar_badge_reapply(app);
 }
 
 pub(crate) fn format_new_mail_notification(
@@ -398,7 +401,14 @@ pub(crate) fn set_app_behavior_prefs(
 
 #[tauri::command]
 pub(crate) fn update_tray_unread_count(app: tauri::AppHandle, unread_total: u32) -> Result<(), String> {
-    update_tray_tooltip(&app, unread_total);
+    let first_frontend_report = !app
+        .state::<AppState>()
+        .badge_frontend_synced
+        .swap(true, Ordering::AcqRel);
+    update_tray_tooltip_with_badge_force(&app, unread_total, first_frontend_report);
+    if first_frontend_report {
+        crate::taskbar_badge::schedule_taskbar_badge_delayed_reapply(&app);
+    }
     Ok(())
 }
 
@@ -412,7 +422,9 @@ pub(crate) fn set_taskbar_badge_mode(
         *guard = mode;
     }
     let unread = state.last_unread_total.load(Ordering::Relaxed);
-    crate::taskbar_badge::apply_taskbar_badge(&app, unread, false);
+    // Force reapply (reusing cached RGBA without redrawing) so frontend startup mode sync
+    // never drops the badge when Explorer finishes creating the taskbar button late.
+    crate::taskbar_badge::apply_taskbar_badge(&app, unread, true);
     Ok(())
 }
 

@@ -861,9 +861,19 @@ pub fn strip_html_tags_for_text(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut cleaned = String::with_capacity(html.len());
     let mut cursor = 0usize;
+    let mut next_style = lower.find("<style");
+    let mut next_script = lower.find("<script");
     while cursor < html.len() {
-        let next_style = lower[cursor..].find("<style").map(|i| cursor + i);
-        let next_script = lower[cursor..].find("<script").map(|i| cursor + i);
+        if let Some(pos) = next_style
+            && pos < cursor
+        {
+            next_style = lower[cursor..].find("<style").map(|i| cursor + i);
+        }
+        if let Some(pos) = next_script
+            && pos < cursor
+        {
+            next_script = lower[cursor..].find("<script").map(|i| cursor + i);
+        }
         let skip_start = match (next_style, next_script) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),

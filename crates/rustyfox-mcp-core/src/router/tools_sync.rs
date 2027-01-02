@@ -204,6 +204,10 @@ pub(super) fn dispatch_sync_tool(
             let parsed = rustyfox_core::search::parse_search_query(&input.query);
             let auth_cutoff = super::authz::auth_hide_cutoff_ts(&policy);
             if let Some(cutoff) = auth_cutoff {
+                // Best-effort backfill of unchecked (`is_auth_message = -1`) recent rows.
+                // Ignoring errors here fails CLOSED: the SQL privacy filter strictly requires
+                // `(date_ts < cutoff OR is_auth_message = 0)`, so any recent row left at `-1`
+                // stays hidden rather than leaking to AI clients.
                 let _ = store.backfill_recent_unchecked_auth_messages(cutoff);
             }
             let (hits, total) = store
@@ -324,6 +328,10 @@ pub(super) fn dispatch_sync_tool(
                 .unwrap_or(DEFAULT_THREAD_BODY_MAX_CHARS);
             let auth_cutoff = super::authz::auth_hide_cutoff_ts(&policy);
             if let Some(cutoff) = auth_cutoff {
+                // Best-effort backfill of unchecked (`is_auth_message = -1`) recent rows.
+                // Ignoring errors here fails CLOSED: the SQL privacy filter strictly requires
+                // `(date_ts < cutoff OR is_auth_message = 0)`, so any recent row left at `-1`
+                // stays hidden rather than leaking to AI clients.
                 let _ = store.backfill_recent_unchecked_auth_messages(cutoff);
             }
             let raw_msgs = if let Some(aid) = input.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

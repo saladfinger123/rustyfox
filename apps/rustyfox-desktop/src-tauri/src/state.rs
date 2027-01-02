@@ -156,6 +156,7 @@ pub(crate) struct AppState {
     pub(crate) taskbar_badge_mode: Mutex<crate::taskbar_badge::TaskbarBadgeMode>,
     pub(crate) last_unread_total: AtomicU32,
     pub(crate) badge_cache: Mutex<crate::taskbar_badge::TaskbarBadgeCache>,
+    pub(crate) badge_frontend_synced: AtomicBool,
     pub(crate) last_notified_message: Mutex<Option<NewMailTarget>>,
     pub(crate) pending_mailto: Mutex<Option<MailtoPayload>>,
     pub(crate) pending_update: Mutex<Option<tauri_plugin_updater::Update>>,

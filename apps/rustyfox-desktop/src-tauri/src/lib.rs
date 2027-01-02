@@ -408,6 +408,7 @@ pub fn run() {
                 taskbar_badge_mode: Mutex::new(taskbar_badge::TaskbarBadgeMode::Count),
                 last_unread_total: AtomicU32::new(0),
                 badge_cache: Mutex::new(taskbar_badge::TaskbarBadgeCache::default()),
+                badge_frontend_synced: AtomicBool::new(false),
                 last_notified_message: Mutex::new(None),
                 pending_mailto: Mutex::new(cold_mailto),
                 pending_update: Mutex::new(None),
@@ -510,8 +511,11 @@ pub fn run() {
                     builder = builder.icon(icon);
                 }
                 let _ = builder.build(app);
-                // Sync initial Windows taskbar overlay badge with startup unread count.
+                // Sync initial Windows taskbar overlay badge with startup unread count and
+                // schedule delayed reapplies (160ms + ~1s) in case Explorer creates the taskbar
+                // button asynchronously after window setup.
                 taskbar_badge::apply_taskbar_badge(app.handle(), initial_unread, true);
+                taskbar_badge::schedule_taskbar_badge_delayed_reapply(app.handle());
             }
 
             // Startup hygiene (A4 + A5 + A3 crash recovery): clean stale .eml.tmp.* files,

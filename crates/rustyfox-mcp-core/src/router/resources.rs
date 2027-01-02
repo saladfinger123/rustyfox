@@ -159,6 +159,10 @@ fn read_resource_contents_sync(
     if uri == "rustyfox://mailbox/inbox" {
         let auth_cutoff = auth_hide_cutoff_ts(&policy);
         if let Some(cutoff) = auth_cutoff {
+            // Best-effort backfill of unchecked (`is_auth_message = -1`) recent rows.
+            // Ignoring errors here fails CLOSED: the SQL privacy filter strictly requires
+            // `(date_ts < cutoff OR is_auth_message = 0)`, so any recent row left at `-1`
+            // stays hidden rather than leaking to AI clients.
             let _ = store.backfill_recent_unchecked_auth_messages(cutoff);
         }
         let accounts: Vec<_> = store
@@ -205,6 +209,10 @@ fn read_resource_contents_sync(
         };
         let auth_cutoff = auth_hide_cutoff_ts(&policy);
         if let Some(cutoff) = auth_cutoff {
+            // Best-effort backfill of unchecked (`is_auth_message = -1`) recent rows.
+            // Ignoring errors here fails CLOSED: the SQL privacy filter strictly requires
+            // `(date_ts < cutoff OR is_auth_message = 0)`, so any recent row left at `-1`
+            // stays hidden rather than leaking to AI clients.
             let _ = store.backfill_recent_unchecked_auth_messages(cutoff);
         }
         let (folder_id, messages) = match store
