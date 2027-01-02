@@ -992,7 +992,8 @@ fn flush_imported_message(
     detail.header.content_sha256 = content_sha256;
 
     tx_guard.ensure_tx()?;
-    store.insert_message(&detail)?;
+    let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(raw_eml);
+    store.insert_message_with_auto_reply(&detail, is_auto)?;
     tx_guard.pending_imported += 1;
     tx_guard.pending += 1;
     if tx_guard.pending >= batch_size {
@@ -1485,7 +1486,8 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
         detail.header.content_sha256 = sha;
 
         tx_guard.ensure_tx()?;
-        store.insert_message(&detail)?;
+        let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(&raw_eml);
+        store.insert_message_with_auto_reply(&detail, is_auto)?;
         tx_guard.pending_imported += 1;
         tx_guard.pending += 1;
         if tx_guard.pending >= batch_size {
@@ -1815,7 +1817,8 @@ pub fn rebuild_index(
                     acct_imap_hosts.get(&account_id).map(String::as_str),
                 );
 
-                store.insert_message(&detail)?;
+                let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(&raw_eml);
+                store.insert_message_with_auto_reply(&detail, is_auto)?;
                 seen_full_paths.insert(eml_path_key.clone());
 
                 if let Some(lbls) = labels_by_path.get(&eml_path_key) {

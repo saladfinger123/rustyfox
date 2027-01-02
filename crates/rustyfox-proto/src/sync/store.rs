@@ -451,8 +451,9 @@ where
                 detail.header.content_sha256 = content_sha256;
                 detail.header.sync_state = MessageSyncState::Full;
 
+                let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(raw_eml);
                 store
-                    .insert_message(&detail)
+                    .insert_message_with_auto_reply(&detail, is_auto)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
                 if mark_manually_fetched {
                     store
@@ -535,11 +536,8 @@ where
                     continue;
                 }
                 store
-                    .insert_message(&detail)
+                    .insert_message_with_auto_reply(&detail, is_auto_reply)
                     .map_err(|e| ImapError::Protocol(e.to_string()))?;
-                if is_auto_reply {
-                    let _ = store.set_message_auto_reply(&detail.header.id, true);
-                }
                 if mark_manually_fetched {
                     store
                         .mark_message_manually_fetched(&detail.header.id)

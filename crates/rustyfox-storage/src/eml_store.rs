@@ -313,6 +313,62 @@ impl EmlStore {
         Ok(std::fs::read(&file_canon)?)
     }
 
+    /// Read ONLY the RFC 5322 header prefix of a `.eml` file, stopping at the blank-line
+    /// header/body separator or `max_bytes` (whichever comes first). Avoids reading large
+    /// MIME bodies and attachments from disk when only header inspection is needed.
+    pub fn read_eml_header(
+        &self,
+        eml_rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StorageError> {
+        use std::io::Read;
+
+        let full_path = self.resolve_mail_path(eml_rel_path)?;
+        let meta = std::fs::symlink_metadata(&full_path)?;
+        if meta.file_type().is_symlink() {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to follow symlinked .eml: {eml_rel_path}"),
+            )));
+        }
+        let mail_root_canon = std::fs::canonicalize(self.mail_root())?;
+        let file_canon = std::fs::canonicalize(&full_path)?;
+        if !file_canon.starts_with(&mail_root_canon) {
+            return Err(StorageError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("eml canonical path escapes Mail directory: {eml_rel_path}"),
+            )));
+        }
+        let cap = max_bytes.max(1024);
+        let mut file = std::fs::File::open(&file_canon)?;
+        let mut buf = Vec::with_capacity(cap.min(8192));
+        let mut chunk = [0u8; 4096];
+        while buf.len() < cap {
+            let want = chunk.len().min(cap - buf.len());
+            let n = file.read(&mut chunk[..want])?;
+            if n == 0 {
+                break;
+            }
+            let scan_from = buf.len().saturating_sub(3);
+            buf.extend_from_slice(&chunk[..n]);
+            let tail = &buf[scan_from..];
+            if let Some(pos) = tail
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| scan_from + p + 4)
+                .or_else(|| {
+                    tail.windows(2)
+                        .position(|w| w == b"\n\n")
+                        .map(|p| scan_from + p + 2)
+                })
+            {
+                buf.truncate(pos);
+                break;
+            }
+        }
+        Ok(buf)
+    }
+
     /// Compute a collision-free target relative path for moving an `.eml` without modifying disk.
     pub fn plan_move_eml_rel_path(
         &self,

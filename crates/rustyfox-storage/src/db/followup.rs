@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use rusqlite::{OptionalExtension, params};
@@ -9,6 +9,10 @@ use rustyfox_core::eml::{
 use uuid::Uuid;
 
 use super::{StorageError, StorageStore};
+
+/// Maximum bytes read from a legacy `.eml` file when lazily probing headers for auto-reply
+/// or bounce markers (never loads bodies or attachments).
+const MAX_HEADER_PROBE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
@@ -86,6 +90,19 @@ pub struct FollowupReconcileReport {
     pub newly_due: Vec<FollowupReminder>,
 }
 
+struct ReplyCandidateRow {
+    followup_id: String,
+    target_norm: String,
+    exclude_message_id: Option<String>,
+    msg_id: String,
+    msg_rfc_norm: String,
+    from_addr: String,
+    subject: String,
+    date_ts: i64,
+    is_auto_state: i32,
+    eml_rel_path: String,
+}
+
 const FOLLOWUP_COLS: &str = "id, account_id, rfc_message_id, rfc_message_id_norm, message_id,
     subject, to_addrs, sent_at, remind_at, status, notified_at, replied_msg_id, replied_at,
     created_at, updated_at";
@@ -117,9 +134,20 @@ fn format_display_rfc_id(raw: &str) -> Option<(String, String)> {
     Some((format!("<{trimmed}>"), norm))
 }
 
+struct ReplyCandidateRef<'a> {
+    target_norm: &'a str,
+    exclude_message_id: Option<&'a str>,
+    msg_id: &'a str,
+    msg_rfc_norm: &'a str,
+    from_addr: &'a str,
+    subject: &'a str,
+    is_auto_state: i32,
+    eml_rel_path: &'a str,
+}
+
 impl StorageStore {
     fn own_account_emails_lower(&self) -> Result<HashSet<String>, StorageError> {
-        let mut stmt = self.conn.prepare("SELECT email FROM accounts")?;
+        let mut stmt = self.conn.prepare_cached("SELECT email FROM accounts")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut set = HashSet::new();
         for email in rows {
@@ -131,12 +159,52 @@ impl StorageStore {
         Ok(set)
     }
 
+    fn candidate_is_qualifying_reply(
+        &self,
+        own_emails: &HashSet<String>,
+        cand: &ReplyCandidateRef<'_>,
+    ) -> bool {
+        if cand.exclude_message_id.is_some_and(|ex| ex == cand.msg_id) {
+            return false;
+        }
+        if !cand.msg_rfc_norm.is_empty() && cand.msg_rfc_norm == cand.target_norm {
+            return false;
+        }
+        let sender_email = extract_bare_email_lower(cand.from_addr);
+        if sender_email.is_empty() || own_emails.contains(&sender_email) {
+            return false;
+        }
+        if cand.is_auto_state > 0
+            || is_bounce_sender_addr(cand.from_addr)
+            || is_postmaster_bounce(cand.from_addr, cand.subject)
+        {
+            return false;
+        }
+        // Lazy capped header-only probe for pre-v21 / unchecked rows that actually matched
+        // a reminder's Message-ID. Result is persisted back so disk is probed at most once.
+        if cand.is_auto_state < 0 && !cand.eml_rel_path.trim().is_empty() {
+            if let Ok(Some(header_bytes)) =
+                self.read_eml_header_bytes(cand.eml_rel_path, MAX_HEADER_PROBE_BYTES)
+            {
+                let is_auto = is_auto_reply_or_bounce_headers(&header_bytes);
+                let _ = self.set_message_auto_reply(cand.msg_id, is_auto);
+                if is_auto {
+                    return false;
+                }
+            } else {
+                let _ = self.set_message_auto_reply(cand.msg_id, false);
+            }
+        }
+        true
+    }
+
     /// Find the earliest qualifying human reply in `account_id` (across ALL folders) whose
-    /// `In-Reply-To` or `References` references `target_norm_id`.
+    /// `In-Reply-To` or `References` references `target_rfc_id`, using the indexed
+    /// `message_reply_refs` table (O(log N) B-tree lookup).
     ///
     /// Rules:
     /// - Same account, any folder.
-    /// - Not the sent message itself (`canonical(rfc_message_id) != target_norm_id`).
+    /// - Not the sent message itself (`rfc_message_id_norm != target_norm`).
     /// - Sender is not any of the user's own accounts.
     /// - Not an auto-reply (`Auto-Submitted` != `no`, `X-Autoreply`, `X-Autorespond`) or bounce/DSN.
     pub fn find_qualifying_reply_for_rfc_id(
@@ -148,101 +216,53 @@ impl StorageStore {
         let Some(target_norm) = canonical_message_id_key(target_rfc_id) else {
             return Ok(None);
         };
-        let own_emails = self.own_account_emails_lower()?;
 
-        let mut stmt = self.conn.prepare(
-            "SELECT id, rfc_message_id, in_reply_to, references_json, from_addr, subject,
-                    date_ts, is_auto_reply, eml_rel_path
-             FROM messages
-             WHERE account_id = ?1
-               AND (
-                   (in_reply_to IS NOT NULL AND TRIM(in_reply_to) != '')
-                   OR (references_json IS NOT NULL AND references_json != '' AND references_json != '[]')
-               )
-             ORDER BY date_ts ASC, id ASC",
-        )?;
-        let candidates = stmt
-            .query_map(params![account_id], |r| {
+        let candidates = {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT m.id, m.rfc_message_id_norm, m.from_addr, m.subject,
+                        m.date_ts, m.is_auto_reply, m.eml_rel_path
+                 FROM message_reply_refs r
+                 JOIN messages m ON m.id = r.message_id
+                 WHERE r.account_id = ?1 AND r.ref_id_norm = ?2
+                 ORDER BY m.date_ts ASC, m.id ASC",
+            )?;
+            stmt.query_map(params![account_id, target_norm], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, i32>(7)? != 0,
-                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i32>(5)?,
+                    r.get::<_, String>(6)?,
                 ))
             })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+            .collect::<Result<Vec<_>, _>>()?
+        };
 
-        for (
-            msg_id,
-            rfc_mid,
-            in_reply_to,
-            refs_json,
-            from_addr,
-            subject,
-            date_ts,
-            is_auto_flag,
-            eml_rel_path,
-        ) in candidates
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let own_emails = self.own_account_emails_lower()?;
+
+        for (msg_id, msg_rfc_norm, from_addr, subject, date_ts, is_auto_state, eml_rel_path) in
+            candidates
         {
-            if exclude_message_id.is_some_and(|ex| ex == msg_id) {
-                continue;
+            if self.candidate_is_qualifying_reply(
+                &own_emails,
+                &ReplyCandidateRef {
+                    target_norm: &target_norm,
+                    exclude_message_id,
+                    msg_id: &msg_id,
+                    msg_rfc_norm: &msg_rfc_norm,
+                    from_addr: &from_addr,
+                    subject: &subject,
+                    is_auto_state,
+                    eml_rel_path: &eml_rel_path,
+                },
+            ) {
+                return Ok(Some((msg_id, date_ts)));
             }
-            if rfc_mid
-                .as_deref()
-                .and_then(canonical_message_id_key)
-                .as_deref()
-                == Some(target_norm.as_str())
-            {
-                continue;
-            }
-
-            let matches_in_reply_to = in_reply_to
-                .as_deref()
-                .and_then(canonical_message_id_key)
-                .as_deref()
-                == Some(target_norm.as_str());
-            let matches_references = if matches_in_reply_to {
-                true
-            } else {
-                serde_json::from_str::<Vec<String>>(&refs_json)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|token| {
-                        canonical_message_id_key(token).as_deref() == Some(target_norm.as_str())
-                    })
-            };
-            if !matches_references {
-                continue;
-            }
-
-            let sender_email = extract_bare_email_lower(&from_addr);
-            if sender_email.is_empty() || own_emails.contains(&sender_email) {
-                continue;
-            }
-
-            if is_auto_flag
-                || is_bounce_sender_addr(&from_addr)
-                || is_postmaster_bounce(&from_addr, &subject)
-            {
-                continue;
-            }
-
-            // Fallback header inspection for pre-v21 messages that already have .eml on disk.
-            if !eml_rel_path.trim().is_empty()
-                && let Ok(Some(raw_eml)) = self.read_eml_bytes(&eml_rel_path)
-                && is_auto_reply_or_bounce_headers(&raw_eml)
-            {
-                let _ = self.set_message_auto_reply(&msg_id, true);
-                continue;
-            }
-
-            return Ok(Some((msg_id, date_ts)));
         }
 
         Ok(None)
@@ -399,9 +419,10 @@ impl StorageStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Reconcile active (`pending`/`due`) follow-up reminders against incoming replies and clock
-    /// time `now_ts`. Returns IDs auto-cancelled by replies and due items that have not yet been
-    /// notified (`notified_at IS NULL`).
+    /// Reconcile all active (`pending`/`due`) follow-up reminders against incoming replies and
+    /// clock time `now_ts` using a single batched indexed join over `message_reply_refs`.
+    /// Returns IDs auto-cancelled by replies and due items that have not yet been notified
+    /// (`notified_at IS NULL`).
     pub fn evaluate_followup_reminders_at(
         &self,
         account_id: Option<&str>,
@@ -411,15 +432,108 @@ impl StorageStore {
             account_id,
             Some(&[FollowupStatus::Pending, FollowupStatus::Due]),
         )?;
+        if active.is_empty() {
+            return Ok(FollowupReconcileReport {
+                replied_ids: Vec::new(),
+                newly_due: Vec::new(),
+            });
+        }
+
+        // Single batched indexed JOIN across all active reminders (0 full-table scans).
+        let candidates: Vec<ReplyCandidateRow> = {
+            if let Some(aid) = account_id.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT f.id, f.rfc_message_id_norm, f.message_id,
+                            m.id, m.rfc_message_id_norm, m.from_addr, m.subject,
+                            m.date_ts, m.is_auto_reply, m.eml_rel_path
+                     FROM followup_reminders f
+                     JOIN message_reply_refs r
+                       ON r.account_id = f.account_id
+                      AND r.ref_id_norm = f.rfc_message_id_norm
+                     JOIN messages m
+                       ON m.id = r.message_id
+                     WHERE f.status IN ('pending', 'due')
+                       AND f.account_id = ?1
+                     ORDER BY f.id ASC, m.date_ts ASC, m.id ASC",
+                )?;
+                stmt.query_map(params![aid], |r| {
+                    Ok(ReplyCandidateRow {
+                        followup_id: r.get(0)?,
+                        target_norm: r.get(1)?,
+                        exclude_message_id: r.get(2)?,
+                        msg_id: r.get(3)?,
+                        msg_rfc_norm: r.get(4)?,
+                        from_addr: r.get(5)?,
+                        subject: r.get(6)?,
+                        date_ts: r.get(7)?,
+                        is_auto_state: r.get(8)?,
+                        eml_rel_path: r.get(9)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            } else {
+                let mut stmt = self.conn.prepare_cached(
+                    "SELECT f.id, f.rfc_message_id_norm, f.message_id,
+                            m.id, m.rfc_message_id_norm, m.from_addr, m.subject,
+                            m.date_ts, m.is_auto_reply, m.eml_rel_path
+                     FROM followup_reminders f
+                     JOIN message_reply_refs r
+                       ON r.account_id = f.account_id
+                      AND r.ref_id_norm = f.rfc_message_id_norm
+                     JOIN messages m
+                       ON m.id = r.message_id
+                     WHERE f.status IN ('pending', 'due')
+                     ORDER BY f.id ASC, m.date_ts ASC, m.id ASC",
+                )?;
+                stmt.query_map([], |r| {
+                    Ok(ReplyCandidateRow {
+                        followup_id: r.get(0)?,
+                        target_norm: r.get(1)?,
+                        exclude_message_id: r.get(2)?,
+                        msg_id: r.get(3)?,
+                        msg_rfc_norm: r.get(4)?,
+                        from_addr: r.get(5)?,
+                        subject: r.get(6)?,
+                        date_ts: r.get(7)?,
+                        is_auto_state: r.get(8)?,
+                        eml_rel_path: r.get(9)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+
+        let mut matched_reply_by_followup: HashMap<String, (String, i64)> = HashMap::new();
+        if !candidates.is_empty() {
+            let own_emails = self.own_account_emails_lower()?;
+            for cand in candidates {
+                if matched_reply_by_followup.contains_key(&cand.followup_id) {
+                    continue;
+                }
+                if self.candidate_is_qualifying_reply(
+                    &own_emails,
+                    &ReplyCandidateRef {
+                        target_norm: &cand.target_norm,
+                        exclude_message_id: cand.exclude_message_id.as_deref(),
+                        msg_id: &cand.msg_id,
+                        msg_rfc_norm: &cand.msg_rfc_norm,
+                        from_addr: &cand.from_addr,
+                        subject: &cand.subject,
+                        is_auto_state: cand.is_auto_state,
+                        eml_rel_path: &cand.eml_rel_path,
+                    },
+                ) {
+                    matched_reply_by_followup
+                        .insert(cand.followup_id, (cand.msg_id, cand.date_ts));
+                }
+            }
+        }
+
         let mut replied_ids = Vec::new();
         let mut newly_due = Vec::new();
 
         for mut item in active {
-            if let Some((reply_msg_id, reply_ts)) = self.find_qualifying_reply_for_rfc_id(
-                &item.account_id,
-                &item.rfc_message_id,
-                item.message_id.as_deref(),
-            )? {
+            if let Some((reply_msg_id, reply_ts)) = matched_reply_by_followup.remove(&item.id) {
                 let n = self.conn.execute(
                     "UPDATE followup_reminders
                      SET status = 'replied',
@@ -520,8 +634,8 @@ impl StorageStore {
     }
 
     /// Resolve the current local `(account_id, folder_id, message_id)` for a follow-up reminder.
-    /// Uses stored `message_id` if present, otherwise resolves dynamically via canonical
-    /// `rfc_message_id` (so local-to-server Sent merge and `rebuild-index` remain seamless).
+    /// Uses stored `message_id` if present, otherwise uses an indexed lookup over
+    /// `messages(account_id, rfc_message_id_norm)` (O(log N), zero full-account scan).
     pub fn resolve_followup_message_location(
         &self,
         reminder: &FollowupReminder,
@@ -529,58 +643,49 @@ impl StorageStore {
         if let Some(ref mid) = reminder.message_id
             && let Some(loc) = self
                 .conn
-                .query_row(
-                    "SELECT account_id, folder_id, id FROM messages WHERE id = ?1",
-                    params![mid],
-                    |r| {
-                        Ok(FollowupTargetLocation {
-                            account_id: r.get(0)?,
-                            folder_id: r.get(1)?,
-                            message_id: r.get(2)?,
-                        })
-                    },
-                )
+                .prepare_cached("SELECT account_id, folder_id, id FROM messages WHERE id = ?1")?
+                .query_row(params![mid], |r| {
+                    Ok(FollowupTargetLocation {
+                        account_id: r.get(0)?,
+                        folder_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                    })
+                })
                 .optional()?
         {
             return Ok(Some(loc));
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT m.account_id, m.folder_id, m.id, m.rfc_message_id, COALESCE(f.role, 'custom')
-             FROM messages m
-             LEFT JOIN folders f ON f.id = m.folder_id
-             WHERE m.account_id = ?1
-               AND m.rfc_message_id IS NOT NULL
-               AND TRIM(m.rfc_message_id) != ''
-             ORDER BY CASE WHEN f.role = 'sent' THEN 0 ELSE 1 END, m.date_ts DESC",
-        )?;
-        let rows = stmt
-            .query_map(params![reminder.account_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let loc = self
+            .conn
+            .prepare_cached(
+                "SELECT m.account_id, m.folder_id, m.id
+                 FROM messages m
+                 LEFT JOIN folders f ON f.id = m.folder_id
+                 WHERE m.account_id = ?1
+                   AND m.rfc_message_id_norm = ?2
+                   AND m.rfc_message_id_norm != ''
+                 ORDER BY CASE WHEN f.role = 'sent' THEN 0 ELSE 1 END, m.date_ts DESC
+                 LIMIT 1",
+            )?
+            .query_row(
+                params![reminder.account_id, reminder.rfc_message_id_norm],
+                |r| {
+                    Ok(FollowupTargetLocation {
+                        account_id: r.get(0)?,
+                        folder_id: r.get(1)?,
+                        message_id: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
 
-        for (aid, fid, mid, rfc_id) in rows {
-            if canonical_message_id_key(&rfc_id).as_deref()
-                == Some(reminder.rfc_message_id_norm.as_str())
-            {
-                let _ = self.conn.execute(
-                    "UPDATE followup_reminders SET message_id = ?1 WHERE id = ?2",
-                    params![mid, reminder.id],
-                );
-                return Ok(Some(FollowupTargetLocation {
-                    account_id: aid,
-                    folder_id: fid,
-                    message_id: mid,
-                }));
-            }
+        if let Some(ref found) = loc {
+            let _ = self.conn.execute(
+                "UPDATE followup_reminders SET message_id = ?1 WHERE id = ?2",
+                params![found.message_id, reminder.id],
+            );
         }
-        Ok(None)
+        Ok(loc)
     }
 }

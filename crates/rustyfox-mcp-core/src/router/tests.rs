@@ -346,6 +346,8 @@ use uuid::Uuid;
                 text_body: "t".into(),
                 in_reply_to: None,
                 updated_at: 10,
+                followup_delay_secs: None,
+                followup_remind_at: None,
             })
             .expect("seed draft");
 

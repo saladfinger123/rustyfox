@@ -716,11 +716,29 @@ impl StorageStore {
     }
 
     pub fn insert_message(&self, detail: &MessageDetail) -> Result<(), StorageError> {
+        self.insert_message_impl(detail, None)
+    }
+
+    /// Insert or update a message when the caller already inspected raw RFC 5322 headers
+    /// for auto-reply / bounce signals, avoiding any redundant `.eml` disk reads.
+    pub fn insert_message_with_auto_reply(
+        &self,
+        detail: &MessageDetail,
+        is_auto_reply: bool,
+    ) -> Result<(), StorageError> {
+        self.insert_message_impl(detail, Some(is_auto_reply))
+    }
+
+    fn insert_message_impl(
+        &self,
+        detail: &MessageDetail,
+        explicit_auto_reply: Option<bool>,
+    ) -> Result<(), StorageError> {
         let own_tx = self.conn.is_autocommit();
         if own_tx {
             self.begin_tx()?;
         }
-        let res = self.insert_message_inner(detail);
+        let res = self.insert_message_inner(detail, explicit_auto_reply);
         match res {
             Ok(()) => {
                 if own_tx {
@@ -737,7 +755,11 @@ impl StorageStore {
         }
     }
 
-    fn insert_message_inner(&self, detail: &MessageDetail) -> Result<(), StorageError> {
+    fn insert_message_inner(
+        &self,
+        detail: &MessageDetail,
+        explicit_auto_reply: Option<bool>,
+    ) -> Result<(), StorageError> {
         let h = &detail.header;
         let resolved_thread_id = self.resolve_thread_id(
             &h.account_id,
@@ -804,14 +826,27 @@ impl StorageStore {
             del_fts.execute(params![old_rowid])?;
         }
 
-        let is_auto_reply = rustyfox_core::eml::is_bounce_sender_addr(&h.from_addr)
-            || rustyfox_core::eml::is_postmaster_bounce(&h.from_addr, &h.subject)
-            || (!h.eml_rel_path.trim().is_empty()
-                && self
-                    .read_eml_bytes(&h.eml_rel_path)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|raw| rustyfox_core::eml::is_auto_reply_or_bounce_headers(&raw)));
+        let bounce_from_meta = rustyfox_core::eml::is_bounce_sender_addr(&h.from_addr)
+            || rustyfox_core::eml::is_postmaster_bounce(&h.from_addr, &h.subject);
+        let auto_reply_state: i32 = match explicit_auto_reply {
+            Some(flag) => i32::from(flag || bounce_from_meta),
+            None => {
+                if bounce_from_meta {
+                    1
+                } else if !h.eml_rel_path.trim().is_empty() {
+                    // Defer header-only probe lazily until this message actually matches
+                    // a follow-up reminder; never re-read .eml files during ingestion.
+                    -1
+                } else {
+                    0
+                }
+            }
+        };
+        let rfc_message_id_norm = h
+            .rfc_message_id
+            .as_deref()
+            .and_then(rustyfox_core::eml::canonical_message_id_key)
+            .unwrap_or_default();
 
         // Use ON CONFLICT(id) DO UPDATE (never INSERT OR REPLACE) so existing rowid & message_labels are preserved.
         {
@@ -821,11 +856,11 @@ impl StorageStore {
                     references_json, thread_id, subject, from_name, from_addr, to_addrs,
                     cc_addrs, date_ts, snippet, is_read, is_starred, has_attachment,
                     size_bytes, eml_rel_path, content_sha256, sync_state, search_norm, norm_subject,
-                    subject_is_reply, sender_auth, is_auto_reply
+                    subject_is_reply, sender_auth, is_auto_reply, rfc_message_id_norm
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26, ?27
+                    ?25, ?26, ?27, ?28
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     account_id = excluded.account_id,
@@ -853,7 +888,12 @@ impl StorageStore {
                     norm_subject = excluded.norm_subject,
                     subject_is_reply = excluded.subject_is_reply,
                     sender_auth = excluded.sender_auth,
-                    is_auto_reply = MAX(messages.is_auto_reply, excluded.is_auto_reply)",
+                    is_auto_reply = CASE
+                        WHEN excluded.is_auto_reply = 1 OR messages.is_auto_reply = 1 THEN 1
+                        WHEN excluded.is_auto_reply = 0 THEN 0
+                        ELSE messages.is_auto_reply
+                    END,
+                    rfc_message_id_norm = excluded.rfc_message_id_norm",
             )?;
             ins_msg.execute(params![
                 h.id,
@@ -882,8 +922,43 @@ impl StorageStore {
                 norm_subject,
                 i32::from(subject_is_reply),
                 sender_auth_to_str(h.sender_auth),
-                i32::from(is_auto_reply),
+                auto_reply_state,
+                rfc_message_id_norm,
             ])?;
+        }
+        if existing_rowid.is_some() {
+            let mut del_refs = self
+                .conn
+                .prepare_cached("DELETE FROM message_reply_refs WHERE message_id = ?1")?;
+            del_refs.execute(params![h.id])?;
+        }
+        if h.in_reply_to.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || !h.references.is_empty()
+        {
+            let mut ref_keys: Vec<String> = Vec::new();
+            if let Some(ref irt) = h.in_reply_to {
+                for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(irt) {
+                    if !ref_keys.contains(&key) {
+                        ref_keys.push(key);
+                    }
+                }
+            }
+            for token in &h.references {
+                for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(token) {
+                    if !ref_keys.contains(&key) {
+                        ref_keys.push(key);
+                    }
+                }
+            }
+            if !ref_keys.is_empty() {
+                let mut ins_ref = self.conn.prepare_cached(
+                    "INSERT OR IGNORE INTO message_reply_refs (account_id, ref_id_norm, message_id, date_ts)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for key in ref_keys {
+                    ins_ref.execute(params![h.account_id, key, h.id, h.date_ts])?;
+                }
+            }
         }
         let msg_rowid: i64 = match existing_rowid {
             Some(r) => r,

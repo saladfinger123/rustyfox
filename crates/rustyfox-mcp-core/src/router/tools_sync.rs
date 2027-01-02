@@ -530,6 +530,8 @@ pub(super) fn dispatch_sync_tool(
                 html_body: input.html_body,
                 in_reply_to: reply.in_reply_to,
                 updated_at: Utc::now().timestamp(),
+                followup_delay_secs: None,
+                followup_remind_at: None,
             };
             store.save_draft(&draft).map_err(|e| (-32000, e.to_string()))?;
             super::audit(&store, ctx, name, Some(&draft.account_id), args, true, "ok", &draft.id)?;
@@ -636,6 +638,8 @@ pub(super) fn dispatch_sync_tool(
                 html_body: input.html_body,
                 in_reply_to: input.in_reply_to,
                 updated_at: Utc::now().timestamp(),
+                followup_delay_secs: None,
+                followup_remind_at: None,
             };
             store.save_draft(&draft).map_err(|e| (-32000, e.to_string()))?;
             super::audit(&store, ctx, name, Some(account_id), args, true, "ok", &draft.id)?;

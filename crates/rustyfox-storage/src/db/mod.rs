@@ -349,49 +349,75 @@ impl StorageStore {
                     conn.execute_batch("PRAGMA user_version = 20;")?;
                 }
                 if cur < 21 {
-                    let has_outbox_col = |col_name: &str| -> Result<bool, rusqlite::Error> {
+                    let has_col = |table: &str, col_name: &str| -> Result<bool, rusqlite::Error> {
                         Ok(conn
-                            .prepare("PRAGMA table_info(outbox_messages)")?
+                            .prepare(&format!("PRAGMA table_info({table})"))?
                             .query_map([], |r| r.get::<_, String>(1))?
                             .filter_map(Result::ok)
                             .any(|col| col == col_name))
                     };
-                    let has_msg_auto = conn
-                        .prepare("PRAGMA table_info(messages)")?
-                        .query_map([], |r| r.get::<_, String>(1))?
-                        .filter_map(Result::ok)
-                        .any(|col| col == "is_auto_reply");
-                    if !has_outbox_col("schedule_kind")? && !has_msg_auto {
+                    if !has_col("outbox_messages", "schedule_kind")?
+                        && !has_col("messages", "is_auto_reply")?
+                        && !has_col("drafts", "followup_delay_secs")?
+                        && !has_col("messages", "rfc_message_id_norm")?
+                    {
                         conn.execute_batch(MIGRATION_0021)?;
                     } else {
-                        if !has_outbox_col("schedule_kind")? {
+                        if !has_col("outbox_messages", "schedule_kind")? {
                             conn.execute_batch(
                                 "ALTER TABLE outbox_messages ADD COLUMN schedule_kind TEXT NOT NULL DEFAULT 'undo';",
                             )?;
                         }
-                        if !has_outbox_col("interrupted_reason")? {
+                        if !has_col("outbox_messages", "interrupted_reason")? {
                             conn.execute_batch(
                                 "ALTER TABLE outbox_messages ADD COLUMN interrupted_reason TEXT NOT NULL DEFAULT '';",
                             )?;
                         }
-                        if !has_outbox_col("followup_delay_secs")? {
+                        if !has_col("outbox_messages", "followup_delay_secs")? {
                             conn.execute_batch(
                                 "ALTER TABLE outbox_messages ADD COLUMN followup_delay_secs INTEGER;",
                             )?;
                         }
-                        if !has_outbox_col("followup_remind_at")? {
+                        if !has_col("outbox_messages", "followup_remind_at")? {
                             conn.execute_batch(
                                 "ALTER TABLE outbox_messages ADD COLUMN followup_remind_at INTEGER;",
                             )?;
                         }
-                        if !has_msg_auto {
+                        if !has_col("drafts", "followup_delay_secs")? {
                             conn.execute_batch(
-                                "ALTER TABLE messages ADD COLUMN is_auto_reply INTEGER NOT NULL DEFAULT 0;",
+                                "ALTER TABLE drafts ADD COLUMN followup_delay_secs INTEGER;",
+                            )?;
+                        }
+                        if !has_col("drafts", "followup_remind_at")? {
+                            conn.execute_batch(
+                                "ALTER TABLE drafts ADD COLUMN followup_remind_at INTEGER;",
+                            )?;
+                        }
+                        if !has_col("messages", "is_auto_reply")? {
+                            conn.execute_batch(
+                                "ALTER TABLE messages ADD COLUMN is_auto_reply INTEGER NOT NULL DEFAULT -1;",
+                            )?;
+                        }
+                        if !has_col("messages", "rfc_message_id_norm")? {
+                            conn.execute_batch(
+                                "ALTER TABLE messages ADD COLUMN rfc_message_id_norm TEXT NOT NULL DEFAULT '';",
                             )?;
                         }
                         conn.execute_batch(
                             "CREATE INDEX IF NOT EXISTS idx_outbox_kind_status_not_before
                                 ON outbox_messages(schedule_kind, status, not_before ASC);
+                             CREATE INDEX IF NOT EXISTS idx_messages_account_rfc_norm
+                                ON messages(account_id, rfc_message_id_norm)
+                                WHERE rfc_message_id_norm != '';
+                             CREATE TABLE IF NOT EXISTS message_reply_refs (
+                                account_id   TEXT NOT NULL,
+                                ref_id_norm  TEXT NOT NULL,
+                                message_id   TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+                                date_ts      INTEGER NOT NULL,
+                                PRIMARY KEY (account_id, ref_id_norm, message_id)
+                             ) WITHOUT ROWID;
+                             CREATE INDEX IF NOT EXISTS idx_message_reply_refs_msg
+                                ON message_reply_refs(message_id);
                              CREATE TABLE IF NOT EXISTS followup_reminders (
                                 id                  TEXT PRIMARY KEY,
                                 account_id          TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
@@ -415,6 +441,61 @@ impl StorageStore {
                              CREATE INDEX IF NOT EXISTS idx_followup_account_status
                                 ON followup_reminders(account_id, status);",
                         )?;
+                    }
+                    // Backfill normalized Message-ID and indexed reply references for any
+                    // pre-existing messages upgraded from v19/v20.
+                    conn.execute_batch(
+                        "UPDATE messages
+                         SET rfc_message_id_norm = LOWER(TRIM(TRIM(TRIM(rfc_message_id), '<>'), ' ' || char(9) || char(10) || char(13)))
+                         WHERE rfc_message_id IS NOT NULL
+                           AND TRIM(rfc_message_id) != ''
+                           AND rfc_message_id_norm = '';",
+                    )?;
+                    {
+                        let mut sel = conn.prepare(
+                            "SELECT id, account_id, in_reply_to, references_json, date_ts
+                             FROM messages
+                             WHERE (in_reply_to IS NOT NULL AND TRIM(in_reply_to) != '')
+                                OR (references_json IS NOT NULL AND references_json != '' AND references_json != '[]')",
+                        )?;
+                        let rows = sel
+                            .query_map([], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                ))
+                            })?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        drop(sel);
+                        let mut ins_ref = conn.prepare(
+                            "INSERT OR IGNORE INTO message_reply_refs (account_id, ref_id_norm, message_id, date_ts)
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )?;
+                        for (msg_id, acct_id, in_reply_to, refs_json, date_ts) in rows {
+                            let mut seen = Vec::new();
+                            if let Some(ref irt) = in_reply_to {
+                                for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(irt) {
+                                    if !seen.contains(&key) {
+                                        seen.push(key);
+                                    }
+                                }
+                            }
+                            if !refs_json.is_empty() && refs_json != "[]" {
+                                for token in serde_json::from_str::<Vec<String>>(&refs_json).unwrap_or_default() {
+                                    for key in rustyfox_core::eml::extract_canonical_message_ids_from_header(&token) {
+                                        if !seen.contains(&key) {
+                                            seen.push(key);
+                                        }
+                                    }
+                                }
+                            }
+                            for key in seen {
+                                ins_ref.execute(params![acct_id, key, msg_id, date_ts])?;
+                            }
+                        }
                     }
                     conn.execute_batch("PRAGMA user_version = 21;")?;
                 }
@@ -445,6 +526,26 @@ impl StorageStore {
             return Ok(None);
         };
         match eml_store.read_eml(eml_rel_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Read ONLY the RFC 5322 header prefix of an `.eml` (capped at `max_bytes`), avoiding
+    /// reading message bodies and attachments from disk.
+    pub fn read_eml_header_bytes(
+        &self,
+        eml_rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, StorageError> {
+        if eml_rel_path.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(eml_store) = self.eml_store() else {
+            return Ok(None);
+        };
+        match eml_store.read_eml_header(eml_rel_path, max_bytes) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(StorageError::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),

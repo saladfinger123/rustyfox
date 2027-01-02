@@ -218,6 +218,41 @@ pub fn canonical_message_id_key(raw: &str) -> Option<String> {
     }
 }
 
+/// Extract all canonical Message-ID keys from a header value such as `In-Reply-To` or
+/// `References` (handles both angle-bracketed `<a@x> <b@y>` lists and bare `a@x` values).
+pub fn extract_canonical_message_ids_from_header(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    if trimmed.contains('<') {
+        let mut cursor = trimmed;
+        while let Some(open) = cursor.find('<') {
+            let after = &cursor[open + 1..];
+            let Some(close) = after.find('>') else {
+                break;
+            };
+            if let Some(key) = canonical_message_id_key(&after[..close])
+                && !out.contains(&key)
+            {
+                out.push(key);
+            }
+            cursor = &after[close + 1..];
+        }
+    }
+    if out.is_empty() {
+        for token in trimmed.split_whitespace() {
+            if let Some(key) = canonical_message_id_key(token)
+                && !out.contains(&key)
+            {
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
 /// Extract a normalized lowercase bare email address from an address string such as
 /// `"Alice <Alice@Example.COM>"` or `"alice@example.com"`.
 pub fn extract_bare_email_lower(raw: &str) -> String {

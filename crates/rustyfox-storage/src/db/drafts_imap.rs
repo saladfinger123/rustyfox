@@ -24,8 +24,11 @@ const PENDING_OP_MAX_ATTEMPTS: i64 = 5;
 impl StorageStore {
     pub fn save_draft(&self, draft: &Draft) -> Result<(), StorageError> {
         self.conn.execute(
-            "INSERT INTO drafts (id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO drafts (
+                id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body,
+                in_reply_to, updated_at, followup_delay_secs, followup_remind_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                 account_id = excluded.account_id,
                 to_addrs = excluded.to_addrs,
@@ -35,7 +38,9 @@ impl StorageStore {
                 html_body = excluded.html_body,
                 text_body = excluded.text_body,
                 in_reply_to = excluded.in_reply_to,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                followup_delay_secs = excluded.followup_delay_secs,
+                followup_remind_at = excluded.followup_remind_at",
             params![
                 draft.id,
                 draft.account_id,
@@ -46,7 +51,9 @@ impl StorageStore {
                 draft.html_body,
                 draft.text_body,
                 draft.in_reply_to,
-                draft.updated_at
+                draft.updated_at,
+                draft.followup_delay_secs,
+                draft.followup_remind_at,
             ],
         )?;
         Ok(())
@@ -55,7 +62,8 @@ impl StorageStore {
     pub fn get_draft(&self, draft_id: &str) -> Result<Option<Draft>, StorageError> {
         self.conn
             .prepare(
-                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at
+                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body,
+                        in_reply_to, updated_at, followup_delay_secs, followup_remind_at
                  FROM drafts WHERE id = ?1",
             )?
             .query_row(params![draft_id], |r| {
@@ -70,6 +78,8 @@ impl StorageStore {
                     text_body: r.get(7)?,
                     in_reply_to: r.get(8)?,
                     updated_at: r.get(9)?,
+                    followup_delay_secs: r.get(10)?,
+                    followup_remind_at: r.get(11)?,
                 })
             })
             .optional()
@@ -80,7 +90,8 @@ impl StorageStore {
         let mut out = Vec::new();
         if let Some(aid) = account_id {
             let mut stmt = self.conn.prepare(
-                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at
+                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body,
+                        in_reply_to, updated_at, followup_delay_secs, followup_remind_at
                  FROM drafts WHERE account_id = ?1 ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map(params![aid], |r| {
@@ -95,6 +106,8 @@ impl StorageStore {
                     text_body: r.get(7)?,
                     in_reply_to: r.get(8)?,
                     updated_at: r.get(9)?,
+                    followup_delay_secs: r.get(10)?,
+                    followup_remind_at: r.get(11)?,
                 })
             })?;
             for r in rows {
@@ -102,7 +115,8 @@ impl StorageStore {
             }
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body, in_reply_to, updated_at
+                "SELECT id, account_id, to_addrs, cc_addrs, bcc_addrs, subject, html_body, text_body,
+                        in_reply_to, updated_at, followup_delay_secs, followup_remind_at
                  FROM drafts ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -117,6 +131,8 @@ impl StorageStore {
                     text_body: r.get(7)?,
                     in_reply_to: r.get(8)?,
                     updated_at: r.get(9)?,
+                    followup_delay_secs: r.get(10)?,
+                    followup_remind_at: r.get(11)?,
                 })
             })?;
             for r in rows {

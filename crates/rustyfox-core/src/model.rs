@@ -419,6 +419,10 @@ pub struct Draft {
     pub text_body: String,
     pub in_reply_to: Option<String>,
     pub updated_at: i64,
+    #[serde(default)]
+    pub followup_delay_secs: Option<i64>,
+    #[serde(default)]
+    pub followup_remind_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]

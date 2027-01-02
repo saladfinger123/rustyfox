@@ -760,6 +760,8 @@ use crate::EmlStore;
             text_body: "Hi".into(),
             in_reply_to: None,
             updated_at: 1_700_000_000,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         };
         store.save_draft(&draft).unwrap();
         let rel_a = eml_store
@@ -6391,6 +6393,8 @@ use crate::EmlStore;
             text_body: "正文".into(),
             in_reply_to: None,
             updated_at: 1_800_000_000,
+            followup_delay_secs: None,
+            followup_remind_at: None,
         };
         store.save_draft(&draft).unwrap();
 
@@ -6847,6 +6851,330 @@ Date: Sat, 02 Jan 2027 08:00:00 +0000\r\n\r\nPlease confirm.";
                 .unwrap()
                 .is_empty()
         );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_followup_persistence_and_header_only_eml_probe() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_draft_flw_hdr_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = make_sched_test_account("acc_df");
+        store.upsert_account(&acct).unwrap();
+        store
+            .upsert_folder(&Folder {
+                id: "f_df_inbox".into(),
+                account_id: acct.id.clone(),
+                imap_name: "INBOX".into(),
+                display_name: "Inbox".into(),
+                role: FolderRole::Inbox,
+                uid_validity: Some(1),
+                last_uid: 0,
+                unread_count: 0,
+            })
+            .unwrap();
+
+        // 1. Draft persists and restores followup_delay_secs and followup_remind_at
+        let draft_rel = Draft {
+            id: "dft_flw_rel".into(),
+            account_id: acct.id.clone(),
+            to_addrs: "bob@example.com".into(),
+            cc_addrs: String::new(),
+            bcc_addrs: String::new(),
+            subject: "草稿跟进保留测试".into(),
+            html_body: "<p>body</p>".into(),
+            text_body: "body".into(),
+            in_reply_to: None,
+            updated_at: 1_900_000_000,
+            followup_delay_secs: Some(7 * 86_400),
+            followup_remind_at: None,
+        };
+        store.save_draft(&draft_rel).unwrap();
+        let loaded = store.get_draft("dft_flw_rel").unwrap().unwrap();
+        assert_eq!(loaded.followup_delay_secs, Some(7 * 86_400));
+        assert_eq!(loaded.followup_remind_at, None);
+
+        let draft_abs = Draft {
+            id: "dft_flw_abs".into(),
+            followup_delay_secs: None,
+            followup_remind_at: Some(1_900_500_000),
+            ..draft_rel.clone()
+        };
+        store.save_draft(&draft_abs).unwrap();
+        let listed = store.list_drafts(Some(&acct.id)).unwrap();
+        let found_abs = listed.iter().find(|d| d.id == "dft_flw_abs").unwrap();
+        assert_eq!(found_abs.followup_delay_secs, None);
+        assert_eq!(found_abs.followup_remind_at, Some(1_900_500_000));
+
+        // 2. Header-only .eml read stops at header boundary even on >1.2 MB attachment email
+        let mut big_eml = Vec::from(
+            concat!(
+                "From: Partner <partner@example.net>\r\n",
+                "To: alice@example.com\r\n",
+                "Message-ID: <big-ooo-1@example.net>\r\n",
+                "In-Reply-To: <sent-big-1@example.com>\r\n",
+                "Auto-Submitted: auto-replied\r\n",
+                "Subject: Out of office with big payload\r\n",
+                "Date: Fri, 02 Jan 2027 10:00:00 +0000\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        big_eml.extend(std::iter::repeat_n(b'A', 1_200_000));
+        let (rel_path, sha) = eml_store
+            .write_eml(&acct.id, "INBOX", 1_900_000_100, "m_big_ooo", &big_eml)
+            .unwrap();
+        let header_only = eml_store.read_eml_header(&rel_path, 64 * 1024).unwrap();
+        assert!(
+            header_only.len() < 4096,
+            "read_eml_header must stop at header separator, got {} bytes",
+            header_only.len()
+        );
+        assert!(rustyfox_core::eml::is_auto_reply_or_bounce_headers(&header_only));
+
+        // 3. Plain insert_message leaves is_auto_reply=-1 (0 disk reads); matching follow-up
+        // lazily probes header-only once and caches is_auto_reply=1.
+        let big_detail = parse_eml_bytes(
+            &big_eml,
+            ParseEmlParams {
+                id: "m_big_ooo".into(),
+                account_id: &acct.id,
+                folder_id: "f_df_inbox",
+                imap_uid: None,
+                eml_rel_path: rel_path,
+                content_sha256: sha,
+                is_read: false,
+                is_starred: false,
+            },
+        );
+        store.insert_message(&big_detail).unwrap();
+        let before_flag: i32 = store
+            .conn
+            .query_row(
+                "SELECT is_auto_reply FROM messages WHERE id = 'm_big_ooo'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(before_flag, -1, "insert_message must defer header disk probe");
+
+        let rem = store
+            .upsert_followup_reminder_at(
+                &crate::UpsertFollowupInput {
+                    account_id: acct.id.clone(),
+                    rfc_message_id: "<sent-big-1@example.com>".into(),
+                    message_id: None,
+                    subject: "Big OOO test".into(),
+                    to_addrs: "partner@example.net".into(),
+                    sent_at: 1_900_000_000,
+                    remind_at: 1_900_100_000,
+                },
+                1_900_000_200,
+            )
+            .unwrap();
+        assert_eq!(
+            rem.status,
+            crate::FollowupStatus::Pending,
+            "lazy header-only probe must reject auto-reply"
+        );
+        let after_flag: i32 = store
+            .conn
+            .query_row(
+                "SELECT is_auto_reply FROM messages WHERE id = 'm_big_ooo'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_flag, 1, "lazy probe result must be cached to avoid future disk reads");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "50k scale release benchmark; run with cargo test --release -- --ignored --nocapture"]
+    fn bench_50k_followup_eval_and_location_release() {
+        use std::time::Instant;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rf_bench_50k_flw_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let acct = make_sched_test_account("acc_50k");
+        store.upsert_account(&acct).unwrap();
+        for (fid, imap, role) in [
+            ("f_50k_inbox", "INBOX", FolderRole::Inbox),
+            ("f_50k_sent", "Sent", FolderRole::Sent),
+        ] {
+            store
+                .upsert_folder(&Folder {
+                    id: fid.into(),
+                    account_id: acct.id.clone(),
+                    imap_name: imap.into(),
+                    display_name: imap.into(),
+                    role,
+                    uid_validity: Some(1),
+                    last_uid: 0,
+                    unread_count: 0,
+                })
+                .unwrap();
+        }
+
+        let t_seed = Instant::now();
+        let total = 50_000usize;
+        let base_ts = 1_800_000_000i64;
+        for chunk_start in (0..total).step_by(2000) {
+            let chunk_end = (chunk_start + 2000).min(total);
+            store.begin_tx().unwrap();
+            for i in chunk_start..chunk_end {
+                let is_sent = i < 20;
+                let folder_id = if is_sent { "f_50k_sent" } else { "f_50k_inbox" };
+                let mid = format!("m50k_{i:05}");
+                let rfc_id = format!("<msg-{i:05}@bench.example>");
+                // 30% of mailbox has In-Reply-To + References to simulate busy threads
+                let (irt, refs) = if !is_sent && i % 3 == 0 {
+                    let parent = format!("<parent-{:05}@bench.example>", i / 3);
+                    let root = format!("<root-{:05}@bench.example>", i / 9);
+                    (Some(parent.clone()), vec![root, parent])
+                } else {
+                    (None, Vec::new())
+                };
+                let detail = MessageDetail {
+                    header: MessageHeader {
+                        id: mid.clone(),
+                        account_id: acct.id.clone(),
+                        folder_id: folder_id.into(),
+                        imap_uid: Some((i + 1) as u32),
+                        rfc_message_id: Some(rfc_id),
+                        in_reply_to: irt,
+                        references: refs,
+                        thread_id: format!("thr_{:05}", i / 3),
+                        subject: format!("Bench Message #{i:05}"),
+                        from_name: Some("Peer".into()),
+                        from_addr: if is_sent {
+                            acct.email.clone()
+                        } else {
+                            format!("peer{}@partner.example", i % 50)
+                        },
+                        to_addrs: acct.email.clone(),
+                        cc_addrs: String::new(),
+                        date_ts: base_ts + i as i64,
+                        snippet: "bench snippet".into(),
+                        is_read: true,
+                        is_starred: false,
+                        has_attachment: false,
+                        size_bytes: 1024,
+                        eml_rel_path: String::new(),
+                        content_sha256: format!("sha_{i:05}"),
+                        sync_state: rustyfox_core::model::MessageSyncState::Full,
+                        sender_auth: rustyfox_core::model::SenderAuthStatus::Unverifiable,
+                    },
+                    text_body: "bench body".into(),
+                    html_body: None,
+                    attachments: Vec::new(),
+                };
+                store.insert_message_with_auto_reply(&detail, false).unwrap();
+            }
+            store.commit_tx().unwrap();
+        }
+
+        let mut reminders = Vec::with_capacity(20);
+        for i in 0..20usize {
+            let r = store
+                .upsert_followup_reminder_at(
+                    &crate::UpsertFollowupInput {
+                        account_id: acct.id.clone(),
+                        rfc_message_id: format!("<msg-{i:05}@bench.example>"),
+                        message_id: None,
+                        subject: format!("Bench Message #{i:05}"),
+                        to_addrs: "partner@example.org".into(),
+                        sent_at: base_ts + i as i64,
+                        remind_at: base_ts + 500_000,
+                    },
+                    base_ts + 100_000,
+                )
+                .unwrap();
+            reminders.push(r);
+        }
+        let seed_ms = t_seed.elapsed().as_secs_f64() * 1000.0;
+
+        // First full evaluation on 50k messages + 20 reminders
+        let t_first = Instant::now();
+        let rep1 = store
+            .evaluate_followup_reminders_at(None, base_ts + 200_000)
+            .unwrap();
+        let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+        assert!(rep1.replied_ids.is_empty());
+
+        // 20 idle evaluations (no new messages)
+        let mut idle_samples = Vec::with_capacity(20);
+        for k in 0..20i64 {
+            let t = Instant::now();
+            let rep = store
+                .evaluate_followup_reminders_at(None, base_ts + 200_015 + k * 15)
+                .unwrap();
+            idle_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert!(rep.replied_ids.is_empty());
+        }
+        let idle_avg_ms = idle_samples.iter().sum::<f64>() / idle_samples.len() as f64;
+        let idle_max_ms = idle_samples.iter().copied().fold(0.0f64, f64::max);
+
+        // Verify EXPLAIN QUERY PLAN uses the partial index idx_messages_account_rfc_norm
+        let plan_detail: String = store
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT m.account_id, m.folder_id, m.id
+                 FROM messages m
+                 LEFT JOIN folders f ON f.id = m.folder_id
+                 WHERE m.account_id = ?1
+                   AND m.rfc_message_id_norm = ?2
+                   AND m.rfc_message_id_norm != ''
+                 ORDER BY CASE WHEN f.role = 'sent' THEN 0 ELSE 1 END, m.date_ts DESC
+                 LIMIT 1",
+            )
+            .unwrap()
+            .query_map(params![acct.id, "msg-00000@bench.example"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan_detail.contains("idx_messages_account_rfc_norm"),
+            "resolve_followup_message_location must use idx_messages_account_rfc_norm, got: {plan_detail}"
+        );
+
+        // Indexed resolve_followup_message_location with message_id = None across all 20 reminders
+        // (wrapped in a single tx to measure query time cleanly without 20 individual fsyncs)
+        let t_loc = Instant::now();
+        store.begin_tx().unwrap();
+        for r in &reminders {
+            let mut no_mid = r.clone();
+            no_mid.message_id = None;
+            let loc = store
+                .resolve_followup_message_location(&no_mid)
+                .unwrap()
+                .expect("must resolve via rfc_message_id_norm index");
+            assert_eq!(loc.folder_id, "f_50k_sent");
+        }
+        store.commit_tx().unwrap();
+        let loc_total_ms = t_loc.elapsed().as_secs_f64() * 1000.0;
+        let loc_avg_ms = loc_total_ms / reminders.len() as f64;
+
+        println!(
+            "BENCH_50K_FOLLOWUP: seed_50k={seed_ms:.1}ms first_eval_20={first_ms:.3}ms idle_avg_20={idle_avg_ms:.3}ms idle_max_20={idle_max_ms:.3}ms resolve_loc_20_total={loc_total_ms:.3}ms resolve_loc_avg={loc_avg_ms:.3}ms"
+        );
+        assert!(first_ms < 300.0, "first eval too slow: {first_ms:.3}ms");
+        assert!(idle_max_ms < 20.0, "idle eval too slow: {idle_max_ms:.3}ms");
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

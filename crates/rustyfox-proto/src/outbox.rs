@@ -270,7 +270,10 @@ pub fn persist_sent_copy_local(
     if detail.header.date_ts == 0 {
         detail.header.date_ts = now_ts;
     }
-    store.insert_message(&detail).map_err(|e| e.to_string())?;
+    let is_auto = rustyfox_core::eml::is_auto_reply_or_bounce_headers(raw_eml);
+    store
+        .insert_message_with_auto_reply(&detail, is_auto)
+        .map_err(|e| e.to_string())?;
     let _ = store.set_outbox_sent_local_info(
         &outbox.id,
         Some(&msg_id),
@@ -548,7 +551,7 @@ pub fn finalize_outbox_smtp_outcome_at(
         });
     if let Some(remind_at) = computed_remind_at {
         let to_summary = decode_addr_list(&prepared.outbox.to_addrs).join(", ");
-        let _ = store.upsert_followup_reminder_at(
+        if let Err(err) = store.upsert_followup_reminder_at(
             &UpsertFollowupInput {
                 account_id: account.id.clone(),
                 rfc_message_id: prepared.outbox.rfc_message_id.clone(),
@@ -559,7 +562,16 @@ pub fn finalize_outbox_smtp_outcome_at(
                 remind_at,
             },
             actual_sent_at,
-        );
+        ) {
+            eprintln!(
+                "[outbox] SMTP accepted {outbox_id}, creating follow-up reminder failed: {err}"
+            );
+            warnings.push(if is_zh {
+                format!("邮件已发送，但设置无回复提醒失败（可在已发送邮件中重新设置）：{err}")
+            } else {
+                format!("Email sent, but setting the follow-up reminder failed (you can set it on the sent message): {err}")
+            });
+        }
     }
 
     let needs_append = should_imap_append_sent(
@@ -1718,6 +1730,78 @@ mod tests {
                 "failed/unknown/cancelled send must never produce a follow-up reminder"
             );
         }
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_outbox_surfaces_warning_when_followup_creation_fails_after_smtp_accept() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_proto_flw_warn_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+        let acct = test_account(false);
+        store.upsert_account(&acct).unwrap();
+
+        let planned_ts = 1_900_000_000i64;
+        let row = enqueue_outgoing_to_outbox_with_options(
+            &store,
+            &eml_store,
+            &acct,
+            OutgoingEmail {
+                from: "Alice <alice@example.com>".into(),
+                to: vec!["bob@example.com".into()],
+                subject: "Warning Check".into(),
+                text_body: "body".into(),
+                ..OutgoingEmail::default()
+            },
+            None,
+            0,
+            true,
+            &OutboxEnqueueOptions {
+                schedule_kind: OutboxScheduleKind::UserScheduled,
+                not_before_ts: Some(planned_ts),
+                followup_delay_secs: Some(3 * 86_400),
+                followup_remind_at: None,
+            },
+        )
+        .unwrap();
+
+        let mut prep = prepare_due_user_scheduled_outbox_send(
+            &store,
+            &eml_store,
+            &row.id,
+            planned_ts + 5,
+        )
+        .unwrap();
+        // Force upsert_followup_reminder_at to fail with empty Message-ID while SMTP succeeded.
+        prep.outbox.rfc_message_id.clear();
+
+        let report = finalize_outbox_smtp_outcome_at(
+            &store,
+            &eml_store,
+            &acct,
+            &prep,
+            "smtp-live",
+            SmtpDeliveryOutcome::Accepted,
+            true,
+            true,
+            true,
+            planned_ts + 5,
+        )
+        .expect("SMTP-accepted send must succeed even if follow-up creation fails");
+
+        let warning = report
+            .warning
+            .expect("follow-up creation failure must surface via warning channel");
+        assert!(
+            warning.contains("无回复提醒"),
+            "warning should clearly explain follow-up creation failed: {warning}"
+        );
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
