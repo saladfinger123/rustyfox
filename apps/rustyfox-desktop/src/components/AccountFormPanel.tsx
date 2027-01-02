@@ -226,111 +226,18 @@ function prefillClientLabel(kind: PendingAccountSetup["source_client"]): string 
  * so NetEase hosts (including custom domains hosted on `imap.163.com` / `imap.qiye.163.com`)
  * never miss RFC 2971 IMAP ID even before async preset lookup resolves.
  */
-const KNOWN_PROVIDER_HOSTS = new Set([
-  "imap.qq.com",
-  "smtp.qq.com",
-  "imap.163.com",
-  "smtp.163.com",
-  "imap.126.com",
-  "smtp.126.com",
-  "imap.yeah.net",
-  "smtp.yeah.net",
-  "imap.vip.163.com",
-  "smtp.vip.163.com",
-  "imap.qiye.163.com",
-  "smtp.qiye.163.com",
-  "imaphz.qiye.163.com",
-  "smtphz.qiye.163.com",
-  "imap.gmail.com",
-  "smtp.gmail.com",
-  "outlook.office365.com",
-  "smtp.office365.com",
-  "imap.mail.me.com",
-  "smtp.mail.me.com",
-  "imap.mail.yahoo.com",
-  "smtp.mail.yahoo.com",
-  "imap.aliyun.com",
-  "smtp.aliyun.com",
-  "imap.qiye.aliyun.com",
-  "smtp.qiye.aliyun.com",
-  "imap.sina.com",
-  "smtp.sina.com",
-  "imap.sohu.com",
-  "smtp.sohu.com",
-  "imap.263.net",
-  "smtp.263.net",
-  "imap.zoho.com",
-  "smtp.zoho.com",
-  "imap.zoho.eu",
-  "smtp.zoho.eu",
-  "imap.zoho.com.cn",
-  "smtp.zoho.com.cn",
-  "imap.fastmail.com",
-  "smtp.fastmail.com",
-  "imap.feishu.cn",
-  "smtp.feishu.cn",
-  "imap.larksuite.com",
-  "smtp.larksuite.com",
-  "imap.yandex.com",
-  "smtp.yandex.com",
-]);
+const CROSS_DOMAIN_CONFIRM_MARKER = "CROSS_DOMAIN_HOST_CONFIRM_REQUIRED";
 
-const MULTI_PART_TLDS = new Set([
-  "co.uk",
-  "org.uk",
-  "ac.uk",
-  "gov.uk",
-  "com.cn",
-  "net.cn",
-  "org.cn",
-  "gov.cn",
-  "edu.cn",
-  "com.tw",
-  "com.hk",
-  "com.sg",
-  "com.au",
-  "com.br",
-  "com.sa",
-  "co.jp",
-  "co.kr",
-  "co.nz",
-  "co.in",
-]);
-
-function extractClientBaseDomain(host: string): string | null {
-  const clean = host.trim().replace(/\.+$/, "").toLowerCase();
-  const labels = clean.split(".").filter(Boolean);
-  if (labels.length < 2) return null;
-  const lastTwo = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
-  if (MULTI_PART_TLDS.has(lastTwo) && labels.length >= 3) {
-    return `${labels[labels.length - 3]}.${lastTwo}`;
-  }
-  return lastTwo;
+function isCrossDomainConfirmError(err: unknown): boolean {
+  return String(err).includes(CROSS_DOMAIN_CONFIRM_MARKER);
 }
 
-function clientHostsRequireConfirmation(
-  email: string,
-  imapHost: string,
-  smtpHost: string,
-  preset: ProviderPreset | null,
-): boolean {
-  const emailDomain = email.trim().split("@")[1]?.toLowerCase() ?? "";
-  if (!emailDomain || !imapHost.trim()) return false;
-  const emailBase = extractClientBaseDomain(emailDomain);
-  const isTrusted = (raw: string): boolean => {
-    const lower = raw.trim().replace(/\.+$/, "").toLowerCase();
-    if (!lower) return true;
-    if (KNOWN_PROVIDER_HOSTS.has(lower)) return true;
-    if (
-      preset &&
-      (preset.imap_host.toLowerCase() === lower || preset.smtp_host.toLowerCase() === lower)
-    ) {
-      return true;
-    }
-    const hostBase = extractClientBaseDomain(lower);
-    return Boolean(emailBase && hostBase && emailBase === hostBase);
-  };
-  return !isTrusted(imapHost) || (Boolean(smtpHost.trim()) && !isTrusted(smtpHost));
+function makeHostCheckKey(email: string, imapHost: string, smtpHost: string): string {
+  return [
+    email.trim().toLowerCase(),
+    imapHost.trim().toLowerCase(),
+    smtpHost.trim().toLowerCase(),
+  ].join("|");
 }
 
 function makeHostConfirmFingerprint(
@@ -453,6 +360,11 @@ export function AccountFormPanel({
   const [matchedPreset, setMatchedPreset] = useState<ProviderPreset | null>(null);
   const [discoveredConfig, setDiscoveredConfig] = useState<DiscoveredMailConfig | null>(null);
   const [confirmedHostFingerprint, setConfirmedHostFingerprint] = useState<string | null>(null);
+  const [backendHostCheck, setBackendHostCheck] = useState<{
+    key: string;
+    requiresConfirm: boolean;
+  } | null>(null);
+  const [forcedConfirmKey, setForcedConfirmKey] = useState<string | null>(null);
   const hostConfirmBoxRef = useRef<HTMLDivElement | null>(null);
   const [pendingQuickDomain, setPendingQuickDomain] = useState<string | null>(null);
   const [otherSelected, setOtherSelected] = useState(false);
@@ -544,6 +456,9 @@ export function AccountFormPanel({
     setAutoAppendSent(editingAccount.auto_append_sent);
     setMatchedPreset(null);
     setDiscoveredConfig(null);
+    setConfirmedHostFingerprint(null);
+    setBackendHostCheck(null);
+    setForcedConfirmKey(null);
     setPendingQuickDomain(null);
     setOtherSelected(false);
     setChangingProvider(false);
@@ -723,6 +638,7 @@ export function AccountFormPanel({
   ) => {
     const preserve = Boolean(opts?.preserveTouchedFlags);
     setDiscoveredConfig(cfg);
+    setConfirmedHostFingerprint(null);
     setImapHost(cfg.imap_host);
     setImapPortDraft(String(cfg.imap_port));
     setImapTls(cfg.imap_tls === "start_tls" ? "start_tls" : "implicit_tls");
@@ -784,6 +700,8 @@ export function AccountFormPanel({
       setMatchedPreset(null);
       setDiscoveredConfig(null);
       setConfirmedHostFingerprint(null);
+      setBackendHostCheck(null);
+      setForcedConfirmKey(null);
       setUsername("");
       setImapHost("");
       setImapPortDraft("993");
@@ -966,6 +884,7 @@ export function AccountFormPanel({
       (imapHost.trim().toLowerCase() !== editingAccount.imap_host.trim().toLowerCase() ||
         smtpHost.trim().toLowerCase() !== editingAccount.smtp_host.trim().toLowerCase()),
   );
+  const currentHostCheckKey = makeHostCheckKey(email, imapHost, smtpHost);
   const currentHostFingerprint = makeHostConfirmFingerprint(
     email,
     imapHost,
@@ -975,16 +894,145 @@ export function AccountFormPanel({
     smtpPortDraft,
     smtpTls || "implicit_tls",
   );
-  const needsCrossDomainConfirm = Boolean(
+  const discoveredMatchesCurrentHosts = Boolean(
+    discoveredConfig &&
+      discoveredConfig.domain.toLowerCase() === activeDomain &&
+      discoveredConfig.imap_host.trim().toLowerCase() === imapHost.trim().toLowerCase() &&
+      discoveredConfig.smtp_host.trim().toLowerCase() === smtpHost.trim().toLowerCase() &&
+      typeof discoveredConfig.requires_host_confirmation === "boolean",
+  );
+  const presetMatchesCurrentHosts = Boolean(
+    matchedPreset &&
+      matchedPreset.imap_host.trim().toLowerCase() === imapHost.trim().toLowerCase() &&
+      (!smtpHost.trim() ||
+        matchedPreset.smtp_host.trim().toLowerCase() === smtpHost.trim().toLowerCase()),
+  );
+  const shouldQueryBackendHostCheck = Boolean(
     !isPersonalOauth &&
+      email.includes("@") &&
       imapHost.trim() &&
       (!editingAccount || editHostsChanged) &&
-      (Boolean(discoveredConfig?.requires_host_confirmation) ||
-        clientHostsRequireConfirmation(email, imapHost, smtpHost, matchedPreset)),
+      !discoveredMatchesCurrentHosts &&
+      !presetMatchesCurrentHosts,
+  );
+
+  useEffect(() => {
+    if (!shouldQueryBackendHostCheck) return;
+    let cancelled = false;
+    let settled = false;
+    const key = currentHostCheckKey;
+    const cleanEmail = email.trim();
+    const curImap = imapHost.trim();
+    const curSmtp = smtpHost.trim() || null;
+    // Fail closed if the backend check has not returned promptly.
+    const pendingTimer = window.setTimeout(() => {
+      if (cancelled || settled) return;
+      settled = true;
+      setBackendHostCheck({ key, requiresConfirm: true });
+    }, 350);
+    void api
+      .checkCrossDomainHostConfirmation(cleanEmail, curImap, curSmtp)
+      .then((res) => {
+        if (cancelled || settled) return;
+        settled = true;
+        window.clearTimeout(pendingTimer);
+        // Fail closed: any non-boolean response treats host as requiring confirmation.
+        setBackendHostCheck({
+          key,
+          requiresConfirm: typeof res === "boolean" ? res : true,
+        });
+      })
+      .catch(() => {
+        if (cancelled || settled) return;
+        settled = true;
+        window.clearTimeout(pendingTimer);
+        setBackendHostCheck({ key, requiresConfirm: true });
+      });
+    return () => {
+      cancelled = true;
+      window.clearTimeout(pendingTimer);
+    };
+  }, [shouldQueryBackendHostCheck, currentHostCheckKey, email, imapHost, smtpHost]);
+
+  const isForcedConfirm = forcedConfirmKey === currentHostCheckKey;
+  const needsCrossDomainConfirm = Boolean(
+    !isPersonalOauth &&
+      (isForcedConfirm ||
+        (imapHost.trim() &&
+          (!editingAccount || editHostsChanged) &&
+          (discoveredMatchesCurrentHosts
+            ? Boolean(discoveredConfig?.requires_host_confirmation)
+            : presetMatchesCurrentHosts
+              ? false
+              : backendHostCheck?.key === currentHostCheckKey
+                ? backendHostCheck.requiresConfirm
+                : false))),
   );
   const isCrossDomainConfirmed =
     !needsCrossDomainConfirm ||
     (confirmedHostFingerprint !== null && confirmedHostFingerprint === currentHostFingerprint);
+
+  const resolveBackendRequiresConfirm = async (
+    targetEmail: string,
+    targetImap: string,
+    targetSmtp: string,
+    activeCfg: DiscoveredMailConfig | null,
+  ): Promise<boolean> => {
+    const key = makeHostCheckKey(targetEmail, targetImap, targetSmtp);
+    if (forcedConfirmKey === key) return true;
+    const targetDomain = targetEmail.trim().split("@")[1]?.toLowerCase() ?? "";
+    if (
+      activeCfg &&
+      activeCfg.domain.toLowerCase() === targetDomain &&
+      activeCfg.imap_host.trim().toLowerCase() === targetImap.trim().toLowerCase() &&
+      activeCfg.smtp_host.trim().toLowerCase() === targetSmtp.trim().toLowerCase() &&
+      typeof activeCfg.requires_host_confirmation === "boolean"
+    ) {
+      return activeCfg.requires_host_confirmation;
+    }
+    if (
+      matchedPreset &&
+      matchedPreset.imap_host.trim().toLowerCase() === targetImap.trim().toLowerCase() &&
+      (!targetSmtp.trim() ||
+        matchedPreset.smtp_host.trim().toLowerCase() === targetSmtp.trim().toLowerCase())
+    ) {
+      return false;
+    }
+    if (backendHostCheck?.key === key) {
+      return backendHostCheck.requiresConfirm;
+    }
+    let timerId: number | null = null;
+    try {
+      const res = await Promise.race<unknown>([
+        api.checkCrossDomainHostConfirmation(
+          targetEmail.trim(),
+          targetImap.trim(),
+          targetSmtp.trim() || null,
+        ),
+        new Promise<true>((resolve) => {
+          timerId = window.setTimeout(() => resolve(true), 350);
+        }),
+      ]);
+      const requires = typeof res === "boolean" ? res : true;
+      setBackendHostCheck({ key, requiresConfirm: requires });
+      return requires;
+    } catch {
+      setBackendHostCheck({ key, requiresConfirm: true });
+      return true;
+    } finally {
+      if (timerId !== null) window.clearTimeout(timerId);
+    }
+  };
+
+  const handleCrossDomainBackendRejection = (targetCheckKey: string) => {
+    setForcedConfirmKey(targetCheckKey);
+    setConfirmedHostFingerprint(null);
+    setErrorState(null);
+    toast.warning(t("acct.crossDomainConfirmRequiredToast"));
+    window.requestAnimationFrame(() => {
+      hostConfirmBoxRef.current?.scrollIntoView?.({ block: "nearest" });
+    });
+  };
 
   const handleTestConnection = async () => {
     if (!isValidRecipientEntry(email.trim())) {
@@ -1012,7 +1060,18 @@ export function AccountFormPanel({
       toast.error(t("acct.needTlsChoice"));
       return;
     }
-    if (needsCrossDomainConfirm && !isCrossDomainConfirmed) {
+    const cleanEmail = email.trim();
+    const curImap = imapHost.trim();
+    const curSmtp = smtpHost.trim();
+    const checkNeeded =
+      forcedConfirmKey === currentHostCheckKey ||
+      (Boolean(curImap) &&
+        (!editingAccount || editHostsChanged) &&
+        (await resolveBackendRequiresConfirm(cleanEmail, curImap, curSmtp, discoveredConfig)));
+    const confirmedForCurrent =
+      confirmedHostFingerprint !== null && confirmedHostFingerprint === currentHostFingerprint;
+    if (checkNeeded && !confirmedForCurrent) {
+      setForcedConfirmKey(currentHostCheckKey);
       toast.warning(t("acct.crossDomainConfirmRequiredToast"));
       hostConfirmBoxRef.current?.scrollIntoView?.({ block: "nearest" });
       return;
@@ -1025,18 +1084,18 @@ export function AccountFormPanel({
     try {
       const res = await api.testImapConnection({
         account_id: editingAccount?.id ?? null,
-        email: email.trim(),
+        email: cleanEmail,
         username: username.trim() || undefined,
         password: password || undefined,
-        imap_host: imapHost.trim() || undefined,
+        imap_host: curImap || undefined,
         imap_port: parsedImapPort,
         imap_tls: imapTls || "implicit_tls",
         send_imap_id: effectiveSendImapId,
-        smtp_host: smtpHost.trim() || undefined,
+        smtp_host: curSmtp || undefined,
         smtp_port: parsedSmtpPort,
         smtp_tls: smtpTls || "implicit_tls",
         try_smtp_fallback: false,
-        confirm_cross_domain_hosts: needsCrossDomainConfirm && isCrossDomainConfirmed,
+        confirm_cross_domain_hosts: checkNeeded && confirmedForCurrent,
       });
       setTestResult(res);
       if (res.smtp_tested && !res.smtp_ok) {
@@ -1056,6 +1115,10 @@ export function AccountFormPanel({
         toast.success(t("acct.testSuccess", { count: res.folder_count }));
       }
     } catch (err) {
+      if (isCrossDomainConfirmError(err)) {
+        handleCrossDomainBackendRejection(currentHostCheckKey);
+        return;
+      }
       const raw = requiresOauth ? t("acct.oauthPersonalNotice") : String(err);
       const classified = classifyAccountError(raw, {
         stage: "test",
@@ -1186,9 +1249,12 @@ export function AccountFormPanel({
 
       const finalImapPort = curImapPort ?? 993;
       const finalSmtpPort = curSmtpPort ?? 465;
-      const targetRequiresConfirm = Boolean(
-        activeCfg?.requires_host_confirmation ||
-          clientHostsRequireConfirmation(cleanEmail, curImapHost, curSmtpHost, matchedPreset),
+      const targetCheckKey = makeHostCheckKey(cleanEmail, curImapHost, curSmtpHost);
+      const targetRequiresConfirm = await resolveBackendRequiresConfirm(
+        cleanEmail,
+        curImapHost,
+        curSmtpHost,
+        activeCfg,
       );
       const targetFingerprint = makeHostConfirmFingerprint(
         cleanEmail,
@@ -1200,6 +1266,7 @@ export function AccountFormPanel({
         curSmtpTls,
       );
       if (targetRequiresConfirm && confirmedHostFingerprint !== targetFingerprint) {
+        setForcedConfirmKey(targetCheckKey);
         toast.warning(t("acct.crossDomainConfirmRequiredToast"));
         window.requestAnimationFrame(() => {
           hostConfirmBoxRef.current?.scrollIntoView?.({ block: "nearest" });
@@ -1232,6 +1299,10 @@ export function AccountFormPanel({
           confirm_cross_domain_hosts: targetRequiresConfirm,
         });
       } catch (err) {
+        if (isCrossDomainConfirmError(err)) {
+          handleCrossDomainBackendRejection(targetCheckKey);
+          return;
+        }
         const rawErr = String(err);
         const isOauthCfg = Boolean(activeCfg?.requires_oauth || requiresOauth);
         if (isOauthCfg) {
@@ -1354,6 +1425,10 @@ export function AccountFormPanel({
       onPolicySaved?.();
       onAccountSaved(acct, true);
     } catch (err) {
+      if (isCrossDomainConfirmError(err)) {
+        handleCrossDomainBackendRejection(makeHostCheckKey(cleanEmail, curImapHost, curSmtpHost));
+        return;
+      }
       const raw = String(err);
       setErrorState(
         classifyAccountError(raw, {
@@ -1399,7 +1474,20 @@ export function AccountFormPanel({
       if (isImap && overridesPayload === null) {
         return;
       }
-      if (isImap && needsCrossDomainConfirm && !isCrossDomainConfirmed) {
+      const editConfirmRequired =
+        isImap &&
+        (forcedConfirmKey === currentHostCheckKey ||
+          (editHostsChanged &&
+            (await resolveBackendRequiresConfirm(
+              editingAccount.email,
+              imapHost.trim(),
+              smtpHost.trim(),
+              null,
+            ))));
+      const confirmedForEdit =
+        confirmedHostFingerprint !== null && confirmedHostFingerprint === currentHostFingerprint;
+      if (editConfirmRequired && !confirmedForEdit) {
+        setForcedConfirmKey(currentHostCheckKey);
         toast.warning(t("acct.crossDomainConfirmRequiredToast"));
         hostConfirmBoxRef.current?.scrollIntoView?.({ block: "nearest" });
         return;
@@ -1421,7 +1509,7 @@ export function AccountFormPanel({
           send_imap_id: isImap ? sendImapId : undefined,
           auto_append_sent: isImap ? autoAppendSent : undefined,
           sync_policy: isImap ? { ...syncPolicyDraft, account_id: editingAccount.id } : undefined,
-          confirm_cross_domain_hosts: isImap && needsCrossDomainConfirm && isCrossDomainConfirmed,
+          confirm_cross_domain_hosts: editConfirmRequired && confirmedForEdit,
         });
         if (isImap && overridesPayload) {
           await api.setFolderRoleOverrides(editingAccount.id, overridesPayload);
@@ -1430,6 +1518,10 @@ export function AccountFormPanel({
         onPolicySaved?.();
         onAccountSaved(updated, false);
       } catch (err) {
+        if (isCrossDomainConfirmError(err)) {
+          handleCrossDomainBackendRejection(currentHostCheckKey);
+          return;
+        }
         const raw = String(err);
         setErrorState(classifyAccountError(raw, { stage: "saving", isPreset: false }));
         toast.error(t("acct.updateFailed", { err: raw }));
@@ -1470,7 +1562,19 @@ export function AccountFormPanel({
       toast.error(t("acct.invalidPort"));
       return;
     }
-    if (needsCrossDomainConfirm && !isCrossDomainConfirmed) {
+    const addConfirmRequired =
+      forcedConfirmKey === currentHostCheckKey ||
+      (Boolean(imapHost.trim()) &&
+        (await resolveBackendRequiresConfirm(
+          cleanEmail,
+          imapHost.trim(),
+          smtpHost.trim(),
+          discoveredConfig,
+        )));
+    const confirmedForAdd =
+      confirmedHostFingerprint !== null && confirmedHostFingerprint === currentHostFingerprint;
+    if (addConfirmRequired && !confirmedForAdd) {
+      setForcedConfirmKey(currentHostCheckKey);
       toast.warning(t("acct.crossDomainConfirmRequiredToast"));
       hostConfirmBoxRef.current?.scrollIntoView?.({ block: "nearest" });
       return;
@@ -1498,7 +1602,7 @@ export function AccountFormPanel({
         send_imap_id: effectiveSendImapId,
         auto_append_sent: effectiveAutoAppendSent,
         sync_policy: syncPolicyDraft,
-        confirm_cross_domain_hosts: needsCrossDomainConfirm && isCrossDomainConfirmed,
+        confirm_cross_domain_hosts: addConfirmRequired && confirmedForAdd,
       });
       const plainSig = sigDraft.trim();
       const useOriginalHtml = Boolean(sigHtmlDraft);
@@ -1532,6 +1636,10 @@ export function AccountFormPanel({
       onPolicySaved?.();
       onAccountSaved(acct, true);
     } catch (err) {
+      if (isCrossDomainConfirmError(err)) {
+        handleCrossDomainBackendRejection(currentHostCheckKey);
+        return;
+      }
       const raw = String(err);
       setErrorState(classifyAccountError(raw, { stage: "saving", isPreset: Boolean(matchedPreset) }));
       toast.error(t("acct.addFailed", { err: raw }));
@@ -1668,6 +1776,7 @@ export function AccountFormPanel({
               value={imapHost}
               onChange={(e) => {
                 markManualHostTouched();
+                setConfirmedHostFingerprint(null);
                 const nextHost = e.target.value;
                 setImapHost(nextHost);
                 const inferred = inferHostProviderFlags(nextHost);
@@ -1691,6 +1800,7 @@ export function AccountFormPanel({
               value={imapPortDraft}
               onChange={(e) => {
                 markManualHostTouched();
+                setConfirmedHostFingerprint(null);
                 setImapPortDraft(e.target.value);
               }}
             />
@@ -1703,6 +1813,7 @@ export function AccountFormPanel({
               value={imapTls}
               onChange={(e) => {
                 markManualHostTouched();
+                setConfirmedHostFingerprint(null);
                 const v = e.target.value;
                 setImapTls(v === "start_tls" ? "start_tls" : v === "implicit_tls" ? "implicit_tls" : "");
               }}
@@ -1722,6 +1833,7 @@ export function AccountFormPanel({
               value={smtpHost}
               onChange={(e) => {
                 markManualHostTouched();
+                setConfirmedHostFingerprint(null);
                 setSmtpHost(e.target.value);
               }}
               placeholder="smtp.qq.com"
@@ -1737,6 +1849,7 @@ export function AccountFormPanel({
               value={smtpPortDraft}
               onChange={(e) => {
                 markManualHostTouched();
+                setConfirmedHostFingerprint(null);
                 setSmtpPortDraft(e.target.value);
               }}
             />
@@ -1749,6 +1862,7 @@ export function AccountFormPanel({
               value={smtpTls}
               onChange={(e) => {
                 markManualHostTouched();
+                setConfirmedHostFingerprint(null);
                 const v = e.target.value;
                 setSmtpTls(v === "start_tls" ? "start_tls" : v === "implicit_tls" ? "implicit_tls" : "");
               }}
@@ -2616,7 +2730,8 @@ export function AccountFormPanel({
                 </button>
               )}
             </div>
-          ) : (
+          ) : (Boolean(prefill && (prefill.imap_auth_oauth || prefill.smtp_auth_oauth)) ||
+              (!discoveredConfig && !imapHost.trim())) ? (
             <div className="rf-acct-guidance is-neutral" data-testid="custom-domain-guidance">
               <div className="rf-acct-guidance-neutral-row">
                 <Info size={13} strokeWidth={1.8} aria-hidden="true" />
@@ -2627,7 +2742,7 @@ export function AccountFormPanel({
                 </span>
               </div>
             </div>
-          )}
+          ) : null}
 
           <div className="rf-field">
             <label htmlFor={passwordInputId}>{passwordLabel}</label>

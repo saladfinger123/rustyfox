@@ -363,6 +363,7 @@ describe("Import from other email clients UI & prefill flow", () => {
         if (em.endsWith("@outlook.com")) return PRESET_OUTLOOK;
         return null;
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         const inp = (payload.input ?? {}) as Record<string, unknown>;
         captured.testConn = inp;
@@ -805,6 +806,7 @@ describe("Import from other email clients UI & prefill flow", () => {
       // Intentionally return null for lookup_preset to prove custom domain on imap.163.com
       // STILL sets send_imap_id=true synchronously!
       if (cmd === "lookup_preset") return null;
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         captured.testConn = (payload.input ?? {}) as Record<string, unknown>;
         return {

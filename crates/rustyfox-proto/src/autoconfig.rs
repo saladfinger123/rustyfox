@@ -1544,6 +1544,45 @@ mod tests {
             "imap.other-relay.example",
             Some("smtp.qq.com")
         ));
+        // 263.net is not in built-in presets or MX providers -> must require confirmation.
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@corp.example",
+            "imap.263.net",
+            Some("smtp.263.net")
+        ));
+        // Multi-level public suffixes (Saudi gov.sa/edu.sa/org.sa/net.sa, Turkey com.tr, etc.)
+        // must never treat different organizations as same-domain.
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@ministry.gov.sa",
+            "mail.other.gov.sa",
+            Some("smtp.other.gov.sa")
+        ));
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@dept.edu.sa",
+            "mail.other.edu.sa",
+            None
+        ));
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@org1.org.sa",
+            "mail.org2.org.sa",
+            None
+        ));
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@isp1.net.sa",
+            "mail.isp2.net.sa",
+            None
+        ));
+        assert!(hosts_require_cross_domain_confirmation(
+            "alice@x.com.tr",
+            "mail.y.com.tr",
+            None
+        ));
+        // Subdomain of the SAME organization under a two-level public suffix stays same-domain.
+        assert!(!hosts_require_cross_domain_confirmation(
+            "alice@sub.ministry.gov.sa",
+            "imap.ministry.gov.sa",
+            Some("smtp.ministry.gov.sa")
+        ));
 
         let cross_cfg = discover_mail_config_with(
             "alice@corp.example",

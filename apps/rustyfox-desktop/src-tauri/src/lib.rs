@@ -52,6 +52,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             tray_idle::list_account_statuses,
             commands::accounts_folders::list_presets,
             commands::accounts_folders::lookup_preset,
+            commands::accounts_folders::check_cross_domain_host_confirmation,
             commands::accounts_folders::discover_mail_config,
             commands::accounts_folders::list_accounts,
             commands::accounts_folders::get_account_sync_policy,

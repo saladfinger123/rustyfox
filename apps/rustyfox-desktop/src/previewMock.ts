@@ -1542,6 +1542,26 @@ export const previewApi = {
     return PREVIEW_PRESETS.find((p) => p.domains.includes(domain)) ?? null;
   },
 
+  async checkCrossDomainHostConfirmation(
+    email: string,
+    imapHost: string,
+    smtpHost?: string | null,
+  ): Promise<boolean> {
+    const cleanEmail = email.trim().toLowerCase();
+    const emailDomain = cleanEmail.split("@")[1] ?? "";
+    const imap = imapHost.trim().toLowerCase();
+    const smtp = (smtpHost ?? "").trim().toLowerCase();
+    if (!emailDomain || !imap) return true;
+    const preset = PREVIEW_PRESETS.find((p) => p.domains.includes(emailDomain));
+    const isKnown = (h: string) =>
+      !h ||
+      h === emailDomain ||
+      h.endsWith(`.${emailDomain}`) ||
+      Boolean(preset && (preset.imap_host === h || preset.smtp_host === h)) ||
+      PREVIEW_PRESETS.some((p) => p.imap_host === h || p.smtp_host === h);
+    return !isKnown(imap) || !isKnown(smtp);
+  },
+
   async discoverMailConfig(email: string): Promise<DiscoveredMailConfig> {
     const clean = email.trim();
     const domain = (clean.split("@")[1] ?? "").toLowerCase();

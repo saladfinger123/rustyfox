@@ -129,6 +129,17 @@ export const api = {
 
   lookupPreset: bridge("lookupPreset"),
 
+  async checkCrossDomainHostConfirmation(
+    email: string,
+    imapHost: string,
+    smtpHost?: string | null,
+  ): Promise<boolean> {
+    if (isTauriRuntime()) {
+      return commands.checkCrossDomainHostConfirmation(email, imapHost, smtpHost ?? null);
+    }
+    return (await getPreviewApi()).checkCrossDomainHostConfirmation(email, imapHost, smtpHost ?? null);
+  },
+
   discoverMailConfig: bridge("discoverMailConfig"),
 
   listAccounts: bridge("listAccounts"),

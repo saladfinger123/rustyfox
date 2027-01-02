@@ -215,9 +215,11 @@ describe("Add Account Redesign & ProviderLogo", () => {
           send_imap_id: false,
           auto_append_sent: false,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: null,
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         testInputs.push((args as { input: Record<string, unknown> }).input);
         return OK_VERIFY_RESULT;
@@ -349,9 +351,11 @@ describe("Add Account Redesign & ProviderLogo", () => {
           send_imap_id: false,
           auto_append_sent: true,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: null,
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         testInputs.push((args as { input: Record<string, unknown> }).input);
         if (shouldFailVerify) {
@@ -461,9 +465,11 @@ describe("Add Account Redesign & ProviderLogo", () => {
           send_imap_id: false,
           auto_append_sent: true,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: null,
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         testInputs.push((args as { input: Record<string, unknown> }).input);
         return OK_VERIFY_RESULT;
@@ -640,9 +646,11 @@ describe("Add Account Redesign & ProviderLogo", () => {
           send_imap_id: false,
           auto_append_sent: true,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: null,
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         return {
           ...OK_VERIFY_RESULT,
@@ -1239,6 +1247,8 @@ describe("Add Account Redesign & ProviderLogo", () => {
     const confirmBox = await screen.findByTestId("cross-domain-host-confirm");
     expect(confirmBox.textContent).toContain("imap.other-relay.example");
     expect(confirmBox.textContent).toContain("smtp.other-relay.example");
+    // Rework #3: once discovery has resolved servers, do not show the contradictory "will auto-detect on click" hint
+    expect(screen.queryByTestId("custom-domain-guidance")).toBeNull();
     expect(testInputs.length).toBe(0);
     expect(addedInputs.length).toBe(0);
 
@@ -1253,5 +1263,292 @@ describe("Add Account Redesign & ProviderLogo", () => {
     expect(testInputs.length).toBe(1);
     expect(testInputs[0].confirm_cross_domain_hosts).toBe(true);
     expect(addedInputs[0].confirm_cross_domain_hosts).toBe(true);
+  });
+
+  it("enforces backend SSOT cross-domain confirmation on test connection, edit hosts, host edits invalidating old confirmation, query failures, and backend rejection recovery", async () => {
+    const testInputs: Array<Record<string, unknown>> = [];
+    const updateInputs: Array<Record<string, unknown>> = [];
+    const checkCalls: Array<{ email: string; imapHost: string; smtpHost: string | null }> = [];
+    let checkBehavior:
+      | "truthy_cross"
+      | "throw_err"
+      | "pending_never"
+      | "false_then_backend_reject" = "truthy_cross";
+    let rejectedOnce = false;
+
+    mockIPC((cmd, args) => {
+      const payload = (args ?? {}) as Record<string, unknown>;
+      if (cmd === "lookup_preset") return null;
+      if (cmd === "check_cross_domain_host_confirmation") {
+        const email = String(payload.email ?? "");
+        const imapHost = String(payload.imapHost ?? "");
+        const smtpHost = (payload.smtpHost as string | null) ?? null;
+        checkCalls.push({ email, imapHost, smtpHost });
+        if (checkBehavior === "throw_err") {
+          throw new Error("IPC temporarily unavailable");
+        }
+        if (checkBehavior === "pending_never") {
+          return new Promise(() => {});
+        }
+        if (checkBehavior === "false_then_backend_reject") {
+          return false;
+        }
+        // Mirror backend SSOT: 263.net and distinct multi-part public suffix orgs require confirmation
+        const domain = email.split("@")[1]?.toLowerCase() ?? "";
+        const host = imapHost.toLowerCase();
+        return host !== `imap.${domain}`;
+      }
+      if (cmd === "test_imap_connection") {
+        const inp = (payload.input ?? {}) as Record<string, unknown>;
+        testInputs.push(inp);
+        if (
+          checkBehavior === "false_then_backend_reject" &&
+          !inp.confirm_cross_domain_hosts &&
+          !rejectedOnce
+        ) {
+          rejectedOnce = true;
+          throw new Error(
+            "[CROSS_DOMAIN_HOST_CONFIRM_REQUIRED] Server host differs from email domain",
+          );
+        }
+        return OK_VERIFY_RESULT;
+      }
+      if (cmd === "update_imap_account") {
+        const inp = (payload.input ?? {}) as Record<string, unknown>;
+        updateInputs.push(inp);
+        return {
+          ...SAMPLE_ACCOUNTS[0],
+          imap_host: String(inp.imap_host ?? SAMPLE_ACCOUNTS[0].imap_host),
+          smtp_host: String(inp.smtp_host ?? SAMPLE_ACCOUNTS[0].smtp_host),
+        };
+      }
+      if (cmd === "get_account_sync_policy") {
+        return {
+          account_id: "acc_qq",
+          auto_sync_enabled: true,
+          time_window: "all",
+          since_date: null,
+          download_scope: "full",
+          max_auto_download_mb: 0,
+          download_inline_images_kb: 512,
+          sync_junk_and_trash: true,
+          excluded_folders: [],
+          max_messages_per_folder: 500,
+          hydrate_on_open: "auto_body",
+          retention_policy: "keep_local",
+          sync_interval_mins: 30,
+        };
+      }
+      if (cmd === "get_folder_role_overrides") return [];
+      if (cmd === "set_folder_role_overrides") return [];
+      return null;
+    });
+
+    // 1. Test Connection path + host change invalidates prior confirmation (including 263.net & com.tr)
+    const { unmount } = render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.change(screen.getByLabelText("邮箱地址"), {
+      target: { value: "alice@org-a.com.tr" },
+    });
+    fireEvent.change(await screen.findByLabelText("密码 / 客户端授权码"), {
+      target: { value: "secret-pw" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
+    const imapInput = screen.getByPlaceholderText("imap.qq.com") as HTMLInputElement;
+    const smtpInput = screen.getByPlaceholderText("smtp.qq.com") as HTMLInputElement;
+    fireEvent.change(imapInput, { target: { value: "imap.263.net" } });
+    fireEvent.change(smtpInput, { target: { value: "smtp.263.net" } });
+
+    // Confirm box appears via backend SSOT IPC and blocks test_imap_connection until checked
+    const confirmBox = await screen.findByTestId("cross-domain-host-confirm");
+    expect(confirmBox.textContent).toContain("imap.263.net");
+    expect(screen.queryByTestId("custom-domain-guidance")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(checkCalls.length).toBeGreaterThan(0));
+    expect(testInputs.length).toBe(0);
+
+    // Check confirmation, then change host -> old confirmation MUST be invalidated immediately
+    const cb1 = screen.getByTestId("cross-domain-host-confirm-checkbox") as HTMLInputElement;
+    fireEvent.click(cb1);
+    expect(cb1.checked).toBe(true);
+
+    fireEvent.change(imapInput, { target: { value: "mail.org-b.com.tr" } });
+    await waitFor(() => {
+      const cbAfter = screen.getByTestId("cross-domain-host-confirm-checkbox") as HTMLInputElement;
+      expect(cbAfter.checked).toBe(false);
+    });
+    // Even changing back to imap.263.net must NOT restore the invalidated confirmation
+    fireEvent.change(imapInput, { target: { value: "imap.263.net" } });
+    await waitFor(() => {
+      const cbBack = screen.getByTestId("cross-domain-host-confirm-checkbox") as HTMLInputElement;
+      expect(cbBack.checked).toBe(false);
+    });
+
+    // Re-confirming unlocks Test Connection with confirm_cross_domain_hosts: true
+    fireEvent.click(screen.getByTestId("cross-domain-host-confirm-checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(testInputs.length).toBe(1));
+    expect(testInputs[0]).toMatchObject({
+      email: "alice@org-a.com.tr",
+      imap_host: "imap.263.net",
+      confirm_cross_domain_hosts: true,
+    });
+    unmount();
+
+    // 2. Fail-closed when check_cross_domain_host_confirmation fails
+    checkBehavior = "throw_err";
+    testInputs.length = 0;
+    const { unmount: unmountFailClosed } = render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("邮箱地址"), {
+      target: { value: "bob@ministry-a.gov.sa" },
+    });
+    fireEvent.change(await screen.findByLabelText("密码 / 客户端授权码"), {
+      target: { value: "secret-pw" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
+    fireEvent.change(screen.getByPlaceholderText("imap.qq.com"), {
+      target: { value: "mail.ministry-b.gov.sa" },
+    });
+    expect(await screen.findByTestId("cross-domain-host-confirm")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(testInputs.length).toBe(0);
+    unmountFailClosed();
+
+    // 2b. Fail-closed when check_cross_domain_host_confirmation has not returned (pending)
+    checkBehavior = "pending_never";
+    testInputs.length = 0;
+    const { unmount: unmountPending } = render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("邮箱地址"), {
+      target: { value: "dave@agency-a.gov.sa" },
+    });
+    fireEvent.change(await screen.findByLabelText("密码 / 客户端授权码"), {
+      target: { value: "secret-pw" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
+    fireEvent.change(screen.getByPlaceholderText("imap.qq.com"), {
+      target: { value: "mail.agency-b.gov.sa" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    expect(await screen.findByTestId("cross-domain-host-confirm")).toBeTruthy();
+    expect(testInputs.length).toBe(0);
+    unmountPending();
+
+    // 3. Backend rejection with CROSS_DOMAIN_HOST_CONFIRM_REQUIRED opens confirm box & hides raw marker
+    checkBehavior = "false_then_backend_reject";
+    rejectedOnce = false;
+    testInputs.length = 0;
+    const { unmount: unmountReject } = render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={[]}
+          folders={[]}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    fireEvent.change(screen.getByLabelText("邮箱地址"), {
+      target: { value: "carol@company.example" },
+    });
+    fireEvent.change(await screen.findByLabelText("密码 / 客户端授权码"), {
+      target: { value: "secret-pw" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /更多选项/ }));
+    fireEvent.change(screen.getByPlaceholderText("imap.qq.com"), {
+      target: { value: "imap.unexpected-relay.example" },
+    });
+    await waitFor(() => expect(screen.queryByTestId("cross-domain-host-confirm")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    const forcedBox = await screen.findByTestId("cross-domain-host-confirm");
+    expect(forcedBox.textContent).toContain("imap.unexpected-relay.example");
+    // Raw internal marker MUST NOT be rendered to the user
+    expect(document.body.textContent).not.toContain("CROSS_DOMAIN_HOST_CONFIRM_REQUIRED");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Confirming after forced rejection retries with confirm_cross_domain_hosts: true and succeeds
+    fireEvent.click(screen.getByTestId("cross-domain-host-confirm-checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "测试连接" }));
+    await waitFor(() => expect(testInputs.length).toBe(2));
+    expect(testInputs[1].confirm_cross_domain_hosts).toBe(true);
+    unmountReject();
+
+    // 4. Edit account hosts path: unchanged hosts save without prompt; changing to cross-domain host requires confirmation
+    checkBehavior = "truthy_cross";
+    updateInputs.length = 0;
+    render(
+      <I18nProvider locale="zh-CN">
+        <AccountsAndArchiveTab
+          section="accounts"
+          accounts={SAMPLE_ACCOUNTS}
+          folders={SAMPLE_FOLDERS}
+          signatures={{}}
+          onChangeSection={vi.fn()}
+          onDataChanged={vi.fn()}
+          onSignatureSaved={vi.fn()}
+        />
+      </I18nProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    const editImap = (await screen.findByPlaceholderText("imap.qq.com")) as HTMLInputElement;
+    expect(screen.queryByTestId("cross-domain-host-confirm")).toBeNull();
+
+    fireEvent.change(editImap, { target: { value: "imap.foreign-relay.example" } });
+    const editConfirmBox = await screen.findByTestId("cross-domain-host-confirm");
+    expect(editConfirmBox.textContent).toContain("imap.foreign-relay.example");
+
+    // Save is blocked before checking confirmation
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(updateInputs.length).toBe(0);
+
+    // Check confirmation -> Save succeeds with confirm_cross_domain_hosts: true
+    fireEvent.click(screen.getByTestId("cross-domain-host-confirm-checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "保存修改" }));
+    await waitFor(() => expect(updateInputs.length).toBe(1));
+    expect(updateInputs[0]).toMatchObject({
+      id: "acc_qq",
+      imap_host: "imap.foreign-relay.example",
+      confirm_cross_domain_hosts: true,
+    });
   });
 });

@@ -2724,6 +2724,94 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
             .await
             .is_ok()
         );
+
+        // 4. Read-only SSOT IPC command agrees with backend gate (including 263.net and multi-part TLDs).
+        assert!(crate::commands::accounts_folders::check_cross_domain_host_confirmation(
+            "alice@corp.example".into(),
+            "imap.263.net".into(),
+            Some("smtp.263.net".into()),
+        ));
+        assert!(crate::commands::accounts_folders::check_cross_domain_host_confirmation(
+            "alice@org-a.com.tr".into(),
+            "mail.org-b.com.tr".into(),
+            None,
+        ));
+        assert!(crate::commands::accounts_folders::check_cross_domain_host_confirmation(
+            "alice@ministry-a.gov.sa".into(),
+            "mail.ministry-b.gov.sa".into(),
+            None,
+        ));
+        assert!(!crate::commands::accounts_folders::check_cross_domain_host_confirmation(
+            "alice@ministry-a.gov.sa".into(),
+            "imap.ministry-a.gov.sa".into(),
+            Some("smtp.ministry-a.gov.sa".into()),
+        ));
+
+        // 5. Editing an existing account's hosts to a cross-domain unknown host also requires confirmation.
+        let existing = rustyfox_core::model::Account {
+            id: "acc_edit_gate".into(),
+            kind: rustyfox_core::model::AccountKind::Imap,
+            email: "alice@corp.example".into(),
+            display_name: "Alice".into(),
+            imap_host: "imap.corp.example".into(),
+            imap_port: 993,
+            imap_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            smtp_host: "smtp.corp.example".into(),
+            smtp_port: 465,
+            smtp_tls: rustyfox_core::model::TlsMode::ImplicitTls,
+            username: "alice@corp.example".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        state.db_pool.get().unwrap().upsert_account(&existing).unwrap();
+
+        let edit_err = crate::commands::accounts_folders::update_imap_account_inner(
+            None,
+            &state,
+            crate::state::UpdateImapAccountInput {
+                id: "acc_edit_gate".into(),
+                display_name: "Alice".into(),
+                username: None,
+                password: None,
+                imap_host: Some("imap.263.net".into()),
+                imap_port: Some(993),
+                imap_tls: Some("implicit_tls".into()),
+                smtp_host: Some("smtp.263.net".into()),
+                smtp_port: Some(465),
+                smtp_tls: Some("implicit_tls".into()),
+                send_imap_id: Some(false),
+                auto_append_sent: Some(true),
+                sync_policy: None,
+                confirm_cross_domain_hosts: false,
+            },
+        )
+        .await
+        .expect_err("unconfirmed cross-domain host edit must be rejected");
+        assert!(edit_err.contains("CROSS_DOMAIN_HOST_CONFIRM_REQUIRED"));
+
+        let edited = crate::commands::accounts_folders::update_imap_account_inner(
+            None,
+            &state,
+            crate::state::UpdateImapAccountInput {
+                id: "acc_edit_gate".into(),
+                display_name: "Alice Updated".into(),
+                username: None,
+                password: None,
+                imap_host: Some("imap.263.net".into()),
+                imap_port: Some(993),
+                imap_tls: Some("implicit_tls".into()),
+                smtp_host: Some("smtp.263.net".into()),
+                smtp_port: Some(465),
+                smtp_tls: Some("implicit_tls".into()),
+                send_imap_id: Some(false),
+                auto_append_sent: Some(true),
+                sync_policy: None,
+                confirm_cross_domain_hosts: true,
+            },
+        )
+        .await
+        .expect("confirmed cross-domain host edit must succeed");
+        assert_eq!(edited.imap_host, "imap.263.net");
         let _ = std::fs::remove_dir_all(&root);
     }
 

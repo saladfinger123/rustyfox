@@ -17,6 +17,7 @@ export const commands = {
 	listAccountStatuses: (options?: InvokeOptions) => __TAURI_INVOKE<AccountConnectionStatus_Serialize[]>("list_account_statuses", undefined, options),
 	listPresets: (options?: InvokeOptions) => __TAURI_INVOKE<ProviderPreset[]>("list_presets", undefined, options),
 	lookupPreset: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<ProviderPreset | null>("lookup_preset", { email }, options),
+	checkCrossDomainHostConfirmation: (email: string, imapHost: string, smtpHost: string | null, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("check_cross_domain_host_confirmation", { email, imapHost, smtpHost }, options),
 	discoverMailConfig: (email: string, options?: InvokeOptions) => __TAURI_INVOKE<DiscoveredMailConfig_Serialize>("discover_mail_config", { email }, options),
 	listAccounts: (options?: InvokeOptions) => __TAURI_INVOKE<Account[]>("list_accounts", undefined, options),
 	getAccountSyncPolicy: (accountId: string, options?: InvokeOptions) => __TAURI_INVOKE<AccountSyncPolicy_Serialize>("get_account_sync_policy", { accountId }, options),
@@ -192,7 +193,7 @@ export const tauriEvents = {
 };
 
 /* Constants */
-export const TWO_LEVEL_PUBLIC_SUFFIXES = ["co.uk","org.uk","ac.uk","gov.uk","com.cn","net.cn","org.cn","gov.cn","edu.cn","com.hk","com.tw","com.sg","com.au","co.jp","ne.jp","or.jp","co.kr","com.br","com.mx","com.sa","co.in","com.tr","co.za","co.nz"] as const;
+export const TWO_LEVEL_PUBLIC_SUFFIXES = ["co.uk","org.uk","ac.uk","gov.uk","net.uk","me.uk","ltd.uk","plc.uk","com.cn","net.cn","org.cn","gov.cn","edu.cn","ac.cn","com.hk","org.hk","edu.hk","gov.hk","net.hk","com.tw","org.tw","edu.tw","gov.tw","net.tw","com.sg","org.sg","edu.sg","gov.sg","net.sg","com.sa","gov.sa","edu.sa","org.sa","net.sa","med.sa","sch.sa","pub.sa","com.au","org.au","net.au","gov.au","edu.au","co.nz","org.nz","govt.nz","ac.nz","net.nz","co.jp","ne.jp","or.jp","ac.jp","go.jp","co.kr","ac.kr","go.kr","or.kr","ne.kr","co.in","org.in","gov.in","ac.in","net.in","com.br","org.br","gov.br","net.br","com.mx","org.mx","gob.mx","edu.mx","com.tr","org.tr","gov.tr","edu.tr","net.tr","co.za","org.za","gov.za","ac.za","net.za","com.ar","com.co","com.my","com.ph","com.vn","com.eg","com.ng","com.pk","com.ua","co.il","co.id","co.th"] as const;
 
 /* Types */
 /**  IMAP + SMTP or offline LocalArchive account configuration (no POP3 or Tencent Exmail fields). */

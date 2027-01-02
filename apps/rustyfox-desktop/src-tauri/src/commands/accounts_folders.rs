@@ -45,6 +45,15 @@ pub(crate) fn lookup_preset(email: String) -> Option<ProviderPreset> {
     lookup_preset_by_email(&email).cloned()
 }
 
+#[tauri::command]
+pub(crate) fn check_cross_domain_host_confirmation(
+    email: String,
+    imap_host: String,
+    smtp_host: Option<String>,
+) -> bool {
+    hosts_require_cross_domain_confirmation(&email, &imap_host, smtp_host.as_deref())
+}
+
 fn is_smtp_auth_error(err_msg: &str) -> bool {
     let lower = err_msg.to_ascii_lowercase();
     lower.contains("535")
@@ -700,10 +709,9 @@ pub(crate) async fn add_imap_account(
     add_imap_account_inner(Some(app), &state, input).await
 }
 
-#[tauri::command]
-pub(crate) async fn update_imap_account(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
+pub(crate) async fn update_imap_account_inner(
+    app: Option<tauri::AppHandle>,
+    state: &AppState,
     input: UpdateImapAccountInput,
 ) -> Result<Account, String> {
     let is_zh = state.is_zh();
@@ -809,12 +817,14 @@ pub(crate) async fn update_imap_account(
 
     if !state.demo_mode && acct.kind == AccountKind::Imap {
         if policy.auto_sync_enabled {
-            crate::tray_idle::spawn_idle_for_account(
-                app,
-                state.data_dir.clone(),
-                &state.idle_handles,
-                acct.clone(),
-            );
+            if let Some(app_handle) = app {
+                crate::tray_idle::spawn_idle_for_account(
+                    app_handle,
+                    state.data_dir.clone(),
+                    &state.idle_handles,
+                    acct.clone(),
+                );
+            }
         } else if let Ok(mut guard) = state.idle_handles.lock()
             && let Some(tx) = guard.remove(&acct.id)
         {
@@ -822,6 +832,15 @@ pub(crate) async fn update_imap_account(
         }
     }
     Ok(acct)
+}
+
+#[tauri::command]
+pub(crate) async fn update_imap_account(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateImapAccountInput,
+) -> Result<Account, String> {
+    update_imap_account_inner(Some(app), &state, input).await
 }
 
 #[tauri::command]

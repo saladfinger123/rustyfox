@@ -115,11 +115,32 @@ const PUBLIC_EMAIL_PROVIDERS: &[&str] = &[
     "aol.com",
 ];
 
-/// Common two-level public suffixes so `corp.co.uk` extracts `corp.co.uk` rather than `co.uk`.
+/// Common two-level public suffixes so `corp.co.uk` or `ministry.gov.sa` extracts its full
+/// registrable domain rather than collapsing distinct organizations under `co.uk` or `gov.sa`.
 pub const TWO_LEVEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-    "com.hk", "com.tw", "com.sg", "com.au", "co.jp", "ne.jp", "or.jp", "co.kr", "com.br",
-    "com.mx", "com.sa", "co.in", "com.tr", "co.za", "co.nz",
+    // UK
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "net.uk", "me.uk", "ltd.uk", "plc.uk",
+    // China / HK / TW / SG
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "com.hk", "org.hk", "edu.hk", "gov.hk", "net.hk",
+    "com.tw", "org.tw", "edu.tw", "gov.tw", "net.tw",
+    "com.sg", "org.sg", "edu.sg", "gov.sg", "net.sg",
+    // Saudi Arabia
+    "com.sa", "gov.sa", "edu.sa", "org.sa", "net.sa", "med.sa", "sch.sa", "pub.sa",
+    // Australia / New Zealand
+    "com.au", "org.au", "net.au", "gov.au", "edu.au",
+    "co.nz", "org.nz", "govt.nz", "ac.nz", "net.nz",
+    // Japan / Korea / India
+    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+    "co.kr", "ac.kr", "go.kr", "or.kr", "ne.kr",
+    "co.in", "org.in", "gov.in", "ac.in", "net.in",
+    // Americas / EMEA / SEA
+    "com.br", "org.br", "gov.br", "net.br",
+    "com.mx", "org.mx", "gob.mx", "edu.mx",
+    "com.tr", "org.tr", "gov.tr", "edu.tr", "net.tr",
+    "co.za", "org.za", "gov.za", "ac.za", "net.za",
+    "com.ar", "com.co", "com.my", "com.ph", "com.vn", "com.eg", "com.ng", "com.pk", "com.ua",
+    "co.il", "co.id", "co.th",
 ];
 
 /// Extract a lowercase bare `local@domain` email address from a raw address or `Name <addr>` header.

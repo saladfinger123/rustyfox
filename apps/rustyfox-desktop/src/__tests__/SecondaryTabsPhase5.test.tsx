@@ -239,9 +239,11 @@ describe("Phase 5 secondary tabs", () => {
           send_imap_id: false,
           auto_append_sent: true,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: null,
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         testCalls.push((args as { input: unknown }).input);
         return {
@@ -329,9 +331,11 @@ describe("Phase 5 secondary tabs", () => {
           send_imap_id: false,
           auto_append_sent: true,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: null,
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         return {
           ok: true,
@@ -459,9 +463,11 @@ describe("Phase 5 secondary tabs", () => {
           send_imap_id: true,
           auto_append_sent: true,
           requires_oauth: false,
+          requires_host_confirmation: false,
           auth_hint: "",
         };
       }
+      if (cmd === "check_cross_domain_host_confirmation") return false;
       if (cmd === "test_imap_connection") {
         return {
           ok: true,
