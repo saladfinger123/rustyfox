@@ -907,35 +907,32 @@ fn flush_imported_message(
         },
     );
 
+    let needs_sha = detail
+        .header
+        .rfc_message_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    let pre_sha = if needs_sha {
+        hex_sha256(raw_eml)
+    } else {
+        String::new()
+    };
     let is_dup = match dedup_scope {
         DedupScope::Account => store.is_duplicate_message(
             account_id,
             folder_id,
             detail.header.rfc_message_id.as_deref(),
+            &pre_sha,
+        )?,
+        DedupScope::Folder => store.is_duplicate_message_in_folder(
+            folder_id,
+            detail.header.rfc_message_id.as_deref(),
+            &detail.header.from_addr,
             &detail.header.subject,
             detail.header.date_ts,
+            &pre_sha,
         )?,
-        DedupScope::Folder => {
-            let needs_sha = detail
-                .header
-                .rfc_message_id
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty);
-            let pre_sha = if needs_sha {
-                hex_sha256(raw_eml)
-            } else {
-                String::new()
-            };
-            store.is_duplicate_message_in_folder(
-                folder_id,
-                detail.header.rfc_message_id.as_deref(),
-                &detail.header.from_addr,
-                &detail.header.subject,
-                detail.header.date_ts,
-                &pre_sha,
-            )?
-        }
     };
     if is_dup {
         stats.skipped_duplicates += 1;
@@ -1413,12 +1410,22 @@ pub fn import_eml_dir_with_progress<F: FnMut(&ImportProgress)>(
                 is_starred,
             },
         );
+        let needs_sha = detail
+            .header
+            .rfc_message_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty);
+        let pre_sha = if needs_sha {
+            hex_sha256(&raw_eml)
+        } else {
+            String::new()
+        };
         if store.is_duplicate_message(
             &account_id,
             &folder.id,
             detail.header.rfc_message_id.as_deref(),
-            &detail.header.subject,
-            detail.header.date_ts,
+            &pre_sha,
         )? {
             stats.skipped_duplicates += 1;
             continue;
@@ -2789,5 +2796,146 @@ mod tests {
             proptest::prop_assert!(res.is_ok());
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn import_mbox_dedup_strict_message_id_and_content_hash() {
+        let root = make_temp_dir("mbox_dedup_strict");
+        let data_root = root.join("data");
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+
+        // 1. Two distinct Message-IDs sharing exact Subject + Date must both import,
+        //    plus two messages without Message-ID sharing Subject + Date but different bodies.
+        let mbox_file = root.join("Inbox");
+        let raw_mbox = concat!(
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: Daily Report\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n",
+            "Message-ID: <report-1@example.test>\r\n\r\n",
+            "Report body #1\r\n",
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: Daily Report\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n",
+            "Message-ID: <report-2@example.test>\r\n\r\n",
+            "Report body #2\r\n",
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: NoId Alert\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n",
+            "Alert payload alpha\r\n",
+            "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+            "From: sender@example.test\r\n",
+            "To: user@example.test\r\n",
+            "Subject: NoId Alert\r\n",
+            "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n",
+            "Alert payload beta\r\n",
+        );
+        std::fs::write(&mbox_file, raw_mbox).unwrap();
+
+        let opts = ImportOptions {
+            archive_name: "StrictDedupMbox".into(),
+            ..ImportOptions::default()
+        };
+        let first = import_mbox_path(&store, &eml_store, &mbox_file, &opts).unwrap();
+        assert_eq!(first.imported, 4, "all 4 distinct messages must import: {first:?}");
+        assert_eq!(first.skipped_duplicates, 0);
+
+        // 2. Re-importing the exact same mbox must deduplicate all 4 (2 by Message-ID, 2 by sha256).
+        let second = import_mbox_path(&store, &eml_store, &mbox_file, &opts).unwrap();
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.skipped_duplicates, 4);
+
+        // 3. Legacy DB row with empty content_sha256 and no Message-ID must not cause a distinct
+        //    incoming message with the same Subject + Date to be dropped.
+        let conn = rusqlite::Connection::open(data_root.join("rustyfox.db")).unwrap();
+        conn.execute(
+            "UPDATE messages SET content_sha256 = '' WHERE subject = 'NoId Alert'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let third_file = root.join("Inbox");
+        std::fs::write(
+            &third_file,
+            concat!(
+                "From sender@example.test Mon Jan  1 10:00:00 2024\r\n",
+                "From: sender@example.test\r\n",
+                "To: user@example.test\r\n",
+                "Subject: NoId Alert\r\n",
+                "Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\n",
+                "Alert payload gamma\r\n",
+            ),
+        )
+        .unwrap();
+        let third = import_mbox_path(&store, &eml_store, &third_file, &opts).unwrap();
+        assert_eq!(third.imported, 1, "legacy empty sha256 row must not drop distinct mail");
+        assert_eq!(third.skipped_duplicates, 0);
+
+        // Re-importing the newly imported message now deduplicates cleanly via its stored sha256.
+        let fourth = import_mbox_path(&store, &eml_store, &third_file, &opts).unwrap();
+        assert_eq!(fourth.imported, 0);
+        assert_eq!(fourth.skipped_duplicates, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_eml_dir_dedup_strict_message_id_and_content_hash() {
+        let root = make_temp_dir("eml_dedup_strict");
+        let data_root = root.join("data");
+        let src = root.join("emls");
+        std::fs::create_dir_all(src.join("FolderA")).unwrap();
+        std::fs::create_dir_all(src.join("FolderB")).unwrap();
+
+        std::fs::write(
+            src.join("FolderA").join("a1.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameSubj\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <eml-1@example.test>\r\n\r\nBody 1\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("FolderA").join("a2.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameSubj\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <eml-2@example.test>\r\n\r\nBody 2\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("FolderA").join("n1.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameNoId\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\nNoId Body 1\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            src.join("FolderA").join("n2.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameNoId\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\n\r\nNoId Body 2\r\n",
+        )
+        .unwrap();
+        // Existing account-wide Message-ID dedup behavior across folders remains intact:
+        std::fs::write(
+            src.join("FolderB").join("dup_cross_folder.eml"),
+            "From: s@example.test\r\nTo: u@example.test\r\nSubject: SameSubj\r\nDate: Mon, 01 Jan 2024 10:00:00 +0000\r\nMessage-ID: <eml-1@example.test>\r\n\r\nBody 1\r\n",
+        )
+        .unwrap();
+
+        let store = StorageStore::open_file(&data_root.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&data_root).unwrap();
+        let opts = ImportOptions {
+            archive_name: "StrictDedupEml".into(),
+            ..ImportOptions::default()
+        };
+
+        let first = import_eml_dir(&store, &eml_store, &src, &opts).unwrap();
+        assert_eq!(first.imported, 4, "4 distinct messages must import: {first:?}");
+        assert_eq!(first.skipped_duplicates, 1, "cross-folder duplicate Message-ID skipped");
+
+        let second = import_eml_dir(&store, &eml_store, &src, &opts).unwrap();
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.skipped_duplicates, 5);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

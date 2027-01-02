@@ -143,15 +143,20 @@ pub struct PendingEmlMove {
 }
 
 impl StorageStore {
-    /// Check whether a message already exists in this account/folder using
-    /// `rfc_message_id` first, then `(folder_id, subject, date_ts)` fallback.
+    /// Check whether a message already exists in this account/folder.
+    ///
+    /// - When `rfc_message_id` is present and non-empty, deduplication relies strictly on
+    ///   `(account_id, rfc_message_id)` and never falls back to subject/date matching.
+    /// - When `rfc_message_id` is absent or empty, deduplication uses exact `content_sha256`
+    ///   within the folder (`(folder_id, content_sha256)`). Legacy rows with an empty
+    ///   `content_sha256` never match a non-empty hash (and an empty incoming hash returns
+    ///   `Ok(false)`), preferring a rare duplicate over silently dropping distinct mail.
     pub fn is_duplicate_message(
         &self,
         account_id: &str,
         folder_id: &str,
         rfc_message_id: Option<&str>,
-        subject: &str,
-        date_ts: i64,
+        content_sha256: &str,
     ) -> Result<bool, StorageError> {
         if let Some(mid) = rfc_message_id
             && !mid.trim().is_empty()
@@ -159,18 +164,22 @@ impl StorageStore {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT 1 FROM messages WHERE account_id = ?1 AND rfc_message_id = ?2 LIMIT 1",
             )?;
-            let found: Option<i64> = stmt.query_row(params![account_id, mid], |r| r.get(0)).optional()?;
-            if found.is_some() {
-                return Ok(true);
-            }
+            let found: Option<i64> = stmt
+                .query_row(params![account_id, mid], |r| r.get(0))
+                .optional()?;
+            return Ok(found.is_some());
+        }
+        let sha = content_sha256.trim();
+        if sha.is_empty() {
+            return Ok(false);
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT 1 FROM messages WHERE folder_id = ?1 AND subject = ?2 AND date_ts = ?3 LIMIT 1",
+            "SELECT 1 FROM messages WHERE folder_id = ?1 AND content_sha256 = ?2 LIMIT 1",
         )?;
-        let fallback: Option<i64> = stmt
-            .query_row(params![folder_id, subject, date_ts], |r| r.get(0))
+        let found: Option<i64> = stmt
+            .query_row(params![folder_id, sha], |r| r.get(0))
             .optional()?;
-        Ok(fallback.is_some())
+        Ok(found.is_some())
     }
 
     /// Check whether a message already exists in the given folder only, preserving copies of
@@ -180,15 +189,15 @@ impl StorageStore {
     /// When `rfc_message_id` is present and non-empty, deduplication relies strictly on
     /// `(folder_id, rfc_message_id)` so two distinct messages with the same subject and
     /// timestamp (different `Message-ID`s) are never falsely treated as duplicates.
-    /// When `rfc_message_id` is absent, falls back to exact `content_sha256` within the folder
-    /// (plus `(folder_id, from_addr, subject, date_ts)` only if `content_sha256` is empty).
+    /// When `rfc_message_id` is absent, falls back strictly to exact `content_sha256` within
+    /// the folder (never matching solely on subject/date; returns `Ok(false)` if hash is empty).
     pub fn is_duplicate_message_in_folder(
         &self,
         folder_id: &str,
         rfc_message_id: Option<&str>,
-        from_addr: &str,
-        subject: &str,
-        date_ts: i64,
+        _from_addr: &str,
+        _subject: &str,
+        _date_ts: i64,
         content_sha256: &str,
     ) -> Result<bool, StorageError> {
         if let Some(mid) = rfc_message_id
@@ -202,22 +211,17 @@ impl StorageStore {
                 .optional()?;
             return Ok(found.is_some());
         }
-        if !content_sha256.trim().is_empty() {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT 1 FROM messages WHERE folder_id = ?1 AND content_sha256 = ?2 LIMIT 1",
-            )?;
-            let found: Option<i64> = stmt
-                .query_row(params![folder_id, content_sha256], |r| r.get(0))
-                .optional()?;
-            return Ok(found.is_some());
+        let sha = content_sha256.trim();
+        if sha.is_empty() {
+            return Ok(false);
         }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT 1 FROM messages WHERE folder_id = ?1 AND LOWER(from_addr) = LOWER(?2) AND subject = ?3 AND date_ts = ?4 LIMIT 1",
+            "SELECT 1 FROM messages WHERE folder_id = ?1 AND content_sha256 = ?2 LIMIT 1",
         )?;
-        let fallback: Option<i64> = stmt
-            .query_row(params![folder_id, from_addr, subject, date_ts], |r| r.get(0))
+        let found: Option<i64> = stmt
+            .query_row(params![folder_id, sha], |r| r.get(0))
             .optional()?;
-        Ok(fallback.is_some())
+        Ok(found.is_some())
     }
 
     pub fn find_visible_participants_by_rfc_message_id(
