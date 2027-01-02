@@ -1071,7 +1071,7 @@ export const enUS: Record<I18nKey, string> = {
   "mcp.permHeading": "Tool Permissions (manual desktop changes only)",
   "mcp.permHttpEnabled": "Enable local service endpoint",
   "mcp.permAllowRead": "Allow reading messages, labels, and rules",
-  "mcp.permHideAuthMessages": "Hide verification codes & login/reset links from AI (last 30 days)",
+  "mcp.permHideAuthMessages": "Hide verification codes & login/reset links from AI (last 30 days; best-effort, may miss some)",
   "mcp.permAllowDraft": "Allow creating and updating drafts",
   "mcp.permAllowAttachWrite": "Allow exporting attachments to local folder",
   "mcp.permAllowMarkReadFlag": "Allow changing read and star states",

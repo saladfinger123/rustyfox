@@ -1069,7 +1069,7 @@ export const zhCN = {
   "mcp.permHeading": "工具权限边界（仅可在此手动修改）",
   "mcp.permHttpEnabled": "启用本机服务端口",
   "mcp.permAllowRead": "允许读取邮件、标签与规则",
-  "mcp.permHideAuthMessages": "对 AI 隐藏验证码与登录链接邮件（最近 30 天）",
+  "mcp.permHideAuthMessages": "对 AI 隐藏验证码与登录链接邮件（最近 30 天，尽力识别、可能有遗漏）",
   "mcp.permAllowDraft": "允许创建与更新草稿",
   "mcp.permAllowAttachWrite": "允许导出附件到本地目录",
   "mcp.permAllowMarkReadFlag": "允许更改已读与星标状态",

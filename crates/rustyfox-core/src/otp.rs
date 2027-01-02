@@ -24,6 +24,7 @@ const ZH_OTP_KEYWORDS: &[&str] = &[
     "验证码",
     "验证代码",
     "动态码",
+    "动态密码",
     "校验码",
     "授权码",
     "登录码",
@@ -43,6 +44,7 @@ const ZH_OTP_KEYWORDS: &[&str] = &[
     "驗證碼",
     "驗證代碼",
     "動態碼",
+    "動態密碼",
     "校驗碼",
     "授權碼",
     "登入碼",
@@ -69,6 +71,8 @@ const EN_OTP_KEYWORDS: &[&str] = &[
     "login code",
     "log-in code",
     "log in code",
+    "steam guard code",
+    "guard code",
     "one-time password",
     "one-time passcode",
     "one-time code",
@@ -82,16 +86,62 @@ const EN_OTP_KEYWORDS: &[&str] = &[
     "verify code",
     "passcode",
     "your code is",
+    "is your code",
+    "is your sign-in code",
+    "is your login code",
+    "is your passcode",
+    "is your pin",
+    "your sign-in code",
+    "your login code",
     "use code",
     "enter this code",
     "enter the code",
     "code to sign in",
     "code to log in",
+    "code to login",
     "code to verify",
+    "code you need to login",
+    "code you need to log in",
+    "code you need to sign in",
     "code below",
     "following code",
     "verification pin",
     "otp",
+];
+
+/// App-password / client authorization code keywords (strictly scoped for 16-char letter or 4x4 grouped codes).
+const APP_PASSWORD_KEYWORDS: &[&str] = &[
+    "授权码",
+    "授權碼",
+    "授权密码",
+    "授權密碼",
+    "应用专用密码",
+    "應用專用密碼",
+    "客户端专用密码",
+    "客戶端專用密碼",
+    "客户端授权密码",
+    "客戶端授權密碼",
+    "app password",
+    "app-specific password",
+    "application-specific password",
+    "application password",
+];
+
+/// Temporary / initial password keywords (strictly paired with a high-entropy password token;
+/// policy-only notices without an actual password value are never flagged).
+const TEMP_PASSWORD_KEYWORDS: &[&str] = &[
+    "临时密码",
+    "臨時密碼",
+    "初始密码",
+    "初始密碼",
+    "默认密码",
+    "默認密碼",
+    "重置后的密码",
+    "temporary password",
+    "temp password",
+    "initial password",
+    "default password",
+    "provisional password",
 ];
 
 /// Tight, immediately-preceding labels that disqualify an adjacent token as an OTP.
@@ -122,6 +172,9 @@ const NEGATIVE_BEFORE_LABELS: &[&str] = &[
     "采购订单号",
     "图纸编号",
     "图号",
+    "报告编号",
+    "报告号",
+    "位号",
     "房间号",
     "座位号",
     "航班号",
@@ -243,31 +296,38 @@ const ZH_UNIT_SUFFIXES: &[&str] = &[
 /// English currency/unit suffixes (matched with word boundary after the suffix).
 const EN_UNIT_SUFFIXES: &[&str] = &[
     "usd", "cny", "rmb", "sar", "eur", "gbp", "jpy", "hkd", "km", "kg", "mg", "ml", "mb", "gb",
-    "tb", "px", "em", "rem", "pt", "people", "users", "items", "pcs", "units", "days", "hours",
-    "mins", "minutes", "seconds", "years",
+    "tb", "px", "em", "rem", "pt", "kpa", "mpa", "bar", "psi", "kw", "mw", "kva", "hz", "mm",
+    "cm", "rpm", "kn", "nm", "vac", "vdc", "people", "users", "items", "pcs", "units", "days",
+    "hours", "mins", "minutes", "seconds", "years",
 ];
 
 /// Explicit authentication / password-reset / magic-link context phrases (ZH Simpl/Trad + EN).
 /// Deliberately excludes ordinary workflow phrases like "请登录系统审批" or bare "Sign in" on
 /// non-credentialed newsletter links.
 const STRONG_AUTH_CONTEXT_SIGNALS: &[&str] = &[
-    // Password reset (Simplified)
+    // Password reset / setup (Simplified)
     "重置密码",
     "重设密码",
     "找回密码",
     "修改密码",
     "设置新密码",
+    "设置密码",
+    "设定密码",
+    "创建密码",
+    "初始化密码",
     "忘记密码",
     "密码重置",
-    // Password reset (Traditional)
+    // Password reset / setup (Traditional)
     "重設密碼",
     "重置密碼",
     "找回密碼",
     "修改密碼",
     "設定新密碼",
+    "設定密碼",
+    "建立密碼",
     "忘記密碼",
     "密碼重設",
-    // Magic login / verification (Simplified)
+    // Magic login / verification / onboarding (Simplified)
     "登录链接",
     "一键登录",
     "魔法链接",
@@ -281,7 +341,10 @@ const STRONG_AUTH_CONTEXT_SIGNALS: &[&str] = &[
     "确认邮箱",
     "激活账号",
     "激活账户",
-    // Magic login / verification (Traditional)
+    "启用账号",
+    "完成注册",
+    "接受邀请",
+    // Magic login / verification / onboarding (Traditional)
     "登入連結",
     "登入鏈接",
     "一鍵登入",
@@ -295,10 +358,20 @@ const STRONG_AUTH_CONTEXT_SIGNALS: &[&str] = &[
     "確認郵箱",
     "啟用帳號",
     "啟用帳戶",
+    "完成註冊",
+    "接受邀請",
     // English
     "reset password",
     "reset your password",
     "password reset",
+    "set password",
+    "set your password",
+    "set up password",
+    "set up your password",
+    "setup password",
+    "create password",
+    "create your password",
+    "choose a password",
     "forgot password",
     "forgot your password",
     "change your password",
@@ -325,6 +398,40 @@ const STRONG_AUTH_CONTEXT_SIGNALS: &[&str] = &[
     "confirm your email",
     "confirm email",
     "activate your account",
+    "complete registration",
+    "complete your registration",
+    "accept invite",
+    "accept invitation",
+    "accept your invitation",
+];
+
+/// Path words denoting account invitation / onboarding flows where an explicit `*_token`/`*_code`/`*_key`
+/// paired with activate/join/set-password context grants account access.
+const INVITE_ONBOARD_PATH_WORDS: &[&str] = &[
+    "invite",
+    "invitation",
+    "accept",
+    "join",
+    "onboard",
+    "register",
+    "signup",
+    "setup",
+];
+
+const INVITE_ONBOARD_CONTEXT_SIGNALS: &[&str] = &[
+    "设置密码",
+    "設定密碼",
+    "激活",
+    "啟用",
+    "加入",
+    "接受邀请",
+    "接受邀請",
+    "set password",
+    "create password",
+    "activate",
+    "join",
+    "accept invite",
+    "accept invitation",
 ];
 
 /// Broader UI-only magic-link context phrases (used when paired with a credentialed HTTPS URL).
@@ -420,6 +527,18 @@ const NON_CREDENTIAL_QUERY_KEYS: &[&str] = &[
     "order_id",
     "orderid",
     "invoice_id",
+    "requestid",
+    "request_id",
+    "ticketno",
+    "ticket_no",
+    "ticket_id",
+    "ticketid",
+    "taskid",
+    "task_id",
+    "course_id",
+    "courseid",
+    "e",
+    "usp",
     "room",
     "meeting_id",
     "email",
@@ -656,12 +775,42 @@ fn is_meeting_passcode_context(text_lower: &str, kw_start: usize, subject_lower:
     false
 }
 
+fn is_invoice_checksum_context(text_lower: &str, kw_start: usize, subject_lower: &str) -> bool {
+    let win_start = text_lower.ceil_char_boundary(kw_start.saturating_sub(180));
+    let win_end = text_lower.floor_char_boundary((kw_start + 120).min(text_lower.len()));
+    let around = &text_lower[win_start..win_end];
+    let markers = [
+        "发票代码",
+        "发票号码",
+        "發票代碼",
+        "發票號碼",
+        "增值税",
+        "增值稅",
+        "电子发票",
+        "電子發票",
+        "税务平台",
+        "税务局",
+        "发票真伪",
+        "發票真偽",
+        "税号",
+    ];
+    markers
+        .iter()
+        .any(|m| around.contains(m) || subject_lower.contains(m))
+}
+
 fn find_all_keyword_spans(text_lower: &str, subject_lower: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for kw in ZH_OTP_KEYWORDS {
         let mut start = 0;
         while let Some(rel) = text_lower[start..].find(kw) {
             let pos = start + rel;
+            if (*kw == "校验码" || *kw == "校驗碼")
+                && is_invoice_checksum_context(text_lower, pos, subject_lower)
+            {
+                start = pos + kw.len();
+                continue;
+            }
             spans.push((pos, pos + kw.len()));
             start = pos + kw.len();
         }
@@ -1020,6 +1169,65 @@ fn extract_otp_from_normalized(
                     }
                 }
             }
+
+            // Per-character spaced/table-cell codes (`4 8 2 9 1 0`, `<td>4</td><td>8</td>...`, `K 7 M 2 Q`).
+            let (s0, e0) = runs[i];
+            if e0 - s0 == 1 && i + 3 < runs.len() {
+                let first_sep = &norm[e0..runs[i + 1].0];
+                if first_sep == " " || first_sep == "-" {
+                    let prev_same = i > 0
+                        && (runs[i - 1].1 - runs[i - 1].0) == 1
+                        && &norm[runs[i - 1].1..s0] == first_sep;
+                    if !prev_same {
+                        let mut end_i = i;
+                        while end_i + 1 < runs.len()
+                            && (runs[end_i + 1].1 - runs[end_i + 1].0) == 1
+                            && &norm[runs[end_i].1..runs[end_i + 1].0] == first_sep
+                        {
+                            end_i += 1;
+                            if end_i - i + 1 > 9 {
+                                break;
+                            }
+                        }
+                        let seq_len = end_i - i + 1;
+                        if (4..=8).contains(&seq_len) {
+                            let mut combined = String::with_capacity(seq_len);
+                            let mut all_digits = true;
+                            let mut all_upper_alnum = true;
+                            let mut any_digit = false;
+                            for &(rs, re) in &runs[i..=end_i] {
+                                let b = norm.as_bytes()[rs];
+                                combined.push(b as char);
+                                if b.is_ascii_digit() {
+                                    any_digit = true;
+                                } else {
+                                    all_digits = false;
+                                }
+                                if !(b.is_ascii_digit() || b.is_ascii_uppercase()) {
+                                    all_upper_alnum = false;
+                                }
+                                let _ = re;
+                            }
+                            let span_end = runs[end_i].1;
+                            let valid_seq = all_digits || (seq_len >= 5 && all_upper_alnum && any_digit);
+                            if valid_seq
+                                && !is_currency_or_unit_adjacent(norm, s0, span_end)
+                                && !is_part_of_phone_or_date(norm, s0, span_end)
+                                && !nearest_preceding_negative(&lower, s0)
+                                && let Some((kw_score, very_close_after_kw, _)) =
+                                    best_keyword_proximity(norm, &kw_spans, s0, span_end, max_after_dist)
+                                && !(is_likely_year(&combined)
+                                    && (opts.reject_years_always || !very_close_after_kw))
+                            {
+                                let score = base_bonus + kw_score + if all_digits { 28 } else { 18 };
+                                if best.as_ref().is_none_or(|(_, prev)| score > *prev) {
+                                    best = Some((combined, score));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1064,6 +1272,228 @@ fn extract_otp_from_normalized(
     }
 
     best
+}
+
+fn find_phrase_spans(text_lower: &str, phrases: &[&str]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for kw in phrases {
+        let mut start = 0;
+        while let Some(rel) = text_lower[start..].find(kw) {
+            let pos = start + rel;
+            let end = pos + kw.len();
+            if kw.is_ascii() {
+                let before_ok = text_lower[..pos]
+                    .chars()
+                    .next_back()
+                    .is_none_or(is_word_boundary_char);
+                let after_ok = text_lower[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(is_word_boundary_char);
+                if before_ok && after_ok {
+                    spans.push((pos, end));
+                }
+            } else {
+                spans.push((pos, end));
+            }
+            start = end;
+        }
+    }
+    spans.sort_unstable();
+    spans
+}
+
+/// Detects 16-char pure-letter/alnum email authorization codes & app passwords
+/// (contiguous `abcdwxyzabcdwxyz` or 4x4 grouped `abcd wxyz abcd wxyz`) strictly
+/// within app-password / auth-code contexts.
+fn has_app_password_in_text(text: &str) -> bool {
+    let norm = normalize_for_otp(text);
+    let lower = norm.to_ascii_lowercase();
+    let kw_spans = find_phrase_spans(&lower, APP_PASSWORD_KEYWORDS);
+    if kw_spans.is_empty() {
+        return false;
+    }
+    let runs = collect_alnum_runs(&norm);
+
+    // 1. 4x4 grouped (`abcd wxyz abcd wxyz` or `abcd-wxyz-abcd-wxyz`).
+    for i in 0..runs.len() {
+        if i + 3 < runs.len() {
+            let (s0, e0) = runs[i];
+            let (s1, e1) = runs[i + 1];
+            let (s2, e2) = runs[i + 2];
+            let (s3, e3) = runs[i + 3];
+            let sep = &norm[e0..s1];
+            if (e0 - s0) == 4
+                && (e1 - s1) == 4
+                && (e2 - s2) == 4
+                && (e3 - s3) == 4
+                && (sep == " " || sep == "-")
+                && &norm[e1..s2] == sep
+                && &norm[e2..s3] == sep
+                && !nearest_preceding_negative(&lower, s0)
+                && !is_currency_or_unit_adjacent(&norm, s0, e3)
+                && best_keyword_proximity(&norm, &kw_spans, s0, e3, 48).is_some()
+            {
+                return true;
+            }
+        }
+    }
+
+    // 2. Contiguous 16-char pure letters (e.g. `abcdwxyzabcdwxyz`) or 12..=24 char mixed/digit secret.
+    for &(bs, be) in &runs {
+        let tok = &norm[bs..be];
+        let len = tok.len();
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+        let valid_secret = (len == 16 && tok.bytes().all(|b| b.is_ascii_alphabetic()))
+            || ((12..=24).contains(&len) && has_digit && (has_upper || has_lower))
+            || ((14..=24).contains(&len) && has_upper && has_lower);
+        if !valid_secret {
+            continue;
+        }
+        // Reject tokens inside URLs or email addresses.
+        let prev = norm[..bs].chars().next_back();
+        let next = norm[be..].chars().next();
+        if matches!(prev, Some('/' | '@' | '=' | '.' | '-')) || matches!(next, Some('/' | '@' | '.')) {
+            continue;
+        }
+        if nearest_preceding_negative(&lower, bs) || is_currency_or_unit_adjacent(&norm, bs, be) {
+            continue;
+        }
+        if best_keyword_proximity(&norm, &kw_spans, bs, be, 48).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_policy_modal_connector(conn_lower: &str) -> bool {
+    const POLICY_WORDS: &[&str] = &[
+        "must", "should", "shall", "policy", "rule", "rules", "guideline", "within",
+        "at least", "characters", "须", "必须", "规则", "规定", "政策", "要求", "至少", "不少于", "建议",
+    ];
+    POLICY_WORDS.iter().any(|w| conn_lower.contains(w))
+}
+
+fn looks_like_email_or_version_or_std(tok: &str) -> bool {
+    if let Some((_, domain)) = tok.split_once('@')
+        && domain.contains('.')
+        && domain
+            .split('.')
+            .next_back()
+            .is_some_and(|tld| (2..=6).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic()))
+    {
+        return true;
+    }
+    // ISO date `YYYY-MM-DD`
+    if tok.len() == 10
+        && tok.as_bytes()[4] == b'-'
+        && tok.as_bytes()[7] == b'-'
+        && tok.bytes().enumerate().all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Standard/doc code like `ISO-27001`, `ASME-2023`, `WPQ-2026`
+    if let Some((pfx, num)) = tok.split_once('-')
+        && (2..=6).contains(&pfx.len())
+        && pfx.bytes().all(|b| b.is_ascii_uppercase())
+        && (3..=6).contains(&num.len())
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // Version string like `v2.1.0`
+    if (tok.starts_with('v') || tok.starts_with('V'))
+        && tok.contains('.')
+        && tok[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return true;
+    }
+    false
+}
+
+/// Detects temporary/initial passwords (`Xy7#kp29`, `Xy7kp29Q`, etc., allowing symbols)
+/// strictly following an explicit temporary/initial password assignment while leaving
+/// policy-only notices untouched.
+fn has_temp_password_in_text(text: &str) -> bool {
+    let norm = normalize_for_otp(text);
+    let lower = norm.to_ascii_lowercase();
+    let kw_spans = find_phrase_spans(&lower, TEMP_PASSWORD_KEYWORDS);
+    if kw_spans.is_empty() {
+        return false;
+    }
+
+    for &(_, ke) in &kw_spans {
+        let search_end = norm.floor_char_boundary((ke + 72).min(norm.len()));
+        let window = &norm[ke..search_end];
+        let mut cursor = 0usize;
+        while cursor < window.len() {
+            let wb = window.as_bytes();
+            if !(0x21..=0x7E).contains(&wb[cursor]) {
+                cursor += 1;
+                continue;
+            }
+            let start = cursor;
+            while cursor < window.len() && (0x21..=0x7E).contains(&wb[cursor]) {
+                cursor += 1;
+            }
+            let raw = &window[start..cursor];
+            let trimmed = raw.trim_matches(|c: char| {
+                matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>')
+            });
+            if !(6..=32).contains(&trimmed.len()) {
+                continue;
+            }
+            let trimmed_lower = trimmed.to_ascii_lowercase();
+            if trimmed_lower.starts_with("http://")
+                || trimmed_lower.starts_with("https://")
+                || looks_like_email_or_version_or_std(trimmed)
+                || looks_like_prose_slug(trimmed)
+            {
+                continue;
+            }
+
+            let tok_offset_in_window = start + raw.find(trimmed).unwrap_or(0);
+            let conn = &window[..tok_offset_in_window];
+            if conn.chars().count() > 24
+                || conn.contains('。')
+                || conn.contains(". ")
+                || conn.contains('；')
+                || conn.contains("; ")
+                || is_policy_modal_connector(&conn.to_ascii_lowercase())
+            {
+                continue;
+            }
+
+            let abs_start = ke + tok_offset_in_window;
+            let abs_end = abs_start + trimmed.len();
+            if is_currency_or_unit_adjacent(&norm, abs_start, abs_end)
+                || nearest_preceding_negative(&lower, abs_start)
+            {
+                continue;
+            }
+
+            let digits = trimmed.bytes().filter(u8::is_ascii_digit).count();
+            let upper = trimmed.bytes().filter(u8::is_ascii_uppercase).count();
+            let lower_cnt = trimmed.bytes().filter(u8::is_ascii_lowercase).count();
+            let letters = upper + lower_cnt;
+            let symbols = trimmed
+                .bytes()
+                .filter(|b| matches!(b, b'!' | b'@' | b'#' | b'$' | b'%' | b'^' | b'&' | b'*' | b'+' | b'=' | b'?' | b'~' | b'_'))
+                .count();
+
+            // Require real password entropy: (letters + digits), (letters + password symbol),
+            // or (6..=8 pure digits right after temporary/initial password).
+            let looks_like_password = (letters > 0 && digits > 0)
+                || (letters > 0 && symbols > 0)
+                || (digits == trimmed.len() && (6..=8).contains(&trimmed.len()));
+            if looks_like_password {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_otp_from_text(
@@ -1429,6 +1859,18 @@ fn has_ui_magic_context(text_lower: &str) -> bool {
             .any(|sig| text_lower.contains(sig))
 }
 
+fn is_invite_onboard_path(segments: &[String]) -> bool {
+    tokenize_path_words(segments)
+        .iter()
+        .any(|w| INVITE_ONBOARD_PATH_WORDS.contains(&w.as_str()))
+}
+
+fn has_invite_onboard_context(text_lower: &str) -> bool {
+    INVITE_ONBOARD_CONTEXT_SIGNALS
+        .iter()
+        .any(|sig| text_lower.contains(sig))
+}
+
 fn parsed_url_matches_auth(
     parsed: &ParsedUrl,
     context_lower: &str,
@@ -1457,6 +1899,9 @@ fn parsed_url_matches_auth(
         UrlPathAuthStrength::None => {
             if for_ai_privacy {
                 has_strong_auth_context(context_lower)
+                    || (cred == UrlCredentialKind::QueryParam
+                        && is_invite_onboard_path(&parsed.path_segments)
+                        && has_invite_onboard_context(context_lower))
             } else {
                 has_ui_magic_context(context_lower)
             }
@@ -1613,8 +2058,12 @@ fn has_auth_link_for_ai_privacy(
 ) -> bool {
     if let Some(raw_html) = html_body {
         let doc_has_auth_ctx = has_strong_auth_context(subject_lower)
+            || has_invite_onboard_context(subject_lower)
             || html_plain
-                .map(|p| has_strong_auth_context(&p.to_lowercase()))
+                .map(|p| {
+                    let pl = p.to_lowercase();
+                    has_strong_auth_context(&pl) || has_invite_onboard_context(&pl)
+                })
                 .unwrap_or(false);
         let mut nearby_checks = 0usize;
 
@@ -1636,9 +2085,16 @@ fn has_auth_link_for_ai_privacy(
             {
                 return true;
             }
+            let invite_ok = cred == UrlCredentialKind::QueryParam
+                && is_invite_onboard_path(&parsed.path_segments);
             // Fast path: check subject + anchor text first.
             let anchor_lower = anchor.anchor_text.to_lowercase();
-            if has_strong_auth_context(subject_lower) || has_strong_auth_context(&anchor_lower) {
+            if has_strong_auth_context(subject_lower)
+                || has_strong_auth_context(&anchor_lower)
+                || (invite_ok
+                    && (has_invite_onboard_context(subject_lower)
+                        || has_invite_onboard_context(&anchor_lower)))
+            {
                 return true;
             }
             // Only strip surrounding HTML when the document actually contains an auth context phrase.
@@ -1647,7 +2103,9 @@ fn has_auth_link_for_ai_privacy(
                 let win_start = raw_html.ceil_char_boundary(anchor.open_byte.saturating_sub(1536));
                 let win_end = raw_html.floor_char_boundary((anchor.close_byte + 512).min(raw_html.len()));
                 let nearby_text = strip_html_tags_for_text(&raw_html[win_start..win_end]).to_lowercase();
-                if has_strong_auth_context(&nearby_text) {
+                if has_strong_auth_context(&nearby_text)
+                    || (invite_ok && has_invite_onboard_context(&nearby_text))
+                {
                     return true;
                 }
             }
@@ -1727,25 +2185,32 @@ pub fn is_auth_message(subject: &str, text_body: &str, html_body: Option<&str>) 
         reject_years_always: false,
     };
 
-    // 1. OTP directly in subject.
-    if extract_otp_from_normalized(&subj_norm, &subj_lower, 40, privacy_otp_opts, 64).is_some() {
-        return true;
-    }
-
-    // 2. OTP directly in plain-text body.
-    if !text_body.trim().is_empty()
-        && extract_otp_from_text(text_body, &subj_lower, 0, privacy_otp_opts).is_some()
+    // 1. OTP, app password, or temporary/initial password directly in subject.
+    if extract_otp_from_normalized(&subj_norm, &subj_lower, 40, privacy_otp_opts, 64).is_some()
+        || has_app_password_in_text(&subj_norm)
+        || has_temp_password_in_text(&subj_norm)
     {
         return true;
     }
 
-    // 3. Strip HTML once (even when text_body is non-empty!) and check OTP in HTML body.
+    // 2. OTP, app password, or temporary/initial password directly in plain-text body.
+    if !text_body.trim().is_empty()
+        && (extract_otp_from_text(text_body, &subj_lower, 0, privacy_otp_opts).is_some()
+            || has_app_password_in_text(text_body)
+            || has_temp_password_in_text(text_body))
+    {
+        return true;
+    }
+
+    // 3. Strip HTML once (even when text_body is non-empty!) and check OTP / app / temp password in HTML body.
     let html_plain = html_body
         .filter(|h| !h.trim().is_empty())
         .map(strip_html_tags_for_text);
     if let Some(ref plain_html) = html_plain
         && !plain_html.is_empty()
-        && extract_otp_from_text(plain_html, &subj_lower, 0, privacy_otp_opts).is_some()
+        && (extract_otp_from_text(plain_html, &subj_lower, 0, privacy_otp_opts).is_some()
+            || has_app_password_in_text(plain_html)
+            || has_temp_password_in_text(plain_html))
     {
         return true;
     }
@@ -2580,5 +3045,309 @@ mod tests {
             neg_ms < 2000.0 && pos_ms < 2000.0,
             "1 MB HTML classification too slow: neg={neg_ms:.1}ms pos={pos_ms:.1}ms"
         );
+    }
+
+    /// Round-2 coordinator verbatim corpus (all 8 new items + all 10 regression items)
+    /// plus 18 additional real-world variants.
+    #[test]
+    fn round2_verbatim_and_variants_auth_privacy_table() {
+        let cases: &[AuthCase] = &[
+            // --- Coordinator verbatim must-hide items (1..=7) ---
+            AuthCase {
+                id: "R01_subject_only_code_verbatim",
+                subject: "482910 is your code",
+                text: "Enter it to continue.",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R02_steam_guard_5char_alnum_verbatim",
+                subject: "Your Steam account: Access from new computer",
+                text: "Here is the Steam Guard code you need to login:\n\nK7M2Q",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R03_zh_dynamic_password_vpn_verbatim",
+                subject: "VPN登录提醒",
+                text: "动态密码：839201，用于VPN登录",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R04_zh_email_auth_code_16_alpha_verbatim",
+                subject: "邮箱客户端授权",
+                text: "您的邮箱授权码为：abcdwxyzabcdwxyz",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R05a_zh_temp_password_symbol_verbatim",
+                subject: "账户临时密码",
+                text: "您的临时密码是 Xy7#kp29，请登录后修改",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R05b_en_temp_password_mixed_verbatim",
+                subject: "Account setup",
+                text: "Your temporary password is Xy7kp29Q. Change it after first login.",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R06a_html_td_per_digit_verbatim",
+                subject: "登录验证",
+                text: "",
+                html: Some("<table><tr><td>验证码</td><td>4</td><td>8</td><td>2</td><td>9</td><td>1</td><td>0</td></tr></table>"),
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R06b_html_span_per_digit_verbatim",
+                subject: "登录验证",
+                text: "",
+                html: Some("<div>验证码：<span>4</span><span>8</span><span>2</span><span>9</span><span>1</span><span>0</span></div>"),
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R06c_plain_spaced_per_digit_verbatim",
+                subject: "登录验证",
+                text: "您的验证码：4 8 2 9 1 0",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "R07_invite_accept_invitation_token_verbatim",
+                subject: "邀请您设置账号",
+                text: "设置密码：https://a.example.org/invite/accept?invitation_token=9fK2mQz7Lp",
+                html: None,
+                expected_hide: true,
+            },
+            // --- Coordinator verbatim false-positive fix (item 8) ---
+            AuthCase {
+                id: "R08_invoice_checksum_visible_verbatim",
+                subject: "电子发票查验通知",
+                text: "验证发票真伪请登录税务平台，发票代码 044001900211，校验码 839201",
+                html: None,
+                expected_hide: false,
+            },
+            // --- Coordinator verbatim regression items (all must remain visible) ---
+            AuthCase {
+                id: "REG01_welder_qualification_report_visible",
+                subject: "焊工资格验证报告归档",
+                text: "焊工资格验证报告编号：WPQ-2026-482910，请核对焊材与工艺评定参数。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG02_design_verification_tag_pressure_visible",
+                subject: "压力容器设计验证复核",
+                text: "设计验证结果：设备位号 V-101，设计压力 4820 kPa，水压试验压力 6500 kPa。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG03_asme_section_year_visible",
+                subject: "规范版本确认",
+                text: "请按 ASME Section VIII Div. 1 (2023) 与 ASME B31.3-2022 完成强度校核验证。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG04_sharepoint_share_link_sign_in_to_view_visible",
+                subject: "Shared workbook: Q3_Cost_Model.xlsx",
+                text: "Sign in to view: https://contoso.sharepoint.example.org/:x:/s/eng/Ec9x2a3b4c5d6e7f?e=4kQz9T",
+                html: Some(
+                    r#"<p>Alice shared a file with you: <a href="https://contoso.sharepoint.example.org/:x:/s/eng/Ec9x2a3b4c5d6e7f?e=4kQz9T">Sign in to view</a></p>"#,
+                ),
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG05_oa_todo_requestid_ticketno_visible",
+                subject: "OA待办审批通知",
+                text: "您有新的采购审批待办，请登录处理：https://oa.example.org/flow/open?requestid=849201&ticketno=PR20261201",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG06_purchase_order_number_visible",
+                subject: "采购订单确认",
+                text: "采购订单号：45001928，供应商已完成排产，预计下周发货。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG07_training_course_link_visible",
+                subject: "年度安全培训提醒",
+                text: "请登录培训平台完成必修课程：https://lms.example.org/courses/2026-hse-basics?course_id=849201",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG08_git_commit_sha_visible",
+                subject: "[acme/auth-service] CI passed",
+                text: "Verified commit https://git.example.org/acme/auth-service/commit/9f8e7d6c5b4a3210fedcba9876543210",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG09_security_tip_hotline_verbatim_visible",
+                subject: "账户安全提示",
+                text: "请勿透露验证码，客服电话 4008001234",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG10a_initial_password_policy_zh_visible",
+                subject: "新员工初始密码管理规定",
+                text: "关于初始密码的规定：新入职员工首次登录内网须立即修改初始密码，新密码长度不少于 12 位，且每 90 天更新一次。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "REG10b_initial_password_policy_en_visible",
+                subject: "Initial password security policy",
+                text: "Policy update: All staff must change their initial password within 24 hours of onboarding. Passwords must be at least 12 characters per ISO-27001.",
+                html: None,
+                expected_hide: false,
+            },
+            // --- 18 additional variants covering all new patterns & boundaries ---
+            AuthCase {
+                id: "V01_subject_your_signin_code_html_h1",
+                subject: "Your sign-in code",
+                text: "View this email in your browser.",
+                html: Some("<h1>719402</h1>"),
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V02_zh_trad_dynamic_password_vpn",
+                subject: "VPN 登入提醒",
+                text: "動態密碼：924810，用於公司 VPN 登入。",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V03_app_password_4x4_space_grouped_en",
+                subject: "New app password created",
+                text: "Your app password for Mail is: abcd wxyz efgh ijkl",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V04_app_password_4x4_zh",
+                subject: "应用专用密码生成通知",
+                text: "您已开启客户端服务，应用专用密码：qwer asdf zxcv tyui，请妥善保管。",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V05_app_password_policy_only_visible",
+                subject: "应用专用密码安全提醒",
+                text: "为了您的邮箱安全，请勿将应用专用密码分享给第三方插件，如怀疑泄露请立即在网页端重置。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "V06_initial_password_zh_with_value",
+                subject: "新账号开通通知",
+                text: "您的工号已开通，初始密码：Abcd@2026，请首次登录后尽快修改。",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V07_initial_password_en_with_value",
+                subject: "Welcome to Acme Portal",
+                text: "Your initial password: P@ss9284kQ\nPlease change it upon first sign-in.",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V08_temp_password_html_only",
+                subject: "Account Reset",
+                text: "Please view this email in an HTML client.",
+                html: Some("<p>Your temporary password is <code>Tr9!mK42</code>. Expires in 1 hour.</p>"),
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V09_temp_password_zh_trad",
+                subject: "臨時密碼通知",
+                text: "您的臨時密碼為：Hk8#pq31，請於登入後重新設定。",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V10_invite_join_with_activation_key",
+                subject: "团队邀请",
+                text: "邀请您加入项目空间并激活账号：https://a.example.org/invite/join?activation_key=9fK2mQz7Lp",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V11_invite_en_accept_invite_code",
+                subject: "You are invited to Acme",
+                text: "Accept invitation to join: https://a.example.org/invitation/accept?invite_code=k9M2xP7qR4",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V12_invite_without_token_visible",
+                subject: "邀请您加入项目讨论组",
+                text: "点击加入查看公开议程：https://a.example.org/invite/accept?team=engineering&utm_source=email",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "V13_spaced_5char_alnum_otp",
+                subject: "Security code",
+                text: "Enter this code to sign in: K 7 M 2 Q",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V14_html_td_per_digit_with_plain_fallback",
+                subject: "安全登录",
+                text: "您的邮件客户端不支持 HTML。",
+                html: Some("<div>您的登录验证码如下：</div><table><tr><td>6</td><td>1</td><td>8</td><td>4</td><td>2</td><td>9</td></tr></table>"),
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V15_invoice_number_and_checksum_visible",
+                subject: "增值税电子普通发票",
+                text: "发票号码：26440019，开票日期 2026年04月02日，校验码后六位 519283，金额 12800 元。",
+                html: None,
+                expected_hide: false,
+            },
+            AuthCase {
+                id: "V16_non_invoice_security_checksum_hide",
+                subject: "账号登录校验",
+                text: "您正在进行账号登录校验，本次安全校验码：904512，5分钟内有效。",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V17_subject_code_is_your_login_code",
+                subject: "738291 is your login code",
+                text: "Use it within 10 minutes.",
+                html: None,
+                expected_hide: true,
+            },
+            AuthCase {
+                id: "V18_design_pressure_mpa_and_welder_en_visible",
+                subject: "Design verification & WPQ submittal",
+                text: "Equipment tag E-204 design pressure 3250 kPa (3.25 MPa), ASME Section IX (2023) welder report no. 482910.",
+                html: None,
+                expected_hide: false,
+            },
+        ];
+
+        assert_eq!(cases.len(), 40);
+        for c in cases {
+            let actual = is_auth_message(c.subject, c.text, c.html);
+            assert_eq!(
+                actual, c.expected_hide,
+                "round2 case {} failed: expected hide={}, got {}",
+                c.id, c.expected_hide, actual
+            );
+        }
     }
 }
