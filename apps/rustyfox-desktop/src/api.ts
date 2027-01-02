@@ -36,6 +36,10 @@ import type {
   FolderRoleOverride,
   FolderStats,
   FolderSyncDivergence,
+  FollowupDueEvent,
+  FollowupReminder,
+  FollowupReminderView,
+  FollowupTargetLocation,
   ImapConnectionTestResult,
   ImportStats,
   Label,
@@ -553,8 +557,11 @@ export const api = {
       content_id?: string;
       is_inline?: boolean;
     }[];
-    draft_id?: string | null;
-  }): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
+      draft_id?: string | null;
+      followup_delay_secs?: number | null;
+      followup_remind_at?: number | null;
+    },
+  ): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
     if (isTauriRuntime()) return commands.sendEmailUi(input);
     return (await getPreviewApi()).sendEmail(input);
   },
@@ -581,11 +588,56 @@ export const api = {
         is_inline?: boolean;
       }[];
       draft_id?: string | null;
+      followup_delay_secs?: number | null;
+      followup_remind_at?: number | null;
     },
     delaySecs: number,
   ): Promise<ScheduledSendOutput> {
     if (isTauriRuntime()) return commands.scheduleSendEmailUi(input, delaySecs);
     return (await getPreviewApi()).scheduleSendEmail(input, delaySecs);
+  },
+
+  async scheduleUserSendEmail(
+    input: {
+      account_id: string;
+      to: string[];
+      cc?: string[];
+      bcc?: string[];
+      subject: string;
+      text_body: string;
+      html_body?: string;
+      in_reply_to?: string | null;
+      references?: string[];
+      attachments?: {
+        filename: string;
+        content_type?: string;
+        base64?: string;
+        source_message_id?: string;
+        source_part_index?: number;
+        draft_attachment_id?: string;
+        content_id?: string;
+        is_inline?: boolean;
+      }[];
+      draft_id?: string | null;
+      followup_delay_secs?: number | null;
+      followup_remind_at?: number | null;
+    },
+    sendAtTs: number,
+  ): Promise<ScheduledSendOutput> {
+    if (isTauriRuntime()) return commands.scheduleUserSendEmailUi(input, sendAtTs);
+    return (await getPreviewApi()).scheduleUserSendEmail(input, sendAtTs);
+  },
+
+  async rescheduleOutboxMessage(outboxId: string, newSendAtTs: number): Promise<OutboxMessage> {
+    if (isTauriRuntime()) return commands.rescheduleOutboxMessageUi(outboxId, newSendAtTs);
+    return (await getPreviewApi()).rescheduleOutboxMessage(outboxId, newSendAtTs);
+  },
+
+  async sendScheduledOutboxNow(
+    outboxId: string,
+  ): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
+    if (isTauriRuntime()) return commands.sendScheduledOutboxNowUi(outboxId);
+    return (await getPreviewApi()).sendScheduledOutboxNow(outboxId);
   },
 
   async cancelScheduledSend(outboxId: string): Promise<boolean> {
@@ -660,6 +712,91 @@ export const api = {
       return listen<number>("outbox-recovered", (ev) => handler(ev.payload));
     }
     return () => {};
+  },
+
+  async listFollowupReminders(
+    accountId?: string | null,
+    includeInactive = false,
+  ): Promise<FollowupReminderView[]> {
+    if (isTauriRuntime()) {
+      return commands.listFollowupRemindersUi(accountId ?? null, includeInactive);
+    }
+    return (await getPreviewApi()).listFollowupReminders(accountId ?? null, includeInactive);
+  },
+
+  async getMessageFollowup(
+    accountId: string,
+    rfcMessageId: string,
+  ): Promise<FollowupReminder | null> {
+    if (isTauriRuntime()) {
+      return commands.getMessageFollowupUi(accountId, rfcMessageId);
+    }
+    return (await getPreviewApi()).getMessageFollowup(accountId, rfcMessageId);
+  },
+
+  async setMessageFollowup(params: {
+    accountId: string;
+    messageId?: string | null;
+    rfcMessageId: string;
+    subject: string;
+    toAddrs: string;
+    sentAt: number;
+    remindAt: number;
+  }): Promise<FollowupReminder> {
+    if (isTauriRuntime()) {
+      return commands.setMessageFollowupUi(
+        params.accountId,
+        params.messageId ?? null,
+        params.rfcMessageId,
+        params.subject,
+        params.toAddrs,
+        params.sentAt,
+        params.remindAt,
+      );
+    }
+    return (await getPreviewApi()).setMessageFollowup(params);
+  },
+
+  async snoozeFollowupReminder(id: string, newRemindAt: number): Promise<FollowupReminder> {
+    if (isTauriRuntime()) return commands.snoozeFollowupReminderUi(id, newRemindAt);
+    return (await getPreviewApi()).snoozeFollowupReminder(id, newRemindAt);
+  },
+
+  async markFollowupDone(id: string): Promise<boolean> {
+    if (isTauriRuntime()) return commands.markFollowupDoneUi(id);
+    return (await getPreviewApi()).markFollowupDone(id);
+  },
+
+  async cancelFollowupReminder(id: string): Promise<boolean> {
+    if (isTauriRuntime()) return commands.cancelFollowupReminderUi(id);
+    return (await getPreviewApi()).cancelFollowupReminder(id);
+  },
+
+  async resolveFollowupLocation(id: string): Promise<FollowupTargetLocation | null> {
+    if (isTauriRuntime()) return commands.resolveFollowupLocationUi(id);
+    return (await getPreviewApi()).resolveFollowupLocation(id);
+  },
+
+  async checkScheduledAndFollowupsNow(): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.checkScheduledAndFollowupsNowUi();
+      return;
+    }
+    return (await getPreviewApi()).checkScheduledAndFollowupsNow();
+  },
+
+  async subscribeFollowupUpdated(handler: () => void): Promise<() => void> {
+    if (isTauriRuntime()) {
+      return listen<void>("followup-updated", () => handler());
+    }
+    return (await getPreviewApi()).subscribeFollowupUpdated(handler);
+  },
+
+  async subscribeFollowupDue(handler: (evt: FollowupDueEvent) => void): Promise<() => void> {
+    if (isTauriRuntime()) {
+      return listen<FollowupDueEvent>("followup-due", (ev) => handler(ev.payload));
+    }
+    return (await getPreviewApi()).subscribeFollowupDue(handler);
   },
 
   async syncAccount(accountId: string): Promise<SyncSummary> {

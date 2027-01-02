@@ -24,6 +24,10 @@ import type {
   FolderRoleOverride,
   FolderStats,
   FolderSyncDivergence,
+  FollowupDueEvent,
+  FollowupReminder,
+  FollowupReminderView,
+  FollowupTargetLocation,
   ImapConnectionTestResult,
   ImportStats,
   Label,
@@ -825,56 +829,201 @@ let previewDrafts: Draft[] = [
 ];
 
 const previewDraftAttachments: Record<string, DraftAttachmentView[]> = {};
-const previewOutbox: OutboxMessage[] =
-  typeof window !== "undefined" &&
-  new URLSearchParams(window.location.search).get("outboxPrompt") === "1"
+const previewNowSec = Math.floor(Date.now() / 1000);
+const previewOutboxPromptParam =
+  typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("outboxPrompt") : null;
+const previewOutbox: OutboxMessage[] = [
+  ...(previewOutboxPromptParam === "1" || previewOutboxPromptParam === "missed"
     ? [
         {
           id: "out_paused_1",
-          account_id: "acc_qq",
+          account_id: "demo_acc_1",
           rfc_message_id: "<paused-1@demo.local>",
-          subject: "Q4 采购合同复核意见（请确认）",
+          subject:
+            previewOutboxPromptParam === "missed"
+              ? "Q1 供应商报价单与交期确认"
+              : "Q4 采购合同复核意见（请确认）",
           to_addrs: '["finance@partner.example","legal@partner.example"]',
           cc_addrs: "[]",
           bcc_addrs: "[]",
-          eml_rel_path: "Outbox/acc_qq/out_paused_1.eml",
+          eml_rel_path: "Outbox/demo_acc_1/out_paused_1.eml",
           content_sha256: "demo_sha_paused_1",
-          status: "interrupted_scheduled",
-          not_before: 1797758000,
+          status: "interrupted_scheduled" as const,
+          schedule_kind:
+            previewOutboxPromptParam === "missed"
+              ? ("user_scheduled" as const)
+              : ("undo" as const),
+          interrupted_reason:
+            previewOutboxPromptParam === "missed" ? "missed_schedule" : "app_restarted",
+          not_before: previewNowSec - 2400,
           draft_id: null,
           sent_message_id: null,
           sent_folder_imap: "Sent",
           append_claimed_by: null,
           append_claimed_at: null,
+          followup_delay_secs: 3 * 86400,
+          followup_remind_at: null,
           attempts: 0,
           last_error: "",
-          created_at: 1797757990,
-          updated_at: 1797761000,
+          created_at: previewNowSec - 7200,
+          updated_at: previewNowSec - 600,
         },
         {
           id: "out_paused_2",
-          account_id: "acc_163",
+          account_id: "demo_acc_163",
           rfc_message_id: "<paused-2@demo.local>",
           subject: "Re: 项目里程碑排期更新",
           to_addrs: '["pm@vendor.example"]',
           cc_addrs: "[]",
           bcc_addrs: "[]",
-          eml_rel_path: "Outbox/acc_163/out_paused_2.eml",
+          eml_rel_path: "Outbox/demo_acc_163/out_paused_2.eml",
           content_sha256: "demo_sha_paused_2",
-          status: "interrupted_scheduled",
-          not_before: 1797758300,
+          status: "interrupted_scheduled" as const,
+          schedule_kind:
+            previewOutboxPromptParam === "missed"
+              ? ("user_scheduled" as const)
+              : ("undo" as const),
+          interrupted_reason:
+            previewOutboxPromptParam === "missed" ? "missed_schedule" : "app_restarted",
+          not_before: previewNowSec - 1500,
           draft_id: null,
           sent_message_id: null,
           sent_folder_imap: "Sent",
           append_claimed_by: null,
           append_claimed_at: null,
+          followup_delay_secs: null,
+          followup_remind_at: null,
           attempts: 0,
           last_error: "",
-          created_at: 1797758290,
-          updated_at: 1797761000,
+          created_at: previewNowSec - 5400,
+          updated_at: previewNowSec - 300,
+        },
+      ]
+    : []),
+  ...(typeof window !== "undefined" &&
+  (new URLSearchParams(window.location.search).get("queue") === "scheduled" ||
+    new URLSearchParams(window.location.search).get("quitPrompt") === "scheduled")
+    ? [
+        {
+          id: "out_user_sched_1",
+          account_id: "demo_acc_1",
+          rfc_message_id: "<sched-1@example.com>",
+          subject: "2027 Q1 架构评审议程与准备材料",
+          to_addrs: '["team-lead@example.com","arch@example.com"]',
+          cc_addrs: "[]",
+          bcc_addrs: "[]",
+          eml_rel_path: "Outbox/demo_acc_1/out_user_sched_1.eml",
+          content_sha256: "demo_sha_sched_1",
+          status: "scheduled" as const,
+          schedule_kind: "user_scheduled" as const,
+          interrupted_reason: "",
+          not_before: previewNowSec + 5 * 3600,
+          draft_id: null,
+          sent_message_id: null,
+          sent_folder_imap: "Sent",
+          append_claimed_by: null,
+          append_claimed_at: null,
+          followup_delay_secs: 3 * 86400,
+          followup_remind_at: null,
+          attempts: 0,
+          last_error: "",
+          created_at: previewNowSec - 600,
+          updated_at: previewNowSec - 600,
+        },
+        {
+          id: "out_user_sched_2",
+          account_id: "demo_acc_163",
+          rfc_message_id: "<sched-2@example.com>",
+          subject: "下周二技术对接会议确认函",
+          to_addrs: '["partner@example.org"]',
+          cc_addrs: "[]",
+          bcc_addrs: "[]",
+          eml_rel_path: "Outbox/demo_acc_163/out_user_sched_2.eml",
+          content_sha256: "demo_sha_sched_2",
+          status: "scheduled" as const,
+          schedule_kind: "user_scheduled" as const,
+          interrupted_reason: "",
+          not_before: previewNowSec + 26 * 3600,
+          draft_id: null,
+          sent_message_id: null,
+          sent_folder_imap: "Sent",
+          append_claimed_by: null,
+          append_claimed_at: null,
+          followup_delay_secs: 7 * 86400,
+          followup_remind_at: null,
+          attempts: 0,
+          last_error: "",
+          created_at: previewNowSec - 300,
+          updated_at: previewNowSec - 300,
+        },
+      ]
+    : []),
+];
+const previewFollowups: FollowupReminderView[] =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("queue") === "followups"
+    ? [
+        {
+          id: "flw_due_1",
+          account_id: "demo_acc_1",
+          rfc_message_id: "<sent-followup-1@example.com>",
+          message_id: "m_1",
+          subject: "关于 2027 年度框架协议条款修订确认",
+          to_addrs: "legal@example.org, procurement@example.org",
+          sent_at: previewNowSec - 4 * 86400,
+          remind_at: previewNowSec - 1800,
+          status: "due",
+          notified_at: previewNowSec - 1800,
+          replied_msg_id: null,
+          replied_at: null,
+          sync_stale: false,
+          sync_state: "connected",
+        },
+        {
+          id: "flw_due_2",
+          account_id: "demo_acc_163",
+          rfc_message_id: "<sent-followup-2@example.com>",
+          message_id: "m_2",
+          subject: "测试环境联调排期反馈请确认",
+          to_addrs: "qa-lead@example.net",
+          sent_at: previewNowSec - 5 * 86400,
+          remind_at: previewNowSec - 900,
+          status: "due",
+          notified_at: previewNowSec - 900,
+          replied_msg_id: null,
+          replied_at: null,
+          sync_stale: true,
+          sync_state: "offline",
+        },
+        {
+          id: "flw_pending_1",
+          account_id: "demo_acc_1",
+          rfc_message_id: "<sent-followup-3@example.com>",
+          message_id: "m_3",
+          subject: "新版接口文档 v2.4 审阅邀请",
+          to_addrs: "api-team@example.com",
+          sent_at: previewNowSec - 86400,
+          remind_at: previewNowSec + 2 * 86400,
+          status: "pending",
+          notified_at: null,
+          replied_msg_id: null,
+          replied_at: null,
+          sync_stale: false,
+          sync_state: "connected",
         },
       ]
     : [];
+const previewFollowupListeners = new Set<() => void>();
+const previewFollowupDueListeners = new Set<(evt: FollowupDueEvent) => void>();
+function emitPreviewFollowupUpdated() {
+  for (const fn of previewFollowupListeners) {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  }
+}
 const previewOutboxTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const previewOutboxListeners = new Set<(evt: OutboxSendEvent) => void>();
 const previewRoleOverridesByAccount = new Map<string, FolderRoleOverride[]>();
@@ -911,6 +1060,7 @@ function deliverPreviewOutbox(outboxId: string): boolean {
   row.updated_at = Math.floor(Date.now() / 1000);
   emitPreviewOutboxResult({
     outbox_id: outboxId,
+    schedule_kind: row.schedule_kind,
     status: "sent",
     message_id: msgId,
     eml_rel_path: relPath,
@@ -2882,6 +3032,8 @@ export const previewApi = {
         is_inline?: boolean;
       }[];
       draft_id?: string | null;
+      followup_delay_secs?: number | null;
+      followup_remind_at?: number | null;
     },
     delaySecs: number,
   ): Promise<ScheduledSendOutput> {
@@ -2899,12 +3051,16 @@ export const previewApi = {
       eml_rel_path: `Outbox/${input.account_id}/${id}.eml`,
       content_sha256: "demo",
       status: "scheduled",
+      schedule_kind: "undo",
+      interrupted_reason: "",
       not_before: now + clamped,
       draft_id: input.draft_id ?? null,
       sent_message_id: null,
       sent_folder_imap: "Sent",
       append_claimed_by: null,
       append_claimed_at: null,
+      followup_delay_secs: input.followup_delay_secs ?? null,
+      followup_remind_at: input.followup_remind_at ?? null,
       attempts: 0,
       last_error: "",
       created_at: now,
@@ -2916,6 +3072,100 @@ export const previewApi = {
     }, clamped * 1000);
     previewOutboxTimers.set(id, timer);
     return { outbox_id: id, not_before: row.not_before, mode: "demo-local" };
+  },
+
+  async scheduleUserSendEmail(
+    input: {
+      account_id: string;
+      to: string[];
+      cc?: string[];
+      bcc?: string[];
+      subject: string;
+      text_body: string;
+      html_body?: string;
+      in_reply_to?: string | null;
+      references?: string[];
+      attachments?: {
+        filename: string;
+        content_type?: string;
+        base64?: string;
+        source_message_id?: string;
+        source_part_index?: number;
+        draft_attachment_id?: string;
+        content_id?: string;
+        is_inline?: boolean;
+      }[];
+      draft_id?: string | null;
+      followup_delay_secs?: number | null;
+      followup_remind_at?: number | null;
+    },
+    sendAtTs: number,
+  ): Promise<ScheduledSendOutput> {
+    const now = Math.floor(Date.now() / 1000);
+    if (sendAtTs <= now) {
+      throw new Error("Scheduled send time must be in the future");
+    }
+    const id = `out_sched_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (input.draft_id) {
+      previewDrafts = previewDrafts.filter((d) => d.id !== input.draft_id);
+      delete previewDraftAttachments[input.draft_id];
+    }
+    const row: OutboxMessage = {
+      id,
+      account_id: input.account_id,
+      rfc_message_id: `<${id}@rustyfox.local>`,
+      subject: input.subject,
+      to_addrs: JSON.stringify(input.to),
+      cc_addrs: JSON.stringify(input.cc ?? []),
+      bcc_addrs: JSON.stringify(input.bcc ?? []),
+      eml_rel_path: `Outbox/${input.account_id}/${id}.eml`,
+      content_sha256: "demo",
+      status: "scheduled",
+      schedule_kind: "user_scheduled",
+      interrupted_reason: "",
+      not_before: sendAtTs,
+      draft_id: null,
+      sent_message_id: null,
+      sent_folder_imap: "Sent",
+      append_claimed_by: null,
+      append_claimed_at: null,
+      followup_delay_secs: input.followup_delay_secs ?? null,
+      followup_remind_at: input.followup_remind_at ?? null,
+      attempts: 0,
+      last_error: "",
+      created_at: now,
+      updated_at: now,
+    };
+    previewOutbox.unshift(row);
+    return { outbox_id: id, not_before: sendAtTs, mode: "demo-local" };
+  },
+
+  async rescheduleOutboxMessage(outboxId: string, newSendAtTs: number): Promise<OutboxMessage> {
+    const now = Math.floor(Date.now() / 1000);
+    if (newSendAtTs <= now) {
+      throw new Error("Scheduled send time must be in the future");
+    }
+    const row = previewOutbox.find((x) => x.id === outboxId);
+    if (!row || row.status !== "scheduled" || row.schedule_kind !== "user_scheduled") {
+      throw new Error("Outbox item cannot be rescheduled");
+    }
+    row.not_before = newSendAtTs;
+    row.updated_at = now;
+    return { ...row };
+  },
+
+  async sendScheduledOutboxNow(
+    outboxId: string,
+  ): Promise<{ message_id: string; eml_rel_path: string; mode: string; warning?: string | null }> {
+    const ok = deliverPreviewOutbox(outboxId);
+    if (!ok) throw new Error("Outbox item is not scheduled");
+    const row = previewOutbox.find((x) => x.id === outboxId);
+    return {
+      message_id: row?.sent_message_id || `msg_${Date.now()}`,
+      eml_rel_path: `Mail/${row?.account_id || "acc_qq"}/Sent/${row?.sent_message_id || "m"}.eml`,
+      mode: "demo-local",
+      warning: null,
+    };
   },
 
   async cancelScheduledSend(outboxId: string): Promise<boolean> {
@@ -2935,7 +3185,7 @@ export const previewApi = {
     let cancelled = 0;
     const now = Math.floor(Date.now() / 1000);
     for (const row of previewOutbox) {
-      if (row.status === "scheduled") {
+      if (row.status === "scheduled" && row.schedule_kind === "undo") {
         const timer = previewOutboxTimers.get(row.id);
         if (timer) {
           clearTimeout(timer);
@@ -2953,7 +3203,7 @@ export const previewApi = {
     let flushed = 0;
     const targets = outboxId
       ? previewOutbox.filter((row) => row.id === outboxId)
-      : [...previewOutbox];
+      : previewOutbox.filter((row) => row.schedule_kind === "undo");
     for (const row of targets) {
       if (row.status === "scheduled" && deliverPreviewOutbox(row.id)) {
         flushed += 1;
@@ -2996,6 +3246,7 @@ export const previewApi = {
     }
     const row = previewOutbox[idx];
     if (
+      row.status !== "scheduled" &&
       row.status !== "interrupted_scheduled" &&
       row.status !== "failed" &&
       row.status !== "unknown"
@@ -3042,6 +3293,143 @@ export const previewApi = {
     previewOutboxListeners.add(handler);
     return () => {
       previewOutboxListeners.delete(handler);
+    };
+  },
+
+  async listFollowupReminders(
+    accountId?: string | null,
+    includeInactive = false,
+  ): Promise<FollowupReminderView[]> {
+    return previewFollowups.filter((f) => {
+      if (accountId && f.account_id !== accountId) return false;
+      if (!includeInactive && f.status !== "pending" && f.status !== "due") return false;
+      return true;
+    });
+  },
+
+  async getMessageFollowup(
+    accountId: string,
+    rfcMessageId: string,
+  ): Promise<FollowupReminder | null> {
+    const norm = rfcMessageId.trim().replace(/^<|>$/g, "").toLowerCase();
+    const hit = previewFollowups.find(
+      (f) =>
+        f.account_id === accountId &&
+        f.rfc_message_id.trim().replace(/^<|>$/g, "").toLowerCase() === norm,
+    );
+    if (!hit) return null;
+    return {
+      id: hit.id,
+      account_id: hit.account_id,
+      rfc_message_id: hit.rfc_message_id,
+      rfc_message_id_norm: norm,
+      message_id: hit.message_id,
+      subject: hit.subject,
+      to_addrs: hit.to_addrs,
+      sent_at: hit.sent_at,
+      remind_at: hit.remind_at,
+      status: hit.status,
+      notified_at: hit.notified_at,
+      replied_msg_id: hit.replied_msg_id,
+      replied_at: hit.replied_at,
+      created_at: hit.sent_at,
+      updated_at: hit.sent_at,
+    };
+  },
+
+  async setMessageFollowup(params: {
+    accountId: string;
+    messageId?: string | null;
+    rfcMessageId: string;
+    subject: string;
+    toAddrs: string;
+    sentAt: number;
+    remindAt: number;
+  }): Promise<FollowupReminder> {
+    const now = Math.floor(Date.now() / 1000);
+    const norm = params.rfcMessageId.trim().replace(/^<|>$/g, "").toLowerCase();
+    const existing = previewFollowups.find(
+      (f) =>
+        f.account_id === params.accountId &&
+        f.rfc_message_id.trim().replace(/^<|>$/g, "").toLowerCase() === norm,
+    );
+    if (existing) {
+      existing.remind_at = params.remindAt;
+      existing.status = "pending";
+      existing.notified_at = null;
+    } else {
+      previewFollowups.push({
+        id: `flw_${Date.now()}`,
+        account_id: params.accountId,
+        rfc_message_id: `<${norm}>`,
+        message_id: params.messageId ?? null,
+        subject: params.subject,
+        to_addrs: params.toAddrs,
+        sent_at: params.sentAt,
+        remind_at: params.remindAt,
+        status: "pending",
+        notified_at: null,
+        replied_msg_id: null,
+        replied_at: null,
+        sync_stale: false,
+        sync_state: "connected",
+      });
+    }
+    emitPreviewFollowupUpdated();
+    return (await this.getMessageFollowup(params.accountId, params.rfcMessageId))!;
+  },
+
+  async snoozeFollowupReminder(id: string, newRemindAt: number): Promise<FollowupReminder> {
+    const hit = previewFollowups.find((f) => f.id === id);
+    if (!hit) throw new Error("Follow-up reminder not found");
+    hit.remind_at = newRemindAt;
+    hit.status = "pending";
+    hit.notified_at = null;
+    emitPreviewFollowupUpdated();
+    return (await this.getMessageFollowup(hit.account_id, hit.rfc_message_id))!;
+  },
+
+  async markFollowupDone(id: string): Promise<boolean> {
+    const hit = previewFollowups.find((f) => f.id === id);
+    if (!hit) return false;
+    hit.status = "done";
+    emitPreviewFollowupUpdated();
+    return true;
+  },
+
+  async cancelFollowupReminder(id: string): Promise<boolean> {
+    const hit = previewFollowups.find((f) => f.id === id);
+    if (!hit) return false;
+    hit.status = "cancelled";
+    emitPreviewFollowupUpdated();
+    return true;
+  },
+
+  async resolveFollowupLocation(id: string): Promise<FollowupTargetLocation | null> {
+    const hit = previewFollowups.find((f) => f.id === id);
+    if (!hit || !hit.message_id) return null;
+    return {
+      account_id: hit.account_id,
+      folder_id: "f_qq_inbox",
+      message_id: hit.message_id,
+    };
+  },
+
+  async checkScheduledAndFollowupsNow(): Promise<void> {
+    emitPreviewFollowupUpdated();
+  },
+
+  subscribeFollowupUpdated(handler: () => void): () => void {
+    previewFollowupListeners.add(handler);
+    return () => {
+      previewFollowupListeners.delete(handler);
+    };
+  },
+
+  subscribeFollowupDue(handler: (evt: FollowupDueEvent) => void): () => void {
+    previewFollowupDueListeners.add(handler);
+    return () => {
+      previewFollowupDueListeners.delete(handler);
     };
   },
 

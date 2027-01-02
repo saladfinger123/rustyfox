@@ -12,6 +12,7 @@ export interface UseNativeWindowBridgeParams {
   accounts: Account[];
   allFolders: Folder[];
   tabsRef: MutableRefObject<WorkspaceTab[]>;
+  hasScheduledOutbox?: boolean;
   closeToTray: boolean;
   lang?: ResolvedLanguage;
   onOpenComposeTab: (prefill?: {
@@ -38,6 +39,7 @@ export function useNativeWindowBridge({
   accounts,
   allFolders,
   tabsRef,
+  hasScheduledOutbox = false,
   closeToTray,
   lang = "zh-CN",
   onOpenComposeTab,
@@ -54,6 +56,9 @@ export function useNativeWindowBridge({
 
   const closeToTrayRef = useRef(closeToTray);
   closeToTrayRef.current = closeToTray;
+
+  const hasScheduledOutboxRef = useRef(hasScheduledOutbox);
+  hasScheduledOutboxRef.current = hasScheduledOutbox;
 
   const langRef = useRef<ResolvedLanguage>(lang);
   langRef.current = lang;
@@ -148,9 +153,11 @@ export function useNativeWindowBridge({
           void win.hide();
           return;
         }
-        const hasPending = tabsRef.current.some(
-          (t) => t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending)),
-        );
+        const hasPending =
+          hasScheduledOutboxRef.current ||
+          tabsRef.current.some(
+            (t) => t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending)),
+          );
         if (hasPending) {
           event.preventDefault();
           requestWindowCloseConfirmRef.current();
@@ -186,9 +193,11 @@ export function useNativeWindowBridge({
           syncAllAccountsRef.current();
           toast.info(translate(langRef.current, "bridge.syncingAll"));
         } else if (action === "quit") {
-          const hasPending = tabsRef.current.some(
-            (t) => t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending)),
-          );
+          const hasPending =
+            hasScheduledOutboxRef.current ||
+            tabsRef.current.some(
+              (t) => t.kind === "compose" && (t.compose.dirty || Boolean(t.compose.sendingPending)),
+            );
           if (hasPending) {
             const win = getCurrentWindow();
             void win.unminimize().then(() => win.show()).then(() => win.setFocus()).catch(() => {});

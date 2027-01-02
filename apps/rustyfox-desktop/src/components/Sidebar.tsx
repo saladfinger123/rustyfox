@@ -2,12 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowUpDown,
+  Bell,
   Calendar,
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Clock,
   FileText,
   Filter,
   Folder as FolderIcon,
@@ -92,6 +94,11 @@ interface SidebarProps {
   railCollapsed: boolean;
   railWidth?: number;
   specialView: string | null;
+  activeSpecialQueue?: "scheduled" | "followups" | null;
+  scheduledCount?: number;
+  dueFollowupCount?: number;
+  activeFollowupCount?: number;
+  onSelectSpecialQueue?: (queue: "scheduled" | "followups") => void;
   activeFolderId: string | null;
   suppressFolderHighlight?: boolean;
   activeTabKind?: WorkspaceTab["kind"];
@@ -454,6 +461,11 @@ export function Sidebar({
   railCollapsed,
   railWidth = 224,
   specialView,
+  activeSpecialQueue = null,
+  scheduledCount = 0,
+  dueFollowupCount = 0,
+  activeFollowupCount = 0,
+  onSelectSpecialQueue,
   activeFolderId,
   suppressFolderHighlight = false,
   activeTabKind,
@@ -761,11 +773,13 @@ export function Sidebar({
   const railGlideRef = useRef<HTMLDivElement | null>(null);
   const activeNavKey = suppressFolderHighlight
     ? null
-    : specialView
-      ? `view:${specialView}`
-      : activeFolderId
-        ? `folder:${activeFolderId}`
-        : activeTabKind ?? null;
+    : activeSpecialQueue
+      ? `queue:${activeSpecialQueue}`
+      : specialView
+        ? `view:${specialView}`
+        : activeFolderId
+          ? `folder:${activeFolderId}`
+          : activeTabKind ?? null;
   useVerticalRowGlide(railScrollRef, railGlideRef, ".rf-nav-item.active", activeNavKey, !railCollapsed);
 
   return (
@@ -805,7 +819,7 @@ export function Sidebar({
 
           {(!viewsCollapsed || railCollapsed) &&
             quickViews.map((vid) => {
-              const isActive = !suppressFolderHighlight && specialView === vid;
+              const isActive = !suppressFolderHighlight && !activeSpecialQueue && specialView === vid;
               const badge =
                 vid === "unified_inbox"
                   ? unifiedInboxUnread
@@ -842,6 +856,64 @@ export function Sidebar({
               );
             })}
 
+          {(!viewsCollapsed || railCollapsed) &&
+            onSelectSpecialQueue &&
+            (scheduledCount > 0 || activeSpecialQueue === "scheduled") && (
+              <button
+                type="button"
+                className={`rf-nav-item${activeSpecialQueue === "scheduled" ? " active" : ""}`}
+                aria-current={activeSpecialQueue === "scheduled" ? "page" : undefined}
+                data-testid="sidebar-scheduled-entry"
+                onClick={() => onSelectSpecialQueue("scheduled")}
+                title={
+                  scheduledCount > 0
+                    ? `${t("sidebar.scheduledQueue")} (${scheduledCount})`
+                    : t("sidebar.scheduledQueue")
+                }
+              >
+                <span className="rf-nav-left">
+                  <Clock size={14} strokeWidth={strokeW} />
+                  {!railCollapsed && <span className="rf-nav-label">{t("sidebar.scheduledQueue")}</span>}
+                </span>
+                {!railCollapsed && scheduledCount > 0 && (
+                  <span className="rf-badge-count">
+                    <RollingNumber value={scheduledCount} />
+                  </span>
+                )}
+                {railCollapsed && scheduledCount > 0 && <span className="rf-collapsed-dot" />}
+              </button>
+            )}
+
+          {(!viewsCollapsed || railCollapsed) &&
+            onSelectSpecialQueue &&
+            (activeFollowupCount > 0 || activeSpecialQueue === "followups") && (
+              <button
+                type="button"
+                className={`rf-nav-item${activeSpecialQueue === "followups" ? " active" : ""}`}
+                aria-current={activeSpecialQueue === "followups" ? "page" : undefined}
+                data-testid="sidebar-followups-entry"
+                onClick={() => onSelectSpecialQueue("followups")}
+                title={
+                  activeFollowupCount > 0
+                    ? `${t("sidebar.followupsQueue")} (${dueFollowupCount > 0 ? dueFollowupCount : activeFollowupCount})`
+                    : t("sidebar.followupsQueue")
+                }
+              >
+                <span className="rf-nav-left">
+                  <Bell size={14} strokeWidth={strokeW} />
+                  {!railCollapsed && <span className="rf-nav-label">{t("sidebar.followupsQueue")}</span>}
+                </span>
+                {!railCollapsed && activeFollowupCount > 0 && (
+                  <span className={`rf-badge-count${dueFollowupCount > 0 ? " is-accent" : ""}`}>
+                    <RollingNumber value={dueFollowupCount > 0 ? dueFollowupCount : activeFollowupCount} />
+                  </span>
+                )}
+                {railCollapsed && activeFollowupCount > 0 && (
+                  <span className={`rf-collapsed-dot${dueFollowupCount > 0 ? " is-accent" : ""}`} />
+                )}
+              </button>
+            )}
+
           {/* Pinned / Favorites section — rendered only when non-empty */}
           {!railCollapsed && resolvedPinned.length > 0 && (
             <div style={{ marginTop: 4 }}>
@@ -877,7 +949,11 @@ export function Sidebar({
                   );
                 }
                 if (pin.kind === "folder") {
-                  const isActive = !suppressFolderHighlight && !specialView && activeFolderId === pin.folder.id;
+                  const isActive =
+                    !suppressFolderHighlight &&
+                    !activeSpecialQueue &&
+                    !specialView &&
+                    activeFolderId === pin.folder.id;
                   const count =
                     pin.folder.role === "drafts"
                       ? (draftCountsByAccount[pin.account.id] ?? 0)
@@ -1099,7 +1175,11 @@ export function Sidebar({
 
                 {!acctCollapsed &&
                   treeRows.map(({ folder: fld, depth, leafLabel, hasChildren, parentKey, siblingIds }) => {
-                    const isCurrent = !suppressFolderHighlight && !specialView && activeFolderId === fld.id;
+                    const isCurrent =
+                      !suppressFolderHighlight &&
+                      !activeSpecialQueue &&
+                      !specialView &&
+                      activeFolderId === fld.id;
                     const displayCount =
                       fld.role === "drafts"
                         ? (draftCountsByAccount[acct.id] ?? 0)

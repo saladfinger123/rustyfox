@@ -66,6 +66,9 @@ import {
 } from "./components/WorkspaceModals";
 import { McpApprovalModal } from "./components/McpApprovalModal";
 import { InterruptedOutboxBanner } from "./components/InterruptedOutboxBanner";
+import { ScheduledQueuePanel } from "./components/ScheduledQueuePanel";
+import { FollowupsQueuePanel } from "./components/FollowupsQueuePanel";
+import { formatLocalDateTimeWithWeekday } from "./utils/scheduleTime";
 import { useMailbox } from "./hooks/useMailbox";
 import { useNativeWindowBridge } from "./hooks/useNativeWindowBridge";
 import { useSettings } from "./hooks/useSettings";
@@ -92,6 +95,7 @@ import type {
   Folder,
   LabelWithCounts,
   OutboxMessage,
+  FollowupReminderView,
   PendingImapOp,
   RenderedMessage,
   SettingsSection,
@@ -364,6 +368,13 @@ export function App() {
   const [pendingImapOps, setPendingImapOps] = useState<PendingImapOp[]>([]);
   const [failedOutbox, setFailedOutbox] = useState<OutboxMessage[]>([]);
   const [interruptedOutbox, setInterruptedOutbox] = useState<OutboxMessage[]>([]);
+  const [userScheduledOutbox, setUserScheduledOutbox] = useState<OutboxMessage[]>([]);
+  const [followupReminders, setFollowupReminders] = useState<FollowupReminderView[]>([]);
+  const [activeSpecialQueue, setActiveSpecialQueue] = useState<"scheduled" | "followups" | null>(() => {
+    const q = getPreviewQueryParam("queue");
+    if (q === "scheduled" || q === "followups") return q;
+    return null;
+  });
   const [mcpApprovals, setMcpApprovals] = useState<import("./types").ApprovalRequestPayload[]>([]);
 
   useEffect(() => {
@@ -425,13 +436,22 @@ export function App() {
 
   const refreshUnsyncedOps = useCallback(async () => {
     try {
-      const [ops, outbox] = await Promise.all([
+      const [ops, outbox, followups] = await Promise.all([
         api.listPendingImapOps().catch(() => [] as PendingImapOp[]),
         api.listOutboxMessages().catch(() => [] as OutboxMessage[]),
+        api.listFollowupReminders(null, false).catch(() => [] as FollowupReminderView[]),
       ]);
       setPendingImapOps(ops);
       setFailedOutbox(outbox.filter((o) => o.status === "failed" || o.status === "unknown"));
       setInterruptedOutbox(outbox.filter((o) => o.status === "interrupted_scheduled"));
+      setUserScheduledOutbox(
+        outbox.filter(
+          (o) =>
+            o.schedule_kind === "user_scheduled" &&
+            (o.status === "scheduled" || o.status === "failed" || o.status === "unknown"),
+        ),
+      );
+      setFollowupReminders(followups);
     } catch {
       // ignore background poll errors
     }
@@ -442,9 +462,27 @@ export function App() {
     let cancelled = false;
     let unsubResult: (() => void) | undefined;
     let unsubRecovered: (() => void) | undefined;
+    let unsubFollowupUpd: (() => void) | undefined;
+    let unsubFollowupDue: (() => void) | undefined;
     void api
-      .subscribeOutboxSendResult(() => {
-        if (!cancelled) void refreshUnsyncedOps();
+      .subscribeOutboxSendResult((evt) => {
+        if (cancelled) return;
+        void refreshUnsyncedOps();
+        if (evt.schedule_kind === "user_scheduled") {
+          if (evt.status === "sent" || evt.status === "sent_copy_saved") {
+            toast.success(
+              evt.warning
+                ? evt.warning
+                : translate(lang, "compose.sent"),
+            );
+          } else if (evt.status === "failed" || evt.status === "unknown") {
+            toast.error(
+              translate(lang, "schedule.failedToast", {
+                err: evt.error || evt.status,
+              }),
+            );
+          }
+        }
       })
       .then((fn) => {
         if (cancelled) fn();
@@ -460,12 +498,55 @@ export function App() {
         else unsubRecovered = fn;
       })
       .catch(() => {});
+    void api
+      .subscribeFollowupUpdated(() => {
+        if (!cancelled) void refreshUnsyncedOps();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubFollowupUpd = fn;
+      })
+      .catch(() => {});
+    void api
+      .subscribeFollowupDue((evt) => {
+        if (cancelled) return;
+        void refreshUnsyncedOps();
+        toast(
+          translate(lang, "followup.dueToastTitle", {
+            subject: evt.subject?.trim() || translate(lang, "common.noSubject"),
+          }),
+          {
+            description: evt.sync_stale
+              ? translate(lang, "followup.dueToastStaleDesc")
+              : translate(lang, "followup.dueToastDesc"),
+            action: {
+              label: translate(lang, "followup.viewFollowupsAction"),
+              onClick: () => {
+                setActiveTabId("mail");
+                setActiveSpecialQueue("followups");
+              },
+            },
+          },
+        );
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubFollowupDue = fn;
+      })
+      .catch(() => {});
+    const onWinFocus = () => {
+      void api.checkScheduledAndFollowupsNow().catch(() => {});
+    };
+    window.addEventListener("focus", onWinFocus);
     return () => {
       cancelled = true;
       if (unsubResult) unsubResult();
       if (unsubRecovered) unsubRecovered();
+      if (unsubFollowupUpd) unsubFollowupUpd();
+      if (unsubFollowupDue) unsubFollowupDue();
+      window.removeEventListener("focus", onWinFocus);
     };
-  }, [refreshUnsyncedOps]);
+  }, [refreshUnsyncedOps, lang]);
 
   const handleRetryPendingOps = useCallback(
     async (opIds?: number[]) => {
@@ -537,7 +618,9 @@ export function App() {
   const [singleLabelMenuTrigger, setSingleLabelMenuTrigger] = useState(0);
   const [dirtyCloseTabId, setDirtyCloseTabId] = useState<string | null>(null);
   const [mcpDirtyCloseConfirmOpen, setMcpDirtyCloseConfirmOpen] = useState(false);
-  const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(false);
+  const [windowCloseConfirmOpen, setWindowCloseConfirmOpen] = useState(
+    () => getPreviewQueryParam("quitPrompt") === "scheduled",
+  );
   const [permDeleteTarget, setPermDeleteTarget] = useState<{
     ids: string[];
     subject: string;
@@ -1618,6 +1701,15 @@ export function App() {
     [mailbox],
   );
 
+  const activeUserScheduledPending = useMemo(
+    () => userScheduledOutbox.filter((o) => o.status === "scheduled"),
+    [userScheduledOutbox],
+  );
+  const dueFollowupCount = useMemo(
+    () => followupReminders.filter((f) => f.status === "due").length,
+    [followupReminders],
+  );
+
   const {
     isMaximized,
     allowWindowCloseRef,
@@ -1631,6 +1723,7 @@ export function App() {
     accounts: mailbox.accounts,
     allFolders: mailbox.allFolders,
     tabsRef,
+    hasScheduledOutbox: activeUserScheduledPending.length > 0,
     closeToTray: settings.closeToTray,
     lang,
     onOpenComposeTab: openComposeTab,
@@ -2167,6 +2260,26 @@ export function App() {
                   forceCloseTab(tid);
                   void mailbox.refreshMessages();
                   void mailbox.refreshDraftCounts();
+                  void refreshUnsyncedOps();
+                }}
+                onScheduled={(tid, sendAtTs) => {
+                  forceCloseTab(tid);
+                  void mailbox.refreshDraftCounts();
+                  void refreshUnsyncedOps();
+                  toast.success(
+                    translate(lang, "schedule.scheduledToast", {
+                      time: formatLocalDateTimeWithWeekday(sendAtTs, lang),
+                    }),
+                    {
+                      action: {
+                        label: translate(lang, "schedule.viewScheduledAction"),
+                        onClick: () => {
+                          setActiveTabId("mail");
+                          setActiveSpecialQueue("scheduled");
+                        },
+                      },
+                    },
+                  );
                 }}
                 onMailto={(to, subject, extra) =>
                   openComposeTab({
@@ -2399,6 +2512,15 @@ export function App() {
               railCollapsed={railCollapsed}
               railWidth={settings.railWidth}
               specialView={mailbox.specialView}
+              activeSpecialQueue={activeSpecialQueue}
+              scheduledCount={userScheduledOutbox.length}
+              dueFollowupCount={dueFollowupCount}
+              activeFollowupCount={followupReminders.length}
+              onSelectSpecialQueue={(q) => {
+                setActiveTabId("mail");
+                setActiveSpecialQueue(q);
+                void refreshUnsyncedOps();
+              }}
               activeFolderId={mailbox.activeFolderId}
               suppressFolderHighlight={mailbox.isSearching && mailbox.searchScope !== "folder"}
               activeTabKind="mail"
@@ -2439,11 +2561,13 @@ export function App() {
               onToggleAccountCollapsed={settings.toggleAccountCollapsed}
               onToggleParentCollapsed={settings.toggleParentCollapsed}
               onSelectSpecialView={(view) => {
+                setActiveSpecialQueue(null);
                 mailbox.setSearchInput("");
                 mailbox.setSpecialView(view);
                 mailbox.setActiveFolderId(null);
               }}
               onSelectFolder={(accountId, folderId) => {
+                setActiveSpecialQueue(null);
                 mailbox.setSearchInput("");
                 mailbox.setSpecialView(null);
                 mailbox.setActiveAccountId(accountId);
@@ -2499,6 +2623,138 @@ export function App() {
               onTogglePinItem={settings.togglePinItem}
             />
 
+            {activeSpecialQueue === "scheduled" ? (
+              <ScheduledQueuePanel
+                items={userScheduledOutbox}
+                accounts={mailbox.accounts}
+                onSendNow={async (outboxId) => {
+                  try {
+                    await api.sendScheduledOutboxNow(outboxId);
+                    toast.success(translate(lang, "compose.sent"));
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                  await refreshUnsyncedOps();
+                  await mailbox.refreshMessages();
+                }}
+                onReschedule={async (outboxId, newSendAtTs) => {
+                  try {
+                    await api.rescheduleOutboxMessage(outboxId, newSendAtTs);
+                    toast.success(
+                      translate(lang, "schedule.rescheduledToast", {
+                        time: formatLocalDateTimeWithWeekday(newSendAtTs, lang),
+                      }),
+                    );
+                    await refreshUnsyncedOps();
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                }}
+                onMoveToDraft={async (outboxId, openInCompose) => {
+                  try {
+                    const draft = await api.moveOutboxToDraft(outboxId);
+                    toast.info(translate(lang, "outbox.interruptedMovedToDraftToast"));
+                    await refreshUnsyncedOps();
+                    await mailbox.refreshDraftCounts();
+                    if (openInCompose) {
+                      openDraftInCompose(draft);
+                    }
+                  } catch (err) {
+                    toast.error(String(err));
+                    await refreshUnsyncedOps();
+                  }
+                }}
+                onDiscard={async (outboxId) => {
+                  try {
+                    await api.cancelScheduledSend(outboxId);
+                    await api.discardOutboxMessage(outboxId);
+                    toast.info(translate(lang, "schedule.discardedToast"));
+                    await refreshUnsyncedOps();
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                }}
+                onRetryFailed={async (outboxId) => {
+                  await handleRetryOutboxItem(outboxId);
+                  await mailbox.refreshMessages();
+                }}
+              />
+            ) : activeSpecialQueue === "followups" ? (
+              <FollowupsQueuePanel
+                items={followupReminders}
+                accounts={mailbox.accounts}
+                onOpenOriginal={async (item) => {
+                  try {
+                    const loc = await api.resolveFollowupLocation(item.id);
+                    if (!loc) {
+                      toast.info(translate(lang, "followup.originalNotFoundToast"));
+                      return;
+                    }
+                    setActiveSpecialQueue(null);
+                    jumpToMessageTarget(loc);
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                }}
+                onComposeFollowup={(item) => {
+                  const subj = item.subject.trim();
+                  const reSubj =
+                    subj.toLowerCase().startsWith("re:") || subj.startsWith("回复:")
+                      ? subj
+                      : isZh
+                        ? `跟进：${subj || translate(lang, "common.noSubject")}`
+                        : `Follow up: ${subj || translate(lang, "common.noSubject")}`;
+                  openComposeTab({
+                    accountId: item.account_id,
+                    to: item.to_addrs,
+                    subject: reSubj,
+                    inReplyTo: item.rfc_message_id,
+                    references: [item.rfc_message_id],
+                    composeKind: "reply",
+                  });
+                }}
+                onSnooze={async (id, newRemindAt) => {
+                  try {
+                    await api.snoozeFollowupReminder(id, newRemindAt);
+                    toast.success(
+                      translate(lang, "followup.snoozedToast", {
+                        time: formatLocalDateTimeWithWeekday(newRemindAt, lang),
+                      }),
+                    );
+                    await refreshUnsyncedOps();
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                }}
+                onMarkDone={async (id) => {
+                  try {
+                    await api.markFollowupDone(id);
+                    toast.success(translate(lang, "followup.markedDoneToast"));
+                    await refreshUnsyncedOps();
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                }}
+                onCancel={async (id) => {
+                  try {
+                    await api.cancelFollowupReminder(id);
+                    toast.info(translate(lang, "followup.cancelledToast"));
+                    await refreshUnsyncedOps();
+                  } catch (err) {
+                    toast.error(String(err));
+                  }
+                }}
+                onSyncAccount={async (accountId) => {
+                  await mailbox.handleSyncAccount(accountId);
+                  await api.checkScheduledAndFollowupsNow().catch(() => {});
+                  await refreshUnsyncedOps();
+                }}
+                onCheckNow={async () => {
+                  await api.checkScheduledAndFollowupsNow().catch(() => {});
+                  await refreshUnsyncedOps();
+                }}
+              />
+            ) : (
             <Group
               key={`${settings.layout}-${mailbox.accounts.length === 0 && !mailbox.isSearching ? "welcome" : "split"}`}
               orientation={settings.layout === "right" ? "horizontal" : "vertical"}
@@ -2772,6 +3028,7 @@ export function App() {
                 />
               </Panel>
             </Group>
+            )}
         </div>
         </Suspense>
       </div>
@@ -2940,6 +3197,7 @@ export function App() {
         setDirtyCloseTabId={setDirtyCloseTabId}
         windowCloseConfirmOpen={windowCloseConfirmOpen}
         setWindowCloseConfirmOpen={setWindowCloseConfirmOpen}
+        userScheduledOutbox={activeUserScheduledPending}
         permDeleteTarget={permDeleteTarget}
         setPermDeleteTarget={setPermDeleteTarget}
         rawSourceTarget={rawSourceTarget}

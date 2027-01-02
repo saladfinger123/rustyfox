@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { AlertTriangle, FileEdit, Loader2, Send } from "lucide-react";
+import { AlertTriangle, CalendarClock, FileEdit, Loader2, Send } from "lucide-react";
 import { useI18n } from "../i18n";
 import type { Account, OutboxMessage } from "../types";
+import { formatLocalDateTimeWithWeekday } from "../utils/scheduleTime";
 
 export interface InterruptedOutboxBannerProps {
   items: OutboxMessage[];
@@ -49,27 +50,44 @@ export function InterruptedOutboxBanner({
   if (items.length === 0) return null;
 
   const accountById = new Map(accounts.map((a) => [a.id, a]));
+  const missedCount = items.filter(
+    (i) => i.interrupted_reason === "missed_schedule" || i.schedule_kind === "user_scheduled",
+  ).length;
+  const allMissed = missedCount === items.length;
+  const bannerTitle = allMissed
+    ? t("outbox.missedScheduleTitle", { count: items.length })
+    : t("outbox.interruptedTitle", { count: items.length });
+  const bannerDesc = allMissed
+    ? t("outbox.missedScheduleDesc")
+    : t("outbox.interruptedDesc");
 
   return (
     <section
       className="rf-interrupted-outbox-banner"
       role="region"
-      aria-label={t("outbox.interruptedTitle", { count: items.length })}
+      aria-label={bannerTitle}
       data-testid="interrupted-outbox-banner"
     >
       <div className="rf-interrupted-outbox-head">
         <div className="rf-interrupted-outbox-title">
           <AlertTriangle size={15} strokeWidth={1.85} aria-hidden="true" />
-          <strong>{t("outbox.interruptedTitle", { count: items.length })}</strong>
+          <strong>{bannerTitle}</strong>
         </div>
-        <span className="rf-interrupted-outbox-desc">{t("outbox.interruptedDesc")}</span>
+        <span className="rf-interrupted-outbox-desc">{bannerDesc}</span>
       </div>
 
       <div className="rf-interrupted-outbox-list">
         {items.map((item) => {
           const acct = accountById.get(item.account_id);
           const toLabel = formatRecipientSummary(item.to_addrs);
-          const timeLabel = formatOutboxTimestamp(item.created_at, lang);
+          const isMissedSchedule =
+            item.interrupted_reason === "missed_schedule" ||
+            item.schedule_kind === "user_scheduled";
+          const timeLabel = isMissedSchedule
+            ? t("outbox.missedPlannedAt", {
+                time: formatLocalDateTimeWithWeekday(item.not_before, lang),
+              })
+            : formatOutboxTimestamp(item.created_at, lang);
           const isItemBusy = busyKey === `send_${item.id}` || busyKey === `draft_${item.id}`;
           const isSending = busyKey === `send_${item.id}`;
           const isDrafting = busyKey === `draft_${item.id}`;
@@ -87,9 +105,17 @@ export function InterruptedOutboxBanner({
               data-outbox-id={item.id}
             >
               <div className="rf-interrupted-outbox-meta">
-                <span className="rf-interrupted-outbox-subject" title={item.subject}>
-                  {item.subject.trim() || t("common.noSubject")}
-                </span>
+                <div className="rf-interrupted-outbox-subj-row">
+                  <span className="rf-interrupted-outbox-subject" title={item.subject}>
+                    {item.subject.trim() || t("common.noSubject")}
+                  </span>
+                  {isMissedSchedule && (
+                    <span className="rf-interrupted-missed-pill tabular">
+                      <CalendarClock size={11} strokeWidth={1.75} aria-hidden="true" />
+                      <span>{t("outbox.missedScheduleBadge")}</span>
+                    </span>
+                  )}
+                </div>
                 <span className="rf-interrupted-outbox-sub tabular" title={metaParts.join(" · ")}>
                   {metaParts.join(" · ")}
                 </span>

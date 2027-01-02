@@ -12,9 +12,13 @@ import StarterKit from "@tiptap/starter-kit";
 import DOMPurify from "dompurify";
 import {
   AlertCircle,
+  Bell,
   Bold,
+  CalendarClock,
+  Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Code,
   Heading2,
   Image as ImageIcon,
@@ -69,6 +73,21 @@ import {
   type SignatureBlockAttrs,
 } from "../utils/signatures";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ScheduleTimeModal } from "./ScheduleTimeModal";
+import {
+  FOLLOWUP_PRESETS,
+  buildScheduledSendPresets,
+  formatLocalDateTimeWithWeekday,
+} from "../utils/scheduleTime";
+
+function readComposePreviewParam(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return new URLSearchParams(window.location.search).get(key);
+  } catch {
+    return null;
+  }
+}
 import { RichSignatureEditor } from "./RichSignatureEditor";
 import { adaptHtmlForDarkPaper } from "../utils/emailHtml";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
@@ -91,6 +110,7 @@ interface ComposeTabProps {
   undoSendSecs?: UndoSendSecs;
   onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
+  onScheduled?: (tabId: string, sendAtTs: number) => void;
   onMailto?: (
     to: string,
     subject?: string,
@@ -569,10 +589,11 @@ export function ComposeTab({
   undoSendSecs = 5,
   onChange,
   onSent,
+  onScheduled,
   onMailto,
   registerFlushSend,
 }: ComposeTabProps) {
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
   const [quoteThemeDark, setQuoteThemeDark] = useState(
     () => typeof document !== "undefined" && document.documentElement.getAttribute("data-theme") === "dark",
   );
@@ -589,6 +610,44 @@ export function ComposeTab({
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
   const [confirmMissingSigImgCount, setConfirmMissingSigImgCount] = useState(0);
+  const [scheduleMenuOpen, setScheduleMenuOpen] = useState(
+    () => Boolean(isActive) && readComposePreviewParam("scheduleMenu") === "1",
+  );
+  const [scheduleCustomOpen, setScheduleCustomOpen] = useState(
+    () => Boolean(isActive) && readComposePreviewParam("scheduleCustom") === "1",
+  );
+  const [followupMenuOpen, setFollowupMenuOpen] = useState(
+    () => Boolean(isActive) && readComposePreviewParam("followupMenu") === "1",
+  );
+  const [followupCustomOpen, setFollowupCustomOpen] = useState(false);
+  const pendingScheduleTsRef = useRef<number | null>(null);
+  const scheduleMenuRef = useRef<HTMLDivElement | null>(null);
+  const followupMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!scheduleMenuOpen && !followupMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (scheduleMenuOpen && scheduleMenuRef.current && !scheduleMenuRef.current.contains(target)) {
+        setScheduleMenuOpen(false);
+      }
+      if (followupMenuOpen && followupMenuRef.current && !followupMenuRef.current.contains(target)) {
+        setFollowupMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setScheduleMenuOpen(false);
+        setFollowupMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [scheduleMenuOpen, followupMenuOpen]);
   const [confirmMissingAttachOpen, setConfirmMissingAttachOpen] = useState(false);
   const [outgoingWarnDialog, setOutgoingWarnDialog] = useState<{
     warnings: OutgoingWarning[];
@@ -1174,6 +1233,8 @@ export function ComposeTab({
           is_inline: att.is_inline,
         })),
         draft_id: dataRef.current.draftId ?? snap.draftId ?? null,
+        followup_delay_secs: snap.followupDelaySecs ?? null,
+        followup_remind_at: snap.followupRemindAt ?? null,
       };
     },
     [editor, t],
@@ -1400,15 +1461,41 @@ export function ComposeTab({
     }
   }, [executeSendNow, onSent, tabId, t]);
 
-  const handleSend = useCallback((skipMissingAttachCheck = false, skipOutgoingWarnCheck = false, skipMissingSigImgCheck = false) => {
+  const handleSend = useCallback((
+    skipMissingAttachCheck = false,
+    skipOutgoingWarnCheck = false,
+    skipMissingSigImgCheck = false,
+    scheduledSendAtTs?: number | null,
+  ) => {
     if (sendInFlightRef.current || sentFlagRef.current || sending || undoCountdown !== null || scheduledOutboxIdRef.current !== null) return;
+    const targetScheduleTs =
+      scheduledSendAtTs !== undefined ? scheduledSendAtTs : pendingScheduleTsRef.current;
+    pendingScheduleTsRef.current = targetScheduleTs ?? null;
+
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
+      pendingScheduleTsRef.current = null;
       toast.error(t("compose.noValidImap"));
       return;
     }
     const validated = validateRecipientsForSend(snap);
-    if (!validated) return;
+    if (!validated) {
+      pendingScheduleTsRef.current = null;
+      return;
+    }
+    if (targetScheduleTs !== null && targetScheduleTs !== undefined) {
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (targetScheduleTs <= nowSec) {
+        pendingScheduleTsRef.current = null;
+        toast.error(t("schedule.errorPastTime"));
+        return;
+      }
+      if (snap.followupRemindAt && snap.followupRemindAt <= targetScheduleTs) {
+        pendingScheduleTsRef.current = null;
+        toast.error(t("followup.errorAfterSchedule"));
+        return;
+      }
+    }
     const liveHtml = editor ? editor.getHTML() : snap.htmlBody;
     const missingSigImgs = countMissingSignatureImagesInComposeHtml(liveHtml);
     if (!skipMissingSigImgCheck && missingSigImgs > 0) {
@@ -1453,6 +1540,39 @@ export function ComposeTab({
           setOutgoingWarnDialog({ warnings: [], checkError: String(err) });
           return;
         }
+      }
+
+      if (targetScheduleTs !== null && targetScheduleTs !== undefined) {
+        pendingScheduleTsRef.current = null;
+        try {
+          if (saveInFlightRef.current) {
+            await saveInFlightRef.current.catch(() => null);
+          }
+          const scheduled = await api.scheduleUserSendEmail(
+            buildSendPayload(dataRef.current, validated),
+            targetScheduleTs,
+          );
+          sentFlagRef.current = true;
+          sendInFlightRef.current = false;
+          setSending(false);
+          if (onScheduled) {
+            onScheduled(tabId, scheduled.not_before);
+          } else {
+            toast.success(
+              t("schedule.scheduledToast", {
+                time: formatLocalDateTimeWithWeekday(scheduled.not_before, lang),
+              }),
+            );
+            onSent(tabId);
+          }
+        } catch (err) {
+          sendInFlightRef.current = false;
+          setSending(false);
+          const errText = String(err);
+          setSendError(errText);
+          toast.error(t("compose.sendFailed", { err: errText }));
+        }
+        return;
       }
 
       if (undoSendSecs <= 0) {
@@ -1510,7 +1630,7 @@ export function ComposeTab({
         toast.error(t("compose.sendFailed", { err: errText }));
       }
     })();
-  }, [sending, undoCountdown, flushPendingRecipients, canSendAccount, validateRecipientsForSend, attachmentHintDismissed, undoSendSecs, executeSendNow, buildSendPayload, cancelScheduledSend, t]);
+  }, [sending, undoCountdown, flushPendingRecipients, canSendAccount, validateRecipientsForSend, attachmentHintDismissed, undoSendSecs, executeSendNow, buildSendPayload, cancelScheduledSend, onScheduled, onSent, tabId, lang, editor, t]);
 
   useEffect(() => {
     if (!registerFlushSend) return;
@@ -1671,15 +1791,80 @@ export function ComposeTab({
               </button>
             </>
           ) : (
-            <button
-              type="button"
-              className="rf-btn-primary"
-              disabled={sending || sendableAccounts.length === 0 || !canSendAccount}
-              onClick={() => handleSend()}
-            >
-              <Send size={13} strokeWidth={1.75} />
-              <span>{sending ? t("reading.sending") : t("compose.sendWithShortcut")}</span>
-            </button>
+            <div ref={scheduleMenuRef} className="rf-send-split-wrap">
+              <div className="rf-send-split">
+                <button
+                  type="button"
+                  className="rf-btn-primary rf-send-split-main"
+                  disabled={sending || sendableAccounts.length === 0 || !canSendAccount}
+                  onClick={() => handleSend(false, false, false, null)}
+                >
+                  <Send size={13} strokeWidth={1.75} />
+                  <span>{sending ? t("reading.sending") : t("compose.sendWithShortcut")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="rf-btn-primary rf-send-split-caret"
+                  disabled={sending || sendableAccounts.length === 0 || !canSendAccount}
+                  aria-label={t("schedule.menuTriggerAria")}
+                  title={t("schedule.menuTriggerAria")}
+                  aria-haspopup="menu"
+                  aria-expanded={scheduleMenuOpen}
+                  data-testid="compose-schedule-trigger"
+                  onClick={() => {
+                    setFollowupMenuOpen(false);
+                    setScheduleMenuOpen((v) => !v);
+                  }}
+                >
+                  <ChevronDown size={13} strokeWidth={1.9} />
+                </button>
+              </div>
+              {scheduleMenuOpen && (
+                <div
+                  className="rf-popover-menu rf-schedule-menu"
+                  role="menu"
+                  data-testid="compose-schedule-menu"
+                >
+                  <div className="rf-schedule-menu-head">
+                    <Clock size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>{t("schedule.menuHeading")}</span>
+                  </div>
+                  {buildScheduledSendPresets(new Date(), lang).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="menuitem"
+                      className="rf-popover-item rf-schedule-preset-item"
+                      data-testid={`schedule-preset-${preset.id}`}
+                      onClick={() => {
+                        setScheduleMenuOpen(false);
+                        handleSend(false, false, false, preset.timestampSec);
+                      }}
+                    >
+                      <span className="rf-schedule-preset-label">{t(preset.labelKey)}</span>
+                      <span className="rf-schedule-preset-time tabular">{preset.detailLabel}</span>
+                    </button>
+                  ))}
+                  <div className="rf-popover-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="rf-popover-item"
+                    data-testid="schedule-custom-option"
+                    onClick={() => {
+                      setScheduleMenuOpen(false);
+                      setScheduleCustomOpen(true);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <CalendarClock size={13} strokeWidth={1.75} aria-hidden="true" />
+                      <span>{t("schedule.customOption")}</span>
+                    </span>
+                  </button>
+                  <div className="rf-schedule-menu-foot">{t("schedule.localRuntimeNotice")}</div>
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -1717,6 +1902,108 @@ export function ComposeTab({
                 </option>
               ))}
             </select>
+          </div>
+
+          <div ref={followupMenuRef} className="rf-followup-picker-wrap">
+            {(() => {
+              const activeFollowupLabel =
+                data.followupDelaySecs === 7 * 86400
+                  ? t("followup.composeActive1w")
+                  : data.followupDelaySecs && data.followupDelaySecs > 0
+                    ? t("followup.composeActiveDays", {
+                        days: Math.max(1, Math.round(data.followupDelaySecs / 86400)),
+                      })
+                    : data.followupRemindAt && data.followupRemindAt > 0
+                      ? t("followup.composeActiveAt", {
+                          time: formatLocalDateTimeWithWeekday(data.followupRemindAt, lang),
+                        })
+                      : null;
+              return (
+                <>
+                  <button
+                    type="button"
+                    className={`rf-btn-secondary rf-compose-followup-btn${activeFollowupLabel ? " is-active" : ""}`}
+                    disabled={isLocked}
+                    aria-haspopup="menu"
+                    aria-expanded={followupMenuOpen}
+                    data-testid="compose-followup-trigger"
+                    onClick={() => {
+                      setScheduleMenuOpen(false);
+                      setFollowupMenuOpen((v) => !v);
+                    }}
+                  >
+                    <Bell size={12} strokeWidth={1.75} aria-hidden="true" />
+                    <span>{activeFollowupLabel ?? t("followup.composeBtn")}</span>
+                  </button>
+                  {followupMenuOpen && (
+                    <div
+                      className="rf-popover-menu rf-followup-menu"
+                      role="menu"
+                      data-testid="compose-followup-menu"
+                    >
+                      <button
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={!activeFollowupLabel}
+                        className="rf-popover-item"
+                        onClick={() => {
+                          setFollowupMenuOpen(false);
+                          onChange((prev) => ({
+                            ...prev,
+                            followupDelaySecs: null,
+                            followupRemindAt: null,
+                          }));
+                        }}
+                      >
+                        <span>{t("followup.offOption")}</span>
+                        {!activeFollowupLabel && <Check size={12} />}
+                      </button>
+                      {FOLLOWUP_PRESETS.map((p) => {
+                        const checked = data.followupDelaySecs === p.delaySecs && !data.followupRemindAt;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={checked}
+                            className="rf-popover-item"
+                            data-testid={`compose-followup-${p.id}`}
+                            onClick={() => {
+                              setFollowupMenuOpen(false);
+                              onChange((prev) => ({
+                                ...prev,
+                                followupDelaySecs: p.delaySecs,
+                                followupRemindAt: null,
+                              }));
+                            }}
+                          >
+                            <span>{t(p.labelKey)}</span>
+                            {checked && <Check size={12} />}
+                          </button>
+                        );
+                      })}
+                      <div className="rf-popover-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="rf-popover-item"
+                        data-testid="compose-followup-custom"
+                        onClick={() => {
+                          setFollowupMenuOpen(false);
+                          setFollowupCustomOpen(true);
+                        }}
+                      >
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                          <CalendarClock size={12} strokeWidth={1.75} aria-hidden="true" />
+                          <span>{t("schedule.customOption")}</span>
+                        </span>
+                      </button>
+                      <div className="rf-schedule-menu-foot">{t("followup.scheduleRelativeHint")}</div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
         <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
@@ -2490,6 +2777,32 @@ export function ComposeTab({
         </div>
       )}
 
+      <ScheduleTimeModal
+        open={scheduleCustomOpen}
+        mode="schedule_send"
+        busy={sending}
+        onCancel={() => setScheduleCustomOpen(false)}
+        onConfirm={(ts) => {
+          setScheduleCustomOpen(false);
+          handleSend(false, false, false, ts);
+        }}
+      />
+
+      <ScheduleTimeModal
+        open={followupCustomOpen}
+        mode="followup"
+        initialTimestampSec={data.followupRemindAt ?? null}
+        onCancel={() => setFollowupCustomOpen(false)}
+        onConfirm={(ts) => {
+          setFollowupCustomOpen(false);
+          onChange((prev) => ({
+            ...prev,
+            followupDelaySecs: null,
+            followupRemindAt: ts,
+          }));
+        }}
+      />
+
       <ConfirmDialog
         open={Boolean(outgoingWarnDialog)}
         title={t("compose.outgoingWarnTitle")}
@@ -2505,7 +2818,10 @@ export function ComposeTab({
         cancelLabel={t("compose.outgoingWarnCancelBtn")}
         confirmLabel={t("compose.outgoingWarnSendAnywayBtn")}
         confirmDanger
-        onCancel={() => setOutgoingWarnDialog(null)}
+        onCancel={() => {
+          pendingScheduleTsRef.current = null;
+          setOutgoingWarnDialog(null);
+        }}
         onConfirm={() => {
           setOutgoingWarnDialog(null);
           handleSend(true, true, true);

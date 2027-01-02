@@ -47,6 +47,10 @@ import type {
   FolderStats,
   FolderSyncDivergence,
   Folder_Serialize,
+  FollowupReminder_Serialize,
+  FollowupReminderView_Serialize,
+  FollowupStatus,
+  FollowupTargetLocation,
   HydrateOnOpen,
   ImapConnectionTestResult_Serialize,
   ImportStats,
@@ -64,6 +68,7 @@ import type {
   MessageWarning,
   MessageWarningKind,
   OutboxMessage_Serialize,
+  OutboxScheduleKind,
   OutboxStatus,
   OutgoingWarning,
   OutgoingWarningKind,
@@ -135,6 +140,8 @@ export type {
   FolderRoleOverride,
   FolderStats,
   FolderSyncDivergence,
+  FollowupStatus,
+  FollowupTargetLocation,
   HydrateOnOpen,
   ImportStats,
   ImportedArchiveResult,
@@ -146,6 +153,7 @@ export type {
   MessageSyncState,
   MessageWarning,
   MessageWarningKind,
+  OutboxScheduleKind,
   OutboxStatus,
   OutgoingWarning,
   OutgoingWarningKind,
@@ -209,17 +217,29 @@ export type SearchFilterDraftInput = SearchFilterDraft_Deserialize;
 export type SearchLocalCoverage = SearchLocalCoverage_Serialize;
 export type SearchWarning = SearchWarning_Serialize;
 export type OutboxMessage = OutboxMessage_Serialize;
+export type FollowupReminder = FollowupReminder_Serialize;
+export type FollowupReminderView = FollowupReminderView_Serialize;
 export type PendingImapOp = PendingImapOp_Serialize;
 export type RenderedMessage = RenderedMessage_Serialize;
 
 export interface OutboxSendEvent {
   outbox_id: string;
+  schedule_kind?: OutboxScheduleKind | string;
   status: OutboxStatus | string;
   message_id: string | null;
   eml_rel_path: string | null;
   mode: string;
   warning: string | null;
   error: string | null;
+}
+
+export interface FollowupDueEvent {
+  id: string;
+  account_id: string;
+  subject: string;
+  to_addrs: string;
+  remind_at: number;
+  sync_stale: boolean;
 }
 
 export type BulkQueryAction =
@@ -383,6 +403,8 @@ export interface ComposeData {
   draftId?: string | null;
   signatureId?: string | null;
   composeKind?: "new" | "reply" | "forward" | "draft";
+  followupDelaySecs?: number | null;
+  followupRemindAt?: number | null;
   dirty: boolean;
 }
 

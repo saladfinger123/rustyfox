@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import DOMPurify from "dompurify";
 import {
   Archive,
+  Bell,
+  CalendarClock,
   Check,
   ChevronDown,
   ChevronRight,
@@ -77,6 +79,9 @@ import {
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { BrandMark } from "./BrandMark";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { ScheduleTimeModal } from "./ScheduleTimeModal";
+import { FOLLOWUP_PRESETS, formatLocalDateTimeWithWeekday } from "../utils/scheduleTime";
+import type { FollowupReminder } from "../types";
 import { SenderAvatar } from "./SenderAvatar";
 import {
   MessageHeaderMeta,
@@ -324,6 +329,112 @@ export function ReadingPane({
   const [localHydrationErrors, setLocalHydrationErrors] = useState<Record<string, string>>({});
   const [unsubConfirm, setUnsubConfirm] = useState<{ messageId: string; domain: string } | null>(null);
   const [unsubBusy, setUnsubBusy] = useState(false);
+  const [followupReminder, setFollowupReminder] = useState<FollowupReminder | null>(null);
+  const [followupMenuOpen, setFollowupMenuOpen] = useState(false);
+  const [followupCustomOpen, setFollowupCustomOpen] = useState(false);
+  const [followupBusy, setFollowupBusy] = useState(false);
+  const followupMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const isSentMessage = useMemo(() => {
+    if (!detail) return false;
+    const rfcId = detail.header.rfc_message_id?.trim() ?? "";
+    if (!rfcId) return false;
+    const fld = folders.find((f) => f.id === detail.header.folder_id);
+    if (fld?.role === "sent") return true;
+    const fromLower = detail.header.from_addr.trim().toLowerCase();
+    return Boolean(fromLower && accounts.some((a) => a.email.trim().toLowerCase() === fromLower));
+  }, [detail, folders, accounts]);
+
+  const refreshMessageFollowup = useCallback(() => {
+    if (!detail || !isSentMessage || !detail.header.rfc_message_id) {
+      setFollowupReminder(null);
+      return;
+    }
+    const aid = detail.header.account_id;
+    const rfcId = detail.header.rfc_message_id;
+    void api
+      .getMessageFollowup(aid, rfcId)
+      .then((res) => {
+        if (res && (res.status === "pending" || res.status === "due")) {
+          setFollowupReminder(res);
+        } else {
+          setFollowupReminder(null);
+        }
+      })
+      .catch(() => setFollowupReminder(null));
+  }, [detail, isSentMessage]);
+
+  useEffect(() => {
+    refreshMessageFollowup();
+    if (!isSentMessage) return;
+    let cancelled = false;
+    let unsub: (() => void) | undefined;
+    void api
+      .subscribeFollowupUpdated(() => {
+        if (!cancelled) refreshMessageFollowup();
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsub = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      if (unsub) unsub();
+    };
+  }, [refreshMessageFollowup, isSentMessage]);
+
+  useEffect(() => {
+    if (!followupMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (followupMenuRef.current && !followupMenuRef.current.contains(e.target as Node | null)) {
+        setFollowupMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFollowupMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [followupMenuOpen]);
+
+  const applyMessageFollowupAt = useCallback(
+    async (remindAtTs: number) => {
+      if (!detail || !detail.header.rfc_message_id) return;
+      setFollowupBusy(true);
+      try {
+        const res = await api.setMessageFollowup({
+          accountId: detail.header.account_id,
+          messageId: detail.header.id,
+          rfcMessageId: detail.header.rfc_message_id,
+          subject: detail.header.subject,
+          toAddrs: detail.header.to_addrs,
+          sentAt: detail.header.date_ts || Math.floor(Date.now() / 1000),
+          remindAt: remindAtTs,
+        });
+        if (res.status === "replied") {
+          setFollowupReminder(null);
+          toast.info(t("followup.alreadyRepliedToast"));
+        } else {
+          setFollowupReminder(res);
+          toast.success(
+            t("followup.setSuccessToast", {
+              time: formatLocalDateTimeWithWeekday(res.remind_at, lang),
+            }),
+          );
+        }
+      } catch (err) {
+        toast.error(String(err));
+      } finally {
+        setFollowupBusy(false);
+      }
+    },
+    [detail, lang, t],
+  );
   const [unsubscribedIds, setUnsubscribedIds] = useState<Set<string>>(() => new Set());
   const [otpCopiedKey, setOtpCopiedKey] = useState<string | null>(null);
   const otpCopiedTimerRef = useRef<number | null>(null);
@@ -1870,6 +1981,101 @@ export function ReadingPane({
           >
             <Trash2 size={14} strokeWidth={strokeW} />
           </button>
+          {isSentMessage && (
+            <div ref={followupMenuRef} className="rf-followup-picker-wrap">
+              <button
+                type="button"
+                className={`rf-btn-ghost${followupReminder ? " active" : ""}`}
+                disabled={followupBusy}
+                aria-haspopup="menu"
+                aria-expanded={followupMenuOpen}
+                data-testid="reading-followup-trigger"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setLabelMenuOpen(false);
+                  setMoreMenuOpen(false);
+                  setFollowupMenuOpen((v) => !v);
+                }}
+              >
+                <Bell size={13} strokeWidth={strokeW} />
+                <span className="rf-toolbar-label">{t("followup.readingBtn")}</span>
+              </button>
+              {followupMenuOpen && (
+                <div
+                  className="rf-popover-menu rf-followup-menu"
+                  role="menu"
+                  data-testid="reading-followup-menu"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  {FOLLOWUP_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="menuitem"
+                      className="rf-popover-item"
+                      onClick={() => {
+                        setFollowupMenuOpen(false);
+                        const remindAt = Math.floor(Date.now() / 1000) + p.delaySecs;
+                        void applyMessageFollowupAt(remindAt);
+                      }}
+                    >
+                      <span>{t(p.labelKey)}</span>
+                    </button>
+                  ))}
+                  <div className="rf-popover-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="rf-popover-item"
+                    onClick={() => {
+                      setFollowupMenuOpen(false);
+                      setFollowupCustomOpen(true);
+                    }}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <CalendarClock size={12} strokeWidth={1.75} aria-hidden="true" />
+                      <span>{t("schedule.customOption")}</span>
+                    </span>
+                  </button>
+                  {followupReminder && (
+                    <>
+                      <div className="rf-popover-sep" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="rf-popover-item"
+                        onClick={() => {
+                          setFollowupMenuOpen(false);
+                          void api.markFollowupDone(followupReminder.id).then(() => {
+                            setFollowupReminder(null);
+                            toast.success(t("followup.markedDoneToast"));
+                          });
+                        }}
+                      >
+                        <Check size={12} aria-hidden="true" />
+                        <span>{t("followup.markDoneBtn")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="rf-popover-item"
+                        onClick={() => {
+                          setFollowupMenuOpen(false);
+                          void api.cancelFollowupReminder(followupReminder.id).then(() => {
+                            setFollowupReminder(null);
+                            toast.info(t("followup.cancelledToast"));
+                          });
+                        }}
+                      >
+                        <X size={12} aria-hidden="true" />
+                        <span>{t("followup.cancelReminderBtn")}</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {unsubscribeDomain && (
             <button
               type="button"
@@ -2226,6 +2432,71 @@ export function ReadingPane({
             </div>
           )}
         </div>
+
+        {followupReminder && (
+          <div
+            className={`rf-followup-inline-bar${followupReminder.status === "due" ? " is-due" : ""}`}
+            role="status"
+            data-testid="reading-followup-banner"
+          >
+            <span className="rf-followup-inline-text tabular">
+              <Bell size={13} strokeWidth={1.75} aria-hidden="true" />
+              <span>
+                {followupReminder.status === "due"
+                  ? t("followup.readingBannerDue", {
+                      time: formatLocalDateTimeWithWeekday(followupReminder.remind_at, lang),
+                    })
+                  : t("followup.readingBannerPending", {
+                      time: formatLocalDateTimeWithWeekday(followupReminder.remind_at, lang),
+                    })}
+              </span>
+            </span>
+            <div className="rf-followup-inline-actions">
+              <button
+                type="button"
+                className="rf-btn-ghost rf-queue-btn"
+                disabled={followupBusy}
+                onClick={() => setFollowupCustomOpen(true)}
+              >
+                {t("followup.readingChangeBtn")}
+              </button>
+              <button
+                type="button"
+                className="rf-btn-ghost rf-queue-btn"
+                disabled={followupBusy}
+                onClick={() => {
+                  setFollowupBusy(true);
+                  void api
+                    .markFollowupDone(followupReminder.id)
+                    .then(() => {
+                      setFollowupReminder(null);
+                      toast.success(t("followup.markedDoneToast"));
+                    })
+                    .finally(() => setFollowupBusy(false));
+                }}
+              >
+                {t("followup.markDoneBtn")}
+              </button>
+              <button
+                type="button"
+                className="rf-btn-ghost rf-queue-btn"
+                disabled={followupBusy}
+                onClick={() => {
+                  setFollowupBusy(true);
+                  void api
+                    .cancelFollowupReminder(followupReminder.id)
+                    .then(() => {
+                      setFollowupReminder(null);
+                      toast.info(t("followup.cancelledToast"));
+                    })
+                    .finally(() => setFollowupBusy(false));
+                }}
+              >
+                {t("followup.cancelReminderBtn")}
+              </button>
+            </div>
+          </div>
+        )}
 
         {!isStackedConv && (
           <div className="rf-reading-meta-row">
@@ -2947,6 +3218,17 @@ export function ReadingPane({
             .finally(() => {
               setUnsubBusy(false);
             });
+        }}
+      />
+      <ScheduleTimeModal
+        open={followupCustomOpen}
+        mode="followup"
+        initialTimestampSec={followupReminder?.remind_at ?? null}
+        busy={followupBusy}
+        onCancel={() => setFollowupCustomOpen(false)}
+        onConfirm={(ts) => {
+          setFollowupCustomOpen(false);
+          void applyMessageFollowupAt(ts);
         }}
       />
     </section>

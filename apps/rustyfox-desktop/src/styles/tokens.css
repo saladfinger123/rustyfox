@@ -8791,3 +8791,552 @@ select option,
   background: color-mix(in oklch, var(--accent) 14%, transparent);
   color: var(--accent);
 }
+
+/* ============================================================================
+ * Scheduled Send & No-Reply Follow-up Reminders (v4 Calm Studio Craft)
+ * ========================================================================== */
+
+.rf-send-split-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.rf-send-split {
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+
+.rf-send-split-main {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.rf-send-split-caret {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  padding: 0 7px;
+  border-left: 1px solid color-mix(in oklch, var(--accent-ink) 22%, transparent);
+}
+
+.rf-schedule-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  width: 296px;
+  z-index: 60;
+}
+
+.rf-schedule-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-tertiary);
+}
+
+.rf-schedule-preset-item {
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.rf-schedule-preset-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.rf-schedule-preset-time {
+  font-size: 11.5px;
+  color: var(--ink-tertiary);
+  white-space: nowrap;
+}
+
+.rf-schedule-menu-foot {
+  padding: 6px 10px 4px;
+  margin-top: 2px;
+  border-top: 1px solid var(--edge-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-tertiary);
+}
+
+.rf-followup-picker-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.rf-compose-followup-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  gap: 5px;
+  border: 0;
+  background: color-mix(in oklch, var(--content-0) 6%, transparent);
+}
+
+.rf-compose-followup-btn.is-active {
+  background: color-mix(in oklch, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.rf-followup-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  width: 256px;
+  z-index: 60;
+}
+
+.rf-schedule-modal {
+  width: 100%;
+  max-width: 420px;
+  padding: 20px;
+}
+
+.rf-schedule-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-primary);
+  margin-bottom: 14px;
+}
+
+.rf-schedule-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.rf-schedule-picker-grid {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 10px;
+}
+
+.rf-schedule-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.rf-schedule-field .rf-input {
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+
+.rf-schedule-preview-row {
+  margin-top: 12px;
+  min-height: 20px;
+  font-size: 12.5px;
+}
+
+.rf-schedule-preview-ok {
+  color: var(--ink-primary);
+  font-weight: 500;
+}
+
+.rf-schedule-preview-err {
+  color: var(--status-danger);
+  font-weight: 500;
+}
+
+.rf-schedule-disclosure {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: 12px;
+  padding: 9px 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-3);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.rf-schedule-disclosure svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--ink-tertiary);
+}
+
+.rf-schedule-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
+
+.rf-queue-panel {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-2);
+  border-radius: var(--radius-canvas);
+  border: 1px solid var(--edge-canvas);
+  margin-left: 8px;
+  overflow: hidden;
+}
+
+.rf-queue-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 24px 28px 36px;
+}
+
+.rf-queue-measure {
+  width: 100%;
+  max-width: 788px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.rf-queue-header {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--edge);
+}
+
+.rf-queue-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.rf-queue-title-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-primary);
+}
+
+.rf-queue-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.28;
+}
+
+.rf-queue-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: var(--surface-3);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.rf-queue-notice {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.rf-queue-notice svg {
+  flex-shrink: 0;
+  color: var(--ink-tertiary);
+}
+
+.rf-queue-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 56px 20px;
+  text-align: center;
+  color: var(--ink-tertiary);
+}
+
+.rf-queue-empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.rf-queue-empty-desc {
+  font-size: 12.5px;
+  max-width: 400px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.rf-queue-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.rf-queue-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rf-queue-section-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-tertiary);
+}
+
+.rf-queue-section-count {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+
+.rf-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rf-queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: transparent;
+  transition: background-color var(--motion-micro) var(--ease-out);
+}
+
+.rf-queue-row:hover {
+  background: var(--surface-1);
+}
+
+.rf-queue-row.is-due {
+  background: color-mix(in oklch, var(--accent) 5%, var(--surface-1));
+}
+
+.rf-queue-row.is-due:hover {
+  background: color-mix(in oklch, var(--accent) 8%, var(--surface-1));
+}
+
+.rf-queue-row.is-error {
+  background: color-mix(in oklch, var(--status-danger) 6%, var(--surface-1));
+}
+
+.rf-queue-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.rf-queue-row-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rf-queue-subject {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.rf-queue-time-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: var(--surface-3);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.rf-queue-time-chip.is-due {
+  background: color-mix(in oklch, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.rf-queue-meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.rf-queue-dot {
+  color: var(--ink-tertiary);
+}
+
+.rf-queue-followup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+}
+
+.rf-queue-error-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--status-danger);
+}
+
+.rf-queue-stale-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--status-warn);
+}
+
+.rf-queue-inline-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rf-queue-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.rf-queue-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.rf-queue-snooze-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.rf-queue-snooze-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  width: 172px;
+  z-index: 60;
+}
+
+.rf-followup-inline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--edge);
+  background: var(--surface-1);
+}
+
+.rf-followup-inline-bar.is-due {
+  border-color: color-mix(in oklch, var(--accent) 42%, var(--edge));
+  background: color-mix(in oklch, var(--accent) 6%, var(--surface-1));
+}
+
+.rf-followup-inline-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.rf-followup-inline-bar.is-due .rf-followup-inline-text {
+  color: var(--accent);
+}
+
+.rf-followup-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.rf-interrupted-outbox-subj-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rf-interrupted-missed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  background: color-mix(in oklch, var(--status-warn) 16%, transparent);
+  color: var(--status-warn);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.rf-badge-count.is-accent {
+  background: color-mix(in oklch, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rf-collapsed-dot.is-accent {
+  background: var(--accent);
+}

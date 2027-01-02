@@ -11,12 +11,14 @@ import type {
   FolderStats,
   LabelWithCounts,
   LanguagePreference,
+  OutboxMessage,
   PaneLayout,
   SettingsSection,
   ShortcutScheme,
   ThemePreference,
   WorkspaceTab,
 } from "../types";
+import { formatLocalDateTimeWithWeekday } from "../utils/scheduleTime";
 import { localizeFolderName, useI18n } from "../i18n";
 import { formatSize } from "../utils/mail";
 import { prepareHtmlForCidSend } from "../utils/signatures";
@@ -71,6 +73,7 @@ export interface WorkspaceModalsProps {
   setDirtyCloseTabId: (id: string | null) => void;
   windowCloseConfirmOpen: boolean;
   setWindowCloseConfirmOpen: (open: boolean) => void;
+  userScheduledOutbox?: OutboxMessage[];
   permDeleteTarget: { ids: string[]; subject: string; allMatching?: boolean } | null;
   setPermDeleteTarget: (target: { ids: string[]; subject: string; allMatching?: boolean } | null) => void;
   rawSourceTarget: { id: string; subject: string } | null;
@@ -146,6 +149,7 @@ export function WorkspaceModals({
   setDirtyCloseTabId,
   windowCloseConfirmOpen,
   setWindowCloseConfirmOpen,
+  userScheduledOutbox = [],
   permDeleteTarget,
   setPermDeleteTarget,
   rawSourceTarget,
@@ -601,58 +605,98 @@ export function WorkspaceModals({
         }}
       />
 
-      {/* Window Close Unsaved Drafts / Pending Sends Confirmation */}
+      {/* Window Close Unsaved Drafts / Pending Sends / Scheduled Sends Confirmation */}
       {(() => {
         const pendingSendCount = tabs.filter(
           (t) => t.kind === "compose" && Boolean(t.compose.sendingPending),
         ).length;
         const dirtyCount = tabs.filter((t) => t.kind === "compose" && t.compose.dirty).length;
         const hasPendingSends = pendingSendCount > 0;
+        const scheduledCount = userScheduledOutbox.length;
+        const earliestTs =
+          scheduledCount > 0
+            ? Math.min(...userScheduledOutbox.map((item) => item.not_before))
+            : 0;
+        const earliestLabel =
+          earliestTs > 0 ? formatLocalDateTimeWithWeekday(earliestTs, lang) : "";
+        const scheduledOnly = scheduledCount > 0 && !hasPendingSends && dirtyCount === 0;
+
+        const baseTitle = scheduledOnly
+          ? t("modal.quitScheduledTitle", { count: scheduledCount })
+          : hasPendingSends
+            ? t("modal.quitPendingSendTitle", { count: pendingSendCount })
+            : t("modal.unsavedExitTitle");
+        const baseDesc = scheduledOnly
+          ? t("modal.quitScheduledDesc", {
+              count: scheduledCount,
+              earliest: earliestLabel,
+            })
+          : hasPendingSends
+            ? t("modal.quitPendingSendDesc")
+            : t("modal.unsavedExitDesc", { count: dirtyCount });
+        const fullDesc =
+          !scheduledOnly && scheduledCount > 0
+            ? `${baseDesc}\n\n${t("modal.quitScheduledAppend", {
+                count: scheduledCount,
+                earliest: earliestLabel,
+              })}`
+            : baseDesc;
+
         return (
           <ConfirmDialog
             open={windowCloseConfirmOpen}
-            title={
-              hasPendingSends
-                ? t("modal.quitPendingSendTitle", { count: pendingSendCount })
-                : t("modal.unsavedExitTitle")
-            }
-            description={
-              hasPendingSends
-                ? t("modal.quitPendingSendDesc")
-                : t("modal.unsavedExitDesc", { count: dirtyCount })
-            }
-            cancelLabel={t("common.cancel")}
+            title={baseTitle}
+            description={fullDesc}
+            cancelLabel={scheduledOnly ? t("modal.quitStayOpen") : t("common.cancel")}
             secondaryLabel={
-              hasPendingSends ? t("modal.discardPendingAndQuit") : t("modal.discardAllAndQuit")
+              scheduledOnly
+                ? undefined
+                : hasPendingSends
+                  ? t("modal.discardPendingAndQuit")
+                  : t("modal.discardAllAndQuit")
             }
-            secondaryDanger
+            secondaryDanger={!scheduledOnly}
             confirmLabel={
               savingWindowClose
                 ? t("common.saving")
-                : hasPendingSends
-                  ? t("modal.flushAndQuit")
-                  : t("modal.saveAllAndQuit")
+                : scheduledOnly
+                  ? t("modal.quitAnyway")
+                  : hasPendingSends
+                    ? t("modal.flushAndQuit")
+                    : t("modal.saveAllAndQuit")
             }
             busy={savingWindowClose}
             onCancel={() => setWindowCloseConfirmOpen(false)}
-            onSecondary={() => {
-              setSavingWindowClose(true);
-              void (async () => {
-                try {
-                  if (hasPendingSends && onDiscardPendingSends) {
-                    await onDiscardPendingSends();
+            onSecondary={
+              scheduledOnly
+                ? undefined
+                : () => {
+                    setSavingWindowClose(true);
+                    void (async () => {
+                      try {
+                        if (hasPendingSends && onDiscardPendingSends) {
+                          // Only cancels undo-window sends; backend preserves user_scheduled rows.
+                          await onDiscardPendingSends();
+                        }
+                        allowWindowCloseRef.current = true;
+                        setWindowCloseConfirmOpen(false);
+                        if (isTauriRuntime()) await api.quitApp();
+                      } catch (err) {
+                        toast.error(t("modal.saveDraftQuitFailed", { err: String(err) }));
+                      } finally {
+                        setSavingWindowClose(false);
+                      }
+                    })();
                   }
-                  allowWindowCloseRef.current = true;
-                  setWindowCloseConfirmOpen(false);
-                  if (isTauriRuntime()) await api.quitApp();
-                } catch (err) {
-                  toast.error(t("modal.saveDraftQuitFailed", { err: String(err) }));
-                } finally {
-                  setSavingWindowClose(false);
-                }
-              })();
-            }}
+            }
             onConfirm={() => {
+              if (scheduledOnly) {
+                // Never flush early and never cancel user_scheduled messages on quit.
+                allowWindowCloseRef.current = true;
+                setWindowCloseConfirmOpen(false);
+                if (isTauriRuntime()) void api.quitApp();
+                return;
+              }
               const dirtyCompose = tabs.filter(
                 (t): t is Extract<WorkspaceTab, { kind: "compose" }> =>
                   t.kind === "compose" && t.compose.dirty && !t.compose.sendingPending,
@@ -661,6 +705,7 @@ export function WorkspaceModals({
               void (async () => {
                 try {
                   if (hasPendingSends && onFlushPendingSends) {
+                    // Only flushes undo-window sends; backend preserves user_scheduled rows.
                     await onFlushPendingSends();
                   }
                   for (const tab of dirtyCompose) {
