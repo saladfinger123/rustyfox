@@ -1992,3 +1992,314 @@ fn verify_profile_dir_rejects_unc_and_device_paths_while_manual_share_picker_sta
         }
     }
 }
+
+#[cfg(windows)]
+fn query_windows_short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+
+    // Query the Windows 8.3 short path via `cmd.exe`'s `%~sI` (backed by `GetShortPathNameW`)
+    // without requiring `unsafe` (`rustyfox-storage` enforces `#![forbid(unsafe_code)]`).
+    // Use `raw_arg` so Rust does not double-quote the `for %I in (...)` command line.
+    let output = std::process::Command::new("cmd")
+        .env("RF_SHORT_TARGET", path.as_os_str())
+        .raw_arg(r#"/C for %I in ("%RF_SHORT_TARGET%") do @echo %~sI"#)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn resolve_jailed_path_handles_windows_8dot3_short_paths_inside_and_outside() {
+    let sb = TestSandbox::new("jailed-8dot3-shortpath-boundaries");
+    let picked = sb.path().join("long_selected_root_for_shortpath_test");
+    let inside_prof = picked
+        .join("long_profiles_container_dir")
+        .join("long_inside_profile_default");
+    let inside_lf = inside_prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&inside_lf).unwrap();
+    fs::write(
+        inside_lf.join("Inbox"),
+        make_mbox_entry("sp-in-1", "Short Inside", "inside via 8.3", "0001"),
+    )
+    .unwrap();
+    fs::write(inside_prof.join("prefs.js"), "").unwrap();
+
+    let outside_prof = sb.path().join("long_outside_secret_for_shortpath_test");
+    let outside_lf = outside_prof.join("Mail").join("Local Folders");
+    fs::create_dir_all(&outside_lf).unwrap();
+    fs::write(
+        outside_lf.join("Inbox"),
+        make_mbox_entry("sp-out-1", "Short Outside", "outside via 8.3", "0001"),
+    )
+    .unwrap();
+    fs::write(outside_prof.join("prefs.js"), "").unwrap();
+
+    let short_inside = query_windows_short_path(&inside_prof);
+    let short_outside = query_windows_short_path(&outside_prof);
+    let (Some(short_inside), Some(short_outside)) = (short_inside, short_outside) else {
+        eprintln!(
+            "SKIPPED: GetShortPathNameW unavailable on this volume for {}",
+            inside_prof.display()
+        );
+        return;
+    };
+
+    let has_8dot3 = short_inside.to_string_lossy().contains('~')
+        && short_outside.to_string_lossy().contains('~')
+        && !short_inside
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&inside_prof.to_string_lossy())
+        && !short_outside
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&outside_prof.to_string_lossy());
+    if !has_8dot3 {
+        eprintln!(
+            "SKIPPED: volume has Windows 8.3 short names disabled (long={}, short={})",
+            inside_prof.display(),
+            short_inside.display()
+        );
+        return;
+    }
+
+    let canon_picked = fs::canonicalize(&picked).unwrap();
+    let canon_inside = fs::canonicalize(&inside_prof).unwrap();
+
+    // 1. Short-name absolute path inside selected directory -> accepted.
+    let resolved = super::resolve_jailed_path(&canon_picked, &short_inside)
+        .expect("8.3 short path inside jail_root must be accepted");
+    assert_eq!(resolved, canon_inside);
+
+    // 2. Short-name absolute path outside selected directory -> rejected.
+    let err_out = super::resolve_jailed_path(&canon_picked, &short_outside)
+        .expect_err("8.3 short path outside jail_root must be rejected");
+    assert!(
+        err_out.contains("outside"),
+        "expected outside boundary error, got: {err_out}"
+    );
+
+    // 3. Non-existent target under short-name inside vs outside.
+    let err_inside_missing = super::resolve_jailed_path(
+        &canon_picked,
+        &short_inside.join("future_subdir").join("missing.txt"),
+    )
+    .expect_err("non-existent inside target must report missing");
+    assert!(
+        err_inside_missing.contains("missing"),
+        "expected missing error for in-jail non-existent target, got: {err_inside_missing}"
+    );
+
+    let err_outside_missing = super::resolve_jailed_path(
+        &canon_picked,
+        &short_outside.join("future_subdir").join("missing.txt"),
+    )
+    .expect_err("non-existent outside target must report outside");
+    assert!(
+        err_outside_missing.contains("outside"),
+        "expected outside boundary error for out-of-jail non-existent target, got: {err_outside_missing}"
+    );
+
+    // 4. End-to-end manual profiles.ini with IsRelative=0 short paths.
+    fs::write(
+        picked.join("profiles.ini"),
+        format!(
+            "[Profile0]\nName=ShortOutside\nIsRelative=0\nPath={}\n\n\
+             [Profile1]\nName=ShortInside\nIsRelative=0\nPath={}\n",
+            short_outside.to_string_lossy(),
+            short_inside.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+    let found = inspect_manual_profile_dir(&picked, &env, &HashSet::new());
+    assert!(
+        found.iter().any(|p| p.summary.profile_name == "ShortInside"),
+        "manual inspect_directory must accept IsRelative=0 8.3 short path inside selected dir"
+    );
+    assert!(
+        !found.iter().any(|p| p.summary.profile_name == "ShortOutside"),
+        "manual inspect_directory must reject IsRelative=0 8.3 short path outside selected dir"
+    );
+}
+
+#[test]
+fn resolve_jailed_path_guards_case_nonexistent_sibling_junction_and_non_network_unc() {
+    let sb = TestSandbox::new("jailed-path-security-matrix");
+    let picked = sb.path().join("picked_root");
+    let inside_prof = picked.join("Profiles").join("Inside.Default");
+    fs::create_dir_all(&inside_prof).unwrap();
+    let inside_file = inside_prof.join("prefs.js");
+    fs::write(&inside_file, "").unwrap();
+
+    // Sibling with identical string prefix (`picked_root2` starts with `picked_root`).
+    let sibling = sb.path().join("picked_root2");
+    let sibling_prof = sibling.join("Profiles").join("Sneaky.Default");
+    fs::create_dir_all(&sibling_prof).unwrap();
+    fs::write(sibling_prof.join("prefs.js"), "").unwrap();
+
+    let outside = sb.path().join("outside_secret");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+
+    let canon_picked = fs::canonicalize(&picked).unwrap();
+    let canon_inside_file = fs::canonicalize(&inside_file).unwrap();
+
+    // 1. Different case on Windows (drive letter + directory + filename).
+    #[cfg(windows)]
+    {
+        let mixed_case_str = inside_file
+            .to_string_lossy()
+            .replace("C:\\", "c:\\")
+            .replace("picked_root", "PICKED_ROOT")
+            .replace("Profiles", "pRoFiLeS")
+            .replace("Inside.Default", "inside.default")
+            .replace("prefs.js", "PREFS.JS");
+        let resolved = super::resolve_jailed_path(&canon_picked, Path::new(&mixed_case_str))
+            .expect("case-different Windows path inside jail must be accepted");
+        assert_eq!(resolved, canon_inside_file);
+    }
+
+    // 2. Same-name prefix sibling (`picked_root2`) must be rejected (existing & non-existent).
+    let err_sib = super::resolve_jailed_path(&canon_picked, &sibling_prof)
+        .expect_err("sibling prefix dir must be rejected");
+    assert!(err_sib.contains("outside"), "got: {err_sib}");
+
+    let err_sib_missing = super::resolve_jailed_path(&canon_picked, &sibling.join("nonexistent"))
+        .expect_err("non-existent path under sibling prefix must be rejected as outside");
+    assert!(err_sib_missing.contains("outside"), "got: {err_sib_missing}");
+
+    // 3. Non-existent target inside vs outside vs `..` in missing tail.
+    let err_in_missing = super::resolve_jailed_path(
+        &canon_picked,
+        &picked.join("Profiles").join("does_not_exist").join("leaf.txt"),
+    )
+    .expect_err("non-existent inside target must report missing");
+    assert!(err_in_missing.contains("missing"), "got: {err_in_missing}");
+
+    let err_out_missing = super::resolve_jailed_path(
+        &canon_picked,
+        &outside.join("does_not_exist").join("leaf.txt"),
+    )
+    .expect_err("non-existent outside target must report outside");
+    assert!(err_out_missing.contains("outside"), "got: {err_out_missing}");
+
+    let err_missing_dotdot = super::resolve_jailed_path(
+        &canon_picked,
+        &picked.join("missing_a").join("..").join("..").join("outside_secret"),
+    )
+    .expect_err("non-existent path with `..` must be rejected");
+    assert!(err_missing_dotdot.contains("escapes"), "got: {err_missing_dotdot}");
+
+    #[cfg(windows)]
+    {
+        // Verbatim path with `..` (where std::path treats `..` as Normal).
+        let verbatim_dotdot = format!(r"{}\missing_a\..\..\outside_secret", canon_picked.display());
+        let err_vdd = super::resolve_jailed_path(&canon_picked, Path::new(&verbatim_dotdot))
+            .expect_err("verbatim path containing `..` must be rejected");
+        assert!(err_vdd.contains("escapes"), "got: {err_vdd}");
+
+        // 4. NTFS junctions pointing outside AND pointing inside must both be rejected.
+        let junc_out = picked.join("junc_outside");
+        let st_out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_out.to_string_lossy(),
+                &outside.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink /J outside");
+        assert!(st_out.status.success(), "mklink /J outside failed");
+
+        assert!(
+            super::resolve_jailed_path(&canon_picked, &junc_out).is_err(),
+            "junction pointing outside must be rejected"
+        );
+        assert!(
+            super::resolve_jailed_path(&canon_picked, &junc_out.join("secret.txt")).is_err(),
+            "file through outside junction must be rejected"
+        );
+        assert!(
+            super::resolve_jailed_path(&canon_picked, &junc_out.join("missing.txt")).is_err(),
+            "missing file through outside junction must be rejected"
+        );
+
+        let junc_in = picked.join("junc_inside");
+        let st_in = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_in.to_string_lossy(),
+                &inside_prof.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink /J inside");
+        assert!(st_in.status.success(), "mklink /J inside failed");
+
+        assert!(
+            super::resolve_jailed_path(&canon_picked, &junc_in).is_err(),
+            "junction pointing inside must still be rejected"
+        );
+        assert!(
+            super::resolve_jailed_path(&canon_picked, &junc_in.join("prefs.js")).is_err(),
+            "file through inside junction must still be rejected"
+        );
+
+        // 5. UNC, \\?\UNC\, device paths, file: remote URIs, unexpected drive, drive-relative,
+        //    and root-relative must all fail lexically BEFORE touching filesystem/network.
+        //    Uses RFC 5737 unroutable TEST-NET-1 IP (192.0.2.1): any real SMB probe would block
+        //    for seconds, so asserting < 500ms verifies pre-FS lexical rejection.
+        let picked_drive = picked
+            .to_string_lossy()
+            .chars()
+            .next()
+            .unwrap_or('C')
+            .to_ascii_uppercase();
+        let other_drive = if picked_drive == 'Z' { 'Y' } else { 'Z' };
+        let other_drive_path = format!(r"{other_drive}:\Windows\System32");
+        let drive_rel_path = format!(r"{picked_drive}:relative\sub");
+
+        let blocked_targets = [
+            r"\\192.0.2.1\share\secret",
+            "//192.0.2.1/share/secret",
+            r"\\?\UNC\192.0.2.1\share\secret",
+            "//?/UNC/192.0.2.1/share/secret",
+            r"\\.\UNC\192.0.2.1\share\secret",
+            r"\\.\C:\Windows\System32",
+            "//./C:/Windows/System32",
+            r"\\?\GlobalRoot\Device\HarddiskVolume1\Windows",
+            r"\\?\PIPE\lsarpc",
+            "file://192.0.2.1/share/secret",
+            "FILE:///C:/Windows/System32",
+            "  file://192.0.2.1/share/secret",
+            other_drive_path.as_str(),
+            drive_rel_path.as_str(),
+            r"\Windows\System32",
+        ];
+
+        let t0 = std::time::Instant::now();
+        for raw in blocked_targets {
+            let err = super::resolve_jailed_path(&canon_picked, Path::new(raw))
+                .expect_err(&format!("must reject unsafe target without FS/network I/O: {raw}"));
+            assert!(
+                err.contains("outside") || err.contains("refusing") || err.contains("escapes"),
+                "unexpected error for {raw}: {err}"
+            );
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "UNC/device/file: rejection took {:?}; must fail lexically before any network I/O",
+            t0.elapsed()
+        );
+    }
+}
