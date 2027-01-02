@@ -19,6 +19,7 @@ pub(crate) fn parse_rrule(raw: &str) -> Option<CalendarRecurrence> {
     let mut count: Option<u32> = None;
     let mut until_date: Option<String> = None;
     let mut until_utc_ts: Option<i64> = None;
+    let mut wkst: Option<String> = None;
     let mut is_complex = false;
 
     for part in trimmed.split(';') {
@@ -106,7 +107,15 @@ pub(crate) fn parse_rrule(raw: &str) -> Option<CalendarRecurrence> {
                 }
             }
             "WKST" => {
-                // Week start (MO/SU/etc.) does not affect short summary display.
+                let norm = val.to_ascii_uppercase();
+                if matches!(
+                    norm.as_str(),
+                    "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU"
+                ) {
+                    wkst = Some(norm);
+                } else {
+                    is_complex = true;
+                }
             }
             // Complex recurrence rules we intentionally summarize generically in v1.
             "BYSETPOS" | "BYYEARDAY" | "BYWEEKNO" | "BYHOUR" | "BYMINUTE" | "BYSECOND" => {
@@ -139,6 +148,7 @@ pub(crate) fn parse_rrule(raw: &str) -> Option<CalendarRecurrence> {
         count,
         until_date,
         until_utc_ts,
+        wkst,
         is_complex,
     })
 }

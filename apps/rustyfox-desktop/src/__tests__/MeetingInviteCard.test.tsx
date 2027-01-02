@@ -547,4 +547,240 @@ describe("MeetingInviteCard component", () => {
     expect(screen.getByText("另有 1 项日程")).toBeTruthy();
     expect(screen.getByRole("button", { name: "加入会议" }).className).toContain("rf-btn-primary");
   });
+
+  it("never marks recurring meetings past early across WKST, DST fall-back, and UNTIL duration/TZ boundaries", () => {
+    // 1a. WKST=SU, INTERVAL=2, BYDAY=SU,SA, COUNT=2: DTSTART 2026-12-12T10:00Z-11:00Z -> last is Dec 20
+    const wkstSuSa = sampleEvent({
+      start: {
+        wall: "2026-12-12T10:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: true,
+        utc_offset_secs: 0,
+        utc_ts: Date.UTC(2026, 11, 12, 10, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      end: {
+        wall: "2026-12-12T11:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: true,
+        utc_offset_secs: 0,
+        utc_ts: Date.UTC(2026, 11, 12, 11, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      recurrence: {
+        freq: "weekly",
+        interval: 2,
+        by_day: ["SU", "SA"],
+        by_month_day: [],
+        by_month: [],
+        count: 2,
+        wkst: "SU",
+        is_complex: false,
+      },
+    });
+    expect(
+      formatCalendarTimeSummary(wkstSuSa, "zh-CN", new Date("2026-12-15T12:00:00Z")).isPast,
+    ).toBe(false);
+
+    // 1b. WKST=SU, INTERVAL=2, BYDAY=MO,SU, COUNT=2: DTSTART 2026-12-07T10:00Z-11:00Z -> last is Dec 20
+    const wkstMoSu = sampleEvent({
+      start: {
+        wall: "2026-12-07T10:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: true,
+        utc_offset_secs: 0,
+        utc_ts: Date.UTC(2026, 11, 7, 10, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      end: {
+        wall: "2026-12-07T11:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: true,
+        utc_offset_secs: 0,
+        utc_ts: Date.UTC(2026, 11, 7, 11, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      recurrence: {
+        freq: "weekly",
+        interval: 2,
+        by_day: ["MO", "SU"],
+        by_month_day: [],
+        by_month: [],
+        count: 2,
+        wkst: "SU",
+        is_complex: false,
+      },
+    });
+    expect(
+      formatCalendarTimeSummary(wkstMoSu, "zh-CN", new Date("2026-12-15T12:00:00Z")).isPast,
+    ).toBe(false);
+
+    // 2a. COUNT across US DST fall-back: America/New_York 2026-10-25 10:00-11:00 (EDT -04:00),
+    //     FREQ=WEEKLY;COUNT=2 -> 2nd occurrence is 2026-11-01 10:00-11:00 EST (15:00-16:00Z).
+    const nyDst = sampleEvent({
+      start: {
+        wall: "2026-10-25T10:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: false,
+        tzid: "America/New_York",
+        resolved_iana: "America/New_York",
+        utc_offset_secs: -4 * 3600,
+        utc_ts: Date.UTC(2026, 9, 25, 14, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      end: {
+        wall: "2026-10-25T11:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: false,
+        tzid: "America/New_York",
+        resolved_iana: "America/New_York",
+        utc_offset_secs: -4 * 3600,
+        utc_ts: Date.UTC(2026, 9, 25, 15, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: [],
+        by_month_day: [],
+        by_month: [],
+        count: 2,
+        is_complex: false,
+      },
+    });
+    expect(
+      formatCalendarTimeSummary(nyDst, "en-US", new Date("2026-11-01T15:30:00Z")).isPast,
+    ).toBe(false);
+    // Long-ended COUNT is still marked past
+    expect(
+      formatCalendarTimeSummary(nyDst, "en-US", new Date("2026-11-10T12:00:00Z")).isPast,
+    ).toBe(true);
+
+    // 2b. COUNT across EU DST fall-back: Europe/Berlin 2026-10-18 10:00-11:00 (CEST +02:00),
+    //     FREQ=WEEKLY;COUNT=2 -> 2nd occurrence is 2026-10-25 10:00-11:00 CET (09:00-10:00Z).
+    const berlinDst = sampleEvent({
+      start: {
+        wall: "2026-10-18T10:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: false,
+        tzid: "Europe/Berlin",
+        resolved_iana: "Europe/Berlin",
+        utc_offset_secs: 2 * 3600,
+        utc_ts: Date.UTC(2026, 9, 18, 8, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      end: {
+        wall: "2026-10-18T11:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: false,
+        tzid: "Europe/Berlin",
+        resolved_iana: "Europe/Berlin",
+        utc_offset_secs: 2 * 3600,
+        utc_ts: Date.UTC(2026, 9, 18, 9, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      recurrence: {
+        freq: "weekly",
+        interval: 1,
+        by_day: [],
+        by_month_day: [],
+        by_month: [],
+        count: 2,
+        is_complex: false,
+      },
+    });
+    expect(
+      formatCalendarTimeSummary(berlinDst, "en-US", new Date("2026-10-25T09:30:00Z")).isPast,
+    ).toBe(false);
+    // Long-ended COUNT is still marked past
+    expect(
+      formatCalendarTimeSummary(berlinDst, "en-US", new Date("2026-11-05T12:00:00Z")).isPast,
+    ).toBe(true);
+
+    // 3a. Floating cross-midnight 2026-12-30 22:00 - 2026-12-31 02:00, FREQ=DAILY;UNTIL=20270101T220000
+    //     At local 2027-01-02 01:00 (still in progress until 02:00) -> NOT past in any host timezone.
+    const floatingUntil = sampleEvent({
+      start: {
+        wall: "2026-12-30T22:00:00",
+        is_date: false,
+        is_floating: true,
+        is_utc: false,
+        timezone_unrecognized: false,
+      },
+      end: {
+        wall: "2026-12-31T02:00:00",
+        is_date: false,
+        is_floating: true,
+        is_utc: false,
+        timezone_unrecognized: false,
+      },
+      recurrence: {
+        freq: "daily",
+        interval: 1,
+        by_day: [],
+        by_month_day: [],
+        by_month: [],
+        until_date: "2027-01-01",
+        is_complex: false,
+      },
+    });
+    expect(
+      formatCalendarTimeSummary(floatingUntil, "zh-CN", new Date(2027, 0, 2, 1, 0, 0)).isPast,
+    ).toBe(false);
+    // Long-ended floating UNTIL is still marked past
+    expect(
+      formatCalendarTimeSummary(floatingUntil, "zh-CN", new Date("2027-01-10T12:00:00Z")).isPast,
+    ).toBe(true);
+
+    // 3b. America/Los_Angeles 2026-12-29 22:00-23:00 (PST -08:00), FREQ=DAILY;UNTIL=20270101
+    //     At UTC+3 local 2027-01-02 01:00 (2027-01-01T22:00:00Z) -> NOT past.
+    const laUntil = sampleEvent({
+      start: {
+        wall: "2026-12-29T22:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: false,
+        tzid: "America/Los_Angeles",
+        resolved_iana: "America/Los_Angeles",
+        utc_offset_secs: -8 * 3600,
+        utc_ts: Date.UTC(2026, 11, 30, 6, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      end: {
+        wall: "2026-12-29T23:00:00",
+        is_date: false,
+        is_floating: false,
+        is_utc: false,
+        tzid: "America/Los_Angeles",
+        resolved_iana: "America/Los_Angeles",
+        utc_offset_secs: -8 * 3600,
+        utc_ts: Date.UTC(2026, 11, 30, 7, 0, 0) / 1000,
+        timezone_unrecognized: false,
+      },
+      recurrence: {
+        freq: "daily",
+        interval: 1,
+        by_day: [],
+        by_month_day: [],
+        by_month: [],
+        until_date: "2027-01-01",
+        is_complex: false,
+      },
+    });
+    expect(
+      formatCalendarTimeSummary(laUntil, "zh-CN", new Date("2027-01-01T22:00:00Z")).isPast,
+    ).toBe(false);
+    // Long-ended date-only UNTIL is still marked past
+    expect(
+      formatCalendarTimeSummary(laUntil, "zh-CN", new Date("2027-01-10T12:00:00Z")).isPast,
+    ).toBe(true);
+  });
 });

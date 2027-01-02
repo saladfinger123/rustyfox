@@ -194,9 +194,10 @@ function fromUtcDayNumber(dayNum: number): { year: number; month: number; day: n
   };
 }
 
-function formatYmdFromParts(y: number, m: number, d: number): string {
-  return `${y}-${pad2(m)}-${pad2(d)}`;
-}
+// Conservative 48-hour safety margin on recurring-series end times so timezone offsets
+// (UTC-12..UTC+14) and DST fall-back transitions never cause a recurring meeting to be
+// marked past prematurely.
+const RECURRING_PAST_SAFETY_SECS = 48 * 3600;
 
 /**
  * Compute the exact calendar date of the N-th (`COUNT`) occurrence when the RRULE can be
@@ -228,6 +229,11 @@ function computeLastCountStartDayNum(
       if (byMonthDay.length > 0 || count > 2_000) return null;
       if (byDay.length === 0) {
         return startDay + (count - 1) * interval * 7;
+      }
+      // Non-Monday WKST changes week grouping whenever INTERVAL > 1; conservatively do not mark past.
+      const wkst = rec.wkst ? rec.wkst.toUpperCase() : "MO";
+      if (wkst !== "MO" && interval > 1) {
+        return null;
       }
       // Only plain weekday tokens (MO..SU) without ordinal prefixes are valid for WEEKLY.
       const allowedDows = new Set<number>();
@@ -296,7 +302,6 @@ function evaluateIsPast(
   }
 
   const nowSec = Math.floor(now.getTime() / 1000);
-  const todayYmd = formatLocalYmd(now);
   const start = event.start;
   const end = event.end ?? null;
 
@@ -341,39 +346,45 @@ function evaluateIsPast(
     }
   }
 
-  // 1. UNTIL present: past only after the UNTIL cutoff (+ single-event duration).
+  // 1. UNTIL present: past only after UNTIL + single-event duration + 48h TZ/DST safety margin.
   if (rec.until_utc_ts !== null && rec.until_utc_ts !== undefined) {
-    return rec.until_utc_ts + durationSecs < nowSec;
+    return rec.until_utc_ts + durationSecs + RECURRING_PAST_SAFETY_SECS < nowSec;
   }
   if (rec.until_date) {
     const untilParts = parseWallDate(rec.until_date);
     if (!untilParts) return false;
-    const endDay =
-      utcDayNumber(untilParts.year, untilParts.month, untilParts.day) + allDayExtraDays;
-    const endParts = fromUtcDayNumber(endDay);
-    return formatYmdFromParts(endParts.year, endParts.month, endParts.day) < todayYmd;
+    // Date-only or floating UNTIL can apply in any timezone (up to UTC-12) and run for the full
+    // single-occurrence duration; add end-of-day UTC + duration + 48h safety margin.
+    const untilDayEndUtcSec =
+      (utcDayNumber(untilParts.year, untilParts.month, untilParts.day) + 1 + allDayExtraDays) *
+      86_400;
+    return untilDayEndUtcSec + durationSecs + RECURRING_PAST_SAFETY_SECS < nowSec;
   }
 
-  // 2. COUNT present: only mark past when the final occurrence can be computed reliably.
+  // 2. COUNT present: only mark past when the final occurrence can be computed reliably
+  //    and has cleared the 48h TZ/DST safety margin.
   if (rec.count !== null && rec.count !== undefined && rec.count >= 1) {
     if (!startWall) return false;
     const lastStartDay = computeLastCountStartDayNum(startWall, rec);
     if (lastStartDay === null) return false;
 
     if (start.is_date) {
-      const lastEnd = fromUtcDayNumber(lastStartDay + allDayExtraDays);
-      return formatYmdFromParts(lastEnd.year, lastEnd.month, lastEnd.day) < todayYmd;
+      const lastEndUtcSec =
+        (lastStartDay + allDayExtraDays + 1) * 86_400 + RECURRING_PAST_SAFETY_SECS;
+      return lastEndUtcSec < nowSec;
     }
 
     const startDay = utcDayNumber(startWall.year, startWall.month, startWall.day);
     const elapsedDays = lastStartDay - startDay;
 
     if (start.utc_ts !== null && start.utc_ts !== undefined) {
-      return start.utc_ts + elapsedDays * 86_400 + durationSecs < nowSec;
+      return (
+        start.utc_ts + elapsedDays * 86_400 + durationSecs + RECURRING_PAST_SAFETY_SECS < nowSec
+      );
     }
 
-    // Floating time: compare last occurrence end wall time against local now.
-    const lastStartMs =
+    // Floating time: compare last occurrence end wall time (+ 48h margin) against local now.
+    const lastEndMs =
       Date.UTC(
         startWall.year,
         startWall.month - 1,
@@ -382,8 +393,8 @@ function evaluateIsPast(
         startWall.minute,
       ) +
       elapsedDays * 86_400_000 +
-      durationSecs * 1000;
-    const ld = new Date(lastStartMs);
+      (durationSecs + RECURRING_PAST_SAFETY_SECS) * 1000;
+    const ld = new Date(lastEndMs);
     const lastEndIso = `${ld.getUTCFullYear()}-${pad2(ld.getUTCMonth() + 1)}-${pad2(ld.getUTCDate())}T${pad2(ld.getUTCHours())}:${pad2(ld.getUTCMinutes())}:${pad2(ld.getUTCSeconds())}`;
     return lastEndIso < formatLocalIso(now);
   }

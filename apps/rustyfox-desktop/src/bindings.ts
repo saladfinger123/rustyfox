@@ -663,6 +663,7 @@ export type CalendarRecurrence_Deserialize = {
 	count?: number | null,
 	until_date?: string | null,
 	until_utc_ts?: number | null,
+	wkst?: string | null,
 	is_complex: boolean,
 };
 
@@ -675,6 +676,7 @@ export type CalendarRecurrence_Serialize = {
 	count?: number,
 	until_date?: string,
 	until_utc_ts?: number,
+	wkst?: string,
 	is_complex: boolean,
 };
 

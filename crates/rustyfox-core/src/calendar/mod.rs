@@ -151,6 +151,8 @@ pub struct CalendarRecurrence {
     pub until_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_utc_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wkst: Option<String>,
     pub is_complex: bool,
 }
 
@@ -487,7 +489,9 @@ fn select_primary_and_count_related(
         let same_uid = primary_uid.as_deref().is_some()
             && ev.uid.as_deref().filter(|s| !s.is_empty()) == primary_uid.as_deref();
         if same_uid {
-            override_occurrences_count += 1;
+            if ev.recurrence_id.is_some() {
+                override_occurrences_count += 1;
+            }
         } else {
             additional_events_count += 1;
         }
@@ -1268,6 +1272,111 @@ mod tests {
         let ev2 = parse_ics_bytes(same_uid_only.as_bytes(), None, None, None, None).unwrap();
         assert_eq!(ev2.override_occurrences_count, 1);
         assert_eq!(ev2.additional_events_count, 0);
+
+        // Same-UID duplicate VEVENT WITHOUT RECURRENCE-ID must NOT be counted as an override
+        // or as an unrelated additional event.
+        let same_uid_dup_no_rid = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\n",
+            "BEGIN:VEVENT\r\nUID:dup-no-rid@example.org\r\nSEQUENCE:0\r\n",
+            "DTSTART:20270112T090000Z\r\nDTEND:20270112T100000Z\r\n",
+            "SUMMARY:Design Sync v1\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:dup-no-rid@example.org\r\nSEQUENCE:1\r\n",
+            "DTSTART:20270112T090000Z\r\nDTEND:20270112T100000Z\r\n",
+            "SUMMARY:Design Sync v2\r\nEND:VEVENT\r\n",
+            "END:VCALENDAR\r\n"
+        );
+        let ev3 =
+            parse_ics_bytes(same_uid_dup_no_rid.as_bytes(), None, None, None, None).unwrap();
+        assert_eq!(ev3.override_occurrences_count, 0);
+        assert_eq!(ev3.additional_events_count, 0);
+    }
+
+    #[test]
+    fn parses_wkst_dst_and_until_cases_for_recurring_past_safety() {
+        // 1a. WKST=SU with INTERVAL=2, BYDAY=SU,SA, COUNT=2
+        let wkst_a = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:wkst-a@example.org\r\n",
+            "DTSTART:20261212T100000Z\r\nDTEND:20261212T110000Z\r\n",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=SU,SA;COUNT=2;WKST=SU\r\n",
+            "SUMMARY:Biweekly Weekend Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_a = parse_ics_bytes(wkst_a.as_bytes(), None, None, None, None).unwrap();
+        let rec_a = ev_a.recurrence.as_ref().unwrap();
+        assert_eq!(rec_a.wkst.as_deref(), Some("SU"));
+        assert_eq!(rec_a.interval, 2);
+        assert_eq!(rec_a.count, Some(2));
+        assert!(!rec_a.is_complex);
+
+        // 1b. WKST=SU with BYDAY=MO,SU
+        let wkst_b = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:wkst-b@example.org\r\n",
+            "DTSTART:20261207T100000Z\r\nDTEND:20261207T110000Z\r\n",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;COUNT=2;WKST=SU\r\n",
+            "SUMMARY:Biweekly Mon-Sun Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_b = parse_ics_bytes(wkst_b.as_bytes(), None, None, None, None).unwrap();
+        assert_eq!(ev_b.recurrence.as_ref().unwrap().wkst.as_deref(), Some("SU"));
+
+        // Invalid WKST marks is_complex = true
+        let wkst_bad = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:wkst-bad@example.org\r\n",
+            "DTSTART:20261207T100000Z\r\n",
+            "RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,SU;COUNT=2;WKST=XX\r\n",
+            "SUMMARY:Bad WKST\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_bad = parse_ics_bytes(wkst_bad.as_bytes(), None, None, None, None).unwrap();
+        let rec_bad = ev_bad.recurrence.as_ref().unwrap();
+        assert!(rec_bad.wkst.is_none());
+        assert!(rec_bad.is_complex);
+
+        // 2. DST fall-back COUNT cases (America/New_York & Europe/Berlin)
+        let ny_dst = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:ny-dst@example.org\r\n",
+            "DTSTART;TZID=America/New_York:20261025T100000\r\n",
+            "DTEND;TZID=America/New_York:20261025T110000\r\n",
+            "RRULE:FREQ=WEEKLY;COUNT=2\r\n",
+            "SUMMARY:NY Fall-Back\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_ny = parse_ics_bytes(ny_dst.as_bytes(), None, None, None, None).unwrap();
+        assert_eq!(ev_ny.start.utc_offset_secs, Some(-4 * 3600));
+        assert_eq!(ev_ny.start.utc_ts, Some(1_792_936_800));
+        assert_eq!(ev_ny.end.as_ref().unwrap().utc_ts, Some(1_792_940_400));
+
+        let berlin_dst = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:berlin-dst@example.org\r\n",
+            "DTSTART;TZID=Europe/Berlin:20261018T100000\r\n",
+            "DTEND;TZID=Europe/Berlin:20261018T110000\r\n",
+            "RRULE:FREQ=WEEKLY;COUNT=2\r\n",
+            "SUMMARY:Berlin Fall-Back\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_de = parse_ics_bytes(berlin_dst.as_bytes(), None, None, None, None).unwrap();
+        assert_eq!(ev_de.start.utc_offset_secs, Some(2 * 3600));
+        assert_eq!(ev_de.start.utc_ts, Some(1_792_310_400));
+        assert_eq!(ev_de.end.as_ref().unwrap().utc_ts, Some(1_792_314_000));
+
+        // 3. Floating UNTIL + cross-midnight & LA date-only UNTIL
+        let flt_until = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:flt-until@example.org\r\n",
+            "DTSTART:20261230T220000\r\nDTEND:20261231T020000\r\n",
+            "RRULE:FREQ=DAILY;UNTIL=20270101T220000\r\n",
+            "SUMMARY:Night Shift\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_flt = parse_ics_bytes(flt_until.as_bytes(), None, None, None, None).unwrap();
+        assert!(ev_flt.start.is_floating);
+        assert_eq!(ev_flt.recurrence.as_ref().unwrap().until_date.as_deref(), Some("2027-01-01"));
+        assert_eq!(ev_flt.recurrence.as_ref().unwrap().until_utc_ts, None);
+
+        let la_until = concat!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:la-until@example.org\r\n",
+            "DTSTART;TZID=America/Los_Angeles:20261229T220000\r\n",
+            "DTEND;TZID=America/Los_Angeles:20261229T230000\r\n",
+            "RRULE:FREQ=DAILY;UNTIL=20270101\r\n",
+            "SUMMARY:LA Late Sync\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let ev_la = parse_ics_bytes(la_until.as_bytes(), None, None, None, None).unwrap();
+        assert_eq!(ev_la.start.utc_offset_secs, Some(-8 * 3600));
+        assert_eq!(ev_la.recurrence.as_ref().unwrap().until_date.as_deref(), Some("2027-01-01"));
+        assert_eq!(ev_la.recurrence.as_ref().unwrap().until_utc_ts, None);
     }
 
     #[test]
