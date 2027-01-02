@@ -1553,9 +1553,73 @@ user_pref("mail.smtpserver.smtp1.username", "smtp-relay-user");
     assert!(html.contains("Regards,"));
     assert!(!html.contains("<script"));
     assert!(!html.contains("onclick"));
-    assert!(!html.contains("<img"));
     assert!(!html.contains("tracker.example.com"));
     assert!(!html.contains("file:///"));
+    assert!(!html.contains("src=\"http"));
+    assert!(!html.contains("src=\"file"));
+    assert_eq!(
+        rustyfox_core::signature::count_missing_signature_images(html),
+        2,
+        "remote and out-of-profile file:// images should become missing-image placeholders: {html}"
+    );
+}
+
+#[test]
+fn mozilla_import_preserves_rich_signature_and_inlines_only_in_profile_images() {
+    let sb = TestSandbox::new("rich-sig-import");
+    let prof = sb.path().join("prof");
+    let sig_dir = prof.join("signatures");
+    fs::create_dir_all(&sig_dir).unwrap();
+
+    // Minimal valid 120x40 PNG
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&120u32.to_be_bytes());
+    png.extend_from_slice(&40u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+    fs::write(sig_dir.join("logo.png"), &png).unwrap();
+    // Outside-profile file that traversal must never read
+    fs::write(sb.path().join("outside.png"), &png).unwrap();
+
+    let sig_html = r##"<div class="moz-signature"><table cellpadding="0" cellspacing="0" border="0"><tr><td valign="top"><img src="logo.png" width="120" height="40" alt="Northstar"></td><td style="padding-left:12px; color:#112233;"><b>Lin Chen</b><br><img src="../../outside.png" width="32" height="32" alt="Escape"><img src="https://cdn.example.com/banner.png" width="100" height="20" alt="Remote"></td></tr></table></div>"##;
+    fs::write(sig_dir.join("business.html"), sig_html).unwrap();
+
+    fs::write(
+        prof.join("prefs.js"),
+        r#"
+user_pref("mail.accountmanager.accounts", "account1");
+user_pref("mail.account.account1.server", "server1");
+user_pref("mail.account.account1.identities", "id1");
+user_pref("mail.server.server1.type", "imap");
+user_pref("mail.server.server1.hostname", "imap.example.com");
+user_pref("mail.server.server1.port", 993);
+user_pref("mail.server.server1.socketType", 3);
+user_pref("mail.identity.id1.useremail", "lin@northstar.example.com");
+user_pref("mail.identity.id1.attach_signature", true);
+user_pref("mail.identity.id1.sig_file-rel", "[ProfD]signatures/business.html");
+"#,
+    )
+    .unwrap();
+
+    let env = DiscoveryEnvironment::with_roots(sb.path().join("unused"));
+    let found = inspect_manual_profile_dir(&prof, &env, &HashSet::new());
+    let imap = found[0].accounts[0].summary.imap_settings.as_ref().unwrap();
+    let html = imap.signature_html.as_deref().expect("rich signature html");
+    assert!(html.contains("data:image/png;base64,"), "in-profile logo must be embedded");
+    assert!(html.contains(r#"width="120""#));
+    assert!(html.contains(r#"height="40""#));
+    assert!(html.contains("padding-left:12px") || html.contains("padding-left: 12px"));
+    assert!(!html.contains("moz-signature"));
+    assert!(!html.contains("outside.png"));
+    assert!(!html.contains("cdn.example.com"));
+    assert_eq!(rustyfox_core::signature::count_missing_signature_images(html), 2);
+    assert!(imap.signature_text.contains("Lin Chen"));
 }
 
 #[test]

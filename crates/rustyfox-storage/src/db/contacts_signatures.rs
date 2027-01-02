@@ -59,7 +59,7 @@ impl StorageStore {
 
     pub fn list_signatures(&self) -> Result<Vec<Signature>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, account_id, html_body, text_body, is_default_new, is_default_reply, updated_at
+            "SELECT id, name, account_id, html_body, text_body, is_default_new, is_default_reply, include_separator, updated_at
              FROM signatures
              ORDER BY is_default_new DESC, is_default_reply DESC, updated_at DESC, name ASC",
         )?;
@@ -72,10 +72,35 @@ impl StorageStore {
                 text_body: r.get(4)?,
                 is_default_new: r.get::<_, i32>(5)? != 0,
                 is_default_reply: r.get::<_, i32>(6)? != 0,
-                updated_at: r.get(7)?,
+                include_separator: r.get::<_, i32>(7)? != 0,
+                updated_at: r.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_signature(&self, id: &str) -> Result<Option<Signature>, StorageError> {
+        self.conn
+            .query_row(
+                "SELECT id, name, account_id, html_body, text_body, is_default_new, is_default_reply, include_separator, updated_at
+                 FROM signatures WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(Signature {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        account_id: r.get(2)?,
+                        html_body: r.get(3)?,
+                        text_body: r.get(4)?,
+                        is_default_new: r.get::<_, i32>(5)? != 0,
+                        is_default_reply: r.get::<_, i32>(6)? != 0,
+                        include_separator: r.get::<_, i32>(7)? != 0,
+                        updated_at: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
     }
 
     pub fn upsert_signature(&self, sig: &Signature) -> Result<Signature, StorageError> {
@@ -125,8 +150,8 @@ impl StorageStore {
             }
             self.conn.execute(
                 "INSERT INTO signatures (
-                    id, name, account_id, html_body, text_body, is_default_new, is_default_reply, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    id, name, account_id, html_body, text_body, is_default_new, is_default_reply, include_separator, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
                     account_id = excluded.account_id,
@@ -134,6 +159,7 @@ impl StorageStore {
                     text_body = excluded.text_body,
                     is_default_new = excluded.is_default_new,
                     is_default_reply = excluded.is_default_reply,
+                    include_separator = excluded.include_separator,
                     updated_at = excluded.updated_at",
                 params![
                     saved.id,
@@ -143,6 +169,7 @@ impl StorageStore {
                     saved.text_body,
                     i32::from(saved.is_default_new),
                     i32::from(saved.is_default_reply),
+                    i32::from(saved.include_separator),
                     saved.updated_at,
                 ],
             )?;

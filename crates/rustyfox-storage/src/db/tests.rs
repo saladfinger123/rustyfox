@@ -681,6 +681,7 @@ use crate::EmlStore;
                 text_body: "Me | RustyFox".into(),
                 is_default_new: true,
                 is_default_reply: false,
+                include_separator: false,
                 updated_at: 0,
             })
             .unwrap();
@@ -693,6 +694,7 @@ use crate::EmlStore;
                 text_body: "Best, Me".into(),
                 is_default_new: false,
                 is_default_reply: true,
+                include_separator: true,
                 updated_at: 0,
             })
             .unwrap();
@@ -1609,6 +1611,7 @@ use crate::EmlStore;
                 text_body: "A1".into(),
                 is_default_new: false,
                 is_default_reply: false,
+                include_separator: true,
                 updated_at: 10,
             })
             .unwrap();
@@ -5604,7 +5607,7 @@ use crate::EmlStore;
             .conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver, 19);
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
 
         assert_eq!(store.get_account("a18").unwrap().unwrap().email, "u18@example.com");
         assert_eq!(store.get_account_imap_namespace_prefix("a18").unwrap(), "INBOX.");
@@ -6015,7 +6018,7 @@ use crate::EmlStore;
         // Open with v0.4.2 StorageStore -> automatically migrates v17 -> v18 -> v19
         let store = StorageStore::open_file(&db_path).unwrap();
         let ver: i64 = store.conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-        assert_eq!(ver, 19);
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
 
         // Zero data loss across upgrade
         assert!(store.get_message_detail("m17_in").unwrap().is_some());
@@ -6051,6 +6054,72 @@ use crate::EmlStore;
         assert_eq!(ops.len(), 1);
         assert_eq!(ops[0].target_folder_imap.as_deref(), Some("已发送"));
         assert_eq!(ops[0].attempts, 0);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_0020_preserves_separator_on_existing_signatures_and_allows_false_on_new() {
+        let dir = std::env::temp_dir().join(format!(
+            "rf_mig20_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("rustyfox.db");
+
+        {
+            let store = StorageStore::open_file(&db_path).unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE signatures;
+                     CREATE TABLE signatures (
+                         id TEXT PRIMARY KEY,
+                         name TEXT NOT NULL,
+                         account_id TEXT REFERENCES accounts(id) ON DELETE CASCADE,
+                         html_body TEXT NOT NULL DEFAULT '',
+                         text_body TEXT NOT NULL DEFAULT '',
+                         is_default_new INTEGER NOT NULL DEFAULT 0,
+                         is_default_reply INTEGER NOT NULL DEFAULT 0,
+                         updated_at INTEGER NOT NULL
+                     );
+                     INSERT INTO signatures (id, name, account_id, html_body, text_body, is_default_new, is_default_reply, updated_at)
+                     VALUES ('sig_pre20', 'Legacy Rich', NULL, '<p>Legacy</p>', 'Legacy', 1, 1, 1700000000);
+                     PRAGMA user_version = 19;",
+                )
+                .unwrap();
+        }
+
+        let store = StorageStore::open_file(&db_path).unwrap();
+        let ver: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, super::LATEST_SCHEMA_VERSION);
+
+        let existing = store.get_signature("sig_pre20").unwrap().expect("existing sig");
+        assert!(
+            existing.include_separator,
+            "existing signatures migrated from v19 must keep include_separator = true"
+        );
+
+        let new_html = store
+            .upsert_signature(&Signature {
+                id: "sig_post20".into(),
+                name: "Business HTML".into(),
+                account_id: None,
+                html_body: "<table><tr><td>Hello</td></tr></table>".into(),
+                text_body: "Hello".into(),
+                is_default_new: false,
+                is_default_reply: false,
+                include_separator: false,
+                updated_at: 0,
+            })
+            .unwrap();
+        assert!(!new_html.include_separator);
+        let reloaded = store.get_signature("sig_post20").unwrap().expect("new sig");
+        assert!(!reloaded.include_separator);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

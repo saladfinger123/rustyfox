@@ -57,7 +57,8 @@ const MIGRATION_0016: &str = include_str!("../../migrations/0016_search_cc_codes
 const MIGRATION_0017: &str = include_str!("../../migrations/0017_saved_searches.sql");
 const MIGRATION_0018: &str = include_str!("../../migrations/0018_folder_alignment.sql");
 const MIGRATION_0019: &str = include_str!("../../migrations/0019_sync_divergence.sql");
-const LATEST_SCHEMA_VERSION: i64 = 19;
+const MIGRATION_0020: &str = include_str!("../../migrations/0020_signature_separator.sql");
+const LATEST_SCHEMA_VERSION: i64 = 20;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
@@ -327,6 +328,17 @@ impl StorageStore {
                 if cur < 19 {
                     conn.execute_batch(MIGRATION_0019)?;
                     conn.execute_batch("PRAGMA user_version = 19;")?;
+                }
+                if cur < 20 {
+                    let has_col: bool = conn
+                        .prepare("PRAGMA table_info(signatures)")?
+                        .query_map([], |r| r.get::<_, String>(1))?
+                        .filter_map(Result::ok)
+                        .any(|col| col == "include_separator");
+                    if !has_col {
+                        conn.execute_batch(MIGRATION_0020)?;
+                    }
+                    conn.execute_batch("PRAGMA user_version = 20;")?;
                 }
                 Ok(())
             })();

@@ -7,8 +7,11 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags};
 use rustyfox_core::{
-    html::sanitize_imported_signature_html,
     mime::decode_mutf7_folder,
+    signature::{
+        LocalImageResolve, MAX_SIGNATURE_IMAGE_BYTES, decode_signature_html_bytes,
+        import_signature_html_with_resolver, parse_local_file_uri_path,
+    },
     vcard::{ParsedVcardContact, parse_vcard},
 };
 use uuid::Uuid;
@@ -1341,6 +1344,50 @@ fn resolve_mozilla_rel_path(profile_dir: &Path, raw: &str) -> Result<PathBuf, St
     resolve_jailed_path(profile_dir, candidate)
 }
 
+fn resolve_profile_signature_image(
+    profile_dir: &Path,
+    base_dir: &Path,
+    raw_src: &str,
+) -> LocalImageResolve {
+    let trimmed = raw_src.trim();
+    if trimmed.is_empty() || trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return LocalImageResolve::BlockedPath;
+    }
+
+    let candidate_path: PathBuf = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://")
+    {
+        let Some(local_str) = parse_local_file_uri_path(trimmed) else {
+            return LocalImageResolve::BlockedPath;
+        };
+        PathBuf::from(local_str)
+    } else {
+        let without_query = trimmed.split(['?', '#']).next().unwrap_or("");
+        let decoded = rustyfox_core::html::percent_decode_cid(without_query);
+        let rel = PathBuf::from(decoded.replace('/', "\\"));
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+        {
+            return LocalImageResolve::BlockedPath;
+        }
+        base_dir.join(rel)
+    };
+
+    match resolve_jailed_path(profile_dir, &candidate_path) {
+        Ok(safe_path) => {
+            match read_bounded_jailed_file(profile_dir, &safe_path, MAX_SIGNATURE_IMAGE_BYTES as u64)
+            {
+                Ok(bytes) => LocalImageResolve::Bytes(bytes),
+                Err(msg) if msg.contains("size limit") => LocalImageResolve::TooLarge,
+                Err(_) => LocalImageResolve::Missing,
+            }
+        }
+        Err(msg) if msg.contains("missing") => LocalImageResolve::Missing,
+        Err(_) => LocalImageResolve::BlockedPath,
+    }
+}
+
 fn extract_identity_signature(
     profile_dir: &Path,
     prefs: &PrefsMap,
@@ -1379,17 +1426,24 @@ fn extract_identity_signature(
         if let Some(sp) = sig_path
             && let Ok(bytes) = read_bounded_jailed_file(profile_dir, &sp, MAX_SIGNATURE_FILE_BYTES)
         {
-            let content = String::from_utf8_lossy(&bytes).trim().to_string();
+            let content = decode_signature_html_bytes(&bytes).trim().to_string();
             if !content.is_empty() {
                 let is_html = sp
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
                 if is_html {
-                    let clean_html = sanitize_imported_signature_html(&content);
-                    let plain = html_to_plain_signature(&clean_html);
-                    let opt_html = (!clean_html.trim().is_empty()).then_some(clean_html);
-                    return (plain, opt_html, false);
+                    let base_dir = sp.parent().unwrap_or(profile_dir);
+                    let res = import_signature_html_with_resolver(&content, |src| {
+                        resolve_profile_signature_image(profile_dir, base_dir, src)
+                    });
+                    for w in &res.warnings {
+                        if w == "blocked_unsafe_image_path" {
+                            push_unique_warning(warnings, "blocked_unsafe_signature_path");
+                        }
+                    }
+                    let opt_html = (!res.html_body.trim().is_empty()).then_some(res.html_body);
+                    return (res.text_body, opt_html, false);
                 }
                 return (content, None, false);
             }
@@ -1403,49 +1457,22 @@ fn extract_identity_signature(
                 .get_bool(&format!("mail.identity.{id_key}.htmlSigFormat"))
                 .unwrap_or(false);
             if is_html {
-                let clean_html = sanitize_imported_signature_html(trimmed);
-                let plain = html_to_plain_signature(&clean_html);
-                let opt_html = (!clean_html.trim().is_empty()).then_some(clean_html);
-                return (plain, opt_html, external_signature_skipped);
+                let res = import_signature_html_with_resolver(trimmed, |src| {
+                    resolve_profile_signature_image(profile_dir, profile_dir, src)
+                });
+                for w in &res.warnings {
+                    if w == "blocked_unsafe_image_path" {
+                        push_unique_warning(warnings, "blocked_unsafe_signature_path");
+                    }
+                }
+                let opt_html = (!res.html_body.trim().is_empty()).then_some(res.html_body);
+                return (res.text_body, opt_html, external_signature_skipped);
             }
             return (trimmed.to_string(), None, external_signature_skipped);
         }
     }
 
     (String::new(), None, external_signature_skipped)
-}
-
-fn html_to_plain_signature(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    let mut tag_buf = String::new();
-    for ch in html.chars() {
-        if ch == '<' {
-            in_tag = true;
-            tag_buf.clear();
-            continue;
-        }
-        if ch == '>' && in_tag {
-            in_tag = false;
-            let t = tag_buf.trim().to_ascii_lowercase();
-            if t == "br" || t.starts_with("br ") || t == "br/" || t == "/p" || t == "/div" {
-                out.push('\n');
-            }
-            continue;
-        }
-        if in_tag {
-            tag_buf.push(ch);
-        } else {
-            out.push(ch);
-        }
-    }
-    out.replace("&nbsp;", " ")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .trim()
-        .to_string()
 }
 
 // ---------------------------------------------------------------------------

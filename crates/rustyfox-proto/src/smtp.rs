@@ -145,22 +145,13 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
 
     let body_multipart = match (&mail.html_body, inline_atts.is_empty()) {
         (Some(html), false) => {
-            let alt = MultiPart::alternative()
-                .singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_PLAIN)
-                        .body(mail.text_body.clone()),
-                )
-                .singlepart(
-                    SinglePart::builder()
-                        .header(ContentType::TEXT_HTML)
-                        .body(html.clone()),
-                );
-            let mut related = MultiPart::related().multipart(alt);
+            let mut related = MultiPart::related().singlepart(
+                SinglePart::builder()
+                    .header(ContentType::TEXT_HTML)
+                    .body(html.clone()),
+            );
+            let mut seen_cids = std::collections::HashSet::new();
             for att in &inline_atts {
-                let ct = ContentType::parse(&att.content_type).unwrap_or_else(|_| {
-                    ContentType::parse("application/octet-stream").expect("fallback ct")
-                });
                 let cid = att
                     .content_id
                     .as_deref()
@@ -168,10 +159,25 @@ pub fn build_mime_message(mail: &OutgoingEmail) -> Result<Message, SmtpError> {
                     .trim()
                     .trim_matches(['<', '>'])
                     .to_string();
+                let cid_key = cid.to_ascii_lowercase();
+                if cid_key.is_empty() || !seen_cids.insert(cid_key) {
+                    continue;
+                }
+                let ct = ContentType::parse(&att.content_type).unwrap_or_else(|_| {
+                    ContentType::parse("application/octet-stream").expect("fallback ct")
+                });
                 let part = Attachment::new_inline(cid).body(att.bytes.clone(), ct);
                 related = related.singlepart(part);
             }
-            Some(related)
+            Some(
+                MultiPart::alternative()
+                    .singlepart(
+                        SinglePart::builder()
+                            .header(ContentType::TEXT_PLAIN)
+                            .body(mail.text_body.clone()),
+                    )
+                    .multipart(related),
+            )
         }
         (Some(html), true) => Some(
             MultiPart::alternative()
@@ -833,5 +839,95 @@ mod tests {
         assert!(!is_loopback_smtp_host("10.0.0.1"));
         assert!(!is_loopback_smtp_host("8.8.8.8"));
         assert!(!is_loopback_smtp_host(""));
+    }
+
+    #[test]
+    fn rich_business_signature_mime_deduplicates_cid_and_round_trips_cleanly() {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&120u32.to_be_bytes());
+        png.extend_from_slice(&40u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+
+        let cid = "siglogo_abc@rustyfox.local";
+        let sig_html = format!(
+            r##"<p>Please review the attached schedule.</p><div><table cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff"><tr><td valign="top"><img src="cid:{cid}" width="120" height="40" alt="Northstar"></td><td style="padding-left:14px; color:#1f2937;"><b>Lin Chen</b><br><a href="https://northstar.example.com">northstar.example.com</a></td></tr></table></div>"##
+        );
+        let text_body = "Please review the attached schedule.\n\nLin Chen\nnorthstar.example.com";
+
+        // Intentionally pass duplicate inline attachments with same CID (different case/brackets)
+        let msg = build_mime_message(&OutgoingEmail {
+            from: "Lin Chen <lin@northstar.example.com>".into(),
+            to: vec!["Alex Rivera <alex@beacon.example.com>".into()],
+            subject: "Q2 Schedule".into(),
+            text_body: text_body.into(),
+            html_body: Some(sig_html),
+            attachments: vec![
+                OutgoingAttachment {
+                    filename: "logo.png".into(),
+                    content_type: "image/png".into(),
+                    bytes: png.clone(),
+                    content_id: Some(cid.into()),
+                    is_inline: true,
+                },
+                OutgoingAttachment {
+                    filename: "logo-dup.png".into(),
+                    content_type: "image/png".into(),
+                    bytes: png.clone(),
+                    content_id: Some(format!("<{}>", cid.to_uppercase())),
+                    is_inline: true,
+                },
+            ],
+            ..OutgoingEmail::default()
+        })
+        .expect("build business signature mime");
+
+        let raw_bytes = msg.formatted();
+        let raw_str = String::from_utf8_lossy(&raw_bytes);
+        assert!(raw_str.contains("multipart/alternative"));
+        assert!(raw_str.contains("multipart/related"));
+        assert!(!raw_str.contains("multipart/mixed"));
+
+        let parsed = parse_eml_bytes(
+            &raw_bytes,
+            ParseEmlParams {
+                id: "m_sig_e2e".into(),
+                account_id: "acc_sig",
+                folder_id: "sent",
+                imap_uid: None,
+                eml_rel_path: "Mail/acc_sig/Sent/2026-12/sig.eml".into(),
+                content_sha256: "sha".into(),
+                is_read: true,
+                is_starred: false,
+            },
+        );
+        assert!(!parsed.header.has_attachment, "inline logo must not flag has_attachment");
+        assert_eq!(parsed.attachments.len(), 1, "duplicate CID logo must be attached once");
+        assert!(parsed.attachments[0].is_inline);
+        assert_eq!(
+            parsed.attachments[0]
+                .content_id
+                .as_deref()
+                .map(|c| c.trim_matches(['<', '>'])),
+            Some(cid)
+        );
+        let (_, extracted_bytes) =
+            extract_attachment_bytes(&raw_bytes, parsed.attachments[0].part_index)
+                .expect("extract inline png");
+        assert_eq!(extracted_bytes, png);
+
+        let parsed_html = parsed.html_body.as_deref().expect("html body");
+        assert!(parsed_html.contains(r#"cellpadding="0""#));
+        assert!(parsed_html.contains(r#"width="120""#));
+        assert!(parsed_html.contains(r#"height="40""#));
+        assert!(parsed_html.contains(&format!("cid:{cid}")));
+        assert!(parsed_html.contains("https://northstar.example.com"));
+        assert!(parsed.text_body.contains("Lin Chen"));
+        assert!(parsed.text_body.contains("northstar.example.com"));
     }
 }
