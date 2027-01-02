@@ -11,12 +11,30 @@ fn sanitize_style_declaration_list(raw_style: &str) -> String {
         if trimmed.is_empty() {
             continue;
         }
+        // Reject CSS backslash escapes, inline comments, and control characters before
+        // `cssparser` can unescape tokens like `\75 rl(...)` or `u/*x*/rl(...)`.
+        if trimmed.contains('\\')
+            || trimmed.contains("/*")
+            || trimmed.contains("*/")
+            || trimmed
+                .bytes()
+                .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        {
+            continue;
+        }
         let lower = trimmed.to_ascii_lowercase();
-        if lower.contains("expression(")
-            || lower.contains("javascript:")
-            || lower.contains("-moz-binding")
-            || lower.contains("behavior:")
-            || lower.contains("image-set(")
+        let compact: String = lower
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if compact.contains("expression(")
+            || compact.contains("javascript:")
+            || compact.contains("vbscript:")
+            || compact.contains("-moz-binding")
+            || compact.contains("behavior:")
+            || compact.contains("image-set(")
+            || compact.contains("@import")
+            || compact.contains("src(")
         {
             continue;
         }
@@ -749,6 +767,35 @@ mod tests {
             durations[2] < std::time::Duration::from_millis(500) && (t_large / t_small) < 15.0,
             "preheader inlining scaling exceeded linear bound: scales={scales:?}, durations={durations:?}"
         );
+    }
+
+    #[test]
+    fn style_sanitizer_blocks_css_escape_and_comment_obfuscated_urls() {
+        let cases = [
+            r#"<p style="background: \75 rl('https://remote.example/a.png'); color: #112233;">A</p>"#,
+            r#"<p style="background: u\72 l('https://remote.example/b.png'); color: #112233;">B</p>"#,
+            r#"<p style="background: \000075rl(https://remote.example/c.png); color: #112233;">C</p>"#,
+            r#"<p style="background: u/*split*/rl('https://remote.example/d.png'); color: #112233;">D</p>"#,
+            r#"<p style="background: \69 mage-set('https://remote.example/e.png' 1x); color: #112233;">E</p>"#,
+        ];
+        for raw in cases {
+            let clean = sanitize_email_html(raw);
+            let lower = clean.to_ascii_lowercase();
+            assert!(
+                !lower.contains("remote.example") && !lower.contains("url("),
+                "obfuscated CSS url leaked: raw={raw} -> clean={clean}"
+            );
+            assert!(
+                lower.contains("color:#112233") || lower.contains("color: #112233"),
+                "safe sibling declaration should remain: raw={raw} -> clean={clean}"
+            );
+        }
+
+        // Legitimate inline `cid:` background URLs must still pass.
+        let valid_cid = r#"<div style="background: url(cid:banner@rf); color: #223344;">OK</div>"#;
+        let clean_cid = sanitize_email_html(valid_cid);
+        assert!(clean_cid.contains("cid:banner@rf"));
+        assert!(clean_cid.contains("color:#223344") || clean_cid.contains("color: #223344"));
     }
 
     proptest::proptest! {
