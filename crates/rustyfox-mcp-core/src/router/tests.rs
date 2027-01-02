@@ -2761,3 +2761,157 @@ use uuid::Uuid;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn resolve_sync_divergence_rechecks_policy_and_account_after_approval() {
+        use crate::{WritePermission, save_policy};
+        use rustyfox_core::model::DivergenceKind;
+        let dir = std::env::temp_dir().join(format!(
+            "rustyfox_mcp_div_recheck_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("mcp_policy.toml");
+        let broker = McpApprovalBroker::new();
+        let ctx = McpContext::new(dir.clone(), policy_path.clone(), "http")
+            .with_approval_broker(broker.clone());
+        seed_two_accounts(&ctx);
+
+        {
+            let (store, _) = ctx.open_stores().unwrap();
+            store
+                .upsert_folder_sync_divergence(
+                    "acc1",
+                    "fld_acc1_inbox",
+                    DivergenceKind::ServerEmpty,
+                    1,
+                    0,
+                    &["m_acc1".to_string()],
+                )
+                .unwrap();
+        }
+
+        // Case 1: allow_delete disabled during approval wait for accept_server
+        let mut pol = McpPolicy::default();
+        pol.permissions.allow_delete = WritePermission::Ask;
+        pol.permissions.allow_move_archive_label = true;
+        save_policy(&policy_path, &pol).unwrap();
+
+        let ctx1 = ctx.clone();
+        let t1 = tokio::spawn(async move {
+            call_tool(
+                &ctx1,
+                1,
+                "resolve_sync_divergence",
+                json!({ "folder_id": "fld_acc1_inbox", "action": "accept_server" }),
+            )
+            .await
+        });
+        let p1 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let mut pol_revoked = pol.clone();
+        pol_revoked.permissions.allow_delete = WritePermission::Deny;
+        save_policy(&policy_path, &pol_revoked).unwrap();
+        broker
+            .resolve(&p1[0].request_id, &p1[0].content_hash, true)
+            .unwrap();
+        let r1 = t1.await.unwrap();
+        assert_eq!(
+            r1["result"]["isError"], true,
+            "accept_server must be denied when allow_delete is revoked during approval: {r1}"
+        );
+
+        // Case 2: allow_move_archive_label disabled during approval wait for keep_local_archive
+        save_policy(&policy_path, &pol).unwrap();
+        let ctx2 = ctx.clone();
+        let t2 = tokio::spawn(async move {
+            call_tool(
+                &ctx2,
+                2,
+                "resolve_sync_divergence",
+                json!({ "folder_id": "fld_acc1_inbox", "action": "keep_local_archive" }),
+            )
+            .await
+        });
+        let p2 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let mut pol_no_move = pol.clone();
+        pol_no_move.permissions.allow_move_archive_label = false;
+        save_policy(&policy_path, &pol_no_move).unwrap();
+        broker
+            .resolve(&p2[0].request_id, &p2[0].content_hash, true)
+            .unwrap();
+        let r2 = t2.await.unwrap();
+        assert_eq!(
+            r2["result"]["isError"], true,
+            "keep_local_archive must be denied when allow_move_archive_label is revoked: {r2}"
+        );
+
+        // Case 3: account removed from allowed_accounts during approval wait
+        save_policy(&policy_path, &pol).unwrap();
+        let ctx3 = ctx.clone();
+        let t3 = tokio::spawn(async move {
+            call_tool(
+                &ctx3,
+                3,
+                "resolve_sync_divergence",
+                json!({ "folder_id": "fld_acc1_inbox", "action": "accept_server" }),
+            )
+            .await
+        });
+        let p3 = loop {
+            let p = broker.list_pending();
+            if !p.is_empty() {
+                break p;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let mut pol_other_acct = pol.clone();
+        pol_other_acct.limits.allowed_accounts = vec!["acc2".into()];
+        save_policy(&policy_path, &pol_other_acct).unwrap();
+        broker
+            .resolve(&p3[0].request_id, &p3[0].content_hash, true)
+            .unwrap();
+        let r3 = t3.await.unwrap();
+        assert_eq!(
+            r3["result"]["isError"], true,
+            "accept_server must be denied when account is removed from allowed_accounts: {r3}"
+        );
+
+        // Verify divergence is still intact and denial audit entries were written.
+        let (store, _) = ctx.open_stores().unwrap();
+        assert!(
+            store
+                .get_folder_sync_divergence("fld_acc1_inbox")
+                .unwrap()
+                .is_some(),
+            "divergence must remain unresolved after post-approval denials"
+        );
+        let logs = store.list_mcp_audit_log(20).unwrap();
+        let denied_reasons: Vec<&str> = logs
+            .iter()
+            .filter(|e| e.tool_name == "resolve_sync_divergence" && !e.allowed)
+            .map(|e| e.detail.as_str())
+            .collect();
+        assert!(
+            denied_reasons.contains(&"policy_changed_during_approval"),
+            "expected policy_changed_during_approval audit entry, got {denied_reasons:?}"
+        );
+        assert!(
+            denied_reasons.contains(&"account_disallowed_during_approval"),
+            "expected account_disallowed_during_approval audit entry, got {denied_reasons:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
