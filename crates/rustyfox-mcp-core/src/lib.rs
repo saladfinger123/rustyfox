@@ -25,7 +25,7 @@ pub use policy::{
 };
 pub use router::{
     McpContext, RustyFoxMcpServer, handle_jsonrpc_line, handle_jsonrpc_value,
-    handle_jsonrpc_value_compat,
+    handle_jsonrpc_value_compat, tool_definitions,
 };
 pub use skill::{
     MAX_INSTRUCTIONS_CHARS, MCP_SERVER_INSTRUCTIONS, RUSTYFOX_SKILL_NAME, RUSTYFOX_SKILL_URI,

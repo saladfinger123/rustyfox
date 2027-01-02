@@ -40,6 +40,7 @@ use crate::{
 mod authz;
 mod resources;
 pub(crate) mod schema;
+pub use schema::tool_definitions;
 mod tools_async;
 mod tools_sync;
 

@@ -497,19 +497,7 @@ fn is_send_tool(req: &Value) -> bool {
     )
 }
 
-fn classify_request_safety(req: &Value) -> RequestSafety {
-    let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
-    if method != "tools/call" {
-        return RequestSafety::ReadOnly;
-    }
-    if is_send_tool(req) {
-        return RequestSafety::SendTool;
-    }
-    let name = req
-        .get("params")
-        .and_then(|p| p.get("name"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+fn classify_tool_safety_explicit(name: &str, args: Option<&Value>) -> Option<RequestSafety> {
     match name {
         "list_accounts"
         | "list_folders"
@@ -519,22 +507,103 @@ fn classify_request_safety(req: &Value) -> RequestSafety {
         | "list_labels"
         | "list_filters"
         | "list_drafts"
-        | "get_draft" => RequestSafety::ReadOnly,
+        | "get_draft"
+        | "list_sync_divergences" => Some(RequestSafety::ReadOnly),
         "extract_attachment" => {
-            let has_output_path = req
-                .get("params")
-                .and_then(|p| p.get("arguments"))
+            let has_output_path = args
                 .and_then(|a| a.get("output_path"))
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
             if has_output_path {
-                RequestSafety::WriteTool
+                Some(RequestSafety::WriteTool)
             } else {
-                RequestSafety::ReadOnly
+                Some(RequestSafety::ReadOnly)
             }
         }
-        _ => RequestSafety::WriteTool,
+        "send_email" | "reply_email" | "forward_email" => Some(RequestSafety::SendTool),
+        "create_draft"
+        | "create_reply_draft"
+        | "update_draft"
+        | "set_message_flags"
+        | "move_message"
+        | "archive_message"
+        | "manage_labels"
+        | "delete_message"
+        | "sync_now"
+        | "resolve_sync_divergence" => Some(RequestSafety::WriteTool),
+        _ => None,
     }
+}
+
+fn classify_request_safety(req: &Value) -> RequestSafety {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or_default();
+    if method != "tools/call" {
+        return RequestSafety::ReadOnly;
+    }
+    let name = req
+        .get("params")
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let args = req.get("params").and_then(|p| p.get("arguments"));
+    classify_tool_safety_explicit(name, args).unwrap_or(RequestSafety::WriteTool)
+}
+
+fn format_uncertain_dispatch_error(
+    safety: RequestSafety,
+    tool_name: Option<&str>,
+    err: &str,
+) -> String {
+    match safety {
+        RequestSafety::SendTool => format!(
+            "Desktop MCP proxy timed out or disconnected after dispatching send request; \
+             the email may already have been sent or queued in Outbox. \
+             Do NOT automatically retry — check Sent/Outbox and audit logs before taking further action: {err}"
+        ),
+        RequestSafety::WriteTool => {
+            let label = tool_name.unwrap_or("write tool");
+            format!(
+                "Desktop MCP proxy timed out or disconnected after dispatching `{label}`; \
+                 the operation may still be running or may already have completed in RustyFox Desktop. \
+                 Do NOT blindly retry — inspect current mailbox/divergence state before taking further action: {err}"
+            )
+        }
+        RequestSafety::ReadOnly => format!(
+            "Desktop MCP proxy failed after request dispatch (not retrying automatically): {err}"
+        ),
+    }
+}
+
+async fn estimate_merge_upload_hint(ctx: &McpContext, req: &Value) -> Option<(u32, u64)> {
+    if req.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = req.get("params")?;
+    if params.get("name").and_then(Value::as_str) != Some("resolve_sync_divergence") {
+        return None;
+    }
+    let args = params.get("arguments")?;
+    if matches!(
+        args.get("action").and_then(Value::as_str),
+        Some("accept_server" | "keep_local_archive")
+    ) {
+        return None;
+    }
+    let folder_id = args
+        .get("folder_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let ctx_clone = ctx.clone();
+    tokio::task::spawn_blocking(move || {
+        let (store, _) = ctx_clone.open_stores_checked().ok()?;
+        let preview = store.preview_divergence_merge(&folder_id).ok()?;
+        Some((preview.uploadable_count, preview.uploadable_bytes))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn reconnect_probe_interval() -> Duration {
@@ -758,12 +827,15 @@ impl DynamicBridge {
         }
 
         if self.proxy_active {
+            let merge_hint = estimate_merge_upload_hint(ctx, &req).await;
+            let req_timeout =
+                proxy_timeout_for_request_with_hint(&req, approval_timeout_secs, merge_hint);
             let outcome = forward_to_desktop_http(
                 &desktop_addr,
                 self.bearer_token.as_deref(),
                 self.session.session_id.as_deref(),
                 trimmed,
-                proxy_timeout_for_request(&req, approval_timeout_secs),
+                req_timeout,
             )
             .await;
 
@@ -842,15 +914,17 @@ impl DynamicBridge {
                     // Request bytes were already dispatched to Desktop; execution state is uncertain.
                     // NEVER retry and NEVER fall back locally (especially for send/write tools).
                     self.reset_proxy_session();
+                    let tool_name = req
+                        .get("params")
+                        .and_then(|p| p.get("name"))
+                        .and_then(Value::as_str);
                     return if is_notification {
                         None
                     } else {
                         Some(jsonrpc_error(
                             id_val,
                             -32003,
-                            format!(
-                                "Desktop MCP proxy failed after request dispatch (not retrying): {err}"
-                            ),
+                            format_uncertain_dispatch_error(safety, tool_name, &err),
                         ))
                     };
                 }
@@ -914,27 +988,88 @@ impl DynamicBridge {
     }
 }
 
-fn proxy_timeout_for_request(req: &Value, approval_timeout_secs: u32) -> Duration {
+fn proxy_timeout_for_tool_explicit(
+    name: &str,
+    args: Option<&Value>,
+    approval_timeout_secs: u32,
+    merge_hint: Option<(u32, u64)>,
+) -> Option<Duration> {
     let approval_wait = u64::from(approval_timeout_secs.clamp(15, 300));
-    if is_send_tool(req) {
-        return Duration::from_secs(approval_wait + 95);
+    match name {
+        "send_email" | "reply_email" | "forward_email" => {
+            Some(Duration::from_secs(approval_wait + 95))
+        }
+        "delete_message" | "move_message" => Some(Duration::from_secs(approval_wait + 35)),
+        "resolve_sync_divergence" => {
+            let action = args
+                .and_then(|a| a.get("action"))
+                .and_then(Value::as_str)
+                .unwrap_or("merge_upload");
+            match action {
+                "accept_server" | "keep_local_archive" => {
+                    Some(Duration::from_secs(approval_wait + 180))
+                }
+                _ => {
+                    // Bulk IMAP APPEND upload can span hundreds/thousands of `.eml` messages.
+                    // Scale conservatively by item count and total bytes when preview data is
+                    // available (10 min floor, 60 min cap), or fall back to a 30 min budget.
+                    let upload_budget_secs = match merge_hint {
+                        Some((count, bytes)) => {
+                            let per_msg = u64::from(count).saturating_mul(5);
+                            let by_size = bytes / (64 * 1024);
+                            per_msg.saturating_add(by_size).clamp(600, 3_600)
+                        }
+                        None => 1_800,
+                    };
+                    Some(Duration::from_secs(approval_wait + upload_budget_secs))
+                }
+            }
+        }
+        "sync_now" => Some(Duration::from_secs(120)),
+        "list_accounts"
+        | "list_folders"
+        | "search_messages"
+        | "get_message"
+        | "get_thread"
+        | "extract_attachment"
+        | "create_draft"
+        | "create_reply_draft"
+        | "update_draft"
+        | "list_drafts"
+        | "get_draft"
+        | "set_message_flags"
+        | "archive_message"
+        | "list_labels"
+        | "list_filters"
+        | "manage_labels"
+        | "list_sync_divergences" => Some(Duration::from_secs(30)),
+        _ => None,
     }
-    if req.get("method").and_then(Value::as_str) == Some("tools/call") {
-        match req
+}
+
+fn proxy_timeout_for_request_with_hint(
+    req: &Value,
+    approval_timeout_secs: u32,
+    merge_hint: Option<(u32, u64)>,
+) -> Duration {
+    if req.get("method").and_then(Value::as_str) == Some("tools/call")
+        && let Some(name) = req
             .get("params")
             .and_then(|p| p.get("name"))
             .and_then(Value::as_str)
+    {
+        let args = req.get("params").and_then(|p| p.get("arguments"));
+        if let Some(dur) =
+            proxy_timeout_for_tool_explicit(name, args, approval_timeout_secs, merge_hint)
         {
-            Some("delete_message" | "move_message") => {
-                return Duration::from_secs(approval_wait + 35);
-            }
-            Some("sync_now") => {
-                return Duration::from_secs(120);
-            }
-            _ => {}
+            return dur;
         }
     }
     Duration::from_secs(30)
+}
+
+fn proxy_timeout_for_request(req: &Value, approval_timeout_secs: u32) -> Duration {
+    proxy_timeout_for_request_with_hint(req, approval_timeout_secs, None)
 }
 
 #[cfg(test)]
@@ -1013,13 +1148,18 @@ async fn process_stdio_line(
             }
         }
         ProxyOutcome::IoOrTimeoutAfterSend(err) => {
+            let safety = classify_request_safety(&req);
+            let tool_name = req
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str);
             if is_notification {
                 None
             } else {
                 Some(jsonrpc_error(
                     id_val,
                     -32003,
-                    format!("Desktop MCP proxy failed after request dispatch (not retrying): {err}"),
+                    format_uncertain_dispatch_error(safety, tool_name, &err),
                 ))
             }
         }
@@ -1553,5 +1693,89 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_registered_tools_match_proxy_safety_and_timeout_rules() {
+        let tools = rustyfox_mcp_core::tool_definitions();
+        assert!(!tools.is_empty(), "tool_definitions must not be empty");
+        for tool in &tools {
+            let name = tool.name.as_ref();
+            let safety = classify_tool_safety_explicit(name, None).unwrap_or_else(|| {
+                panic!("registered MCP tool `{name}` missing explicit safety classification")
+            });
+            let timeout =
+                proxy_timeout_for_tool_explicit(name, None, 55, None).unwrap_or_else(|| {
+                    panic!("registered MCP tool `{name}` missing explicit proxy timeout")
+                });
+            assert!(timeout >= Duration::from_secs(30));
+
+            if tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                == Some(true)
+            {
+                assert_eq!(
+                    safety,
+                    RequestSafety::ReadOnly,
+                    "read-only tool `{name}` must be classified as ReadOnly"
+                );
+            }
+        }
+
+        // Verify resolve_sync_divergence timeouts scale for bulk merge_upload and exceed approval wait.
+        let req_merge = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "resolve_sync_divergence",
+                "arguments": { "folder_id": "f1", "action": "merge_upload" }
+            }
+        });
+        assert_eq!(
+            proxy_timeout_for_request(&req_merge, 55),
+            Duration::from_secs(55 + 1_800)
+        );
+        // Small batch uses 10-min floor; huge batch scales up to 60-min cap.
+        assert_eq!(
+            proxy_timeout_for_request_with_hint(&req_merge, 55, Some((10, 1024 * 1024))),
+            Duration::from_secs(55 + 600)
+        );
+        assert_eq!(
+            proxy_timeout_for_request_with_hint(&req_merge, 55, Some((500, 200 * 1024 * 1024))),
+            Duration::from_secs(55 + 3_600)
+        );
+
+        let req_accept = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "resolve_sync_divergence",
+                "arguments": { "folder_id": "f1", "action": "accept_server" }
+            }
+        });
+        assert_eq!(
+            proxy_timeout_for_request(&req_accept, 55),
+            Duration::from_secs(55 + 180)
+        );
+
+        // Uncertain post-dispatch timeout message must warn not to blindly retry.
+        let write_msg = format_uncertain_dispatch_error(
+            RequestSafety::WriteTool,
+            Some("resolve_sync_divergence"),
+            "upstream response timeout",
+        );
+        assert!(write_msg.contains("may still be running"));
+        assert!(write_msg.contains("Do NOT blindly retry"));
+
+        let send_msg = format_uncertain_dispatch_error(
+            RequestSafety::SendTool,
+            Some("send_email"),
+            "upstream response timeout",
+        );
+        assert!(send_msg.contains("Do NOT automatically retry"));
     }
 }
