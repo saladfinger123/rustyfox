@@ -244,14 +244,28 @@ fn ensure_target_account(store: &StorageStore, opts: &ImportOptions) -> Result<S
     Ok(acct_id)
 }
 
-#[cfg(windows)]
-pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
+/// Pure Windows reparse-point classifier matching Win32 `IsReparseTagNameSurrogate`
+/// (`reparse_tag & 0x2000_0000 != 0`) and Rust stdlib's `FileType::new` in
+/// `library/std/src/sys/fs/windows.rs`.
+///
+/// Only name-surrogate reparse points (symlinks `0xA000_000C`, directory junctions/mount points
+/// `0xA000_0003`) redirect traversal to another target. Non-name-surrogate reparse points such as
+/// OneDrive cloud placeholders (`0x9000_*01A`), WOF compression (`0x8000_0017`), and NTFS
+/// deduplication (`0x8000_0013`) stay inside the current tree and must not be skipped.
+#[cfg(any(windows, test))]
+pub(crate) fn is_name_surrogate_reparse_point(file_attributes: u32, reparse_tag: u32) -> bool {
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    const IO_REPARSE_TAG_NAME_SURROGATE_BIT: u32 = 0x2000_0000;
+    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && (reparse_tag & IO_REPARSE_TAG_NAME_SURROGATE_BIT) != 0
 }
 
-#[cfg(not(windows))]
+/// Returns `true` for symbolic links and (on Windows) name-surrogate reparse points such as
+/// NTFS directory junctions, while permitting non-name-surrogate reparse points (OneDrive cloud
+/// files/folders, WOF compression, deduplication).
+///
+/// On Windows, Rust's `std::fs::FileType::is_symlink()` evaluates
+/// `FILE_ATTRIBUTE_REPARSE_POINT && (reparse_tag & 0x2000_0000 != 0)`.
 pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
@@ -3120,5 +3134,43 @@ mod tests {
             let _ = std::fs::remove_dir(link);
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reparse_tag_classifier_blocks_name_surrogates_and_allows_cloud_and_wof() {
+        const FILE_ATTR_DIR_REPARSE: u32 = 0x0010 | 0x0400;
+        const FILE_ATTR_FILE_REPARSE: u32 = 0x0020 | 0x0400;
+        const FILE_ATTR_REGULAR: u32 = 0x0020;
+
+        // Name-surrogate reparse tags (path redirects) must be blocked.
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003; // NTFS junction / volume mount
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        assert!(is_name_surrogate_reparse_point(FILE_ATTR_DIR_REPARSE, IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_name_surrogate_reparse_point(FILE_ATTR_DIR_REPARSE, IO_REPARSE_TAG_SYMLINK));
+        assert!(is_name_surrogate_reparse_point(FILE_ATTR_FILE_REPARSE, IO_REPARSE_TAG_SYMLINK));
+
+        // Non-name-surrogate tags (OneDrive cloud placeholders, WOF, Dedup, custom non-surrogate)
+        // must NOT be treated as redirects.
+        for non_surrogate_tag in [
+            0x9000_001A, // IO_REPARSE_TAG_CLOUD
+            0x9000_101A, // IO_REPARSE_TAG_CLOUD_1
+            0x9000_601A, // IO_REPARSE_TAG_CLOUD_6
+            0x8000_0017, // IO_REPARSE_TAG_WOF
+            0x8000_0013, // IO_REPARSE_TAG_DEDUP
+            0x8000_001B, // IO_REPARSE_TAG_APPEXECLINK
+            0x0000_0042, // Custom non-Microsoft non-surrogate tag
+        ] {
+            assert!(
+                !is_name_surrogate_reparse_point(FILE_ATTR_DIR_REPARSE, non_surrogate_tag),
+                "non-surrogate dir reparse tag 0x{non_surrogate_tag:08X} must be allowed"
+            );
+            assert!(
+                !is_name_surrogate_reparse_point(FILE_ATTR_FILE_REPARSE, non_surrogate_tag),
+                "non-surrogate file reparse tag 0x{non_surrogate_tag:08X} must be allowed"
+            );
+        }
+
+        // Regular files without FILE_ATTRIBUTE_REPARSE_POINT are never treated as reparse links.
+        assert!(!is_name_surrogate_reparse_point(FILE_ATTR_REGULAR, IO_REPARSE_TAG_SYMLINK));
     }
 }
