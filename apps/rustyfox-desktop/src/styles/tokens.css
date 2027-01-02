@@ -9311,8 +9311,9 @@ select option,
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px 12px;
-  padding: 8px 12px;
-  margin-bottom: 12px;
+  padding: 9px 12px;
+  margin-top: 12px;
+  margin-bottom: 16px;
   border-radius: 8px;
   border: 1px solid var(--edge);
   background: var(--surface-1);
@@ -9327,9 +9328,16 @@ select option,
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex: 1 1 220px;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--ink-primary);
+}
+
+.rf-followup-inline-text svg {
+  flex-shrink: 0;
 }
 
 .rf-followup-inline-bar.is-due .rf-followup-inline-text {
@@ -9339,7 +9347,9 @@ select option,
 .rf-followup-inline-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .rf-interrupted-outbox-subj-row {
