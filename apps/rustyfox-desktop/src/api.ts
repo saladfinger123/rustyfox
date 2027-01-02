@@ -1225,6 +1225,12 @@ export const api = {
     }
   },
 
+  async setTaskbarBadgeMode(mode: "count" | "dot" | "off"): Promise<void> {
+    if (isTauriRuntime()) {
+      await commands.setTaskbarBadgeMode(mode);
+    }
+  },
+
   async sendTestNotification(): Promise<void> {
     if (isTauriRuntime()) {
       await commands.sendTestNotification();

@@ -44,6 +44,7 @@ import type {
   ShortcutScheme,
   Signature,
   SignatureFocusTarget,
+  TaskbarBadgeMode,
   ThemePreference,
   UndoSendSecs,
   UpdateCheckResult,
@@ -80,6 +81,7 @@ interface SettingsTabProps {
   undoSendSecs: UndoSendSecs;
   closeToTray: boolean;
   desktopNotifications: boolean;
+  taskbarBadgeMode?: TaskbarBadgeMode;
   autoCheckUpdates: boolean;
   defaultSendAccountId: string | null;
   hasDirtyComposeTabs?: boolean;
@@ -103,6 +105,7 @@ interface SettingsTabProps {
   onSetUndoSendSecs: (v: UndoSendSecs) => void;
   onSetCloseToTray: (v: boolean) => void;
   onSetDesktopNotifications: (v: boolean) => void;
+  onSetTaskbarBadgeMode?: (v: TaskbarBadgeMode) => void;
   onSetAutoCheckUpdates: (v: boolean) => void;
   onSetDefaultSendAccountId: (v: string | null) => void;
   onUnhideFolder?: (accountId: string, folderId: string) => void;
@@ -236,6 +239,7 @@ export function SettingsTab({
   undoSendSecs,
   closeToTray,
   desktopNotifications,
+  taskbarBadgeMode = "count",
   autoCheckUpdates,
   defaultSendAccountId,
   hasDirtyComposeTabs = false,
@@ -259,6 +263,7 @@ export function SettingsTab({
   onSetUndoSendSecs,
   onSetCloseToTray,
   onSetDesktopNotifications,
+  onSetTaskbarBadgeMode,
   onSetAutoCheckUpdates,
   onSetDefaultSendAccountId,
   onUnhideFolder,
@@ -486,6 +491,8 @@ export function SettingsTab({
   const showFontSizeRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwFontSize"));
   const showTrayRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwTray"));
   const showNotifyRow = (isSearching || section === "general") && matchesKeyword(t("settings.kwNotify"));
+  const showTaskbarBadgeRow =
+    (isSearching || section === "general") && matchesKeyword(t("settings.kwTaskbarBadge"));
   const hiddenEntries = useMemo(() => {
     const out: Array<{ account: Account; folder: Folder }> = [];
     for (const acct of accounts) {
@@ -546,6 +553,7 @@ export function SettingsTab({
     showFontSizeRow ||
     showTrayRow ||
     showNotifyRow ||
+    showTaskbarBadgeRow ||
     showHiddenFoldersRow;
   const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
   const anySignaturesVisible = showSignaturesSection;
@@ -920,6 +928,39 @@ export function SettingsTab({
                           label={t("settings.notifyTitle")}
                           onToggle={onSetDesktopNotifications}
                         />
+                      </div>
+                    </div>
+                  )}
+
+                  {showTaskbarBadgeRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">{t("settings.taskbarBadgeTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.taskbarBadgeDesc")}</span>
+                      </div>
+                      <div
+                        className="rf-segmented"
+                        role="radiogroup"
+                        aria-label={t("settings.taskbarBadgeTitle")}
+                      >
+                        {(
+                          [
+                            ["count", t("settings.taskbarBadgeCount")],
+                            ["dot", t("settings.taskbarBadgeDot")],
+                            ["off", t("settings.taskbarBadgeOff")],
+                          ] as const
+                        ).map(([mode, label]) => (
+                          <button
+                            key={mode}
+                            type="button"
+                            role="radio"
+                            aria-checked={taskbarBadgeMode === mode}
+                            className="rf-segmented-btn"
+                            onClick={() => onSetTaskbarBadgeMode?.(mode)}
+                          >
+                            {label}
+                          </button>
+                        ))}
                       </div>
                     </div>
                   )}

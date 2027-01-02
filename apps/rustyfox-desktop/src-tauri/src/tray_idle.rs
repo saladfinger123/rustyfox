@@ -202,6 +202,7 @@ pub(crate) fn update_tray_tooltip(app: &tauri::AppHandle, unread_total: u32) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(format_tray_tooltip(unread_total, is_zh)));
     }
+    crate::taskbar_badge::apply_taskbar_badge(app, unread_total, false);
 }
 
 pub(crate) fn compute_total_unread(pool: &StoragePool) -> u32 {
@@ -230,6 +231,14 @@ pub(crate) fn reveal_main_window(app: &tauri::AppHandle) {
         let _ = win.show();
         let _ = win.set_focus();
     }
+    // Windows recreates the taskbar button when a window is restored from tray;
+    // reapply immediately and once more shortly after Explorer attaches the button.
+    crate::taskbar_badge::reapply_taskbar_badge(app);
+    let app_delayed = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        crate::taskbar_badge::reapply_taskbar_badge(&app_delayed);
+    });
 }
 
 pub(crate) fn format_new_mail_notification(
@@ -390,6 +399,20 @@ pub(crate) fn set_app_behavior_prefs(
 #[tauri::command]
 pub(crate) fn update_tray_unread_count(app: tauri::AppHandle, unread_total: u32) -> Result<(), String> {
     update_tray_tooltip(&app, unread_total);
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) fn set_taskbar_badge_mode(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    mode: crate::taskbar_badge::TaskbarBadgeMode,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.taskbar_badge_mode.lock() {
+        *guard = mode;
+    }
+    let unread = state.last_unread_total.load(Ordering::Relaxed);
+    crate::taskbar_badge::apply_taskbar_badge(&app, unread, false);
     Ok(())
 }
 

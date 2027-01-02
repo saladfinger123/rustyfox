@@ -2466,6 +2466,7 @@ export function App() {
             undoSendSecs={settings.undoSendSecs}
             closeToTray={settings.closeToTray}
             desktopNotifications={settings.desktopNotifications}
+            taskbarBadgeMode={settings.taskbarBadgeMode}
             autoCheckUpdates={settings.autoCheckUpdates}
             defaultSendAccountId={settings.defaultSendAccountId}
             hasDirtyComposeTabs={tabs.some((t) => t.kind === "compose" && t.compose.dirty)}
@@ -2493,6 +2494,7 @@ export function App() {
             onSetUndoSendSecs={settings.setUndoSendSecs}
             onSetCloseToTray={settings.setCloseToTray}
             onSetDesktopNotifications={settings.setDesktopNotifications}
+            onSetTaskbarBadgeMode={settings.setTaskbarBadgeMode}
             onSetAutoCheckUpdates={settings.setAutoCheckUpdates}
             onSetDefaultSendAccountId={settings.setDefaultSendAccountId}
             onUnhideFolder={settings.unhideFolder}

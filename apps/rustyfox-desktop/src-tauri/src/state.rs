@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32},
+    },
     time::{Duration, Instant},
 };
 
@@ -150,6 +153,9 @@ pub(crate) struct AppState {
     pub(crate) idle_handles: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     pub(crate) desktop_notifications: AtomicBool,
     pub(crate) locale_is_zh: AtomicBool,
+    pub(crate) taskbar_badge_mode: Mutex<crate::taskbar_badge::TaskbarBadgeMode>,
+    pub(crate) last_unread_total: AtomicU32,
+    pub(crate) badge_cache: Mutex<crate::taskbar_badge::TaskbarBadgeCache>,
     pub(crate) last_notified_message: Mutex<Option<NewMailTarget>>,
     pub(crate) pending_mailto: Mutex<Option<MailtoPayload>>,
     pub(crate) pending_update: Mutex<Option<tauri_plugin_updater::Update>>,

@@ -18,6 +18,7 @@ import type {
   ResolvedMotion,
   ResolvedTheme,
   ShortcutScheme,
+  TaskbarBadgeMode,
   ThemePreference,
   UndoSendSecs,
 } from "../types";
@@ -381,6 +382,11 @@ export function useSettings() {
   const [desktopNotifications, setDesktopNotifications] = useState<boolean>(() =>
     readBooleanStored("rf.desktopNotifications", true),
   );
+  const [taskbarBadgeMode, setTaskbarBadgeMode] = useState<TaskbarBadgeMode>(() => {
+    const qp = getPreviewQueryParam("badgeMode");
+    if (qp === "count" || qp === "dot" || qp === "off") return qp;
+    return readStored("rf.taskbarBadgeMode", ["count", "dot", "off"] as const, "count");
+  });
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(() =>
     readBooleanStored("rf.autoCheckUpdates", true),
   );
@@ -455,6 +461,9 @@ export function useSettings() {
       localStorage.setItem("rf.pinnedItems", JSON.stringify(pinnedItems));
       localStorage.setItem("rf.closeToTray", String(closeToTray));
       localStorage.setItem("rf.desktopNotifications", String(desktopNotifications));
+      if (!getPreviewQueryParam("badgeMode")) {
+        localStorage.setItem("rf.taskbarBadgeMode", taskbarBadgeMode);
+      }
       localStorage.setItem("rf.autoCheckUpdates", String(autoCheckUpdates));
       if (defaultSendAccountId) {
         localStorage.setItem("rf.defaultSendAccountId", defaultSendAccountId);
@@ -501,6 +510,7 @@ export function useSettings() {
     pinnedItems,
     closeToTray,
     desktopNotifications,
+    taskbarBadgeMode,
     autoCheckUpdates,
     defaultSendAccountId,
   ]);
@@ -525,6 +535,10 @@ export function useSettings() {
   useEffect(() => {
     void api.setAppBehaviorPrefs(closeToTray, desktopNotifications).catch(() => {});
   }, [closeToTray, desktopNotifications]);
+
+  useEffect(() => {
+    void api.setTaskbarBadgeMode(taskbarBadgeMode).catch(() => {});
+  }, [taskbarBadgeMode]);
 
   useEffect(() => {
     void api.setAppLanguage(resolvedLanguage).catch(() => {});
@@ -705,6 +719,7 @@ export function useSettings() {
     setPinnedItems([]);
     setCloseToTray(true);
     setDesktopNotifications(true);
+    setTaskbarBadgeMode("count");
     setAutoCheckUpdates(true);
     setDefaultSendAccountId(null);
   }, []);
@@ -795,6 +810,7 @@ export function useSettings() {
     pinnedItems,
     closeToTray,
     desktopNotifications,
+    taskbarBadgeMode,
     autoCheckUpdates,
     defaultSendAccountId,
     setLanguagePref,
@@ -842,6 +858,7 @@ export function useSettings() {
     applyFolderRedirects,
     setCloseToTray,
     setDesktopNotifications,
+    setTaskbarBadgeMode,
     setAutoCheckUpdates,
     setDefaultSendAccountId,
     zoomFont,

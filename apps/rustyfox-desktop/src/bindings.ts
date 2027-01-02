@@ -11,6 +11,7 @@ export const commands = {
 	setAppBehaviorPrefs: (closeToTray: boolean, desktopNotifications: boolean, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_app_behavior_prefs", { closeToTray, desktopNotifications }, options),
 	setAppLanguage: (language: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_app_language", { language }, options),
 	updateTrayUnreadCount: (unreadTotal: number, options?: InvokeOptions) => __TAURI_INVOKE<null>("update_tray_unread_count", { unreadTotal }, options),
+	setTaskbarBadgeMode: (mode: TaskbarBadgeMode, options?: InvokeOptions) => __TAURI_INVOKE<null>("set_taskbar_badge_mode", { mode }, options),
 	sendTestNotification: (options?: InvokeOptions) => __TAURI_INVOKE<null>("send_test_notification", undefined, options),
 	quitApp: (options?: InvokeOptions) => __TAURI_INVOKE<void>("quit_app", undefined, options),
 	takePendingMailto: (options?: InvokeOptions) => __TAURI_INVOKE<MailtoPayload | null>("take_pending_mailto", undefined, options),
@@ -2229,6 +2230,8 @@ export type SyncSummary_Serialize = {
 };
 
 export type SyncTimeWindow = "all" | "days7" | "days30" | "days90" | "days180" | "days365" | "since_date" | "new_only";
+
+export type TaskbarBadgeMode = "count" | "dot" | "off";
 
 export type TestImapConnectionInput = TestImapConnectionInput_Serialize | TestImapConnectionInput_Deserialize;
 

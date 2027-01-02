@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Mutex, atomic::AtomicBool},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32},
+    },
 };
 
 use rustyfox_core::model::AccountKind;
@@ -25,6 +28,7 @@ mod demo;
 mod logging;
 mod mailto;
 mod state;
+mod taskbar_badge;
 mod tray_idle;
 
 #[cfg(test)]
@@ -46,6 +50,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             tray_idle::set_app_behavior_prefs,
             tray_idle::set_app_language,
             tray_idle::update_tray_unread_count,
+            tray_idle::set_taskbar_badge_mode,
             tray_idle::send_test_notification,
             tray_idle::quit_app,
             tray_idle::take_pending_mailto,
@@ -400,6 +405,9 @@ pub fn run() {
                 idle_handles: Mutex::new(HashMap::new()),
                 desktop_notifications: AtomicBool::new(true),
                 locale_is_zh: AtomicBool::new(true),
+                taskbar_badge_mode: Mutex::new(taskbar_badge::TaskbarBadgeMode::Count),
+                last_unread_total: AtomicU32::new(0),
+                badge_cache: Mutex::new(taskbar_badge::TaskbarBadgeCache::default()),
                 last_notified_message: Mutex::new(None),
                 pending_mailto: Mutex::new(cold_mailto),
                 pending_update: Mutex::new(None),
@@ -458,6 +466,7 @@ pub fn run() {
                                 let visible = win.is_visible().unwrap_or(false);
                                 let minimized = win.is_minimized().unwrap_or(false);
                                 if visible && !minimized {
+                                    taskbar_badge::invalidate_taskbar_badge_applied(app_handle);
                                     let _ = win.hide();
                                 } else {
                                     reveal_main_window(app_handle);
@@ -501,6 +510,8 @@ pub fn run() {
                     builder = builder.icon(icon);
                 }
                 let _ = builder.build(app);
+                // Sync initial Windows taskbar overlay badge with startup unread count.
+                taskbar_badge::apply_taskbar_badge(app.handle(), initial_unread, true);
             }
 
             // Startup hygiene (A4 + A5 + A3 crash recovery): clean stale .eml.tmp.* files,

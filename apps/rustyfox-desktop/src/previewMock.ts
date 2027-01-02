@@ -4715,6 +4715,9 @@ export const previewApi = {
   async updateTrayUnreadCount(unreadTotal: number): Promise<void> {
   },
 
+  async setTaskbarBadgeMode(_mode: "count" | "dot" | "off"): Promise<void> {
+  },
+
   async sendTestNotification(): Promise<void> {
   },
 

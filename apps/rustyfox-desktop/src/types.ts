@@ -299,6 +299,7 @@ export type AccentMode = "blue" | "copper";
 export type DensityMode = "compact" | "comfortable";
 export type PaneLayout = "right" | "bottom";
 export type RemoteImagePolicy = "trusted_only" | "always";
+export type TaskbarBadgeMode = "count" | "dot" | "off";
 export type ShortcutScheme = "default" | "outlook" | "gmail";
 export type SettingsSection =
   | "general"
