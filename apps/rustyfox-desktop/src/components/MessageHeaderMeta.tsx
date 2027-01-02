@@ -8,6 +8,7 @@ import {
   Copy,
   Folder as FolderIcon,
   Search,
+  Shield,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -249,6 +250,7 @@ export interface MessageHeaderMetaProps {
   accounts?: Account[];
   folders?: Folder[];
   trustedSenders?: string[];
+  blockedTrackerCount?: number;
   strokeW: number;
   onMailto: (to: string) => void;
   onReplyOnly?: (targetAddr: string) => void;
@@ -271,6 +273,7 @@ export function MessageHeaderMeta({
   accounts = [],
   folders = [],
   trustedSenders = [],
+  blockedTrackerCount = 0,
   strokeW,
   onMailto,
   onReplyOnly,
@@ -714,6 +717,15 @@ export function MessageHeaderMeta({
                 <span className="tabular" title={dateTooltip}>
                   {formatShortDate(header.date_ts, lang)}
                 </span>
+                {blockedTrackerCount > 0 && (
+                  <span
+                    className="rf-hdr-sync-pill rf-hdr-tracker-pill"
+                    title={t("reading.blockedTrackersTip", { count: blockedTrackerCount })}
+                  >
+                    <Shield size={11} strokeWidth={strokeW} aria-hidden="true" />
+                    <span>{t("reading.blockedTrackersShort", { count: blockedTrackerCount })}</span>
+                  </span>
+                )}
                 {header.imap_uid === null ? (
                   <span className="rf-hdr-sync-pill">{t("reading.localArchiveTag")}</span>
                 ) : header.sync_state === "headers_only" ? (
@@ -866,6 +878,15 @@ export function MessageHeaderMeta({
                 <span className="tabular" title={dateTooltip}>
                   {formatDateTimeFullLocal(header.date_ts, lang)}
                 </span>
+                {blockedTrackerCount > 0 && (
+                  <span
+                    className="rf-hdr-sync-pill rf-hdr-tracker-pill"
+                    title={t("reading.blockedTrackersTip", { count: blockedTrackerCount })}
+                  >
+                    <Shield size={11} strokeWidth={strokeW} aria-hidden="true" />
+                    <span>{t("reading.blockedTrackersShort", { count: blockedTrackerCount })}</span>
+                  </span>
+                )}
                 {header.size_bytes > 0 && (
                   <span className="tabular" style={{ color: "var(--ink-tertiary)" }}>
                     {formatSize(header.size_bytes)}

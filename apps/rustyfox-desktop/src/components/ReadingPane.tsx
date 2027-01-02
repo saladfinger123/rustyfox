@@ -103,6 +103,7 @@ interface ReadingPaneProps {
   trustedSenders: string[];
   remoteImagePolicy?: RemoteImagePolicy;
   onSetRemoteImagePolicy?: (v: RemoteImagePolicy) => void;
+  blockTrackingPixels?: boolean;
   accounts?: Account[];
   folders?: Folder[];
   resolvedTheme: ResolvedTheme;
@@ -165,6 +166,7 @@ interface ReadingPaneProps {
 
 import {
   adaptHtmlForDarkPaper,
+  analyzeHtmlRemoteImages,
   applyTextNodeHighlights,
   buildSandboxedSrcDoc,
   escapeHtmlPlain,
@@ -200,6 +202,7 @@ export function ReadingPane({
   trustedSenders,
   remoteImagePolicy = "trusted_only",
   onSetRemoteImagePolicy,
+  blockTrackingPixels = true,
   accounts = [],
   folders = [],
   resolvedTheme,
@@ -954,6 +957,9 @@ export function ReadingPane({
     const empty = {
       allowedUrls: [] as string[],
       blockedUrls: [] as string[],
+      blockedTrackerUrls: [] as string[],
+      blockedTrackerUrlSet: new Set<string>(),
+      blockedTrackerCountById: {} as Record<string, number>,
       blockedSenders: [] as string[],
       blockedAuthFail: false,
       blockedJunk: false,
@@ -961,6 +967,7 @@ export function ReadingPane({
     };
     if (!detail) return empty;
     const sources: Array<{
+      id: string;
       fromAddr: string;
       senderAuth: string;
       folderId: string;
@@ -969,6 +976,7 @@ export function ReadingPane({
       ? effectiveThread
           .filter((t) => t.body_loaded && Boolean(t.sanitized_html))
           .map((t) => ({
+            id: t.header.id,
             fromAddr: t.header.from_addr,
             senderAuth: t.header.sender_auth ?? "unverifiable",
             folderId: t.header.folder_id,
@@ -977,6 +985,7 @@ export function ReadingPane({
       : detail.sanitized_html
         ? [
             {
+              id: detail.header.id,
               fromAddr: detail.header.from_addr,
               senderAuth: detail.header.sender_auth ?? "unverifiable",
               folderId: detail.header.folder_id,
@@ -984,43 +993,66 @@ export function ReadingPane({
             },
           ]
         : [];
+
+    // First pass: resolve same-URL dual-use across the message / thread so a URL used as a normal
+    // image anywhere is never blocked as a tracker.
+    const perSourceAnalyses = sources.map((srcItem) => ({
+      srcItem,
+      analysis: analyzeHtmlRemoteImages(srcItem.html, blockTrackingPixels),
+    }));
+    const globalNormalSet = new Set<string>();
+    const globalTrackerCandidates = new Set<string>();
+    for (const { analysis } of perSourceAnalyses) {
+      for (const u of analysis.normalUrls) globalNormalSet.add(u);
+      for (const u of analysis.trackerUrls) globalTrackerCandidates.add(u);
+    }
+    const blockedTrackerUrlSet = new Set<string>();
+    if (blockTrackingPixels) {
+      for (const u of globalTrackerCandidates) {
+        if (!globalNormalSet.has(u)) {
+          blockedTrackerUrlSet.add(u);
+        }
+      }
+    }
+
     const allowedSet = new Set<string>();
     const blockedSet = new Set<string>();
+    const blockedTrackerCountById: Record<string, number> = {};
     const blockedSenderMap = new Map<string, string>();
     let blockedAuthFail = false;
     let blockedJunk = false;
     let trustedBlockedUnverifiable = false;
-    for (const srcItem of sources) {
-      const decision = evaluateHeaderRemote({
+    for (const { srcItem, analysis } of perSourceAnalyses) {
+      const effDecision = evaluateHeaderRemote({
         from_addr: srcItem.fromAddr,
         sender_auth: srcItem.senderAuth,
         folder_id: srcItem.folderId,
       });
-      let hasRemoteInItem = false;
-      try {
-        const doc = new DOMParser().parseFromString(srcItem.html, "text/html");
-        doc.querySelectorAll("img[src]").forEach((img) => {
-          const src = (img.getAttribute("src") ?? "").trim();
-          if (/^https?:\/\//i.test(src)) {
-            hasRemoteInItem = true;
-            if (decision.allowed) {
-              allowedSet.add(src);
-            } else {
-              blockedSet.add(src);
-            }
-          }
-        });
-      } catch {
-        // ignore parse errors
+      let hasNormalRemoteInItem = false;
+      let itemTrackerCount = 0;
+      for (const u of analysis.allRemoteUrls) {
+        if (blockedTrackerUrlSet.has(u)) {
+          itemTrackerCount += 1;
+          continue;
+        }
+        hasNormalRemoteInItem = true;
+        if (effDecision.allowed) {
+          allowedSet.add(u);
+        } else {
+          blockedSet.add(u);
+        }
       }
-      if (hasRemoteInItem && !decision.allowed) {
-        if (decision.reason === "sender_auth_fail") {
+      if (itemTrackerCount > 0) {
+        blockedTrackerCountById[srcItem.id] = itemTrackerCount;
+      }
+      if (hasNormalRemoteInItem && !effDecision.allowed) {
+        if (effDecision.reason === "sender_auth_fail") {
           blockedAuthFail = true;
-        } else if (decision.reason === "junk_folder") {
+        } else if (effDecision.reason === "junk_folder") {
           blockedJunk = true;
-        } else if (decision.reason === "trusted_auth_unverifiable") {
+        } else if (effDecision.reason === "trusted_auth_unverifiable") {
           trustedBlockedUnverifiable = true;
-        } else if (decision.reason === "untrusted_sender" && srcItem.fromAddr.trim()) {
+        } else if (effDecision.reason === "untrusted_sender" && srcItem.fromAddr.trim()) {
           const key = srcItem.fromAddr.trim().toLowerCase();
           if (!blockedSenderMap.has(key)) {
             blockedSenderMap.set(key, srcItem.fromAddr.trim());
@@ -1031,12 +1063,15 @@ export function ReadingPane({
     return {
       allowedUrls: Array.from(allowedSet),
       blockedUrls: Array.from(blockedSet),
+      blockedTrackerUrls: Array.from(blockedTrackerUrlSet),
+      blockedTrackerUrlSet,
+      blockedTrackerCountById,
       blockedSenders: Array.from(blockedSenderMap.values()),
       blockedAuthFail,
       blockedJunk,
       trustedBlockedUnverifiable,
     };
-  }, [detail, isStackedConv, effectiveThread, evaluateHeaderRemote]);
+  }, [detail, isStackedConv, effectiveThread, evaluateHeaderRemote, blockTrackingPixels]);
 
   const allowedUrlsKey = useMemo(
     () => [...remoteImageAnalysis.allowedUrls].sort().join("\n"),
@@ -1082,9 +1117,13 @@ export function ReadingPane({
       loadingRemote ? "loading" : "done",
       t("reading.loadingImageAlt"),
       t("reading.failedImageAlt"),
+      {
+        blockTrackingPixels,
+        blockedTrackerUrls: remoteImageAnalysis.blockedTrackerUrlSet,
+      },
     );
     return buildSandboxedSrcDoc(html, fontSize, effectiveDarkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang);
-  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, loadingRemote, resolvedImages, highlightTerms, t, lang]);
+  }, [detail, isStackedConv, fontSize, effectiveDarkPaper, collapseQuotes, shouldLoadSingleRemote, loadingRemote, resolvedImages, blockTrackingPixels, remoteImageAnalysis.blockedTrackerUrlSet, highlightTerms, t, lang]);
 
   const bindIframeEvents = useCallback((iframe: HTMLIFrameElement | null, autoResize: boolean) => {
     notifyReadingIframeThemeReady();
@@ -1330,6 +1369,13 @@ export function ReadingPane({
           evaluateHeaderRemote(item.header).allowed,
           resolvedImages,
           t("reading.blockedImageAlt"),
+          "done",
+          t("reading.loadingImageAlt"),
+          t("reading.failedImageAlt"),
+          {
+            blockTrackingPixels,
+            blockedTrackerUrls: remoteImageAnalysis.blockedTrackerUrlSet,
+          },
         );
         const cleanBody = DOMPurify.sanitize(html, {
           USE_PROFILES: { html: true },
@@ -2517,6 +2563,11 @@ export function ReadingPane({
                 accounts={accounts}
                 folders={folders}
                 trustedSenders={trustedSenders}
+                blockedTrackerCount={
+                  remoteImageAnalysis.blockedUrls.length > 0 && !allowRemoteForMsg
+                    ? 0
+                    : remoteImageAnalysis.blockedTrackerUrls.length
+                }
                 strokeW={strokeW}
                 onMailto={(to) => onMailto(to)}
                 onReplyOnly={
@@ -2755,7 +2806,7 @@ export function ReadingPane({
           remoteImageAnalysis.blockedSenders.length > 1
             ? t("reading.alwaysTrustAllSenders")
             : t("reading.alwaysTrustSender");
-        const bannerText = remoteImageAnalysis.blockedAuthFail
+        const baseBannerText = remoteImageAnalysis.blockedAuthFail
           ? t("reading.blockedRemoteAuthFail", {
               count: remoteImageAnalysis.blockedUrls.length,
             })
@@ -2770,6 +2821,12 @@ export function ReadingPane({
               : t("reading.blockedRemoteBanner", {
                   count: remoteImageAnalysis.blockedUrls.length,
                 });
+        const bannerText =
+          remoteImageAnalysis.blockedTrackerUrls.length > 0
+            ? `${baseBannerText} · ${t("reading.blockedTrackersShort", {
+                count: remoteImageAnalysis.blockedTrackerUrls.length,
+              })}`
+            : baseBannerText;
         return (
           <div className="rf-remote-img-bar" role="region" aria-label={t("reading.remoteImgBannerAria")}>
             <div className="rf-reading-measure rf-remote-img-bar-inner">
@@ -2894,6 +2951,13 @@ export function ReadingPane({
               shouldLoadRemote={evaluateHeaderRemote(item.header).allowed}
               loadingRemote={loadingRemote}
               resolvedImages={resolvedImages}
+              blockTrackingPixels={blockTrackingPixels}
+              blockedTrackerUrls={remoteImageAnalysis.blockedTrackerUrlSet}
+              blockedTrackerCount={
+                remoteImageAnalysis.blockedUrls.length > 0 && !allowRemoteForMsg
+                  ? 0
+                  : (remoteImageAnalysis.blockedTrackerCountById[item.header.id] ?? 0)
+              }
               onToggleExpand={() => {
                 const nextOpen = !expandedCards[item.header.id];
                 setExpandedCards((prev) => ({

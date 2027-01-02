@@ -2251,6 +2251,7 @@ export function App() {
                 confirmShortcutSend={settings.confirmShortcutSend}
                 autoSaveSecs={settings.composeAutoSaveSecs}
                 undoSendSecs={settings.undoSendSecs}
+                blockTrackingPixels={settings.blockTrackingPixels}
                 onChange={(updater, nextTitle) => {
                   setTabs((prev) =>
                     prev.map((t) =>
@@ -2309,6 +2310,7 @@ export function App() {
             trustedSenders={mailbox.trustedSenders}
             remoteImagePolicy={settings.remoteImagePolicy}
             onSetRemoteImagePolicy={settings.setRemoteImagePolicy}
+            blockTrackingPixels={settings.blockTrackingPixels}
             accounts={mailbox.accounts}
             folders={mailbox.allFolders}
             resolvedTheme={settings.resolvedTheme}
@@ -2447,6 +2449,7 @@ export function App() {
             labels={mailbox.labels}
             trustedSenders={mailbox.trustedSenders}
             remoteImagePolicy={settings.remoteImagePolicy}
+            blockTrackingPixels={settings.blockTrackingPixels}
             strokeW={settings.strokeW}
             languagePref={settings.languagePref}
             themePref={settings.themePref}
@@ -2475,6 +2478,7 @@ export function App() {
             }
             onSetLanguagePref={settings.setLanguagePref}
             onSetRemoteImagePolicy={settings.setRemoteImagePolicy}
+            onSetBlockTrackingPixels={settings.setBlockTrackingPixels}
             onSetThemePref={handleSetThemePref}
             onSetMotionPref={settings.setMotionPref}
             onSetAccent={settings.setAccent}
@@ -2933,6 +2937,7 @@ export function App() {
                   trustedSenders={mailbox.trustedSenders}
                   remoteImagePolicy={settings.remoteImagePolicy}
                   onSetRemoteImagePolicy={settings.setRemoteImagePolicy}
+                  blockTrackingPixels={settings.blockTrackingPixels}
                   accounts={mailbox.accounts}
                   folders={mailbox.allFolders}
                   resolvedTheme={settings.resolvedTheme}

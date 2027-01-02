@@ -36,6 +36,9 @@ export interface StackedThreadCardProps {
   shouldLoadRemote: boolean;
   loadingRemote: boolean;
   resolvedImages: Record<string, string>;
+  blockTrackingPixels?: boolean;
+  blockedTrackerUrls?: ReadonlySet<string>;
+  blockedTrackerCount?: number;
   onToggleExpand: () => void;
   onRetryLoad: (item: ThreadItem) => void;
   onReplyItem: (mode: "reply" | "reply_all" | "forward", item: ThreadItem) => void;
@@ -70,6 +73,9 @@ export function StackedThreadCard({
   shouldLoadRemote,
   loadingRemote,
   resolvedImages,
+  blockTrackingPixels = true,
+  blockedTrackerUrls,
+  blockedTrackerCount = 0,
   onToggleExpand,
   onRetryLoad,
   onReplyItem,
@@ -104,9 +110,10 @@ export function StackedThreadCard({
       loadingRemote ? "loading" : "done",
       t("reading.loadingImageAlt"),
       t("reading.failedImageAlt"),
+      { blockTrackingPixels, blockedTrackerUrls },
     );
     return buildSandboxedSrcDoc(html, fontSize, darkPaper, isPlainText ? false : collapseQuotes, highlightTerms, lang, true);
-  }, [expanded, item.body_loaded, item.sanitized_html, item.text_body, shouldLoadRemote, loadingRemote, resolvedImages, fontSize, darkPaper, collapseQuotes, highlightTerms, t, lang]);
+  }, [expanded, item.body_loaded, item.sanitized_html, item.text_body, shouldLoadRemote, loadingRemote, resolvedImages, blockTrackingPixels, blockedTrackerUrls, fontSize, darkPaper, collapseQuotes, highlightTerms, t, lang]);
 
   const inlineRightMeta = expanded && !headerExpanded;
   const rightMetaNode = (
@@ -217,6 +224,7 @@ export function StackedThreadCard({
                   accounts={accounts}
                   folders={folders}
                   trustedSenders={trustedSenders}
+                  blockedTrackerCount={blockedTrackerCount}
                   strokeW={strokeW}
                   onMailto={onMailto}
                   onReplyOnly={

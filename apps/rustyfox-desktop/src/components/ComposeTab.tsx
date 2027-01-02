@@ -89,7 +89,7 @@ function readComposePreviewParam(key: string): string | null {
   }
 }
 import { RichSignatureEditor } from "./RichSignatureEditor";
-import { adaptHtmlForDarkPaper } from "../utils/emailHtml";
+import { adaptHtmlForDarkPaper, stripTrackingPixelsFromHtml } from "../utils/emailHtml";
 import { RecipientInput, isValidRecipientEntry, type RecipientInputHandle } from "./RecipientInput";
 import {
   detectMissingAttachmentHint,
@@ -108,6 +108,7 @@ interface ComposeTabProps {
   confirmShortcutSend?: boolean;
   autoSaveSecs?: ComposeAutoSaveSecs;
   undoSendSecs?: UndoSendSecs;
+  blockTrackingPixels?: boolean;
   onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
   onScheduled?: (tabId: string, sendAtTs: number) => void;
@@ -587,6 +588,7 @@ export function ComposeTab({
   confirmShortcutSend = false,
   autoSaveSecs = 30,
   undoSendSecs = 5,
+  blockTrackingPixels = true,
   onChange,
   onSent,
   onScheduled,
@@ -1667,7 +1669,8 @@ export function ComposeTab({
 
   const quotePreviewDoc = useMemo(() => {
     if (!quoteExpanded || !data.quotedHtml) return "";
-    let clean = DOMPurify.sanitize(data.quotedHtml, {
+    const strippedQuote = stripTrackingPixelsFromHtml(data.quotedHtml, blockTrackingPixels);
+    let clean = DOMPurify.sanitize(strippedQuote, {
       USE_PROFILES: { html: true },
       FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
       FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover"],
@@ -1688,7 +1691,7 @@ export function ComposeTab({
     const thBg = isDark ? "#26262a" : "#f3f3f2";
     const colorScheme = isDark ? "dark" : "light";
     return `<!doctype html><html><head><meta charset="utf-8" /><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: cid:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';" /><style>:root{color-scheme:${colorScheme};}body{margin:0;padding:12px 14px;background:${bg};color:${fg};font-family:"Segoe UI Variable Text","Microsoft YaHei UI",system-ui,sans-serif;font-size:12.5px;line-height:1.55;}img{max-width:100%;height:auto;}table{max-width:100%;border-collapse:collapse;}th{background:${thBg};color:${fg};}blockquote{margin:8px 0 0 0;padding-left:10px;border-left:2px solid ${border};}</style></head><body>${clean}</body></html>`;
-  }, [quoteExpanded, data.quotedHtml, quoteThemeDark]);
+  }, [quoteExpanded, data.quotedHtml, quoteThemeDark, blockTrackingPixels]);
 
   const regularAttachments = data.attachments.filter((a) => !a.is_inline);
   const sigOnlyInlineCids = useMemo(
@@ -2563,7 +2566,8 @@ export function ComposeTab({
                 style={{ height: 24, fontSize: 11.5 }}
                 onClick={() => {
                   if (!editor || !data.quotedHtml) return;
-                  const combined = `${editor.getHTML()}${data.quotedHtml}`;
+                  const safeQuote = stripTrackingPixelsFromHtml(data.quotedHtml, blockTrackingPixels);
+                  const combined = `${editor.getHTML()}${safeQuote}`;
                   editor.commands.setContent(combined, { emitUpdate: false });
                   emitDirtyChange((prev) => ({
                     ...prev,

@@ -2,8 +2,20 @@ import DOMPurify from "dompurify";
 import { translate } from "../i18n";
 import type { AttachmentMeta, RemoteImagePolicy, ResolvedLanguage } from "../types";
 import { buildHighlightPattern, extractHighlightTerms } from "./mail";
+import {
+  analyzeHtmlRemoteImages,
+  extractRemoteUrlsFromCss,
+  isKnownTrackingPixelUrl,
+  isTinyTrackingImage,
+  stripTrackingPixelsFromHtml,
+} from "./trackingPixels";
 
-export { extractHighlightTerms };
+export {
+  analyzeHtmlRemoteImages,
+  extractHighlightTerms,
+  isKnownTrackingPixelUrl,
+  stripTrackingPixelsFromHtml,
+};
 
 export function formatDateTime(ts: number): string {
   const d = new Date(ts * 1000);
@@ -413,6 +425,11 @@ export function evaluateRemoteImagePolicy(params: {
   return { allowed: false, reason: "untrusted_sender" };
 }
 
+export interface PrepareBodyRemoteOptions {
+  blockTrackingPixels?: boolean;
+  blockedTrackerUrls?: ReadonlySet<string>;
+}
+
 export function prepareBodyHtmlWithRemoteImages(
   sanitizedHtml: string | null,
   textBody: string,
@@ -422,25 +439,38 @@ export function prepareBodyHtmlWithRemoteImages(
   remoteFetchState: "idle" | "loading" | "done" = "done",
   loadingImageAlt = translate("zh-CN", "reading.loadingImageAlt"),
   failedImageAlt = translate("zh-CN", "reading.failedImageAlt"),
+  options?: PrepareBodyRemoteOptions,
 ): { html: string; isPlainText: boolean } {
   if (!sanitizedHtml || !sanitizedHtml.trim()) {
     return { html: formatPlaintextToSafeHtml(textBody), isPlainText: true };
   }
+  const blockTrackingPixels = options?.blockTrackingPixels ?? true;
+  const trackerSet: ReadonlySet<string> = blockTrackingPixels
+    ? (options?.blockedTrackerUrls ??
+      new Set(analyzeHtmlRemoteImages(sanitizedHtml, true).trackerUrls))
+    : new Set<string>();
   try {
     const doc = new DOMParser().parseFromString(sanitizedHtml, "text/html");
-    doc.querySelectorAll("img[src]").forEach((img) => {
+    doc.querySelectorAll("img").forEach((img) => {
+      if (img.hasAttribute("srcset")) {
+        img.removeAttribute("srcset");
+      }
       const origSrc = (img.getAttribute("src") ?? "").trim();
       if (!/^https?:\/\//i.test(origSrc)) return;
+      if (blockTrackingPixels && trackerSet.has(origSrc)) {
+        img.removeAttribute("src");
+        img.removeAttribute("data-rf-blocked");
+        (img as HTMLElement).style.display = "none";
+        return;
+      }
       const resolved = shouldLoadRemote ? resolvedImages[origSrc] : undefined;
       if (resolved) {
         img.setAttribute("src", resolved);
         img.removeAttribute("data-rf-blocked");
       } else {
-        const w = Number(img.getAttribute("width") ?? "");
-        const h = Number(img.getAttribute("height") ?? "");
-        const isTrackingPixel = (w > 0 && w <= 2) || (h > 0 && h <= 2);
+        const isTinyBlocked = isTinyTrackingImage(img);
         img.removeAttribute("src");
-        if (isTrackingPixel) {
+        if (isTinyBlocked) {
           (img as HTMLElement).style.display = "none";
           return;
         }
@@ -454,6 +484,63 @@ export function prepareBodyHtmlWithRemoteImages(
             img.setAttribute("alt", failedImageAlt);
           }
         }
+      }
+    });
+    doc.querySelectorAll("source[srcset]").forEach((srcEl) => {
+      srcEl.removeAttribute("srcset");
+    });
+    doc.querySelectorAll("[background]").forEach((el) => {
+      const bg = (el.getAttribute("background") ?? "").trim();
+      if (!/^https?:\/\//i.test(bg)) return;
+      if (blockTrackingPixels && trackerSet.has(bg)) {
+        el.removeAttribute("background");
+        return;
+      }
+      const resolved = shouldLoadRemote ? resolvedImages[bg] : undefined;
+      if (resolved) {
+        el.setAttribute("background", resolved);
+      } else {
+        el.removeAttribute("background");
+      }
+    });
+    doc.querySelectorAll("[style]").forEach((el) => {
+      const styleAttr = el.getAttribute("style") ?? "";
+      if (!/url\s*\(/i.test(styleAttr)) return;
+      const remoteUrls = extractRemoteUrlsFromCss(styleAttr);
+      if (remoteUrls.length === 0) return;
+      const rewrittenDecls: string[] = [];
+      for (const decl of styleAttr.split(";")) {
+        const trimmed = decl.trim();
+        if (!trimmed) continue;
+        const declUrls = extractRemoteUrlsFromCss(trimmed);
+        if (declUrls.length === 0) {
+          rewrittenDecls.push(trimmed);
+          continue;
+        }
+        if (blockTrackingPixels && declUrls.some((u) => trackerSet.has(u))) {
+          continue;
+        }
+        if (!shouldLoadRemote) {
+          continue;
+        }
+        let replaced = trimmed;
+        let allResolved = true;
+        for (const u of declUrls) {
+          const dataUri = resolvedImages[u];
+          if (!dataUri) {
+            allResolved = false;
+            break;
+          }
+          replaced = replaced.split(u).join(dataUri);
+        }
+        if (allResolved) {
+          rewrittenDecls.push(replaced);
+        }
+      }
+      if (rewrittenDecls.length > 0) {
+        el.setAttribute("style", rewrittenDecls.join("; "));
+      } else {
+        el.removeAttribute("style");
       }
     });
     return { html: doc.body.innerHTML, isPlainText: false };

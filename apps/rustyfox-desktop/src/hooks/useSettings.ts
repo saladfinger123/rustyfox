@@ -313,6 +313,12 @@ export function useSettings() {
     if (qp === "trusted_only" || qp === "always") return qp;
     return readStored("rf.remoteImagePolicy", ["trusted_only", "always"] as const, "trusted_only");
   });
+  const [blockTrackingPixels, setBlockTrackingPixels] = useState<boolean>(() => {
+    const qp = getPreviewQueryParam("blockTrackers");
+    if (qp === "1" || qp === "true") return true;
+    if (qp === "0" || qp === "false") return false;
+    return readBooleanStored("rf.blockTrackingPixels", true);
+  });
   const [markReadDelayMs, setMarkReadDelayMs] = useState<MarkReadDelayMs>(readMarkReadDelayMs);
   const [confirmShortcutSend, setConfirmShortcutSend] = useState<boolean>(() =>
     readBooleanStored("rf.confirmShortcutSend", false),
@@ -422,6 +428,9 @@ export function useSettings() {
       if (!getPreviewQueryParam("remoteImages")) {
         localStorage.setItem("rf.remoteImagePolicy", remoteImagePolicy);
       }
+      if (!getPreviewQueryParam("blockTrackers")) {
+        localStorage.setItem("rf.blockTrackingPixels", String(blockTrackingPixels));
+      }
       localStorage.setItem("rf.markReadDelayMs", String(markReadDelayMs));
       localStorage.setItem("rf.confirmShortcutSend", String(confirmShortcutSend));
       localStorage.setItem("rf.composeAutoSaveSecs", String(composeAutoSaveSecs));
@@ -471,6 +480,7 @@ export function useSettings() {
     headerExpanded,
     darkSafePaper,
     remoteImagePolicy,
+    blockTrackingPixels,
     markReadDelayMs,
     confirmShortcutSend,
     composeAutoSaveSecs,
@@ -673,6 +683,7 @@ export function useSettings() {
     setHeaderExpanded(false);
     setDarkSafePaper(false);
     setRemoteImagePolicy("trusted_only");
+    setBlockTrackingPixels(true);
     setMarkReadDelayMs(2000);
     setConfirmShortcutSend(false);
     setComposeAutoSaveSecs(30);
@@ -762,6 +773,7 @@ export function useSettings() {
     headerExpanded,
     darkSafePaper,
     remoteImagePolicy,
+    blockTrackingPixels,
     markReadDelayMs,
     confirmShortcutSend,
     composeAutoSaveSecs,
@@ -801,6 +813,7 @@ export function useSettings() {
     toggleHeaderExpanded,
     setDarkSafePaper,
     setRemoteImagePolicy,
+    setBlockTrackingPixels,
     setMarkReadDelayMs,
     setConfirmShortcutSend,
     setComposeAutoSaveSecs,

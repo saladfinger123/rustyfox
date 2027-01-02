@@ -2588,6 +2588,26 @@ export const previewApi = {
           `${item.sanitized_html ?? "<p>正文内容</p>"}` +
           `<p><img src="https://cdn.example.com/promo.png" alt="推广图片" /></p>`,
       };
+    } else if (remoteScenario === "trackers_only") {
+      item = {
+        ...item,
+        header: { ...item.header, sender_auth: "pass" as const },
+        sanitized_html:
+          `${item.sanitized_html ?? "<p>正文内容</p>"}` +
+          `<p><img src="https://cdn.example.com/visible-chart.png" width="320" height="84" alt="趋势图" /></p>` +
+          `<img src="https://metrics.example.com/open.gif" width="1" height="1" alt="" />` +
+          `<img src="https://us1.list-manage.com/track/open.php?u=abc&id=123" style="display:none" alt="" />`,
+      };
+    } else if (remoteScenario === "trackers_and_blocked") {
+      item = {
+        ...item,
+        header: { ...item.header, sender_auth: "pass" as const },
+        sanitized_html:
+          `${item.sanitized_html ?? "<p>正文内容</p>"}` +
+          `<p><img src="https://cdn.example.com/q3-banner.png" alt="远程横幅" /></p>` +
+          `<img src="https://metrics.example.com/pixel.gif" width="1" height="1" alt="" />` +
+          `<img src="https://u123.ct.sendgrid.net/wf/open?upn=xyz" style="opacity:0" alt="" />`,
+      };
     }
     const thread: ThreadItem[] = Object.values(previewDetails)
       .filter((d) => d.header.thread_id === item.header.thread_id)
@@ -4172,7 +4192,13 @@ export const previewApi = {
   },
 
   async fetchRemoteImages(urls: string[]): Promise<Record<string, string>> {
-    return {};
+    const out: Record<string, string> = {};
+    for (const u of urls) {
+      if (u.startsWith("https://cdn.example.com/")) {
+        out[u] = PREVIEW_NORTHSTAR_LOGO_PNG;
+      }
+    }
+    return out;
   },
 
   async listTrustedRemoteSenders(): Promise<string[]> {

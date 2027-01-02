@@ -63,6 +63,7 @@ interface SettingsTabProps {
   labels: LabelWithCounts[];
   trustedSenders: string[];
   remoteImagePolicy?: RemoteImagePolicy;
+  blockTrackingPixels?: boolean;
   strokeW: number;
   languagePref?: LanguagePreference;
   themePref: ThemePreference;
@@ -87,6 +88,7 @@ interface SettingsTabProps {
   onChangeSection: (section: SettingsSection) => void;
   onSetLanguagePref?: (v: LanguagePreference) => void;
   onSetRemoteImagePolicy?: (v: RemoteImagePolicy) => void;
+  onSetBlockTrackingPixels?: (v: boolean) => void;
   onSetThemePref: (v: ThemePreference, origin?: PointOrigin) => void;
   onSetMotionPref?: (v: MotionPreference) => void;
   onSetAccent: (v: AccentMode) => void;
@@ -217,6 +219,7 @@ export function SettingsTab({
   labels,
   trustedSenders,
   remoteImagePolicy = "trusted_only",
+  blockTrackingPixels = true,
   strokeW,
   languagePref = "system",
   themePref,
@@ -241,6 +244,7 @@ export function SettingsTab({
   onChangeSection,
   onSetLanguagePref,
   onSetRemoteImagePolicy,
+  onSetBlockTrackingPixels,
   onSetThemePref,
   onSetMotionPref,
   onSetAccent,
@@ -512,6 +516,8 @@ export function SettingsTab({
 
   const showRemoteImagesRow =
     (isSearching || section === "privacy") && matchesKeyword(t("settings.kwRemoteImages"));
+  const showBlockTrackersRow =
+    (isSearching || section === "privacy") && matchesKeyword(t("settings.kwBlockTrackers"));
   const showTrustedSendersRow =
     (isSearching || section === "privacy") &&
     (matchesKeyword(t("settings.kwTrustedSenders")) ||
@@ -543,7 +549,8 @@ export function SettingsTab({
     showHiddenFoldersRow;
   const anyReadingVisible = showMarkReadRow || showCollapseQuotesRow || showConfirmSendRow || showUndoSendRow || showAutoSaveRow || showDefaultSenderRow;
   const anySignaturesVisible = showSignaturesSection;
-  const anyPrivacyVisible = showRemoteImagesRow || showTrustedSendersRow || showSecurityNotesRow;
+  const anyPrivacyVisible =
+    showRemoteImagesRow || showBlockTrackersRow || showTrustedSendersRow || showSecurityNotesRow;
   const anyShortcutsVisible = showShortcutSchemeRow || showShortcutTableRow;
   const anyStorageVisible = showPathsRow || showRebuildRow || showQuickJumpsRow || showUpdateRow || showAboutRow || showResetRow;
   const anyMatchAtAll =
@@ -1233,6 +1240,20 @@ export function SettingsTab({
                         </label>
                       </div>
                       <div className="rf-setting-hint">{t("settings.remoteImagesImpactNote")}</div>
+                    </div>
+                  )}
+
+                  {showBlockTrackersRow && (
+                    <div className="rf-setting-row">
+                      <div className="rf-setting-info">
+                        <span className="rf-setting-title">{t("settings.blockTrackersTitle")}</span>
+                        <span className="rf-setting-desc">{t("settings.blockTrackersDesc")}</span>
+                      </div>
+                      <SettingSwitch
+                        checked={blockTrackingPixels}
+                        label={t("settings.blockTrackersTitle")}
+                        onToggle={(next) => onSetBlockTrackingPixels?.(next)}
+                      />
                     </div>
                   )}
 
