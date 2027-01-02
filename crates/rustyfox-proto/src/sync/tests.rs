@@ -5150,3 +5150,122 @@ use super::store::*;
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn hydrate_falls_back_to_full_eml_when_bodystructure_exceeds_depth_limit() {
+        let mut deep_bs = String::new();
+        for _ in 0..36 {
+            deep_bs.push('(');
+        }
+        deep_bs.push_str(r#"("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 24 1)"#);
+        for _ in 0..36 {
+            deep_bs.push_str(r#" "MIXED" NIL NIL NIL)"#);
+        }
+
+        let raw_eml = b"From: sender@example.test\r\n\
+To: me@example.test\r\n\
+Subject: Deeply Nested Message\r\n\
+Date: Mon, 01 Jan 2024 10:00:00 +0000\r\n\
+Message-ID: <deep-bs-1@example.test>\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\r\n\
+Full fallback body text.\r\n"
+            .to_vec();
+
+        let state = Arc::new(Mutex::new(MockInboxState {
+            uid_validity: 500,
+            msgs: vec![MockMsg {
+                uid: 7,
+                seen: false,
+                flagged: false,
+                raw: raw_eml,
+            }],
+            bodystructure_by_uid: HashMap::from([(7, deep_bs)]),
+            ..MockInboxState::default()
+        }));
+        let addr = spawn_stateful_sync_server(state).await;
+
+        let dir = std::env::temp_dir().join(format!("rf_deep_bs_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = StorageStore::open_file(&dir.join("rustyfox.db")).unwrap();
+        let eml_store = EmlStore::new(&dir).unwrap();
+
+        let acct = Account {
+            id: "acc_deep_bs".into(),
+            kind: AccountKind::Imap,
+            email: "me@example.test".into(),
+            display_name: "Me".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: addr.port(),
+            imap_tls: TlsMode::ImplicitTls,
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: 25,
+            smtp_tls: TlsMode::ImplicitTls,
+            username: "me@example.test".into(),
+            send_imap_id: false,
+            auto_append_sent: true,
+        };
+        store.upsert_account(&acct).unwrap();
+        let mut pol = AccountSyncPolicy::default_for_account(&acct.id);
+        pol.download_scope = SyncDownloadScope::HeadersOnly;
+
+        // 1. Sync headers_only first so the message is stored in HeadersOnly state.
+        let mut c1 = Client::new(TcpStream::connect(addr).await.unwrap());
+        let _ = c1.read_response().await.unwrap();
+        let (mut s1, mut caps1) = login_and_prepare_session(c1, "me@example.test", "pw", false)
+            .await
+            .unwrap();
+        let mut never = SyncCancelReceiver::never();
+        let _ = sync_session_imap_with_target(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s1,
+            &mut caps1,
+            200,
+            SyncMode::ManualFull,
+            &pol,
+            None,
+            None::<&mut NoReconnect>,
+            None,
+            &mut never,
+        )
+        .await
+        .unwrap();
+
+        let inbox = store
+            .find_folder_by_role(&acct.id, FolderRole::Inbox)
+            .unwrap()
+            .unwrap();
+        let hdrs = store.list_folder_messages(&inbox.id, 10, 0).unwrap();
+        assert_eq!(hdrs.len(), 1);
+        let det_hdr = store.get_message_detail(&hdrs[0].id).unwrap().unwrap();
+        assert_eq!(det_hdr.header.sync_state, MessageSyncState::HeadersOnly);
+
+        // 2. Hydrate with download_full=false: exceeding BODYSTRUCTURE depth limit must
+        //    gracefully fall back to full BODY.PEEK[] download so the message is still readable.
+        let hydrated = hydrate_message_on_session(
+            &store,
+            &eml_store,
+            &acct,
+            &mut s1,
+            &det_hdr,
+            &inbox,
+            &pol,
+            false,
+        )
+        .await
+        .expect("deep BODYSTRUCTURE must degrade gracefully to full download");
+        let _ = s1.logout().await;
+
+        assert_eq!(hydrated.header.sync_state, MessageSyncState::Full);
+        assert!(hydrated.text_body.contains("Full fallback body text."));
+        assert!(
+            eml_store
+                .resolve_rel_path(&hydrated.header.eml_rel_path)
+                .unwrap()
+                .is_file()
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
