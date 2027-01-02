@@ -1697,7 +1697,8 @@ describe("ReadingPane helpers & sandbox behaviors", () => {
     fireEvent.click(cardBtn);
     await waitFor(() => expect(previewCalls.length).toBe(1), { timeout: 1500 });
     expect(extractCalls.length).toBe(0);
-    fireEvent.click(screen.getByRole("button", { name: "关闭预览" }));
+    expect(await screen.findByText("预览仍可用")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "关闭预览" }));
 
     // Clicking explicit Retry button repeats open_attachment_with_system_app (NOT extract_attachment_to_downloads)
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
