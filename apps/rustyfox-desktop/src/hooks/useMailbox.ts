@@ -516,8 +516,17 @@ export function useMailbox({
       } else if ((!curAcctId && !specialViewRef.current) || (curAcctId && !acctExists)) {
         const firstAcct = accts[0];
         setActiveAccountId(firstAcct.id);
-        const inbox = map[firstAcct.id]?.find((f) => f.role === "inbox") ?? map[firstAcct.id]?.[0] ?? null;
-        setActiveFolderId(inbox?.id ?? null);
+        const wantSent = getPreviewQueryParam("sentFollowup") === "1";
+        const initialFolder = wantSent
+          ? (map[firstAcct.id]?.find((f) => f.role === "sent") ??
+            map[firstAcct.id]?.find((f) => f.role === "inbox") ??
+            map[firstAcct.id]?.[0] ??
+            null)
+          : (map[firstAcct.id]?.find((f) => f.role === "inbox") ?? map[firstAcct.id]?.[0] ?? null);
+        setActiveFolderId(initialFolder?.id ?? null);
+        if (wantSent && !selectedIdRef.current) {
+          setSelectedId("demo_m_sent_1");
+        }
       } else if (!curAcctId && accts.length > 0) {
         const firstAcct = accts[0];
         setActiveAccountId(firstAcct.id);

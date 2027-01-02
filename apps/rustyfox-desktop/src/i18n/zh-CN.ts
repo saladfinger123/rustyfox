@@ -1861,7 +1861,7 @@ export const zhCN = {
 
   // Scheduled Send & Follow-up Reminders
   "sidebar.scheduledQueue": "待发送",
-  "sidebar.followupsQueue": "待跟进",
+  "sidebar.followupsQueue": "无回复提醒",
   "schedule.menuTriggerAria": "定时选项",
   "schedule.menuHeading": "定时发送",
   "schedule.presetTodayLater": "今天稍晚",
@@ -1923,7 +1923,7 @@ export const zhCN = {
   "followup.panelTitle": "无回复提醒",
   "followup.panelSubtitle": "当对方（非本人账户且非自动回复/退信）回复该邮件时，提醒会自动取消。",
   "followup.checkNowBtn": "立即检查",
-  "followup.emptyTitle": "暂无待跟进提醒",
+  "followup.emptyTitle": "当前没有无回复提醒",
   "followup.emptyDesc": "可在写信时或已发送邮件顶部开启「无回复提醒」。",
   "followup.dueSectionTitle": "已到期 · 待跟进",
   "followup.pendingSectionTitle": "等待回复中",
@@ -1949,7 +1949,7 @@ export const zhCN = {
   "followup.dueToastTitle": "无回复提醒到期：{subject}",
   "followup.dueToastStaleDesc": "尚未收到回复（可能有未同步的回复）",
   "followup.dueToastDesc": "尚未收到对方回复",
-  "followup.viewFollowupsAction": "查看待跟进",
+  "followup.viewFollowupsAction": "查看无回复提醒",
   "followup.readingBtn": "无回复提醒",
   "followup.readingBannerPending": "已开启无回复提醒：若无回复将于 {time} 提醒",
   "followup.readingBannerDue": "无回复提醒已到期（{time}），尚未收到回复",

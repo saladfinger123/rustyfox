@@ -47,6 +47,12 @@ function makeComposeData(overrides: Partial<ComposeData> = {}): ComposeData {
 describe("Scheduled Send & Follow-up Reminders UI", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    if (typeof Range !== "undefined" && !Range.prototype.getClientRects) {
+      Range.prototype.getClientRects = () => ({ length: 0, item: () => null, [Symbol.iterator]: [][Symbol.iterator] } as unknown as DOMRectList);
+    }
+    if (typeof Range !== "undefined" && !Range.prototype.getBoundingClientRect) {
+      Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 0, 0);
+    }
   });
 
   afterEach(() => {
@@ -368,5 +374,278 @@ describe("Scheduled Send & Follow-up Reminders UI", () => {
     expect(allowCloseRef.current).toBe(true);
     expect(flushSpy).not.toHaveBeenCalled();
     expect(discardSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears schedule intent on missing-attachment Cancel and Add-attachment secondary so Ctrl+Enter sends immediately", async () => {
+    vi.spyOn(api, "checkOutgoingRecipients").mockResolvedValue([]);
+    const sendSpy = vi.spyOn(api, "sendEmail").mockResolvedValue({
+      message_id: "m_imm_1",
+      eml_rel_path: "Mail/acc_test/Sent/2027-01/m_imm_1.eml",
+      mode: "demo-local",
+    });
+    const schedSpy = vi
+      .spyOn(api, "scheduleUserSendEmail")
+      .mockResolvedValue({ outbox_id: "out_u2", not_before: 1_900_000_000, mode: "demo-local" });
+
+    const data = makeComposeData({
+      subject: "请查收附件报价单",
+      htmlBody: "<p>附件已附上，请查收。</p>",
+      textBody: "附件已附上，请查收。",
+    });
+    const { container } = render(
+      <I18nProvider locale="zh-CN">
+        <ComposeTab
+          tabId="tab_cancel_attach"
+          data={data}
+          accounts={[sampleAccount]}
+          signatures={[]}
+          undoSendSecs={0}
+          confirmShortcutSend
+          onChange={() => {}}
+          onSent={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    // 1. Trigger scheduled send -> missing attachment dialog -> Cancel ("继续编辑")
+    fireEvent.click(screen.getByTestId("compose-schedule-trigger"));
+    fireEvent.click(screen.getByTestId("schedule-preset-tomorrow_morning"));
+    expect(await screen.findByText("似乎遗漏了附件")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "继续编辑" }));
+
+    // 2. Trigger scheduled send again -> Secondary ("添加附件")
+    fireEvent.click(screen.getByTestId("compose-schedule-trigger"));
+    fireEvent.click(screen.getByTestId("schedule-preset-tomorrow_morning"));
+    expect(await screen.findByText("似乎遗漏了附件")).toBeTruthy();
+    const dialog = screen.getByRole("dialog");
+    const addBtn = Array.from(dialog.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "添加附件",
+    );
+    expect(addBtn).toBeTruthy();
+    fireEvent.click(addBtn!);
+
+    // 3. Ctrl+Enter -> shortcut confirm -> missing-attach confirm -> MUST call sendEmail (NOT scheduleUserSendEmail)
+    const pane = container.querySelector(".rf-compose-pane") as HTMLElement;
+    fireEvent.keyDown(pane, { key: "Enter", ctrlKey: true });
+    expect(await screen.findByText("确认发送此邮件？")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "立即发送" }));
+    expect(await screen.findByText("似乎遗漏了附件")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "继续发送" }));
+
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(schedSpy).not.toHaveBeenCalled();
+  });
+
+  it("preserves schedule intent when confirming through missing-attachment dialog", async () => {
+    vi.spyOn(api, "checkOutgoingRecipients").mockResolvedValue([]);
+    const sendSpy = vi.spyOn(api, "sendEmail").mockResolvedValue({
+      message_id: "m_imm_2",
+      eml_rel_path: "Mail/acc_test/Sent/2027-01/m_imm_2.eml",
+      mode: "demo-local",
+    });
+    const schedSpy = vi
+      .spyOn(api, "scheduleUserSendEmail")
+      .mockResolvedValue({ outbox_id: "out_u3", not_before: 1_900_000_000, mode: "demo-local" });
+
+    const data = makeComposeData({
+      subject: "请查收附件报价单",
+      htmlBody: "<p>附件已附上，请查收。</p>",
+      textBody: "附件已附上，请查收。",
+    });
+    render(
+      <I18nProvider locale="zh-CN">
+        <ComposeTab
+          tabId="tab_confirm_attach"
+          data={data}
+          accounts={[sampleAccount]}
+          signatures={[]}
+          undoSendSecs={0}
+          onChange={() => {}}
+          onSent={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("compose-schedule-trigger"));
+    fireEvent.click(screen.getByTestId("schedule-preset-tomorrow_morning"));
+    expect(await screen.findByText("似乎遗漏了附件")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "继续发送" }));
+
+    await waitFor(() => expect(schedSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears schedule intent on missing-signature-image Cancel and Edit-signature secondary so Ctrl+Enter sends immediately", async () => {
+    vi.spyOn(api, "checkOutgoingRecipients").mockResolvedValue([]);
+    const sendSpy = vi.spyOn(api, "sendEmail").mockResolvedValue({
+      message_id: "m_imm_sig",
+      eml_rel_path: "Mail/acc_test/Sent/2027-01/m_imm_sig.eml",
+      mode: "demo-local",
+    });
+    const schedSpy = vi
+      .spyOn(api, "scheduleUserSendEmail")
+      .mockResolvedValue({ outbox_id: "out_u_sig", not_before: 1_900_000_000, mode: "demo-local" });
+
+    const missingSig = {
+      id: "sig_miss_1",
+      name: "缺图签名",
+      account_id: "acc_test",
+      html_body:
+        '<div><img data-rf-missing-img="1" data-rf-missing-reason="remote" width="80" height="24" alt="Logo" /><span>陈明</span></div>',
+      text_body: "陈明",
+      is_default_new: true,
+      is_default_reply: true,
+      include_separator: false,
+      updated_at: 600,
+    };
+    const data = makeComposeData({
+      subject: "签名缺图取消定时测试",
+      htmlBody: "<p>正文内容</p>",
+      textBody: "正文内容",
+      signatureId: "sig_miss_1",
+    });
+    const { container } = render(
+      <I18nProvider locale="zh-CN">
+        <ComposeTab
+          tabId="tab_cancel_sig"
+          data={data}
+          accounts={[sampleAccount]}
+          signatures={[missingSig]}
+          undoSendSecs={0}
+          onChange={() => {}}
+          onSent={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    const sigSelect = screen.getByLabelText("选择邮件签名") as HTMLSelectElement;
+    fireEvent.change(sigSelect, { target: { value: "sig_miss_1" } });
+
+    // 1. Trigger schedule -> missing sig image dialog -> Cancel ("返回补图")
+    fireEvent.click(screen.getByTestId("compose-schedule-trigger"));
+    fireEvent.click(screen.getByTestId("schedule-preset-tomorrow_morning"));
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "返回补图" }));
+
+    // 2. Trigger schedule again -> Secondary ("修改本封签名") -> close modal
+    fireEvent.click(screen.getByTestId("compose-schedule-trigger"));
+    fireEvent.click(screen.getByTestId("schedule-preset-tomorrow_morning"));
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "修改本封签名" }));
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+
+    // 3. Ctrl+Enter -> confirm missing sig -> MUST call sendEmail (NOT scheduleUserSendEmail)
+    const pane = container.querySelector(".rf-compose-pane") as HTMLElement;
+    fireEvent.keyDown(pane, { key: "Enter", ctrlKey: true });
+    expect(await screen.findByText("签名中还有未补上的图片")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "忽略并继续发送" }));
+
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(schedSpy).not.toHaveBeenCalled();
+  });
+
+  it("clears schedule intent on outgoing-recipient-warning Cancel so Ctrl+Enter sends immediately", async () => {
+    const checkWarnSpy = vi.spyOn(api, "checkOutgoingRecipients").mockResolvedValueOnce([
+      {
+        kind: "multiple_external_domains",
+        severity: "warn",
+        affected_addresses: ["finance@example.org", "ops@partner.example"],
+        reference_value: null,
+        external_domain_count: 2,
+      },
+    ]);
+    const sendSpy = vi.spyOn(api, "sendEmail").mockResolvedValue({
+      message_id: "m_imm_warn",
+      eml_rel_path: "Mail/acc_test/Sent/2027-01/m_imm_warn.eml",
+      mode: "demo-local",
+    });
+    const schedSpy = vi
+      .spyOn(api, "scheduleUserSendEmail")
+      .mockResolvedValue({ outbox_id: "out_u_warn", not_before: 1_900_000_000, mode: "demo-local" });
+
+    const data = makeComposeData({
+      subject: "收件人告警取消定时测试",
+      htmlBody: "<p>普通正文</p>",
+      textBody: "普通正文",
+    });
+    const { container } = render(
+      <I18nProvider locale="zh-CN">
+        <ComposeTab
+          tabId="tab_cancel_warn"
+          data={data}
+          accounts={[sampleAccount]}
+          signatures={[]}
+          undoSendSecs={0}
+          onChange={() => {}}
+          onSent={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("compose-schedule-trigger"));
+    fireEvent.click(screen.getByTestId("schedule-preset-tomorrow_morning"));
+    expect(await screen.findByText("发信前安全提示")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "返回修改" }));
+
+    checkWarnSpy.mockResolvedValueOnce([]);
+    const pane = container.querySelector(".rf-compose-pane") as HTMLElement;
+    fireEvent.keyDown(pane, { key: "Enter", ctrlKey: true });
+
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(schedSpy).not.toHaveBeenCalled();
+  });
+
+  it("persists follow-up reminder selection when saving a draft", async () => {
+    const saveDraftSpy = vi.spyOn(api, "saveDraft").mockImplementation(async (input) => ({
+      id: input.id ?? "dft_saved_flw",
+      account_id: input.account_id,
+      to_addrs: input.to_addrs,
+      cc_addrs: input.cc_addrs ?? "",
+      bcc_addrs: input.bcc_addrs ?? "",
+      subject: input.subject,
+      html_body: input.html_body ?? "",
+      text_body: input.text_body,
+      in_reply_to: input.in_reply_to ?? null,
+      updated_at: 1_900_000_000,
+      followup_delay_secs: input.followup_delay_secs ?? null,
+      followup_remind_at: input.followup_remind_at ?? null,
+    }));
+
+    let composeState = makeComposeData({ draftId: null });
+    const { rerender } = render(
+      <I18nProvider locale="zh-CN">
+        <ComposeTab
+          tabId="tab_draft_flw"
+          data={composeState}
+          accounts={[sampleAccount]}
+          signatures={[]}
+          onChange={(updater) => {
+            composeState = updater(composeState);
+            rerender(
+              <I18nProvider locale="zh-CN">
+                <ComposeTab
+                  tabId="tab_draft_flw"
+                  data={composeState}
+                  accounts={[sampleAccount]}
+                  signatures={[]}
+                  onChange={() => {}}
+                  onSent={() => {}}
+                />
+              </I18nProvider>,
+            );
+          }}
+          onSent={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("compose-followup-trigger"));
+    fireEvent.click(screen.getByTestId("compose-followup-3d"));
+    expect(composeState.followupDelaySecs).toBe(3 * 86400);
+
+    fireEvent.click(screen.getByRole("button", { name: /存草稿/ }));
+    await waitFor(() => expect(saveDraftSpy).toHaveBeenCalledTimes(1));
+    expect(saveDraftSpy.mock.calls[0][0].followup_delay_secs).toBe(3 * 86400);
+    expect(saveDraftSpy.mock.calls[0][0].followup_remind_at).toBeNull();
   });
 });

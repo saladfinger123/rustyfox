@@ -85,16 +85,16 @@ export function FollowupsQueuePanel({
             </span>
           </div>
 
-          <div className="rf-queue-meta-line">
-            <span>{t("schedule.toPrefix", { to: item.to_addrs || t("list.noRecipients") })}</span>
-            {acct && (
-              <>
-                <span className="rf-queue-dot">·</span>
-                <span className="mono">{acct.email}</span>
-              </>
-            )}
-            <span className="rf-queue-dot">·</span>
-            <span className="tabular">{t("followup.sentAtMeta", { time: sentLabel })}</span>
+          <div className="rf-queue-recipient-line">
+            {t("schedule.toPrefix", { to: item.to_addrs || t("list.noRecipients") })}
+          </div>
+
+          <div className="rf-queue-context-line">
+            {acct && <span className="rf-queue-account-tag">{acct.email}</span>}
+            <span className="rf-queue-sent-time tabular">
+              <Clock size={11} strokeWidth={1.75} aria-hidden="true" />
+              <span>{t("followup.sentAtMeta", { time: sentLabel })}</span>
+            </span>
           </div>
 
           {isDue && item.sync_stale && (

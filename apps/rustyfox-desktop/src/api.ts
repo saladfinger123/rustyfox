@@ -532,6 +532,8 @@ export const api = {
       content_id?: string;
       is_inline?: boolean;
     }[];
+    followup_delay_secs?: number | null;
+    followup_remind_at?: number | null;
   }): Promise<Draft> {
     if (isTauriRuntime()) return commands.saveDraft(input);
     return (await getPreviewApi()).saveDraft(input);

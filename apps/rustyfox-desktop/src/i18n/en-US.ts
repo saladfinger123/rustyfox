@@ -1922,7 +1922,7 @@ export const enUS: Record<I18nKey, string> = {
   "followup.previewAt": "Will remind on {time} if no reply arrives",
   "followup.errorAfterSchedule": "Reminder time must be after the scheduled send time",
   "followup.scheduleRelativeHint": "For scheduled emails, the timer starts when the email is actually sent",
-  "followup.panelTitle": "Follow-up Reminders",
+  "followup.panelTitle": "Follow-ups",
   "followup.panelSubtitle": "Reminders cancel automatically when someone else replies (auto-replies and bounces are ignored).",
   "followup.checkNowBtn": "Check now",
   "followup.emptyTitle": "No active follow-up reminders",

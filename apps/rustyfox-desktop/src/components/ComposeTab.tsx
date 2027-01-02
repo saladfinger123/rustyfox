@@ -609,7 +609,10 @@ export function ComposeTab({
   const [sendErrorUnknown, setSendErrorUnknown] = useState(false);
   const [undoCountdown, setUndoCountdown] = useState<number | null>(null);
   const [confirmSendOpen, setConfirmSendOpen] = useState(false);
-  const [confirmMissingSigImgCount, setConfirmMissingSigImgCount] = useState(0);
+  const [confirmMissingSigImg, setConfirmMissingSigImg] = useState<{
+    count: number;
+    scheduleTs: number | null;
+  } | null>(null);
   const [scheduleMenuOpen, setScheduleMenuOpen] = useState(
     () => Boolean(isActive) && readComposePreviewParam("scheduleMenu") === "1",
   );
@@ -620,7 +623,6 @@ export function ComposeTab({
     () => Boolean(isActive) && readComposePreviewParam("followupMenu") === "1",
   );
   const [followupCustomOpen, setFollowupCustomOpen] = useState(false);
-  const pendingScheduleTsRef = useRef<number | null>(null);
   const scheduleMenuRef = useRef<HTMLDivElement | null>(null);
   const followupMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -648,10 +650,13 @@ export function ComposeTab({
       window.removeEventListener("keydown", onKey);
     };
   }, [scheduleMenuOpen, followupMenuOpen]);
-  const [confirmMissingAttachOpen, setConfirmMissingAttachOpen] = useState(false);
+  const [confirmMissingAttach, setConfirmMissingAttach] = useState<{
+    scheduleTs: number | null;
+  } | null>(null);
   const [outgoingWarnDialog, setOutgoingWarnDialog] = useState<{
     warnings: OutgoingWarning[];
     checkError: string | null;
+    scheduleTs: number | null;
   } | null>(null);
   const [attachmentHintDismissed, setAttachmentHintDismissed] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -1014,6 +1019,8 @@ export function ComposeTab({
           text_body: liveText,
           in_reply_to: snap.inReplyTo ?? null,
           attachments: toDraftAttachmentPayload(cleanAttachments),
+          followup_delay_secs: snap.followupDelaySecs ?? null,
+          followup_remind_at: snap.followupRemindAt ?? null,
         });
         if (sentFlagRef.current) {
           // If email finished sending while draft save was in flight, delete the zombie draft
@@ -1095,6 +1102,8 @@ export function ComposeTab({
     data.textBody,
     data.quotedHtml,
     data.inReplyTo,
+    data.followupDelaySecs,
+    data.followupRemindAt,
     data.attachments.length,
     canSendAccount,
     sending,
@@ -1465,33 +1474,28 @@ export function ComposeTab({
     skipMissingAttachCheck = false,
     skipOutgoingWarnCheck = false,
     skipMissingSigImgCheck = false,
-    scheduledSendAtTs?: number | null,
+    scheduledSendAtTs: number | null = null,
   ) => {
     if (sendInFlightRef.current || sentFlagRef.current || sending || undoCountdown !== null || scheduledOutboxIdRef.current !== null) return;
-    const targetScheduleTs =
-      scheduledSendAtTs !== undefined ? scheduledSendAtTs : pendingScheduleTsRef.current;
-    pendingScheduleTsRef.current = targetScheduleTs ?? null;
+    // Schedule intent is passed strictly per send/confirmation chain; default is always immediate send.
+    const targetScheduleTs = scheduledSendAtTs ?? null;
 
     const snap = flushPendingRecipients();
     if (!snap.accountId || !canSendAccount) {
-      pendingScheduleTsRef.current = null;
       toast.error(t("compose.noValidImap"));
       return;
     }
     const validated = validateRecipientsForSend(snap);
     if (!validated) {
-      pendingScheduleTsRef.current = null;
       return;
     }
-    if (targetScheduleTs !== null && targetScheduleTs !== undefined) {
+    if (targetScheduleTs !== null) {
       const nowSec = Math.floor(Date.now() / 1000);
       if (targetScheduleTs <= nowSec) {
-        pendingScheduleTsRef.current = null;
         toast.error(t("schedule.errorPastTime"));
         return;
       }
       if (snap.followupRemindAt && snap.followupRemindAt <= targetScheduleTs) {
-        pendingScheduleTsRef.current = null;
         toast.error(t("followup.errorAfterSchedule"));
         return;
       }
@@ -1499,7 +1503,7 @@ export function ComposeTab({
     const liveHtml = editor ? editor.getHTML() : snap.htmlBody;
     const missingSigImgs = countMissingSignatureImagesInComposeHtml(liveHtml);
     if (!skipMissingSigImgCheck && missingSigImgs > 0) {
-      setConfirmMissingSigImgCount(missingSigImgs);
+      setConfirmMissingSigImg({ count: missingSigImgs, scheduleTs: targetScheduleTs });
       return;
     }
     const hasRegularAttach = snap.attachments.some((a) => !a.is_inline);
@@ -1509,7 +1513,7 @@ export function ComposeTab({
       !hasRegularAttach &&
       detectMissingAttachmentHint(snap.subject, snap.htmlBody, snap.textBody)
     ) {
-      setConfirmMissingAttachOpen(true);
+      setConfirmMissingAttach({ scheduleTs: targetScheduleTs });
       return;
     }
 
@@ -1531,19 +1535,18 @@ export function ComposeTab({
           if (warnings.length > 0) {
             sendInFlightRef.current = false;
             setSending(false);
-            setOutgoingWarnDialog({ warnings, checkError: null });
+            setOutgoingWarnDialog({ warnings, checkError: null, scheduleTs: targetScheduleTs });
             return;
           }
         } catch (err) {
           sendInFlightRef.current = false;
           setSending(false);
-          setOutgoingWarnDialog({ warnings: [], checkError: String(err) });
+          setOutgoingWarnDialog({ warnings: [], checkError: String(err), scheduleTs: targetScheduleTs });
           return;
         }
       }
 
-      if (targetScheduleTs !== null && targetScheduleTs !== undefined) {
-        pendingScheduleTsRef.current = null;
+      if (targetScheduleTs !== null) {
         try {
           if (saveInFlightRef.current) {
             await saveInFlightRef.current.catch(() => null);
@@ -1738,7 +1741,7 @@ export function ComposeTab({
           if (confirmShortcutSend && !sending && undoCountdown === null && canSendAccount && validateRecipientsForSend(snap)) {
             setConfirmSendOpen(true);
           } else {
-            handleSend();
+            handleSend(false, false, false, null);
           }
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
           e.preventDefault();
@@ -1948,10 +1951,12 @@ export function ComposeTab({
                         className="rf-popover-item"
                         onClick={() => {
                           setFollowupMenuOpen(false);
+                          editSeqRef.current += 1;
                           onChange((prev) => ({
                             ...prev,
                             followupDelaySecs: null,
                             followupRemindAt: null,
+                            dirty: true,
                           }));
                         }}
                       >
@@ -1970,10 +1975,12 @@ export function ComposeTab({
                             data-testid={`compose-followup-${p.id}`}
                             onClick={() => {
                               setFollowupMenuOpen(false);
+                              editSeqRef.current += 1;
                               onChange((prev) => ({
                                 ...prev,
                                 followupDelaySecs: p.delaySecs,
                                 followupRemindAt: null,
+                                dirty: true,
                               }));
                             }}
                           >
@@ -2629,21 +2636,21 @@ export function ComposeTab({
         onCancel={() => setConfirmSendOpen(false)}
         onConfirm={() => {
           setConfirmSendOpen(false);
-          handleSend();
+          handleSend(false, false, false, null);
         }}
       />
 
       <ConfirmDialog
-        open={confirmMissingSigImgCount > 0}
+        open={Boolean(confirmMissingSigImg)}
         title={t("compose.missingSigImgTitle")}
-        description={t("compose.missingSigImgDesc", { count: confirmMissingSigImgCount })}
+        description={t("compose.missingSigImgDesc", { count: confirmMissingSigImg?.count ?? 0 })}
         cancelLabel={t("compose.missingSigImgGoBack")}
         secondaryLabel={t("compose.missingSigImgEditBtn")}
         confirmLabel={t("compose.missingSigImgSendAnyway")}
         initialFocus="cancel"
-        onCancel={() => setConfirmMissingSigImgCount(0)}
+        onCancel={() => setConfirmMissingSigImg(null)}
         onSecondary={() => {
-          setConfirmMissingSigImgCount(0);
+          setConfirmMissingSigImg(null);
           if (!editor) return;
           let active: SignatureBlockAttrs | null = null;
           editor.state.doc.descendants((node) => {
@@ -2667,27 +2674,29 @@ export function ComposeTab({
           }
         }}
         onConfirm={() => {
-          setConfirmMissingSigImgCount(0);
-          handleSend(false, false, true);
+          const carriedScheduleTs = confirmMissingSigImg?.scheduleTs ?? null;
+          setConfirmMissingSigImg(null);
+          handleSend(false, false, true, carriedScheduleTs);
         }}
       />
 
       <ConfirmDialog
-        open={confirmMissingAttachOpen}
+        open={Boolean(confirmMissingAttach)}
         title={t("compose.missingAttachDialogTitle")}
         description={t("compose.missingAttachDialogDesc")}
         cancelLabel={t("compose.keepEditing")}
         secondaryLabel={t("compose.missingAttachAddBtn")}
         confirmLabel={t("compose.missingAttachSendAnyway")}
         initialFocus="cancel"
-        onCancel={() => setConfirmMissingAttachOpen(false)}
+        onCancel={() => setConfirmMissingAttach(null)}
         onSecondary={() => {
-          setConfirmMissingAttachOpen(false);
+          setConfirmMissingAttach(null);
           fileInputRef.current?.click();
         }}
         onConfirm={() => {
-          setConfirmMissingAttachOpen(false);
-          handleSend(true, false, true);
+          const carriedScheduleTs = confirmMissingAttach?.scheduleTs ?? null;
+          setConfirmMissingAttach(null);
+          handleSend(true, false, true, carriedScheduleTs);
         }}
       />
 
@@ -2795,10 +2804,12 @@ export function ComposeTab({
         onCancel={() => setFollowupCustomOpen(false)}
         onConfirm={(ts) => {
           setFollowupCustomOpen(false);
+          editSeqRef.current += 1;
           onChange((prev) => ({
             ...prev,
             followupDelaySecs: null,
             followupRemindAt: ts,
+            dirty: true,
           }));
         }}
       />
@@ -2819,12 +2830,12 @@ export function ComposeTab({
         confirmLabel={t("compose.outgoingWarnSendAnywayBtn")}
         confirmDanger
         onCancel={() => {
-          pendingScheduleTsRef.current = null;
           setOutgoingWarnDialog(null);
         }}
         onConfirm={() => {
+          const carriedScheduleTs = outgoingWarnDialog?.scheduleTs ?? null;
           setOutgoingWarnDialog(null);
-          handleSend(true, true, true);
+          handleSend(true, true, true, carriedScheduleTs);
         }}
       />
     </div>

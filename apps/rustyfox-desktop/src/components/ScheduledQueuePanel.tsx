@@ -118,20 +118,21 @@ export function ScheduledQueuePanel({
                         </span>
                       </div>
 
-                      <div className="rf-queue-meta-line">
-                        <span>{t("schedule.toPrefix", { to: toText || t("list.noRecipients") })}</span>
-                        {acct && <span className="rf-queue-dot">·</span>}
-                        {acct && <span className="mono">{acct.email}</span>}
-                        {followupTag && (
-                          <>
-                            <span className="rf-queue-dot">·</span>
+                      <div className="rf-queue-recipient-line">
+                        {t("schedule.toPrefix", { to: toText || t("list.noRecipients") })}
+                      </div>
+
+                      {(acct || followupTag) && (
+                        <div className="rf-queue-context-line">
+                          {acct && <span className="rf-queue-account-tag">{acct.email}</span>}
+                          {followupTag && (
                             <span className="rf-queue-followup-chip">
                               <Bell size={11} strokeWidth={1.75} aria-hidden="true" />
                               <span>{followupTag}</span>
                             </span>
-                          </>
-                        )}
-                      </div>
+                          )}
+                        </div>
+                      )}
 
                       {(isFailed || isUnknown) && (
                         <div className="rf-queue-error-note" role="alert">

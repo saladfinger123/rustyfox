@@ -316,6 +316,8 @@ describe("Rich HTML Signatures End-to-End Flows", () => {
       text_body: "",
       in_reply_to: null,
       updated_at: 500,
+      followup_delay_secs: null,
+      followup_remind_at: null,
     });
 
     // Reopen a legacy v0.4.4 draft containing <hr id="FMSigSeperator">

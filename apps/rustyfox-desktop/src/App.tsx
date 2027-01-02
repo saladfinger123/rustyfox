@@ -1036,6 +1036,8 @@ export function App() {
               draftId: init?.draftId ?? null,
               signatureId,
               composeKind,
+              followupDelaySecs: init?.followupDelaySecs ?? null,
+              followupRemindAt: init?.followupRemindAt ?? null,
               dirty: Boolean(init?.dirty),
             },
           },
@@ -1088,6 +1090,8 @@ export function App() {
             inReplyTo: d.in_reply_to,
             attachments: atts,
             composeKind: "draft",
+            followupDelaySecs: d.followup_delay_secs ?? null,
+            followupRemindAt: d.followup_remind_at ?? null,
             title: d.subject || translate(lang, "common.unnamedDraft"),
           });
         });

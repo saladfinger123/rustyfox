@@ -825,6 +825,8 @@ let previewDrafts: Draft[] = [
     text_body: "周明你好，两笔金额已核对无误，可安排开票。",
     in_reply_to: "<demo1@partner.cn>",
     updated_at: 1797759000,
+    followup_delay_secs: null,
+    followup_remind_at: null,
   },
 ];
 
@@ -961,19 +963,29 @@ const previewOutbox: OutboxMessage[] = [
 ];
 const previewFollowups: FollowupReminderView[] =
   typeof window !== "undefined" &&
-  new URLSearchParams(window.location.search).get("queue") === "followups"
+  (new URLSearchParams(window.location.search).get("queue") === "followups" ||
+    new URLSearchParams(window.location.search).get("sentFollowup") === "1")
     ? [
         {
           id: "flw_due_1",
           account_id: "demo_acc_1",
           rfc_message_id: "<sent-followup-1@example.com>",
-          message_id: "m_1",
+          message_id: "demo_m_sent_1",
           subject: "关于 2027 年度框架协议条款修订确认",
           to_addrs: "legal@example.org, procurement@example.org",
           sent_at: previewNowSec - 4 * 86400,
-          remind_at: previewNowSec - 1800,
-          status: "due",
-          notified_at: previewNowSec - 1800,
+          remind_at:
+            new URLSearchParams(window.location.search).get("sentFollowup") === "1"
+              ? previewNowSec + 2 * 86400
+              : previewNowSec - 1800,
+          status:
+            new URLSearchParams(window.location.search).get("sentFollowup") === "1"
+              ? "pending"
+              : "due",
+          notified_at:
+            new URLSearchParams(window.location.search).get("sentFollowup") === "1"
+              ? null
+              : previewNowSec - 1800,
           replied_msg_id: null,
           replied_at: null,
           sync_stale: false,
@@ -1522,6 +1534,41 @@ const previewDetails: Record<
     },
     text_body: "",
     sanitized_html: null,
+    attachments: [],
+    labels: [],
+    thread: [],
+    reply_to: null,
+  },
+  demo_m_sent_1: {
+    header: {
+      id: "demo_m_sent_1",
+      account_id: "demo_acc_1",
+      folder_id: "demo_sent",
+      imap_uid: 201,
+      rfc_message_id: "<sent-followup-1@example.com>",
+      in_reply_to: null,
+      references: [],
+      thread_id: "thr_demo_sent_1",
+      subject: "关于 2027 年度框架协议条款修订确认",
+      from_name: "Sam",
+      from_addr: "demo@rustyfox.local",
+      to_addrs: "legal@example.org, procurement@example.org",
+      cc_addrs: "ops@example.org",
+      date_ts: previewNowSec - 86400,
+      snippet: "附上修订后的 2027 年度框架协议第 4.2 条与第 8.1 条意见，请在周五前反馈确认。",
+      is_read: true,
+      is_starred: false,
+      has_attachment: false,
+      size_bytes: 6420,
+      eml_rel_path: "Mail/demo_acc_1/Sent/2027-01/demo_m_sent_1.eml",
+      content_sha256: "demo_sha_sent_1",
+      sync_state: "full",
+      sender_auth: "pass",
+    },
+    text_body:
+      "各位好，\n\n附上修订后的 2027 年度框架协议第 4.2 条（验收周期）与第 8.1 条（结算账期）核对意见，麻烦法务与采购同事在本周五前回复确认。\n\n如无异议，我们将在下周一安排正式签章流程。\n\n谢谢！",
+    sanitized_html:
+      "<p>各位好，</p><p>附上修订后的 <strong>2027 年度框架协议</strong>第 4.2 条（验收周期）与第 8.1 条（结算账期）核对意见，麻烦法务与采购同事在本周五前回复确认。</p><p>如无异议，我们将在下周一安排正式签章流程。</p><p>谢谢！</p>",
     attachments: [],
     labels: [],
     thread: [],
@@ -2945,6 +2992,8 @@ export const previewApi = {
       content_id?: string;
       is_inline?: boolean;
     }[];
+    followup_delay_secs?: number | null;
+    followup_remind_at?: number | null;
   }): Promise<Draft> {
     const draft: Draft = {
       id: input.id || `drf_${Date.now()}`,
@@ -2957,6 +3006,8 @@ export const previewApi = {
       text_body: input.text_body,
       in_reply_to: input.in_reply_to ?? null,
       updated_at: Math.floor(Date.now() / 1000),
+      followup_delay_secs: input.followup_delay_secs ?? null,
+      followup_remind_at: input.followup_remind_at ?? null,
     };
     const idx = previewDrafts.findIndex((d) => d.id === draft.id);
     if (idx >= 0) previewDrafts[idx] = draft;
@@ -3272,6 +3323,8 @@ export const previewApi = {
       text_body: row.subject,
       in_reply_to: null,
       updated_at: Math.floor(Date.now() / 1000),
+      followup_delay_secs: row.followup_delay_secs ?? null,
+      followup_remind_at: row.followup_remind_at ?? null,
     };
     previewDrafts.unshift(restored);
     return restored;
