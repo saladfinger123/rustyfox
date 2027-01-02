@@ -91,6 +91,11 @@ interface ComposeTabProps {
   undoSendSecs?: UndoSendSecs;
   onChange: (updater: (prev: ComposeData) => ComposeData, nextTitle?: string) => void;
   onSent: (tabId: string) => void;
+  onMailto?: (
+    to: string,
+    subject?: string,
+    extra?: { cc?: string; bcc?: string; body?: string },
+  ) => void;
   registerFlushSend?: (tabId: string, fn: (() => Promise<void>) | null) => void;
 }
 
@@ -133,6 +138,101 @@ interface SignatureBlockStorage {
   onEditForThisEmail?: (attrs: SignatureBlockAttrs) => void;
 }
 
+function bindSandboxedPreviewLinkInterceptor(
+  iframe: HTMLIFrameElement | null,
+  t: (key: string, vars?: Record<string, string | number>) => string,
+  onMailto?: (
+    to: string,
+    subject?: string,
+    extra?: { cc?: string; bcc?: string; body?: string },
+  ) => void,
+): (() => void) | null {
+  const doc = iframe?.contentDocument;
+  if (!doc) return null;
+
+  doc.querySelectorAll("a[href], area[href]").forEach((el) => {
+    const h = (el.getAttribute("href") ?? "").trim();
+    if (h && !el.getAttribute("title") && !h.startsWith("#")) {
+      el.setAttribute("title", h);
+    }
+  });
+
+  const handleAnchorEvent = (evt: MouseEvent) => {
+    if (evt.type === "auxclick" && evt.button === 2) return;
+    const target = evt.target as HTMLElement | null;
+    const anchor = target?.closest("a, area") as HTMLAnchorElement | HTMLAreaElement | null;
+    if (!anchor) return;
+    const href = (anchor.getAttribute("href") ?? anchor.href ?? "").trim();
+    if (!href) return;
+    evt.preventDefault();
+    evt.stopPropagation();
+
+    if (href.startsWith("#")) {
+      let targetId = href.slice(1);
+      try {
+        targetId = decodeURIComponent(targetId);
+      } catch {
+        // Ignore malformed percent-encoding in fragment.
+      }
+      if (!targetId) {
+        doc.documentElement?.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+      const byId =
+        doc.getElementById(targetId) ?? doc.querySelector(`[name="${CSS.escape(targetId)}"]`);
+      if (byId) {
+        byId.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return;
+    }
+
+    if (href.toLowerCase().startsWith("mailto:")) {
+      if (!onMailto) return;
+      try {
+        const parsed = new URL(href);
+        const cleanTo = decodeURIComponent(parsed.pathname).replace(/[\x00-\x1f\x7f]/g, "");
+        const rawSubject = parsed.searchParams.get("subject");
+        const cleanSubject = rawSubject ? rawSubject.replace(/[\x00-\x1f\x7f]/g, "") : undefined;
+        const rawCc = parsed.searchParams.get("cc");
+        const rawBcc = parsed.searchParams.get("bcc");
+        const rawBody = parsed.searchParams.get("body");
+        if (rawCc || rawBcc || rawBody) {
+          onMailto(cleanTo, cleanSubject, {
+            cc: rawCc?.replace(/[\x00-\x1f\x7f]/g, "") || undefined,
+            bcc: rawBcc?.replace(/[\x00-\x1f\x7f]/g, "") || undefined,
+            body: rawBody || undefined,
+          });
+        } else {
+          onMailto(cleanTo, cleanSubject);
+        }
+      } catch {
+        toast.error(t("reading.invalidMailto"));
+      }
+      return;
+    }
+
+    try {
+      const parsed = new URL(href);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        toast.error(t("reading.blockedProtocol", { protocol: parsed.protocol }));
+        return;
+      }
+      void api.openExternalUrl(parsed.toString()).catch((err) => {
+        toast.error(t("reading.blockedLink", { err: String(err) }));
+      });
+    } catch {
+      toast.error(t("reading.invalidExternalLink"));
+    }
+  };
+
+  doc.addEventListener("click", handleAnchorEvent, true);
+  doc.addEventListener("auxclick", handleAnchorEvent, true);
+  return () => {
+    doc.removeEventListener("click", handleAnchorEvent, true);
+    doc.removeEventListener("auxclick", handleAnchorEvent, true);
+  };
+}
+
 function SignatureBlockNodeView({
   node,
   deleteNode,
@@ -141,7 +241,10 @@ function SignatureBlockNodeView({
 }: NodeViewProps) {
   const { t } = useI18n();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const sigLinkCleanupRef = useRef<(() => void) | null>(null);
   const [frameHeight, setFrameHeight] = useState(96);
+
+  useEffect(() => () => sigLinkCleanupRef.current?.(), []);
 
   const sigId = String(node.attrs.sigId ?? "");
   const rawHtml = String(node.attrs.rawHtml ?? "");
@@ -238,6 +341,8 @@ function SignatureBlockNodeView({
           srcDoc={srcDoc}
           onLoad={() => {
             syncFrameHeight();
+            sigLinkCleanupRef.current?.();
+            sigLinkCleanupRef.current = bindSandboxedPreviewLinkInterceptor(iframeRef.current, t);
             const imgs = iframeRef.current?.contentDocument?.querySelectorAll("img");
             imgs?.forEach((img) => {
               img.addEventListener("load", syncFrameHeight, { once: true });
@@ -464,6 +569,7 @@ export function ComposeTab({
   undoSendSecs = 5,
   onChange,
   onSent,
+  onMailto,
   registerFlushSend,
 }: ComposeTabProps) {
   const { t } = useI18n();
@@ -504,6 +610,11 @@ export function ComposeTab({
   const [linkUrlInput, setLinkUrlInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const inlineImageInputRef = useRef<HTMLInputElement | null>(null);
+  const quoteIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const quoteLinkCleanupRef = useRef<(() => void) | null>(null);
+  const onMailtoRef = useRef(onMailto);
+  onMailtoRef.current = onMailto;
+  useEffect(() => () => quoteLinkCleanupRef.current?.(), []);
   const composePaneRef = useRef<HTMLDivElement | null>(null);
   const sendDockRef = useRef<HTMLDivElement | null>(null);
   const toInputRef = useRef<RecipientInputHandle | null>(null);
@@ -2192,10 +2303,22 @@ export function ComposeTab({
           </div>
           {quoteExpanded && (
             <iframe
+              ref={quoteIframeRef}
               className="rf-preserved-quote-frame"
               title={t("compose.preservedQuoteLabel")}
               sandbox="allow-same-origin"
               srcDoc={quotePreviewDoc}
+              onLoad={() => {
+                quoteLinkCleanupRef.current?.();
+                quoteLinkCleanupRef.current = bindSandboxedPreviewLinkInterceptor(
+                  quoteIframeRef.current,
+                  t,
+                  (to, subject, extra) =>
+                    extra
+                      ? onMailtoRef.current?.(to, subject, extra)
+                      : onMailtoRef.current?.(to, subject),
+                );
+              }}
             />
           )}
         </div>

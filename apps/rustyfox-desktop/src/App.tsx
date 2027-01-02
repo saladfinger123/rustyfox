@@ -2123,6 +2123,18 @@ export function App() {
                   void mailbox.refreshMessages();
                   void mailbox.refreshDraftCounts();
                 }}
+                onMailto={(to, subject, extra) =>
+                  openComposeTab({
+                    to,
+                    subject: subject ?? "",
+                    cc: extra?.cc ?? "",
+                    bcc: extra?.bcc ?? "",
+                    textBody: extra?.body ?? "",
+                    htmlBody: extra?.body
+                      ? `<p>${escapeHtmlInline(extra.body).replace(/\r?\n/g, "<br/>")}</p>`
+                      : undefined,
+                  })
+                }
                 registerFlushSend={registerComposeFlushSend}
               />
             </div>

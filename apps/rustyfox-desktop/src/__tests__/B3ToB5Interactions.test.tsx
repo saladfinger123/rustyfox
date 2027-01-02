@@ -316,4 +316,67 @@ describe("B3–B5 Desktop Interactions", () => {
     fireEvent.click(searchToggle);
     expect(container.querySelector(".rf-search-bar.narrow-open")).not.toBeNull();
   });
+
+  it("preserved quote iframe intercepts external http(s) and mailto links without relaxing CSP", async () => {
+    const openExternalSpy = vi.spyOn(api, "openExternalUrl").mockResolvedValue(undefined);
+    const onMailto = vi.fn();
+
+    const { container } = render(
+      <I18nProvider locale="zh-CN">
+        <ComposeTab
+          tabId="cmp_quote"
+          isActive={true}
+          data={{
+            accountId: "acc1",
+            to: "bob@example.com",
+            cc: "",
+            bcc: "",
+            subject: "Re: Link Check",
+            htmlBody: "<p>Reply</p>",
+            textBody: "Reply",
+            quotedHtml:
+              '<div data-rf-preview-expanded="1"><a id="ext" href="https://example.org/docs">Docs</a><a id="mail" href="mailto:support@example.org?subject=Help">Mail</a></div>',
+            references: [],
+            attachments: [],
+            composeKind: "reply",
+            dirty: false,
+          }}
+          accounts={[SAMPLE_ACCOUNT]}
+          signatures={[]}
+          undoSendSecs={0}
+          onChange={vi.fn()}
+          onSent={vi.fn()}
+          onMailto={onMailto}
+        />
+      </I18nProvider>,
+    );
+
+    const iframe = container.querySelector<HTMLIFrameElement>("iframe.rf-preserved-quote-frame");
+    expect(iframe).not.toBeNull();
+    // Simulate iframe document loaded in jsdom
+    const iframeDoc = iframe!.contentDocument!;
+    iframeDoc.open();
+    iframeDoc.write(iframe!.getAttribute("srcdoc") ?? "");
+    iframeDoc.close();
+    fireEvent.load(iframe!);
+
+    // Strict CSP must remain intact
+    expect(iframe!.getAttribute("srcdoc")).toContain("default-src 'none'");
+
+    // External HTTPS link routes to openExternalUrl
+    const extLink = iframeDoc.getElementById("ext") as HTMLAnchorElement;
+    expect(extLink).not.toBeNull();
+    const extEvt = new MouseEvent("click", { bubbles: true, cancelable: true });
+    extLink.dispatchEvent(extEvt);
+    expect(extEvt.defaultPrevented).toBe(true);
+    expect(openExternalSpy).toHaveBeenCalledWith("https://example.org/docs");
+
+    // mailto link routes to onMailto handler
+    const mailLink = iframeDoc.getElementById("mail") as HTMLAnchorElement;
+    expect(mailLink).not.toBeNull();
+    const mailEvt = new MouseEvent("click", { bubbles: true, cancelable: true });
+    mailLink.dispatchEvent(mailEvt);
+    expect(mailEvt.defaultPrevented).toBe(true);
+    expect(onMailto).toHaveBeenCalledWith("support@example.org", "Help");
+  });
 });
