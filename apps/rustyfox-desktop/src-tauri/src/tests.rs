@@ -1417,7 +1417,7 @@ use crate::{
             ("org_mcp::list_skill_targets", fut_size(|| crate::commands::org_mcp::list_skill_targets(val()))),
             ("org_mcp::install_skill_targets", fut_size(|| crate::commands::org_mcp::install_skill_targets(val(), val(), val()))),
             ("org_mcp::uninstall_skill_target", fut_size(|| crate::commands::org_mcp::uninstall_skill_target(val(), val()))),
-            ("org_mcp::export_skill_to_dir", fut_size(|| crate::commands::org_mcp::export_skill_to_dir(val(), val()))),
+            ("org_mcp::export_skill_to_dir", fut_size(|| crate::commands::org_mcp::export_skill_to_dir(val(), val(), val()))),
             ("org_mcp::save_mcp_policy_ui", fut_size(|| crate::commands::org_mcp::save_mcp_policy_ui(val(), val()))),
             ("org_mcp::list_mcp_approvals", fut_size(|| crate::commands::org_mcp::list_mcp_approvals(val()))),
             ("org_mcp::resolve_mcp_approval", fut_size(|| crate::commands::org_mcp::resolve_mcp_approval(val(), val(), val(), val()))),
@@ -2495,4 +2495,95 @@ iframe {{ width: 100%; height: 150px; border: 0; display: block; }}
                 ),
             );
         }
+    }
+
+    #[tokio::test]
+    async fn export_skill_to_dir_requires_approved_write_path_and_blocks_data_dir() {
+        let root = std::env::temp_dir().join(format!("rustyfox_s01_skill_{}", Uuid::new_v4().simple()));
+        let data_dir = root.join("data");
+        let export_dir = root.join("export_approved");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let state = make_test_app_state(&data_dir);
+
+        // 1. Unapproved destination directory must be rejected.
+        let unapproved_res = crate::commands::org_mcp::export_skill_to_dir_inner(
+            &state,
+            export_dir.to_string_lossy().to_string(),
+            false,
+        )
+        .await;
+        assert!(
+            unapproved_res.is_err(),
+            "unapproved destination directory must be rejected, got: {unapproved_res:?}"
+        );
+        assert!(!export_dir.join("rustyfox").join("SKILL.md").exists());
+
+        // 2. RustyFox internal data_dir must never be approvable or writable.
+        assert!(state.approve_write_path(&data_dir).is_err());
+        assert!(
+            crate::commands::org_mcp::export_skill_to_dir_inner(
+                &state,
+                data_dir.to_string_lossy().to_string(),
+                true,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Approved external directory succeeds once, then consumes its one-shot approval.
+        let approved = state.approve_write_path(&export_dir).unwrap();
+        let ok_res = crate::commands::org_mcp::export_skill_to_dir_inner(
+            &state,
+            approved.to_string_lossy().to_string(),
+            false,
+        )
+        .await;
+        assert!(ok_res.is_ok(), "approved directory should export: {ok_res:?}");
+        let written_file = export_dir.join("rustyfox").join("SKILL.md");
+        assert!(written_file.exists());
+        assert!(
+            crate::commands::org_mcp::export_skill_to_dir_inner(
+                &state,
+                approved.to_string_lossy().to_string(),
+                false,
+            )
+            .await
+            .is_err(),
+            "second export without re-picking directory must fail"
+        );
+
+        // 4. Conflict retry flow: modified SKILL.md preserves approval for force=true overwrite.
+        std::fs::write(&written_file, "user-customized content").unwrap();
+        let approved_again = state.approve_write_path(&export_dir).unwrap();
+        let conflict = crate::commands::org_mcp::export_skill_to_dir_inner(
+            &state,
+            approved_again.to_string_lossy().to_string(),
+            false,
+        )
+        .await;
+        assert!(
+            conflict
+                .as_ref()
+                .is_err_and(|m| m.contains("Existing modified SKILL.md")),
+            "expected modified conflict error, got: {conflict:?}"
+        );
+        let forced = crate::commands::org_mcp::export_skill_to_dir_inner(
+            &state,
+            approved_again.to_string_lossy().to_string(),
+            true,
+        )
+        .await;
+        assert!(forced.is_ok(), "conflict retry with force=true should succeed: {forced:?}");
+        assert!(
+            crate::commands::org_mcp::export_skill_to_dir_inner(
+                &state,
+                approved_again.to_string_lossy().to_string(),
+                true,
+            )
+            .await
+            .is_err(),
+            "approval must be consumed after forced overwrite succeeds"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }

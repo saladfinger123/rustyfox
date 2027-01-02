@@ -748,15 +748,36 @@ pub(crate) async fn uninstall_skill_target(
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub(crate) async fn export_skill_to_dir(dest_dir: String, force: bool) -> Result<String, String> {
-    tokio::task::spawn_blocking(move || {
-        let dest = std::path::PathBuf::from(dest_dir.trim());
-        let written = rustyfox_mcp_core::export_skill_to_folder(&dest, force)?;
-        Ok(written.to_string_lossy().to_string())
+pub(crate) async fn export_skill_to_dir_inner(
+    state: &AppState,
+    dest_dir: String,
+    force: bool,
+) -> Result<String, String> {
+    let approved_dest = state.take_approved_write_path(&dest_dir)?;
+    let approved_for_retry = approved_dest.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let written = rustyfox_mcp_core::export_skill_to_folder(&approved_dest, force)?;
+        Ok::<String, String>(written.to_string_lossy().to_string())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if !force
+        && let Err(ref msg) = res
+        && msg.contains("Existing modified SKILL.md")
+    {
+        // Preserve approval for the conflict-overwrite confirmation step on the same directory.
+        let _ = state.approve_write_path(&approved_for_retry);
+    }
+    res
+}
+
+#[tauri::command]
+pub(crate) async fn export_skill_to_dir(
+    state: State<'_, AppState>,
+    dest_dir: String,
+    force: bool,
+) -> Result<String, String> {
+    export_skill_to_dir_inner(&state, dest_dir, force).await
 }
 
 #[tauri::command]
